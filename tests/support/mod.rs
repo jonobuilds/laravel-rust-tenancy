@@ -193,7 +193,13 @@ where
     // Boxed: the framework's query futures are large in debug builds, and a test thread's stack
     // is small.
     let outcome = AssertUnwindSafe(Box::pin(body)).catch_unwind().await;
-    if let Err(error) = manager.drop(name).await {
+    // The body may have dropped the database itself, as the drop-database tests do.
+    let exists = manager.exists(name).await.unwrap_or(true);
+    if let Err(error) = if exists {
+        manager.drop(name).await
+    } else {
+        Ok(())
+    } {
         let _ = writeln!(std::io::stderr(), "failed to drop {name}: {error}");
     }
     admin.close().await;
