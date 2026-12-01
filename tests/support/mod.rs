@@ -117,20 +117,35 @@ pub fn database_builder(
     url: &str,
     configure: impl FnOnce(&mut TenancyConfig) + 'static,
 ) -> ApplicationBuilder {
-    let url = url.to_owned();
+    database_builder_on(url, url, configure)
+}
+
+/// [`database_builder`] with the `central` connection on `central_url` instead, such as a
+/// `tenancy_test_*` database a test may write to. `tenant_template` stays on `url`.
+pub fn database_builder_on(
+    url: &str,
+    central_url: &str,
+    configure: impl FnOnce(&mut TenancyConfig) + 'static,
+) -> ApplicationBuilder {
+    let (url, central_url) = (url.to_owned(), central_url.to_owned());
     Application::configure()
         .replace_env(Env::from_iter([("APP_ENV", "testing")]))
         .with_providers(|providers| {
             providers.add(TenancyServiceProvider);
         })
         .with_config(move |config, _env| {
-            let mut connection = ConnectionConfig::new(url).acquire_timeout(5.seconds());
-            connection.max_connections = 4;
+            let connection = |url: String| {
+                let mut connection = ConnectionConfig::new(url).acquire_timeout(5.seconds());
+                connection.max_connections = 4;
+                connection
+            };
             config.database.default = CENTRAL.into();
-            config.database.add_connection(CENTRAL, connection.clone());
             config
                 .database
-                .add_connection("tenant_template", connection);
+                .add_connection(CENTRAL, connection(central_url));
+            config
+                .database
+                .add_connection("tenant_template", connection(url));
             pin_central(config, CENTRAL);
 
             let tenancy = config.section_mut::<TenancyConfig>();
@@ -139,6 +154,43 @@ pub fn database_builder(
             tenancy.database_prefix = PREFIX.into();
             configure(tenancy);
         })
+}
+
+/// `url` with its database replaced by `database`.
+pub fn with_database_name(url: &str, database: &str) -> String {
+    let mut url = url::Url::parse(url).expect("a URL");
+    url.set_path(&format!("/{database}"));
+    url.into()
+}
+
+/// Create the `tenancy_test_*` database `name` through an admin connection on `url`, run
+/// `body`, then drop it, even when `body` panics. For a central database a test writes to.
+pub async fn with_database<Fut>(url: &str, name: &str, body: Fut)
+where
+    Fut: Future<Output = ()>,
+{
+    sweep(url).await;
+    let admin = laravel::db::manager()
+        .connect(ConnectionConfig::new(url))
+        .expect("the test URL is a PostgreSQL URL");
+    let manager = PostgresDatabaseManager::new(admin.clone())
+        .and_then(|manager| manager.restrict_to_prefix(PREFIX))
+        .expect("a PostgreSQL admin connection");
+
+    manager
+        .create(name)
+        .await
+        .unwrap_or_else(|error| panic!("creating {name}: {error}"));
+    // Boxed: the framework's query futures are large in debug builds, and a test thread's stack
+    // is small.
+    let outcome = AssertUnwindSafe(Box::pin(body)).catch_unwind().await;
+    if let Err(error) = manager.drop(name).await {
+        let _ = writeln!(std::io::stderr(), "failed to drop {name}: {error}");
+    }
+    admin.close().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 /// The test server's URL, or [`UNREACHABLE_URL`] when it's unset, for building applications
@@ -238,7 +290,7 @@ where
 
     let outcome = match failure {
         Some(failure) => Err(Box::new(failure) as Box<dyn std::any::Any + Send>),
-        None => AssertUnwindSafe(body(teams)).catch_unwind().await,
+        None => AssertUnwindSafe(Box::pin(body(teams))).catch_unwind().await,
     };
 
     for name in created {
@@ -285,7 +337,7 @@ where
     Fut: Future<Output = ()>,
 {
     sweep(url).await;
-    let outcome = AssertUnwindSafe(body).catch_unwind().await;
+    let outcome = AssertUnwindSafe(Box::pin(body)).catch_unwind().await;
 
     let manager = PostgresDatabaseManager::from_config().expect("the test application's manager");
     let config = laravel::config();

@@ -136,8 +136,21 @@ Decided on 1st December 2026: the package ships its own migrator. The built-in `
 
 ### Single database
 
-- `BelongsToTenant` is an extension trait for models. `Post::for_tenant()` returns `Post::query()` filtered on the tenant column using `tenancy::require_key()`, so it errors when no tenant is set.
-- Creating through the trait fills the tenant column automatically.
+The framework has no global scopes, so scoping is explicit.
+
+- `TenantModel::for_tenant()` returns the model's query filtered to the current tenant, or fails with `TenancyError::NoTenant`. `Model::query()` stays unscoped.
+- `BelongsToTenant` adds a tenant column (`TENANT_COLUMN`) and hook helpers. `belongs_to_tenant!(Model, column)` implements both traits and the model's `Hooks` (declare it `#[model(hooks)]`):
+  - Creating fills the tenant column, and refuses another tenant's key.
+  - Updating or deleting an instance that belongs to another tenant is refused with `WrongTenant`, which renders as 404.
+  - Changing a row's tenant column is refused.
+  - Outside a tenant scope, every write is refused.
+  - Query-level writes run no hooks, so they go through `for_tenant()`.
+- **Route model binding exists** (`Bound<M>` or a model handler argument) and is unscoped. A test shows it reading another tenant's row in single-database mode. `TenantBound<M>` is the scoped alternative: it responds 404 unless the row belongs to the current tenant.
+- Tenant-scoped uniqueness: `Rule::unique(col).filter(Model::tenant_column.eq(key))`, plus a composite unique index (README).
+
+### TenantRef
+
+`TenantRef<M>` is a job field that serialises only the model key. The `Queueable` derive treats it as plain JSON, not as a model; a test inspects the stored payload. `.load().await` reads the row through `M::for_tenant()` inside the active tenant scope, fails with `NoTenant` outside one, and returns a 404 error when the tenant has no such row. A test in database-per-tenant mode puts a row with the same key in the central database. A plain model field loads the central row, while `TenantRef` loads the tenant's.
 
 ### Jobs
 
@@ -153,7 +166,11 @@ The framework shares one context between all the tasks of a request, so the cont
 
 ### Cache
 
-`TenantCache` is a wrapper over `laravel::cache::store(..)` that prefixes keys with `tenant:{key}:` and errors when no tenant is set. Do not attempt to change the global prefix.
+`TenantCache` wraps a store from `laravel::cache::store(..)` and prefixes keys with `tenant:{key}:`. It errors when no tenant is set. Do not attempt to change the global prefix.
+
+- **Locks:** `Repository::lock` uses the name as given, so `TenantCache::lock` and `restore_lock` prefix it. Two tenants can hold a lock of the same name at once.
+- **Rate limiter:** `laravel::rate_limit` keys aren't tenant-aware, so `TenantCache::attempt`, `check`, `hit` and `clear` prefix them.
+- **HTTP `Throttle`:** not wrapped. It counts by user ID or IP address, and user IDs repeat across tenants in database-per-tenant mode. The README shows a tenant-qualified `.by(..)`.
 
 ### Console
 
@@ -221,7 +238,7 @@ Stop after each one, run the checks, and report before continuing.
 | 3 | Database per tenant: connection registration, LRU, `TenantDatabaseManager` for Postgres, boot check, tenant migrator (`TenantMigrations`, `tenant_migrations` table, one transaction per migration, advisory lock, status) | Invariant 2 tested against real Postgres with two tenant databases. Invariant 7 tested. The migrator is tested for a failed migration rolling back, a rerun skipping migrations that already ran, and concurrent runs on one tenant being serialised by the lock |
 | 4 | Jobs: `TenantAware`, with the key captured from the task-local and carried in the job's own data | Invariant 3 tested with the database queue driver, including one request dispatching jobs for two tenants concurrently |
 | 5 | Console commands | `tenants:migrate` runs tenants one at a time. It's tested across two tenants, one with a failing migration, as is `tenants:migrate:status` |
-| 6 | Single database: `BelongsToTenant`, `TenantCache` | Cross-tenant read and write attempts fail in tests |
+| 6 | Single database: `BelongsToTenant`, `TenantBound`, `TenantRef`, `TenantCache` | Cross-tenant read and write attempts fail in tests. An unscoped binding is shown to leak, and `TenantBound` doesn't. `TenantRef` loads the tenant's row. Two tenants hold the same named lock |
 | 7 | Example app under `examples/`, README, `UPGRADE.md` | A fresh clone runs the example with the documented steps |
 
 ## Quality bar

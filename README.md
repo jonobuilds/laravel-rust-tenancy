@@ -13,7 +13,8 @@ Working title, unreleased, in development. The package **fails closed**: when no
 | 3. Database per tenant: connections, boot check, database manager, tenant migrator | Done |
 | 4. Queued jobs | Done |
 | 5. Console commands | Done |
-| 6–7. Single-database mode, example app | Not started |
+| 6. Single-database mode, tenant models, `TenantCache` | Done |
+| 7. Example app | Not started |
 
 ## Requirements
 
@@ -89,7 +90,19 @@ SendInvoice { tenant: JobTenant::require()?, invoice_id: 7 }.dispatch().await?;
 
 - `JobTenant::require()` errors outside a tenant scope. `JobTenant::current()` records a central job instead.
 - A job for a tenant that no longer exists fails without running.
-- **Warning: model fields in tenant jobs fail silently in database-per-tenant mode.** The worker reloads a job's model fields *before* any job middleware runs, so on the **central** connection, outside the tenant scope. If the central database happens to have a row with the same key, the job runs with that **wrong row**, with no error. If it doesn't, the job is **deleted** as "missing models", again with no error (unless it sets `fail_when_missing_models`). The package can't detect or prevent either (see `UPSTREAM_ISSUE.md`, issue 2). Give tenant jobs model **keys**, and load the rows in `handle`.
+- **Warning: model fields in tenant jobs fail silently in database-per-tenant mode.** The worker reloads a job's model fields *before* any job middleware runs, so on the **central** connection, outside the tenant scope. If the central database happens to have a row with the same key, the job runs with that **wrong row**, with no error. If it doesn't, the job is **deleted** as "missing models", again with no error (unless it sets `fail_when_missing_models`). The package can't detect or prevent either (see `UPSTREAM_ISSUE.md`, issue 2). A test demonstrates the wrong-row case.
+
+  **Use `TenantRef<M>` instead of a model field.** It stores only the key, and the queue treats it as plain JSON, not as a model. `.load().await` reads the row inside the job's tenant scope, and fails with `NoTenant` outside one:
+
+  ```rust
+  #[derive(laravel::queue::Queueable)]
+  pub struct SendInvoice { tenant: JobTenant, invoice: TenantRef<Invoice> }   // not `invoice: Invoice`
+
+  // dispatch:  SendInvoice { tenant: JobTenant::require()?, invoice: TenantRef::from_key(invoice.id) }
+  // handle:    let invoice = self.invoice.load().await?;
+  ```
+
+  `Invoice` implements `TenantModel`, with `tenant_model!(Invoice)` or `belongs_to_tenant!(Invoice, tenant_id)`.
 
 ## Console commands
 
@@ -113,6 +126,62 @@ Application::configure()
 | `tenants:drop-database --tenant=KEY --force` | Drop one tenant's database |
 
 The commands that walk tenants read them with `TenantFinder::chunk(after, limit)`, `--chunk` at a time (default 100), so they never load every tenant at once. Implement `chunk` as a keyset query such as `WHERE key > $1 ORDER BY key LIMIT $2`.
+
+## Tenant models
+
+Laravel Rust has **no global query scopes**, so `Model::query()`, `Model::find()` and Laravel's route model binding are never tenant-scoped. The package makes scoping explicit and fails closed.
+
+```rust
+#[model(hooks)]
+pub struct Post { pub id: i64, pub tenant_id: String, pub slug: String, pub title: String }
+
+belongs_to_tenant!(Post, tenant_id);         // single-database mode
+// tenant_model!(Project);                   // database-per-tenant mode: the connection isolates rows
+```
+
+- **Reads:** `Post::for_tenant()?` is a query of the current tenant's rows. It errors with `NoTenant` outside a tenant scope. Use it instead of `Post::query()` everywhere tenant data is read, and for query-level writes (`for_tenant()?.filter(..).delete()`), which run no model hooks.
+- **Writes:** `belongs_to_tenant!` implements the model's `Hooks`. A create fills `tenant_id` with the current tenant, and creating a row for another tenant is refused. Updating or deleting a model instance whose `tenant_id` isn't the current tenant is refused with `WrongTenant` (a 404), as is changing a row's `tenant_id`. Outside a tenant scope, every write is refused. A model with hooks of its own calls `BelongsToTenant::tenant_creating`, `tenant_updating` and `tenant_deleting` from them.
+- **Route model binding:** Laravel's binding (a handler argument of type `Post`, or `Bound<Post>`) finds the row by key alone. **In single-database mode it returns another tenant's row**, and a test demonstrates this. Take `TenantBound<Post>` instead. It responds 404 unless the row belongs to the current tenant:
+
+  ```rust
+  async fn show(TenantBound(post): TenantBound<Post>) -> String { post.title }
+  ```
+
+### Tenant-scoped uniqueness validation
+
+Laravel's `unique` rule checks the whole table. In single-database mode, scope it to the current tenant with `filter`, and back it with a composite unique index:
+
+```rust
+use laravel::validation::{DatabaseRules, Rule, Rules};
+
+let tenant = tenancy::require_key()?;
+let rules = Rules::new().field(
+    "slug",
+    (Rule::required(), Rule::unique(Post::slug).filter(Post::tenant_id.eq(tenant))),
+);
+```
+
+```sql
+CREATE UNIQUE INDEX posts_tenant_slug ON posts (tenant_id, slug);
+```
+
+- When updating, add `.ignore(post.id)`, or `.ignore_route::<Post>("post")`, as usual.
+- `exists` rules need the same `filter`, or a request could reference another tenant's row by ID.
+- In database-per-tenant mode, `unique` already runs on the tenant's connection, so no filter is needed.
+
+## Tenant cache, locks and rate limits
+
+Laravel's cache prefix is fixed at configuration time, and its locks and rate limiter use the names and keys you give them, with **no tenant prefix**. `TenantCache` prefixes all three with `tenant:{key}:`, and fails with `NoTenant` outside a tenant scope:
+
+```rust
+let cache = TenantCache::default_store()?;            // or TenantCache::store("redis")?
+cache.put("report", &report, 10.minutes()).await?;    // key  tenant:acme:report
+let lock = cache.lock("import", 30.seconds())?;       // lock tenant:acme:import
+TenantCache::attempt("exports", Limit::per_minute(5)).await?;   // limit tenant:acme:exports
+```
+
+- Two tenants can hold a lock of the same name at once. Within one tenant the lock still excludes. Tests cover both.
+- **HTTP `Throttle` isn't tenant-aware.** It counts by user ID or IP address, and in database-per-tenant mode user IDs repeat across tenants. For per-tenant limits, use `Throttle::per_minute(n).by(format!("tenant:{key}|user:{id}"))` from a small middleware of your own.
 
 ### Custom tenant domains in production
 

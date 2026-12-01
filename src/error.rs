@@ -135,6 +135,16 @@ pub enum TenancyError {
         key: String,
     },
 
+    /// A model row belongs to another tenant, or a write would move it to another tenant.
+    ///
+    /// Renders as `404`, so a request can't learn that another tenant's row exists.
+    #[error("the row belongs to another tenant")]
+    WrongTenant,
+
+    /// The current tenant has no row with the key a [`TenantRef`](crate::models::TenantRef) holds.
+    #[error("the current tenant has no such row")]
+    TenantRowNotFound,
+
     /// A PostgreSQL-only operation was given a connection to another database.
     #[error("connection `{connection}` isn't PostgreSQL; {operation} needs PostgreSQL")]
     NotPostgres {
@@ -156,9 +166,11 @@ impl TenancyError {
     #[must_use]
     pub const fn status(&self) -> StatusCode {
         match self {
-            Self::InvalidKey { .. } | Self::TenantNotFound | Self::WrongDomain => {
-                StatusCode::NOT_FOUND
-            }
+            Self::InvalidKey { .. }
+            | Self::TenantNotFound
+            | Self::WrongDomain
+            | Self::WrongTenant
+            | Self::TenantRowNotFound => StatusCode::NOT_FOUND,
             Self::NoTenant
             | Self::WrongTenantType { .. }
             | Self::NoCentralDomains

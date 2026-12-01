@@ -36,6 +36,7 @@
 #![forbid(unsafe_code)]
 
 mod boot_check;
+pub mod cache;
 #[cfg(feature = "postgres")]
 pub mod commands;
 mod config;
@@ -48,6 +49,7 @@ mod key;
 pub mod middleware;
 #[cfg(feature = "postgres")]
 pub mod migrations;
+pub mod models;
 mod provider;
 pub mod resolvers;
 pub mod tenancy;
