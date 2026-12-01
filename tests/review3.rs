@@ -342,7 +342,7 @@ fn forged_app() -> Application {
 /// tenant's whose `id` is reassigned to another tenant's row is vouched for, and deletes that
 /// row.
 #[laravel::test(app = forged_app)]
-#[ignore = "R3-2: fails until single-model writes carry a tenant predicate"]
+#[ignore = "R3-2: known limit of experimental single-database mode, closed by row-level security in 0.2"]
 async fn r3_2_a_model_with_a_reassigned_key_cannot_delete_another_tenants_row(_app: Application) {
     with_posts("forged", async {
         // Tenant B's own row, pointed at tenant A's id, as `post.id = input.id` would.
@@ -369,7 +369,7 @@ fn forged_update_app() -> Application {
 
 /// R3-2, the update half: the same forged instance overwrites tenant A's row.
 #[laravel::test(app = forged_update_app)]
-#[ignore = "R3-2: fails until single-model writes carry a tenant predicate"]
+#[ignore = "R3-2: known limit of experimental single-database mode, closed by row-level security in 0.2"]
 async fn r3_2_a_model_with_a_reassigned_key_cannot_update_another_tenants_row(_app: Application) {
     with_posts("forgedup", async {
         let mut forged = Post::find(2).await.unwrap().unwrap();

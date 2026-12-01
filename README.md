@@ -246,7 +246,10 @@ The commands that walk tenants read them with `TenantFinder::chunk(after, limit)
 
 ## Tenant models
 
-> **Single-database mode is experimental in v0.1.** Known limit: a task that loses the tenant scope (for example one started with `laravel::task::spawn`) looks like central code, because no connection identifies the tenant. A job it builds with `JobTenant::current()` is recorded as central. Row-level security in 0.2 resolves this.
+> **Single-database mode is experimental in v0.1.** Known limits, both closed by row-level security in 0.2:
+>
+> - A task that loses the tenant scope (for example one started with `laravel::task::spawn`) looks like central code, because no connection identifies the tenant. A job it builds with `JobTenant::current()` is recorded as central.
+> - **Never assign a model's key.** The update and delete hooks check the tenant column of the instance in memory, and the framework writes `… WHERE id = $1` with the instance's key. A loaded post with `post.id = input.id` assigned would update or delete whichever row has that key, in any tenant. Load the row you mean to change with `for_tenant()` instead.
 > Laravel Rust has no global query scopes, so the package can only check writes it can see, and can't scope reads it doesn't start. **Enforcement arrives with PostgreSQL row-level security in 0.2.** For strong isolation in v0.1, use database-per-tenant mode.
 
 ```rust

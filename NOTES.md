@@ -213,6 +213,10 @@ These connections are `None` by default, which means "use the default connection
 - **Single-database allowlist:** `for_tenant()` puts the key in the SQL as a literal through the `#[doc(hidden)]` `laravel::db::Raw::__verbatim`, because the builder binds every condition value invisibly. The key is validated, so it can't escape the literal. Recheck this on every re-pin, along with `__resolve` and `__id_column`. If the table or column isn't a plain lower-case identifier, `for_tenant()` binds the key instead, and mass writes on that table are refused.
 - The framework's `model::Users::update_remember_token` writes with a bare update, which the allowlist refuses inside a tenant scope. In single-database mode, applications must use `TenantUsers`, which vouches for those writes.
 
+## Third review follow-up
+
+- **Known limit, single-database mode (R3-2):** the `updating` and `deleting` hooks check the tenant column of the instance in memory, while the framework's statement is `WHERE id = $1` with the instance's key, bound (invisible to the guard). An instance whose key was reassigned updates or deletes another tenant's row. The package can't add a predicate to the framework's statement or see the bound key. Documented in the README; closed by row-level security in 0.2. Tests: the two `r3_2_*` tests in `tests/review3.rs`, ignored.
+
 ## Hidden and undocumented framework APIs relied on
 
 Checked against `laravel-rust` 0.1.2 on 1st December 2026. Recheck every item on each re-pin; a hidden item can change or disappear in a patch release. Paths on the framework side are relative to each crate in `~/.cargo/registry/src/index.crates.io-*/`.
