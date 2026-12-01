@@ -143,7 +143,7 @@ Tenant tables are declared automatically by `tenant_model!` and `belongs_to_tena
 | `WhileInTenantScope` (rule A, default) | …while a tenant scope is active. `shared_tables` is ignored: use `tenancy::central` to reach a central table from tenant code | Tenant code whose connection the framework reset, such as a job run inline | Code that lost the scope entirely (streamed bodies, unscoped spawns) |
 | `Always` (rule B, opt-in) | …always, except tables in `shared_tables` | Also streamed bodies and tasks spawned without the scope | Central code that legitimately uses a same-named table, unless it's in `shared_tables` |
 
-Choose rule B when your tenant tables don't exist in the central database. The rule watches the central connection **by name**: a separate connection to the same database, on-demand or under another name, isn't watched.
+Choose rule B when your tenant tables don't exist in the central database. The rule watches the central connection **by name**: a separate connection to the same database, on-demand or under another name, isn't watched. It finds tables by lexing the statement, skipping comments and strings: every table of a `FROM` list, after `ONLY` or `LATERAL`, schema-qualified, quoted, written `name*`, and after `JOIN`, `USING`, `INTO`, `UPDATE` and `TRUNCATE`. It errs on the safe side, so a column that follows `FROM` (as in `extract(day from notes)`) counts as a table if it has a tenant table's name.
 
 ### `connection_cache_size` bounds idle connections, not open connections
 

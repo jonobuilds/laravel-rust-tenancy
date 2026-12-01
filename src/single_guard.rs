@@ -51,7 +51,7 @@ pub(crate) fn check(sql: &str) -> laravel::Result<()> {
     // Every statement takes the task's token, so a token authorises only the next statement.
     let token = tenancy::take_write_token();
     let normalised = normalise(sql);
-    let referenced = referenced_tables(&normalised);
+    let referenced = referenced_tables(sql);
     let tenant_tables: Vec<(String, String)> = inventory::iter::<__TenantTable>
         .into_iter()
         .filter_map(|table| {

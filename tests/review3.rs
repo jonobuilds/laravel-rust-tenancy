@@ -620,7 +620,6 @@ fn rule_app() -> Application {
 /// but only finds a table directly after `from`, `join`, `into`, `update` or `table`. A table
 /// later in a comma list, after `ONLY`, or with no space before it isn't seen.
 #[laravel::test(app = rule_app)]
-#[ignore = "R3-4: fails until the central rule reads these table references"]
 async fn r3_4_the_central_rule_sees_every_way_to_name_a_table(_app: Application) {
     with_notes("rule", |team| async move {
         // The plain form is refused today.
