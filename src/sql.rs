@@ -193,6 +193,12 @@ fn read_table_list(tokens: &[Token], mut index: usize, tables: &mut Vec<String>)
     }
 }
 
+/// The table named at `index` (possibly schema-qualified), and the index after it.
+pub(crate) fn table_at(tokens: &[Token], index: usize) -> Option<(String, usize)> {
+    identifier(tokens.get(index)?)?;
+    Some(qualified_name(tokens, index))
+}
+
 /// The name a token gives, if it's an identifier rather than a reserved word.
 fn identifier(token: &Token) -> Option<&str> {
     match token {

@@ -400,7 +400,6 @@ fn only_app() -> Application {
 /// R3-3a. `referenced_tables` doesn't read the table after `ONLY` in an update or delete, so the
 /// guard decides the statement touches no tenant table at all.
 #[laravel::test(app = only_app)]
-#[ignore = "R3-3: fails until the guard reads `UPDATE ONLY` and `DELETE FROM ONLY`"]
 async fn r3_3_the_write_guard_reads_only_in_updates_and_deletes(_app: Application) {
     with_posts("only", async {
         let moved =
@@ -427,7 +426,6 @@ fn comment_app() -> Application {
 /// R3-3b. `is_scoped` doesn't know SQL comments, so a tenant predicate inside one counts as a
 /// top-level conjunct.
 #[laravel::test(app = comment_app)]
-#[ignore = "R3-3: fails until the guard refuses statements with comments"]
 async fn r3_3_a_predicate_inside_a_comment_does_not_scope_a_delete(_app: Application) {
     with_posts("comment", async {
         let result =
@@ -452,7 +450,6 @@ fn row_app() -> Application {
 /// R3-3c. `assigns_column` reads `SET a = …, b = …` only. A row assignment sets the tenant column
 /// without being seen, so tenant B can write a row into tenant A.
 #[laravel::test(app = row_app)]
-#[ignore = "R3-3: fails until the guard reads row assignments"]
 async fn r3_3_a_row_assignment_cannot_set_the_tenant_column(_app: Application) {
     with_posts("row", async {
         let result = raw_as_b(

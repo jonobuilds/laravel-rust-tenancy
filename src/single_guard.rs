@@ -21,7 +21,9 @@
 //! Single-database mode stays experimental until row-level security arrives in 0.2.
 
 use crate::models::__TenantTable;
-use crate::sql::{bare_identifier, normalise, referenced_tables};
+use crate::sql::{
+    Token, bare_identifier, normalise, referenced_tables, strip_comments, table_at, tokens,
+};
 use crate::{TenancyError, tenancy};
 
 /// The kind of single-model write a hook vouched for.
@@ -70,11 +72,13 @@ pub(crate) fn check(sql: &str) -> laravel::Result<()> {
     if verb == "select" {
         return Ok(());
     }
-    let target = target_table(&normalised);
-    let Some((table, column)) = target
-        .as_ref()
-        .and_then(|target| tenant_tables.iter().find(|(table, _)| table == target))
-    else {
+    let stripped = strip_comments(sql);
+    let target = target_of(&stripped);
+    let Some((table, column)) = target.as_ref().and_then(|target| {
+        tenant_tables
+            .iter()
+            .find(|(table, _)| *table == target.name)
+    }) else {
         // A write whose target the guard can't read, or a statement that only reads tenant
         // tables while writing elsewhere (such as `insert into other select … from posts`).
         let (table, _) = &tenant_tables[0];
@@ -87,9 +91,17 @@ pub(crate) fn check(sql: &str) -> laravel::Result<()> {
         };
     };
 
+    let target = target.as_ref().expect("matched above");
+    if target.only || target.star {
+        return refuse(
+            table,
+            "`ONLY` and `table*` writes to a tenant table can't be checked",
+        );
+    }
     let statement = Statement {
         normalised: &normalised,
-        original: sql.split_whitespace().collect::<Vec<_>>().join(" "),
+        original: stripped.split_whitespace().collect::<Vec<_>>().join(" "),
+        set_follows: target.set_follows,
         key,
         only_table: referenced.len() == 1,
         vouched: token.as_ref().map(|(table, kind)| (table.as_str(), *kind)),
@@ -101,8 +113,11 @@ pub(crate) fn check(sql: &str) -> laravel::Result<()> {
 struct Statement<'a> {
     /// Lower case, whitespace collapsed.
     normalised: &'a str,
-    /// Original case, whitespace collapsed, so that the key is compared exactly.
+    /// Original case, comments removed, whitespace collapsed, so that the key is compared
+    /// exactly.
     original: String,
+    /// For an update: whether `SET` follows the table directly (no alias).
+    set_follows: bool,
     /// The current tenant's validated key.
     key: &'a str,
     /// Whether the statement names no table but its target.
@@ -144,9 +159,13 @@ fn check_write(
             "only model creates are allowed; use `insert_for_tenant` or `upsert_for_tenant`",
         ),
         "update" if vouched(WriteKind::Update) => Ok(()),
-        "update" if has_alias(statement.normalised, table) => {
+        "update" if !statement.set_follows => {
             refuse(table, "updates through a table alias can't be checked")
         }
+        "update" if has_row_assignment(statement.normalised) => refuse(
+            table,
+            "row assignments such as `SET (a, b) = (…)` can't be checked",
+        ),
         "update" if assigns_column(statement.normalised, column) => {
             refuse(table, "it sets the tenant column")
         }
@@ -162,36 +181,43 @@ fn check_write(
     }
 }
 
-/// The table an `insert into`, `update` or `delete from` writes to.
-fn target_table(normalised: &str) -> Option<String> {
-    let mut words = normalised.split(' ');
-    let verb = words.next()?;
-    let target = match verb {
-        "insert" | "delete" => {
-            let _into_or_from = words.next()?;
-            words.next()?
-        }
-        "update" => {
-            let next = words.next()?;
-            if next == "only" { words.next()? } else { next }
-        }
-        _ => return None,
-    };
-    let target = target.split('(').next().unwrap_or(target);
-    Some(bare_identifier(target))
+/// The table an `insert into`, `update` or `delete from` writes to, as the lexer reads it.
+#[derive(Debug, PartialEq, Eq)]
+struct Target {
+    /// The table, without schema or quotes, in lower case.
+    name: String,
+    /// `UPDATE ONLY` or `DELETE FROM ONLY`.
+    only: bool,
+    /// `name*`, which includes inheriting tables.
+    star: bool,
+    /// For an update: whether `SET` follows the table directly (no alias).
+    set_follows: bool,
 }
 
-/// Whether `update <table>` is followed by an alias rather than `set`.
-fn has_alias(normalised: &str, table: &str) -> bool {
-    let mut words = normalised.split(' ').skip(1);
-    let mut next = words.next();
-    if next == Some("only") {
-        next = words.next();
+fn target_of(sql: &str) -> Option<Target> {
+    let tokens = tokens(sql);
+    let word = |index: usize, expected: &str| matches!(tokens.get(index), Some(Token::Word(word)) if word == expected);
+    let mut index = match tokens.first()? {
+        Token::Word(verb) if verb == "insert" && word(1, "into") => 2,
+        Token::Word(verb) if verb == "delete" && word(1, "from") => 2,
+        Token::Word(verb) if verb == "update" => 1,
+        _ => return None,
+    };
+    let only = word(index, "only");
+    if only {
+        index += 1;
     }
-    if next.map(bare_identifier).as_deref() != Some(table) {
-        return true;
+    let (name, mut index) = table_at(&tokens, index)?;
+    let star = tokens.get(index) == Some(&Token::Punct('*'));
+    if star {
+        index += 1;
     }
-    words.next() != Some("set")
+    Some(Target {
+        name,
+        only,
+        star,
+        set_follows: word(index, "set"),
+    })
 }
 
 /// The part of a statement between `marker` and the next top-level keyword in `ends`.
@@ -250,6 +276,16 @@ fn assigns_column(normalised: &str, column: &str) -> bool {
     top_level_split(set, ",").iter().any(|assignment| {
         let target = assignment.split('=').next().unwrap_or_default().trim();
         bare_identifier(target) == column
+    })
+}
+
+/// Whether an update's `SET` clause has a row assignment, as in `SET (a, b) = (…)`, whose
+/// columns the guard doesn't read.
+fn has_row_assignment(normalised: &str) -> bool {
+    clause(normalised, " set ", &[" where ", " returning ", " from "]).is_none_or(|set| {
+        top_level_split(set, ",")
+            .iter()
+            .any(|assignment| assignment.trim_start().starts_with('('))
     })
 }
 
@@ -344,8 +380,8 @@ mod tests {
     fn schema_qualified_tables_and_case_expressions_fail_closed() {
         // A schema-qualified target is the same tenant table.
         assert_eq!(
-            target_table(&normalise("update \"public\".\"posts\" set x = 1")).as_deref(),
-            Some("posts")
+            target_of("update \"public\".\"posts\" set x = 1").map(|target| target.name),
+            Some("posts".into())
         );
         // A schema-qualified predicate isn't recognised: refused (a false positive, not a hole).
         assert!(!scoped(
@@ -378,32 +414,36 @@ mod tests {
         ));
     }
 
+    fn name(sql: &str) -> Option<String> {
+        target_of(sql).map(|target| target.name)
+    }
+
     #[test]
     fn reads_targets_aliases_and_assignments() {
         assert_eq!(
-            target_table(&normalise("insert into \"posts\" (\"a\") values ($1)")).as_deref(),
+            name("insert into \"posts\" (\"a\") values ($1)").as_deref(),
             Some("posts")
         );
         assert_eq!(
-            target_table(&normalise("UPDATE public.posts SET x = 1")).as_deref(),
+            name("UPDATE public.posts SET x = 1").as_deref(),
             Some("posts")
         );
         assert_eq!(
-            target_table(&normalise("delete from \"posts\" where 1 = 1")).as_deref(),
+            name("delete from \"posts\" where 1 = 1").as_deref(),
             Some("posts")
         );
-        assert!(has_alias(
-            &normalise("update \"posts\" as \"p\" set \"title\" = $1"),
-            "posts"
-        ));
-        assert!(has_alias(
-            &normalise("update posts p set title = $1"),
-            "posts"
-        ));
-        assert!(!has_alias(
-            &normalise("update \"posts\" set \"title\" = $1"),
-            "posts"
-        ));
+        assert_eq!(
+            name("delete from\"posts\" where 1 = 1").as_deref(),
+            Some("posts")
+        );
+        assert_eq!(
+            name("update/* x */posts set x = 1").as_deref(),
+            Some("posts")
+        );
+        let set_follows = |sql| target_of(sql).unwrap().set_follows;
+        assert!(!set_follows("update \"posts\" as \"p\" set \"title\" = $1"));
+        assert!(!set_follows("update posts p set title = $1"));
+        assert!(set_follows("update \"posts\" set \"title\" = $1"));
         assert!(assigns_column(
             &normalise("update posts set title = $1, tenant_id = $2 where x"),
             "tenant_id"
@@ -416,5 +456,31 @@ mod tests {
             &normalise("update posts set title = case when tenant_id = $1 then $2 end where x"),
             "tenant_id"
         ));
+    }
+
+    /// REVIEW-3 R3-3: `ONLY`, `table*`, row assignments and comments.
+    #[test]
+    fn reads_only_star_row_assignments_and_comments() {
+        let target = |sql| target_of(sql).unwrap();
+        assert!(target("UPDATE ONLY posts SET tenant_id = 'b' WHERE id = 1").only);
+        assert!(target("DELETE FROM ONLY posts WHERE tenant_id = 'a'").only);
+        assert!(target("delete from posts* where x").star);
+        assert!(!target("delete from posts where x").only);
+        assert!(has_row_assignment(&normalise(
+            "UPDATE posts SET (title, tenant_id) = ('x', 'a') WHERE posts.tenant_id = 'b'"
+        )));
+        assert!(has_row_assignment(&normalise(
+            "update posts set title = 'x', (slug, tenant_id) = ('y', 'a') where x"
+        )));
+        assert!(!has_row_assignment(&normalise(
+            "update posts set title = coalesce($1, 'x') where x"
+        )));
+        // A predicate inside a comment isn't there once comments are stripped.
+        let stripped =
+            strip_comments("DELETE FROM posts WHERE true /* and posts.tenant_id = 'acme' and */");
+        assert!(!scoped(&stripped));
+        assert!(!scoped(&strip_comments(
+            "DELETE FROM posts WHERE true -- and posts.tenant_id = 'acme'\n"
+        )));
     }
 }
