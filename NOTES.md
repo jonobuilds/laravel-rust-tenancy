@@ -188,6 +188,23 @@ These connections are `None` by default, which means "use the default connection
 - **Stack overflow in tests:** the framework's query futures are tens of kilobytes in debug builds (clippy `large_futures` reported up to 49 KB). Nesting them inside the test helpers overflowed the 2 MB test-thread stack. The helpers now `Box::pin` test bodies. This doesn't affect applications, whose handler futures are boxed by axum and run on runtime threads, but it's worth knowing when composing deep async helpers.
 - **Database check after milestone 6:** the 25 original databases are unchanged, and no `tenancy_test_*` databases remain. Two **new** databases appeared, `other_database` and `other_database`, both owned by `root`. The tests can only create databases as `tenancy_test`, and only `tenancy_test_*` names, so these came from outside this package; no database is owned by `tenancy_test`.
 
+## Review follow-up (1st December 2026)
+
+### Deferred findings
+
+- **F9 (low): `tenants:drop-database` drops any prefixed database, tenant or not.** It doesn't ask the finder whether the key is a tenant, so an operator typo, or a non-tenant database that has the prefix (for example a template named `tenant_template`), can be dropped. Planned fix: require the finder to know the key, or an explicit `--orphan` flag, and refuse names equal to the template's or central connection's database. Test: `f9_drop_database_refuses_a_key_that_is_not_a_tenant` (ignored).
+- **F11 (low): `tenancy::spawn` tasks don't hold a connection lease.** A detached task that outlives its `tenancy::run` can have its tenant connection evicted, after which its queries fail with "connection isn't defined". It fails closed. Planned fix: carry a `Lease` clone into the spawned task. Test: `f11_a_spawned_task_keeps_its_tenant_connection_after_the_scope_ends` (ignored).
+- **F12 (low): relations and eager loads aren't tenant-scoped.** Deferred to row-level security in 0.2, with composite foreign keys documented meanwhile.
+
+### Framework details relied on
+
+- **User provider:** `UserProvider` is public, and its own docs suggest scoping `find_for_login` by tenant. `TenantUsers<P>` forwards the `#[doc(hidden)]` `__resolve` and `__id_column` to the inner provider, because `model::Users` builds itself rather than coming from the container (`laravel-rust-http/src/auth/mod.rs:431`, `:779`). These hidden methods may change between releases; check them on each re-pin.
+- **`EnsureUserBelongsToTenant`** reads the user with the public `Request::user`, which covers the session guard and `Authenticate::via` request guards. To log out it consumes the rejected request (`Request::into_http`) and uses the public `Auth` extractor, because `Request::parts` is crate-private.
+- **Cache stores:** `Drivers::extend` takes any `Store`, but only `MemoryStore` and `DiscardStore` are public, and `Repository::compare_and_swap` is crate-private. So `TenantStore` wraps raw stores, not the built-in database and redis stores (upstream issue 3).
+- **Queue:** `#[derive(Queueable)]` decodes a missing field as `null` (`queueable.rs:448-453`), so `JobTenant` stores central jobs as `{"central":true}` and rejects `null`.
+- **Write guard:** `before_executing` sees SQL but not bound values (only `bind_visible` values are shown). Model `create` is `insert … returning *`, bulk `insert` has no `returning`, and `upsert` uses `on conflict`.
+- **Pre-commit hook:** git may run hooks without the login shell's PATH, so `.githooks/pre-commit` loads `~/.cargo/env` itself.
+
 ## Other notes for later milestones
 
 - `context::*` and job payload context were listed as verified in the spec. I didn't re-check them here. I'll confirm them, along with how job middleware is registered, at the start of milestone 4.
