@@ -62,3 +62,8 @@ pub use error::TenancyError;
 pub use key::TenantKey;
 pub use provider::TenancyServiceProvider;
 pub use tenant::Tenant;
+
+#[doc(hidden)]
+pub mod __private {
+    pub use inventory;
+}

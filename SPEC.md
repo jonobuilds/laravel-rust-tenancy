@@ -134,9 +134,9 @@ Decided on 1st December 2026: the package ships its own migrator. The built-in `
 - A Postgres advisory lock is held for each tenant while its migrations run, so two concurrent runs can't migrate the same tenant.
 - The upstream request to export `Migrator` is drafted in `UPSTREAM_ISSUE.md` and **not posted**. If it's accepted, the package can switch to the framework's migrator after a re-pin.
 
-### Single database
+### Single database (experimental in v0.1)
 
-The framework has no global scopes, so scoping is explicit.
+The framework has no global scopes, so scoping is explicit. **Single-database mode is experimental in v0.1, and enforcement arrives with PostgreSQL row-level security in 0.2.** The query guard and scoped helpers (`insert_for_tenant`, `upsert_for_tenant`, `first_or_create_for_tenant`, `update_or_create_for_tenant`) narrow the gaps found in review (F3 and F7). Relations (F12) remain unscoped until RLS.
 
 - `TenantModel::for_tenant()` returns the model's query filtered to the current tenant, or fails with `TenancyError::NoTenant`. `Model::query()` stays unscoped.
 - `BelongsToTenant` adds a tenant column (`TENANT_COLUMN`) and hook helpers. `belongs_to_tenant!(Model, column)` implements both traits and the model's `Hooks` (declare it `#[model(hooks)]`):
@@ -144,7 +144,7 @@ The framework has no global scopes, so scoping is explicit.
   - Updating or deleting an instance that belongs to another tenant is refused with `WrongTenant`, which renders as 404.
   - Changing a row's tenant column is refused.
   - Outside a tenant scope, every write is refused.
-  - Query-level writes run no hooks, so they go through `for_tenant()`.
+  - Query-level writes run no hooks. `for_tenant()` filters the rows they match but not the values they write, so in a tenant scope a query guard refuses mass updates that set the tenant column, upserts, and bulk inserts on registered tenant tables.
 - **Route model binding exists** (`Bound<M>` or a model handler argument) and is unscoped. A test shows it reading another tenant's row in single-database mode. `TenantBound<M>` is the scoped alternative: it responds 404 unless the row belongs to the current tenant.
 - Tenant-scoped uniqueness: `Rule::unique(col).filter(Model::tenant_column.eq(key))`, plus a composite unique index (README).
 

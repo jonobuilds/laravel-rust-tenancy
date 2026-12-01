@@ -13,7 +13,7 @@ Working title, unreleased, in development. The package **fails closed**: when no
 | 3. Database per tenant: connections, boot check, database manager, tenant migrator | Done |
 | 4. Queued jobs | Done |
 | 5. Console commands | Done |
-| 6. Single-database mode, tenant models, `TenantCache` | Done |
+| 6. Single-database mode (experimental until RLS in 0.2), tenant models, `TenantCache` | Done |
 | 7. Example app | Not started |
 
 ## Requirements
@@ -180,7 +180,7 @@ The commands that walk tenants read them with `TenantFinder::chunk(after, limit)
 
 ## Tenant models
 
-Laravel Rust has **no global query scopes**, so `Model::query()`, `Model::find()` and Laravel's route model binding are never tenant-scoped. The package makes scoping explicit and fails closed.
+> **Single-database mode is experimental in v0.1.** Laravel Rust has no global query scopes, so the package can only check writes it can see, and can't scope reads it doesn't start. **Enforcement arrives with PostgreSQL row-level security in 0.2.** For strong isolation in v0.1, use database-per-tenant mode.
 
 ```rust
 #[model(hooks)]
@@ -190,13 +190,30 @@ belongs_to_tenant!(Post, tenant_id);         // single-database mode
 // tenant_model!(Project);                   // database-per-tenant mode: the connection isolates rows
 ```
 
-- **Reads:** `Post::for_tenant()?` is a query of the current tenant's rows. It errors with `NoTenant` outside a tenant scope. Use it instead of `Post::query()` everywhere tenant data is read, and for query-level writes (`for_tenant()?.filter(..).delete()`), which run no model hooks.
-- **Writes:** `belongs_to_tenant!` implements the model's `Hooks`. A create fills `tenant_id` with the current tenant, and creating a row for another tenant is refused. Updating or deleting a model instance whose `tenant_id` isn't the current tenant is refused with `WrongTenant` (a 404), as is changing a row's `tenant_id`. Outside a tenant scope, every write is refused. A model with hooks of its own calls `BelongsToTenant::tenant_creating`, `tenant_updating` and `tenant_deleting` from them.
-- **Route model binding:** Laravel's binding (a handler argument of type `Post`, or `Bound<Post>`) finds the row by key alone. **In single-database mode it returns another tenant's row**, and a test demonstrates this. Take `TenantBound<Post>` instead. It responds 404 unless the row belongs to the current tenant:
+**Reads.** `Post::for_tenant()?` is a query of the current tenant's rows, and errors with `NoTenant` outside a tenant scope. Everything else reads **every tenant's** rows: `Post::query()`, `find`, `all`, `first_or_create`, relation methods such as `post.comments()`, and eager loads with `with(..)`. Use `for_tenant()` wherever tenant data is read. For relations, add a tenant condition yourself, or use composite foreign keys `(tenant_id, post_id)` so that a child can't point at another tenant's parent.
 
-  ```rust
-  async fn show(TenantBound(post): TenantBound<Post>) -> String { post.title }
-  ```
+**Writes.**
+- **Single-model writes** (create, update, `delete`, `destroy`, `increment`, `update_or_create`) run the model hooks that `belongs_to_tenant!` installs. A create fills `tenant_id`. Creating a row for another tenant, updating or deleting another tenant's row, and changing a row's `tenant_id` are all refused with `WrongTenant` (a 404). Outside a tenant scope, every write is refused.
+- **`for_tenant()` filters which rows a query matches. It does not check the values a query writes.** `for_tenant()?.update().tenant_id(other)` would move rows into another tenant, and `insert` and `upsert` have no filter at all. So in a tenant scope, a query guard refuses the writes whose values can't be checked on tables registered by `belongs_to_tenant!`:
+  - mass updates that set the tenant column
+  - upserts
+  - bulk inserts
+
+  It judges the statement's shape, because bound values aren't visible to it. Central code isn't restricted.
+- **Use the scoped helpers** that `belongs_to_tenant!` adds:
+
+  | Instead of | Use |
+  |---|---|
+  | `Post::insert(rows)` | `Post::insert_for_tenant([Post::create()..., ...])`: checked creates in one transaction |
+  | `Post::upsert(rows, unique_by, updates)` | `Post::upsert_for_tenant([(condition, Post::create()...), ...])`: a scoped `update_or_create` per row, in one transaction |
+  | `Post::first_or_create(condition, values)` | `Post::first_or_create_for_tenant(condition, values)?` |
+  | `Post::update_or_create(condition, values)` | `Post::update_or_create_for_tenant(condition, values)?` |
+
+**Route model binding.** Laravel's binding (a handler argument of type `Post`, or `Bound<Post>`) finds the row by key alone, so **in single-database mode it returns another tenant's row**. Take `TenantBound<Post>` instead. It responds 404 unless the row belongs to the current tenant:
+
+```rust
+async fn show(TenantBound(post): TenantBound<Post>) -> String { post.title }
+```
 
 ### Tenant-scoped uniqueness validation
 

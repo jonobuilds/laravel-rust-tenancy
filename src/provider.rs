@@ -52,8 +52,19 @@ impl ServiceProvider for TenancyServiceProvider {
             .add::<crate::commands::DropTenantDatabase>();
     }
 
-    fn boot(&self, app: &Container) -> impl Future<Output = laravel::Result<()>> + Send {
-        std::future::ready(check_central_connections(app))
+    async fn boot(&self, app: &Container) -> laravel::Result<()> {
+        check_central_connections(app)?;
+
+        let single_database = app
+            .config()
+            .get::<TenancyConfig>()
+            .map(|tenancy| tenancy.mode)
+            == Some(Mode::SingleDatabase);
+        if single_database {
+            let manager = app.resolve::<laravel::db::DatabaseManager>().await?;
+            manager.before_executing(|query| crate::models::guard_write(&query.sql));
+        }
+        Ok(())
     }
 }
 

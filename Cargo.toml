@@ -16,6 +16,7 @@ postgres = ["laravel/database-postgres"]
 [dependencies]
 laravel = { version = "=0.1.2", package = "laravel-rust", default-features = false, features = ["database"] }
 url = "2"
+inventory = "0.3"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 # Same range as laravel-rust 0.1.2 (`tokio = "1"`), so both resolve to one tokio. Only the

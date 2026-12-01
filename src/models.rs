@@ -33,11 +33,21 @@
 //! # Ok(()) }
 //! ```
 //!
-//! # What isn't covered
+//! # Single-database mode is experimental
 //!
-//! Hooks run for writes of one model: creates, updates, `delete` and `destroy`. Writes through a
-//! query, such as `Post::query().filter(..).delete()`, `insert` and `upsert`, run no hooks. Start
-//! those from [`TenantModel::for_tenant`], which filters them to the current tenant.
+//! Without global scopes or row-level security, the package can only check the writes it can
+//! see. **Enforcement arrives with PostgreSQL row-level security in 0.2.** Until then:
+//!
+//! - **Single-model writes** (create, update, `delete`, `destroy`, `increment`,
+//!   `update_or_create`) run the hooks, which check the tenant column.
+//! - **`for_tenant()` filters which rows a query matches, not which values it writes.** In a
+//!   tenant scope, a query guard refuses the writes whose values can't be checked on registered
+//!   tenant tables: mass updates that set the tenant column, upserts, and bulk inserts. Use
+//!   `insert_for_tenant`, `upsert_for_tenant`, `first_or_create_for_tenant` and
+//!   `update_or_create_for_tenant`, which `belongs_to_tenant!` adds.
+//! - **Reads are only scoped through `for_tenant()`, `TenantBound` and `TenantRef`.**
+//!   `Model::query()`, `find`, `all`, `first_or_create`, relation methods and eager loads read
+//!   every tenant's rows.
 
 use std::marker::PhantomData;
 
@@ -240,6 +250,97 @@ macro_rules! belongs_to_tenant {
                 ))
             }
         }
+
+        $crate::__private::inventory::submit! {
+            $crate::models::__TenantTable {
+                table: <$model as ::laravel::model::Model>::META.table,
+                column: <$model>::$column.name(),
+            }
+        }
+
+        #[allow(dead_code)]
+        impl $model {
+            /// `first_or_create`, scoped to the current tenant: the condition only matches the
+            /// current tenant's rows, and a created row gets the current tenant.
+            ///
+            /// # Errors
+            ///
+            /// Fails with `TenancyError::NoTenant` outside a tenant scope.
+            pub fn first_or_create_for_tenant(
+                condition: ::laravel::db::Condition,
+                values: impl ::laravel::model::IntoCreate<Self>,
+            ) -> ::laravel::Result<::laravel::model::FindOrCreate<Self>> {
+                let key = $crate::tenancy::require_key()?;
+                Ok(<$model>::first_or_create(
+                    <$model>::$column.eq(key) & condition,
+                    values,
+                ))
+            }
+
+            /// `update_or_create`, scoped to the current tenant: the condition only matches the
+            /// current tenant's rows, and a created row gets the current tenant.
+            ///
+            /// # Errors
+            ///
+            /// Fails with `TenancyError::NoTenant` outside a tenant scope.
+            pub fn update_or_create_for_tenant(
+                condition: ::laravel::db::Condition,
+                values: impl ::laravel::model::IntoCreate<Self>,
+            ) -> ::laravel::Result<::laravel::model::FindOrCreate<Self>> {
+                let key = $crate::tenancy::require_key()?;
+                Ok(<$model>::update_or_create(
+                    <$model>::$column.eq(key) & condition,
+                    values,
+                ))
+            }
+
+            /// Create several rows for the current tenant in one transaction. Each create runs
+            /// the model's hooks, which fill and check the tenant column. Use it instead of
+            /// `insert`, which writes rows unchecked.
+            ///
+            /// # Errors
+            ///
+            /// Fails with `TenancyError::NoTenant` outside a tenant scope, or with the first
+            /// create's error, rolling back every row.
+            pub async fn insert_for_tenant(
+                creates: impl ::core::iter::IntoIterator<
+                    Item = <Self as ::laravel::model::Model>::Create,
+                >,
+            ) -> ::laravel::Result<::std::vec::Vec<Self>> {
+                $crate::tenancy::require_key()?;
+                ::laravel::db::transaction(async |_tx| {
+                    let mut created = ::std::vec::Vec::new();
+                    for create in creates {
+                        created.push(create.await?);
+                    }
+                    Ok(created)
+                })
+                .await
+            }
+
+            /// Upsert rows for the current tenant in one transaction: each `(condition, values)`
+            /// pair is an `update_or_create_for_tenant`. Use it instead of `upsert`, whose values
+            /// the package can't check.
+            ///
+            /// # Errors
+            ///
+            /// Fails with `TenancyError::NoTenant` outside a tenant scope, or with the first
+            /// row's error, rolling back every row.
+            pub async fn upsert_for_tenant<V: ::laravel::model::IntoCreate<Self>>(
+                rows: impl ::core::iter::IntoIterator<Item = (::laravel::db::Condition, V)>,
+            ) -> ::laravel::Result<::std::vec::Vec<Self>> {
+                $crate::tenancy::require_key()?;
+                ::laravel::db::transaction(async |_tx| {
+                    let mut upserted = ::std::vec::Vec::new();
+                    for (condition, values) in rows {
+                        upserted
+                            .push(<$model>::update_or_create_for_tenant(condition, values)?.await?);
+                    }
+                    Ok(upserted)
+                })
+                .await
+            }
+        }
     };
 }
 
@@ -393,5 +494,86 @@ impl<M: Model> std::fmt::Debug for TenantRef<M> {
 impl<M: Model> PartialEq for TenantRef<M> {
     fn eq(&self, other: &Self) -> bool {
         self.key == other.key
+    }
+}
+
+/// A model's tenant table and column, which `belongs_to_tenant!` registers at compile time for
+/// the single-database write guard.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct __TenantTable {
+    pub table: &'static str,
+    pub column: &'static str,
+}
+
+inventory::collect!(__TenantTable);
+
+/// The single-database write guard, run before every query.
+///
+/// Inside a tenant scope, for every table `belongs_to_tenant!` registered, it refuses the writes
+/// whose values the package can't check:
+///
+/// - an `UPDATE` that sets the tenant column, which would move rows into another tenant
+/// - an `INSERT … ON CONFLICT` (an upsert), which could overwrite another tenant's row
+/// - an `INSERT` without `RETURNING` (a bulk `insert`), which could write rows for another
+///   tenant. A model `create` returns its row, runs the hooks, and is allowed
+///
+/// Bound values aren't visible to the guard, so it judges the statement's shape. It's a
+/// best-effort backstop until row-level security arrives in 0.2.
+pub(crate) fn guard_write(sql: &str) -> laravel::Result<()> {
+    if tenancy::current_key().is_none() {
+        return Ok(());
+    }
+    let sql = sql.trim_start().to_ascii_lowercase();
+    for table in inventory::iter::<__TenantTable> {
+        let quoted = format!("\"{}\"", table.table.to_ascii_lowercase());
+        let column = format!("\"{}\"", table.column.to_ascii_lowercase());
+
+        if let Some(rest) = sql
+            .strip_prefix("update ")
+            .and_then(|rest| rest.strip_prefix(quoted.as_str()))
+        {
+            let assignments = rest
+                .trim_start()
+                .strip_prefix("set ")
+                .map(|set| set.split(" where ").next().unwrap_or(set));
+            if assignments.is_some_and(|set| set.contains(&format!("{column} ="))) {
+                return Err(TenancyError::UncheckedTenantWrite {
+                    table: table.table.to_owned(),
+                    reason: "it sets the tenant column",
+                }
+                .into_error());
+            }
+        }
+
+        if let Some(rest) = sql
+            .strip_prefix("insert into ")
+            .and_then(|rest| rest.strip_prefix(quoted.as_str()))
+        {
+            if rest.contains(" on conflict ") {
+                return Err(TenancyError::UncheckedTenantWrite {
+                    table: table.table.to_owned(),
+                    reason: "an upsert's values can't be checked; use `upsert_for_tenant`",
+                }
+                .into_error());
+            }
+            if !rest.contains(" returning ") {
+                return Err(TenancyError::UncheckedTenantWrite {
+                    table: table.table.to_owned(),
+                    reason: "a bulk insert's values can't be checked; use `insert_for_tenant`",
+                }
+                .into_error());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod guard_tests {
+    #[test]
+    fn statements_without_a_registered_table_pass() {
+        // No `belongs_to_tenant!` in this crate, so nothing is registered.
+        assert!(super::guard_write("update \"posts\" set \"tenant_id\" = $1").is_ok());
     }
 }

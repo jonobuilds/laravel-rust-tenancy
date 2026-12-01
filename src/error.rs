@@ -197,6 +197,16 @@ pub enum TenancyError {
     #[error("a tenant can't flush the shared cache store; flush from central code")]
     TenantFlush,
 
+    /// In single-database mode, a write to a tenant table whose values the package can't check
+    /// was refused inside a tenant scope.
+    #[error("refused a write to tenant table `{table}`: {reason}")]
+    UncheckedTenantWrite {
+        /// The table.
+        table: String,
+        /// Why it was refused.
+        reason: &'static str,
+    },
+
     /// A PostgreSQL-only operation was given a connection to another database.
     #[error("connection `{connection}` isn't PostgreSQL; {operation} needs PostgreSQL")]
     NotPostgres {
@@ -236,6 +246,7 @@ impl TenancyError {
             | Self::UnsupportedTemplate { .. }
             | Self::ConnectionNameTaken { .. }
             | Self::NotEnumerable
+            | Self::UncheckedTenantWrite { .. }
             | Self::TenantFlush
             | Self::ConnectionNameConflict { .. }
             | Self::EmptyDatabasePrefix

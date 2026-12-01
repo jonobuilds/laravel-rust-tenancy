@@ -23,16 +23,16 @@ TENANCY_TEST_DATABASE_URL=postgres://tenancy_test@127.0.0.1:5432/postgres cargo 
 | F1 | **Critical**, fixed for sessions (F1b open) | Sessions aren't bound to a tenant. A session from tenant A is accepted on tenant B, so a login carries across tenants | None. This is the default setup, and any mode is affected |
 | F1b | **High**, fixed | Single-database mode: tenant A's user is accepted on tenant B through remember-me cookies, password login and API-token guards (`tests/auth_replay.rs`, 3 ignored tests) | Single database with a shared users table |
 | F2 | **High**, fixed | A template URL with `?dbname=` sends every tenant to the template's database | The template URL uses the `dbname` query parameter |
-| F3 | **High** | Writes started from `for_tenant()`, and `Model::upsert`/`insert`, don't check the tenant column. Tenant B can overwrite tenant A's rows or move rows into A. The README presents `for_tenant()` as the safe path for these writes | Single-database mode. Code passes a tenant column value it didn't take from `require_key()`, or uses `upsert` |
+| F3 | **High**, mitigated | Writes started from `for_tenant()`, and `Model::upsert`/`insert`, don't check the tenant column. Tenant B can overwrite tenant A's rows or move rows into A. The README presents `for_tenant()` as the safe path for these writes | Single-database mode. Code passes a tenant column value it didn't take from `require_key()`, or uses `upsert` |
 | F4 | **High**, fixed | `database_prefix = ""` is accepted. It turns off the manager's guard and lets a tenant key name any database, including the central one | The prefix is configured empty |
 | F5 | Medium | A job's `failed` hook and batch or chain callbacks run with no tenant, on the central connection | Tenant jobs use `failed`, or batches with callbacks |
 | F6 | Medium, fixed | Framework features that use the plain cache share keys across tenants. Password reset tokens are keyed by user ID, and user IDs repeat across tenant databases | Database-per-tenant mode with Laravel's password broker, or any other framework cache use keyed by user ID |
-| F7 | Medium | `Model::first_or_create` searches every tenant's rows and can return another tenant's row | Single-database mode, and the condition matches another tenant's row |
+| F7 | Medium, mitigated | `Model::first_or_create` searches every tenant's rows and can return another tenant's row | Single-database mode, and the condition matches another tenant's row |
 | F8 | Medium, fixed | The connection registry reuses a registered name without checking which tenant it was registered for, so two tenants with the same `connection_name()` share a database | An overridden `connection_name()` that isn't one-to-one |
 | F9 | Low | `tenants:drop-database` drops any prefixed database, even one no tenant owns | An operator typing a wrong key, or a non-tenant database that has the prefix |
 | F10 | Low | A job payload without its `tenant` field decodes as a central job | A tampered payload, or a job struct that gained the field while jobs were queued |
 | F11 | Low | A task from `tenancy::spawn` that outlives its scope holds no lease, so its connection can be evicted under it. It then fails closed | A detached `tenancy::spawn` task |
-| F12 | Low | Relation queries filter by foreign key only, so a child row of another tenant attached to a parent is returned | A cross-tenant foreign key already exists, for example one written through F3 |
+| F12 | Low, deferred to 0.2 | Relation queries filter by foreign key only, so a child row of another tenant attached to a parent is returned | A cross-tenant foreign key already exists, for example one written through F3 |
 | F13 | Low | Inside a spawned task, `JobTenant::current()` records a central job, while the task's queries still go to the tenant's database | A job built inside `laravel::task::spawn` or a context-scoped `tokio::spawn` |
 
 ---
@@ -97,7 +97,11 @@ Browsers keep host-only cookies apart, but an attacker controls their own browse
 
 The first attempt at the mass-update test was blocked by the `(tenant_id, slug)` unique index, which is incidental protection only.
 
-**Direction:** document clearly that `insert`, `upsert` and mass updates must never set the tenant column from anything but `require_key()`. Consider tenant-aware wrappers, such as `for_tenant_insert` that forces the column, or a `before_executing` guard that rejects writes to the tenant column. The README sentence needs correcting.
+**Mitigated:**
+- In single-database mode, a `before_executing` guard refuses, inside a tenant scope, the writes whose values can't be checked on tables registered by `belongs_to_tenant!`: mass updates that set the tenant column, upserts, and bulk inserts. Bound values aren't visible to the hook, so the guard judges the SQL's shape; a model `create` (`… returning *`) is allowed because its hooks check it.
+- New scoped helpers: `insert_for_tenant`, `upsert_for_tenant`, `first_or_create_for_tenant` and `update_or_create_for_tenant`.
+- The README's claim about `for_tenant()` is corrected, and single-database mode is marked experimental until row-level security in 0.2.
+- Both F3 tests now assert the guard's `UncheckedTenantWrite`, and `scoped_helpers_and_the_write_guard` covers the helpers.
 
 ### F4: High (requires configuration). An empty `database_prefix` disables the guard
 
@@ -158,7 +162,7 @@ A token can't be used across tenants unless the email also matches, because it's
 
 `update_or_create` is safe: it updates through the instance hooks (see the sound checks).
 
-**Direction:** document `first_or_create` with the other unscoped statics, and add the tenant column to the condition, or provide `for_tenant_first_or_create`.
+**Mitigated:** `first_or_create_for_tenant` and `update_or_create_for_tenant` add the tenant condition. The framework's own `first_or_create` stays unscoped, like `find`, and is documented as such. The F7 test now uses the helper: B gets a new row of its own, and A's row is untouched.
 
 ### F8: Medium. A registered connection name is reused regardless of tenant
 
@@ -202,7 +206,7 @@ The `Queueable` derive decodes a missing field from `null` (`queue/queue/queueab
 
 This needs a cross-tenant foreign key to exist already (for example through F3, or raw SQL), so it's defence in depth. Eager loading (`with(Post::comments)`) uses the same relation definition. That was read in source, not tested separately.
 
-**Direction:** document it. Suggest relation `filter`s on the tenant column, or composite foreign keys `(tenant_id, post_id)`.
+**Deferred to 0.2:** relations and eager loads can't be scoped without global scopes or row-level security. The README documents composite foreign keys `(tenant_id, post_id)` as a defence. The test stays ignored, with its reason updated.
 
 ### F13: Low. Jobs built in a spawned task are recorded as central
 

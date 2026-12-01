@@ -201,6 +201,7 @@ pub struct Post {
     pub tenant_id: String,
     pub slug: String,
     pub title: String,
+    #[default]
     pub views: i64,
     #[has_many]
     pub comments: HasMany<Comment>,
@@ -280,7 +281,6 @@ fn f3_update_app() -> Application {
 }
 
 #[laravel::test(app = f3_update_app)]
-#[ignore = "REVIEW F3: for_tenant() mass updates can move rows into another tenant"]
 async fn f3_a_scoped_mass_update_cannot_move_rows_into_another_tenant(_app: Application) {
     with_shared("f3u", async {
         // A post only B has, so the (tenant_id, slug) unique index doesn't block the move.
@@ -294,7 +294,10 @@ async fn f3_a_scoped_mass_update_cannot_move_rows_into_another_tenant(_app: Appl
 
         // Safe behaviour: refused, and B's post stays B's. Today: the row moves into tenant A,
         // where A's scoped queries now return content B wrote.
-        assert!(moved.is_err(), "the mass update moved {moved:?} rows");
+        assert!(
+            matches!(moved.as_ref().map_err(|error| error.downcast_ref()), Err(Some(TenancyError::UncheckedTenantWrite { .. }))),
+            "the mass update returned {moved:?}"
+        );
         assert_eq!(post(3).await.tenant_id, B);
     })
     .await;
@@ -305,7 +308,6 @@ fn f3_upsert_app() -> Application {
 }
 
 #[laravel::test(app = f3_upsert_app)]
-#[ignore = "REVIEW F3: model upsert writes another tenant's rows without hooks"]
 async fn f3_an_upsert_inside_tenant_b_cannot_overwrite_tenant_as_row(_app: Application) {
     with_shared("f3i", async {
         let result = Box::pin(tenancy::run(&Team(B.into()), async {
@@ -325,7 +327,13 @@ async fn f3_an_upsert_inside_tenant_b_cannot_overwrite_tenant_as_row(_app: Appli
         .unwrap();
 
         // Safe behaviour: refused, A's post untouched. Today: A's title is overwritten.
-        assert!(result.is_err(), "the upsert wrote {result:?} rows");
+        assert!(
+            matches!(
+                result.as_ref().map_err(|error| error.downcast_ref()),
+                Err(Some(TenancyError::UncheckedTenantWrite { .. }))
+            ),
+            "the upsert returned {result:?}"
+        );
         assert_eq!(post(1).await.title, "A secret");
     })
     .await;
@@ -340,18 +348,135 @@ fn f7_app() -> Application {
 }
 
 #[laravel::test(app = f7_app)]
-#[ignore = "REVIEW F7: first_or_create finds another tenant's row"]
 async fn f7_first_or_create_never_returns_another_tenants_row(_app: Application) {
     with_shared("f7", async {
+        execute(
+            "INSERT INTO posts (tenant_id, slug, title) VALUES ('tenant_a', 'a-only', 'A private')",
+        )
+        .await;
+
+        // The framework's `first_or_create` is unscoped, like `find`; the scoped helper isn't.
         let found = Box::pin(tenancy::run(&Team(B.into()), async {
-            Post::first_or_create(Post::id.eq(1), Post::create().slug("other").title("Mine")).await
+            Post::first_or_create_for_tenant(Post::slug.eq("a-only"), Post::create().title("Mine"))?
+                .await
         }))
         .await
         .unwrap()
         .unwrap();
 
-        // Safe behaviour: B gets its own (new) row. Today: A's post, title "A secret".
-        assert_eq!(found.tenant_id, B, "B received {:?}", found.title);
+        // B gets a new row of its own, not A's.
+        assert_eq!(
+            (found.tenant_id.as_str(), found.title.as_str()),
+            (B, "Mine")
+        );
+        let a_row = Post::query()
+            .filter(Post::tenant_id.eq(A) & Post::slug.eq("a-only"))
+            .first()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(a_row.title, "A private");
+    })
+    .await;
+}
+
+fn helpers_app() -> Application {
+    single_app_for("helpers")
+}
+
+#[laravel::test(app = helpers_app)]
+async fn scoped_helpers_and_the_write_guard(_app: Application) {
+    with_shared("helpers", async {
+        let b = Team(B.into());
+
+        // insert_for_tenant: checked creates, the tenant column filled.
+        let created = Box::pin(tenancy::run(
+            &b,
+            Post::insert_for_tenant([
+                Post::create().slug("bulk-1").title("one"),
+                Post::create().slug("bulk-2").title("two"),
+            ]),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(created.iter().all(|post| post.tenant_id == B));
+
+        // A forged tenant in one row rolls back the whole batch.
+        let error = Box::pin(tenancy::run(
+            &b,
+            Post::insert_for_tenant([
+                Post::create().slug("bulk-3").title("three"),
+                Post::create().tenant_id(A).slug("forged").title("forged"),
+            ]),
+        ))
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(is(&error, &TenancyError::WrongTenant), "{error}");
+        assert!(
+            Post::query()
+                .filter(Post::slug.eq("bulk-3"))
+                .first()
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // upsert_for_tenant: updates B's own `hello`, never A's.
+        let upserted = Box::pin(tenancy::run(
+            &b,
+            Post::upsert_for_tenant([(
+                Post::slug.eq("hello"),
+                Post::create().slug("hello").title("B updated"),
+            )]),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(upserted[0].id, 2);
+        assert_eq!(post(2).await.title, "B updated");
+        assert_eq!(post(1).await.title, "A secret");
+
+        // The guard refuses unchecked bulk inserts inside a tenant scope...
+        let error = Box::pin(tenancy::run(&b, async {
+            Post::insert([laravel::model::row!(Post {
+                tenant_id: B.to_owned(),
+                slug: "raw".to_owned(),
+                title: "raw".to_owned(),
+                views: 0
+            })])
+            .await
+        }))
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref(),
+                Some(TenancyError::UncheckedTenantWrite { .. })
+            ),
+            "{error}"
+        );
+
+        // ...but not central code, which may write any tenant's rows on purpose.
+        Box::pin(Post::insert([laravel::model::row!(Post {
+            tenant_id: A.to_owned(),
+            slug: "central".to_owned(),
+            title: "from central".to_owned(),
+            views: 0
+        })]))
+        .await
+        .unwrap();
+
+        // Mass updates that don't touch the tenant column are allowed.
+        Box::pin(tenancy::run(&b, async {
+            Post::for_tenant()?.update().title("renamed").await
+        }))
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(post(1).await.title, "A secret");
     })
     .await;
 }
@@ -365,7 +490,7 @@ fn f12_app() -> Application {
 }
 
 #[laravel::test(app = f12_app)]
-#[ignore = "REVIEW F12: relation queries aren't tenant-scoped"]
+#[ignore = "REVIEW F12: relation queries aren't tenant-scoped; deferred to row-level security in 0.2"]
 async fn f12_a_relation_only_returns_the_current_tenants_children(_app: Application) {
     with_shared("f12", async {
         // A child row of tenant B that points at A's post, as a bypass such as F3 could write.
