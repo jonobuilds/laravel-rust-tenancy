@@ -32,6 +32,9 @@ struct Entry {
     database: String,
     /// Scopes currently using the connection.
     active: usize,
+    /// Which registration this is, on `State::clock`. A lease releases only the registration it
+    /// was taken on, so a lease that outlives `forget` can't release a later registration.
+    generation: u64,
     /// When the connection was last entered, on `State::clock`.
     last_used: u64,
 }
@@ -40,12 +43,15 @@ struct Entry {
 pub(crate) struct Lease {
     connections: Arc<TenantConnections>,
     name: String,
+    generation: u64,
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
         let mut state = self.connections.lock();
-        if let Some(entry) = state.entries.get_mut(&self.name) {
+        if let Some(entry) = state.entries.get_mut(&self.name)
+            && entry.generation == self.generation
+        {
             entry.active = entry.active.saturating_sub(1);
         }
     }
@@ -116,6 +122,7 @@ impl TenantConnections {
                 key: key.clone(),
                 database,
                 active: 1,
+                generation: now,
                 last_used: now,
             },
         );
@@ -124,6 +131,7 @@ impl TenantConnections {
         Ok(Lease {
             connections: Arc::clone(self),
             name: name.to_owned(),
+            generation: now,
         })
     }
 
@@ -160,11 +168,13 @@ impl TenantConnections {
         }
         entry.active += 1;
         entry.last_used = now;
+        let generation = entry.generation;
         Self::evict_idle(state, config);
 
         Some(Ok(Lease {
             connections: Arc::clone(self),
             name: name.to_owned(),
+            generation,
         }))
     }
 
@@ -357,6 +367,7 @@ mod tests {
                             key: TenantKey::parse(name).unwrap(),
                             database: name.to_owned(),
                             active,
+                            generation: last_used,
                             last_used,
                         },
                     )
@@ -386,20 +397,25 @@ mod tests {
     /// does) and dropped after the tenant was entered again releases the *new* entry, so a
     /// connection still in use could be evicted.
     #[test]
-    #[ignore = "suspicion confirmed: a lease from before `forget` releases the re-registered entry"]
     fn a_lease_from_before_forget_does_not_release_the_new_entry() {
         let connections = Arc::new(TenantConnections::default());
-        let entry = || state(&[("acme", 1, 1)]).entries.remove("acme").unwrap();
+        let entry = |generation| {
+            state(&[("acme", 1, generation)])
+                .entries
+                .remove("acme")
+                .unwrap()
+        };
 
-        connections.lock().entries.insert("acme".into(), entry());
+        connections.lock().entries.insert("acme".into(), entry(1));
         let old = Lease {
             connections: Arc::clone(&connections),
             name: "acme".into(),
+            generation: 1,
         };
         // What `forget` does to the registry, without the database manager.
         connections.lock().entries.remove("acme");
-        // The tenant is entered again: a new entry, in use by a new scope.
-        connections.lock().entries.insert("acme".into(), entry());
+        // The tenant is entered again: a new registration, in use by a new scope.
+        connections.lock().entries.insert("acme".into(), entry(2));
 
         drop(old);
         assert_eq!(
