@@ -4,7 +4,10 @@
 //! allowed only when the guard can positively recognise it as tenant-checked:
 //!
 //! - **A single-model write.** The model's `creating`, `updating` or `deleting` hook checked the
-//!   row and left a one-use token for this task, table and kind of write. The guard consumes it.
+//!   row and authorised the write. A task holds at most one token, and it authorises only the
+//!   task's next statement: every statement takes it, and the statement is allowed only if it's
+//!   the token's kind of write to the token's table. Operations the package wraps (`TenantUsers`)
+//!   hold a guard object that removes any token left unused when the operation ends.
 //! - **A scoped mass update or delete.** The statement's `WHERE` clause has the current tenant's
 //!   literal predicate as a top-level conjunct (which `for_tenant()` writes, with the key spelled
 //!   out), has no top-level `OR`, and (for an update) doesn't assign the tenant column.
@@ -45,6 +48,8 @@ pub(crate) fn check(sql: &str) -> laravel::Result<()> {
         return Ok(());
     };
     let key = key.as_str();
+    // Every statement takes the task's token, so a token authorises only the next statement.
+    let token = tenancy::take_write_token();
     let normalised = normalise(sql);
     let referenced = referenced_tables(&normalised);
     let tenant_tables: Vec<(String, String)> = inventory::iter::<__TenantTable>
@@ -65,14 +70,6 @@ pub(crate) fn check(sql: &str) -> laravel::Result<()> {
     if verb == "select" {
         return Ok(());
     }
-    let refuse = |table: &str, reason: &'static str| {
-        Err(TenancyError::UncheckedTenantWrite {
-            table: table.to_owned(),
-            reason,
-        }
-        .into_error())
-    };
-
     let target = target_table(&normalised);
     let Some((table, column)) = target
         .as_ref()
@@ -90,56 +87,73 @@ pub(crate) fn check(sql: &str) -> laravel::Result<()> {
         };
     };
 
-    let whitespace_normalised = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    let statement = Statement {
+        normalised: &normalised,
+        original: sql.split_whitespace().collect::<Vec<_>>().join(" "),
+        key,
+        only_table: referenced.len() == 1,
+        vouched: token.as_ref().map(|(table, kind)| (table.as_str(), *kind)),
+    };
+    check_write(verb, table, column, &statement)
+}
+
+/// A statement that writes to a tenant table, as the guard reads it.
+struct Statement<'a> {
+    /// Lower case, whitespace collapsed.
+    normalised: &'a str,
+    /// Original case, whitespace collapsed, so that the key is compared exactly.
+    original: String,
+    /// The current tenant's validated key.
+    key: &'a str,
+    /// Whether the statement names no table but its target.
+    only_table: bool,
+    /// The write this task's token authorised, if it held one.
+    vouched: Option<(&'a str, WriteKind)>,
+}
+
+fn refuse(table: &str, reason: &'static str) -> laravel::Result<()> {
+    Err(TenancyError::UncheckedTenantWrite {
+        table: table.to_owned(),
+        reason,
+    }
+    .into_error())
+}
+
+/// Allow `statement`, a `verb` writing to tenant table `table` with tenant column `column`, only
+/// when it's recognised as tenant-checked.
+fn check_write(
+    verb: &str,
+    table: &str,
+    column: &str,
+    statement: &Statement<'_>,
+) -> laravel::Result<()> {
+    let vouched = |kind| statement.vouched == Some((table, kind));
+    let scoped = || {
+        is_scoped(
+            &statement.original,
+            table,
+            column,
+            statement.key,
+            statement.only_table,
+        )
+    };
     match verb {
-        "insert" => {
-            if tenancy::take_write(table, WriteKind::Insert) {
-                Ok(())
-            } else {
-                refuse(
-                    table,
-                    "only model creates are allowed; use `insert_for_tenant` or `upsert_for_tenant`",
-                )
-            }
+        "insert" if vouched(WriteKind::Insert) => Ok(()),
+        "insert" => refuse(
+            table,
+            "only model creates are allowed; use `insert_for_tenant` or `upsert_for_tenant`",
+        ),
+        "update" if vouched(WriteKind::Update) => Ok(()),
+        "update" if has_alias(statement.normalised, table) => {
+            refuse(table, "updates through a table alias can't be checked")
         }
-        "update" => {
-            if tenancy::take_write(table, WriteKind::Update) {
-                return Ok(());
-            }
-            if has_alias(&normalised, table) {
-                return refuse(table, "updates through a table alias can't be checked");
-            }
-            if assigns_column(&normalised, column) {
-                return refuse(table, "it sets the tenant column");
-            }
-            if is_scoped(
-                &whitespace_normalised,
-                table,
-                column,
-                key,
-                referenced.len() == 1,
-            ) {
-                Ok(())
-            } else {
-                refuse(table, "a mass update must start from `for_tenant()`")
-            }
+        "update" if assigns_column(statement.normalised, column) => {
+            refuse(table, "it sets the tenant column")
         }
-        "delete" => {
-            if tenancy::take_write(table, WriteKind::Delete) {
-                return Ok(());
-            }
-            if is_scoped(
-                &whitespace_normalised,
-                table,
-                column,
-                key,
-                referenced.len() == 1,
-            ) {
-                Ok(())
-            } else {
-                refuse(table, "a mass delete must start from `for_tenant()`")
-            }
-        }
+        "update" if scoped() => Ok(()),
+        "update" => refuse(table, "a mass update must start from `for_tenant()`"),
+        "delete" if vouched(WriteKind::Delete) || scoped() => Ok(()),
+        "delete" => refuse(table, "a mass delete must start from `for_tenant()`"),
         "truncate" => refuse(table, "truncate removes every tenant's rows"),
         _ => refuse(
             table,

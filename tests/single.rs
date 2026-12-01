@@ -323,3 +323,73 @@ async fn unscoped_binding_leaks_and_tenant_bound_does_not(app: Application) {
 fn the_tenant_column_is_the_models_column() {
     assert_eq!(<Post as BelongsToTenant>::TENANT_COLUMN.name(), "tenant_id");
 }
+
+// REVIEW-3 R3-1: no write token outlives the operation that was given it.
+
+const TOKENS: &str = "tokens";
+
+fn tokens_app() -> Application {
+    single_app(TOKENS, |_| {})
+}
+
+/// An unchecked update of tenant A's post, which the guard must refuse in tenant B's scope.
+async fn unchecked_update_is_refused() -> bool {
+    laravel::db::default_connection()
+        .unwrap()
+        .query("UPDATE posts SET title = 'taken' WHERE id = 1")
+        .statement()
+        .await
+        .is_err_and(|error| {
+            matches!(
+                error.downcast_ref(),
+                Some(TenancyError::UncheckedTenantWrite { .. })
+            )
+        })
+}
+
+/// After every model write, completed or failed, the scope holds no write token, and an
+/// unchecked update straight after it is refused.
+#[laravel::test(app = tokens_app)]
+async fn no_write_token_survives_a_completed_or_failed_operation(_app: Application) {
+    with_shared(TOKENS, async {
+        Box::pin(tenancy::run(&b(), async {
+            let after = |label: &str| {
+                assert_eq!(tenancy::__write_tokens(), 0, "a token survived {label}");
+            };
+
+            // Completed: create, update, delete.
+            let mut post = Post::create().slug("t").title("T").await.unwrap();
+            after("a create");
+            assert!(unchecked_update_is_refused().await);
+            post.update().title("T2").await.unwrap();
+            after("an update");
+            assert!(unchecked_update_is_refused().await);
+
+            // A save with no changes runs neither the hook nor a statement.
+            post.update().await.unwrap();
+            after("an empty update");
+
+            // Failed at the statement: a duplicate slug violates the unique index.
+            let duplicate = Post::create().slug("t").title("again").await;
+            assert!(duplicate.is_err());
+            after("a create that failed in the database");
+            assert!(unchecked_update_is_refused().await);
+
+            // Failed in the hook: another tenant's row, loaded without the tenant filter.
+            let mut stolen = unscoped(1).await;
+            assert!(stolen.update().title("x").await.is_err());
+            after("an update the hook refused");
+            let stolen = unscoped(1).await;
+            assert!(stolen.delete().await.is_err());
+            after("a delete the hook refused");
+            assert!(unchecked_update_is_refused().await);
+
+            post.delete().await.unwrap();
+            after("a delete");
+            assert!(unchecked_update_is_refused().await);
+        }))
+        .await
+        .unwrap();
+    })
+    .await;
+}

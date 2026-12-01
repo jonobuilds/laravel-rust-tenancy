@@ -60,9 +60,10 @@ struct Current {
     /// Keeps the tenant's connection registered for as long as anything holds this scope: the
     /// `run` itself, tasks from [`spawn`], and bodies from [`stream`].
     _lease: Option<Lease>,
-    /// One-use tokens the model hooks leave for the single-database write guard: the task,
-    /// the table and the kind of write each hook checked.
-    writes: std::sync::Mutex<Vec<(Option<tokio::task::Id>, String, WriteKind)>>,
+    /// Write tokens for the single-database write guard, at most one per task. A token
+    /// authorises only the next statement its task runs, and only if that statement is the
+    /// token's kind of write to the token's table. See [`authorise_write`].
+    writes: std::sync::Mutex<Vec<WriteToken>>,
 }
 
 /// The current tenant's key, or `None` when no tenant is set.
@@ -326,31 +327,109 @@ pub(crate) fn current_tenant_key() -> laravel::Result<Option<TenantKey>> {
     Ok(checked_scope()?.map(|current| current.key.clone()))
 }
 
-/// Record that a model hook checked a write of `kind` to `table` on this task.
-pub(crate) fn allow_write(table: &str, kind: WriteKind) {
-    if let Some(current) = current_scope() {
-        current
-            .writes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push((tokio::task::try_id(), table.to_ascii_lowercase(), kind));
+/// A write that a model hook or the package checked, waiting for its statement.
+#[derive(Debug)]
+pub(crate) struct WriteToken {
+    id: u64,
+    task: Option<tokio::task::Id>,
+    table: String,
+    kind: WriteKind,
+}
+
+static NEXT_WRITE_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Authorises one statement on one table for the single-database write guard, and removes the
+/// authorisation when dropped if no statement used it.
+///
+/// [`authorise_write`] leaves a token for this task: the next statement the task runs consumes
+/// it, whatever that statement is, and is allowed only if it's a write of the token's kind to the
+/// token's table. A task holds at most one token, so authorising twice doesn't allow two
+/// statements.
+///
+/// Dropping the guard removes every token this task was given while the guard was alive,
+/// including tokens that model hooks left during the guarded operation, so nothing outlives an
+/// operation that completed, failed or skipped its statement. A model hook returns before the
+/// framework runs its statement, so it can't hold the guard: it calls
+/// [`until_next_statement`](Self::until_next_statement) instead, and its token expires at the
+/// task's next statement.
+#[must_use = "dropping the guard removes the authorisation"]
+pub(crate) struct WriteGuard {
+    scope: Option<Arc<Current>>,
+    task: Option<tokio::task::Id>,
+    from: u64,
+}
+
+impl WriteGuard {
+    /// Leave the token for the task's next statement, for a model hook that returns before the
+    /// framework runs it.
+    pub(crate) fn until_next_statement(mut self) {
+        self.scope = None;
     }
 }
 
-/// Consume a token for a write of `kind` to `table` on this task, if a hook left one.
-pub(crate) fn take_write(table: &str, kind: WriteKind) -> bool {
-    let Some(current) = current_scope() else {
-        return false;
-    };
+impl Drop for WriteGuard {
+    fn drop(&mut self) {
+        if let Some(scope) = &self.scope {
+            scope
+                .writes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|token| token.task != self.task || token.id < self.from);
+        }
+    }
+}
+
+/// Authorise this task's next statement to be a write of `kind` to `table`, replacing any token
+/// the task already holds. Outside a tenant scope there's nothing to authorise.
+pub(crate) fn authorise_write(table: &str, kind: WriteKind) -> WriteGuard {
+    let id = NEXT_WRITE_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let task = tokio::task::try_id();
-    let mut writes = current
+    let scope = current_scope();
+    if let Some(scope) = &scope {
+        let mut writes = scope
+            .writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        writes.retain(|token| token.task != task);
+        writes.push(WriteToken {
+            id,
+            task,
+            table: table.to_ascii_lowercase(),
+            kind,
+        });
+    }
+    WriteGuard {
+        scope,
+        task,
+        from: id,
+    }
+}
+
+/// Take this task's token, if it holds one, for the statement about to run. Every statement the
+/// guard sees calls this, so a token never outlives the statement after it.
+pub(crate) fn take_write_token() -> Option<(String, WriteKind)> {
+    let scope = current_scope()?;
+    let task = tokio::task::try_id();
+    let mut writes = scope
         .writes
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let found = writes.iter().position(|(id, written, written_kind)| {
-        *id == task && written == table && *written_kind == kind
-    });
-    found.map(|index| writes.remove(index)).is_some()
+    let index = writes.iter().position(|token| token.task == task)?;
+    let token = writes.remove(index);
+    Some((token.table, token.kind))
+}
+
+/// How many write tokens the current scope holds, on any task. For tests.
+#[doc(hidden)]
+#[must_use]
+pub fn __write_tokens() -> usize {
+    current_scope().map_or(0, |scope| {
+        scope
+            .writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    })
 }
 
 /// Whether a tenant or central decision has been made for this task: [`run`] or [`central`]

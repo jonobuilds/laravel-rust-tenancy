@@ -156,7 +156,9 @@ where
     ) -> impl Future<Output = laravel::Result<()>> + Send {
         let vouched = vouch_for_write(user);
         async move {
-            vouched?;
+            // Held across the inner provider's write, and removes any token left unused, the
+            // model hook's included, when the write completes or fails.
+            let _guard = vouched?;
             self.inner.update_password(user, password).await
         }
     }
@@ -168,7 +170,9 @@ where
     ) -> impl Future<Output = laravel::Result<()>> + Send {
         let vouched = vouch_for_write(user);
         async move {
-            vouched?;
+            // Held across the inner provider's write, and removes any token left unused, the
+            // model hook's included, when the write completes or fails.
+            let _guard = vouched?;
             self.inner.update_remember_token(user, token).await
         }
     }
@@ -179,7 +183,9 @@ where
     ) -> impl Future<Output = laravel::Result<()>> + Send {
         let vouched = vouch_for_write(user);
         async move {
-            vouched?;
+            // Held across the inner provider's write, and removes any token left unused, the
+            // model hook's included, when the write completes or fails.
+            let _guard = vouched?;
             self.inner.mark_email_as_verified(user).await
         }
     }
@@ -202,19 +208,20 @@ where
 /// Before the inner provider updates `user`'s row (password, remember token, verification),
 /// check that the user belongs to the current tenant and tell the single-database write guard
 /// that the update is tenant-checked.
-fn vouch_for_write<U: TenantUser + TenantModel>(user: &U) -> laravel::Result<()> {
+fn vouch_for_write<U: TenantUser + TenantModel>(
+    user: &U,
+) -> laravel::Result<Option<tenancy::WriteGuard>> {
     if tenancy::checked_key()?.is_none() {
         // Central code isn't guarded.
-        return Ok(());
+        return Ok(None);
     }
     if !user.belongs_to_current_tenant() {
         return Err(TenancyError::UserTenantMismatch.into_error());
     }
-    tenancy::allow_write(
+    Ok(Some(tenancy::authorise_write(
         <U as laravel::model::Model>::META.table,
         crate::single_guard::WriteKind::Update,
-    );
-    Ok(())
+    )))
 }
 
 /// Rejects a signed-in user who doesn't belong to the current tenant, from any guard.

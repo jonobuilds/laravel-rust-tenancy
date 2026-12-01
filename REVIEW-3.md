@@ -220,3 +220,13 @@ This differs from the 25 names REVIEW-2.md recorded: `other_database` and the te
 ## Would I publish?
 
 **Yes, as a beta, with database-per-tenant mode as the supported mode and single-database mode kept behind its experimental warning.** Before publishing I would fix R3-1, because it is a bug in the package's own fix and not a limit of the approach, and I would change the README so it no longer suggests the write guard stops raw SQL. R3-2 to R3-5 can ship as documented limits.
+
+---
+
+## Status of fixes
+
+Recorded by the package author after the review.
+
+| ID | Status | Commit |
+|---|---|---|
+| R3-1 | **Fixed.** Counted tokens are gone. A task holds at most one token, and it authorises exactly the task's next statement: every statement the guard sees takes the token, and only the token's kind of write to its table is allowed. `TenantUsers` holds a `WriteGuard` across the inner provider's write; dropping it removes every token the task was given meanwhile, the model hook's included, so nothing survives a completed, failed or skipped write. Model hooks can't hold a guard (the framework runs the statement after the hook returns), so their token expires at the next statement; the README says to call the tenant helper last in a custom hook. Audit: the six places that vouch are `TenantUsers::{update_password, update_remember_token, mark_email_as_verified}` and `BelongsToTenant::{tenant_creating, tenant_updating, tenant_deleting}`. New test: `no_write_token_survives_a_completed_or_failed_operation` (`tests/single.rs`). The R3-1 test is un-ignored | R3-1 commit |

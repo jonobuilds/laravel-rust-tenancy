@@ -139,7 +139,9 @@ pub trait BelongsToTenant: TenantModel {
             Some(set) if *set == key => {}
             Some(_) => return Err(TenancyError::WrongTenant.into_error()),
         }
-        tenancy::allow_write(<Self as Model>::META.table, WriteKind::Insert);
+        // Last, so that nothing in this hook can fail after authorising the write.
+        tenancy::authorise_write(<Self as Model>::META.table, WriteKind::Insert)
+            .until_next_statement();
         Ok(())
     }
 
@@ -157,7 +159,9 @@ pub trait BelongsToTenant: TenantModel {
             return Err(TenancyError::WrongTenant.into_error());
         }
         self.ensure_current_tenant()?;
-        tenancy::allow_write(<Self as Model>::META.table, WriteKind::Update);
+        // Last, so that nothing in this hook can fail after authorising the write.
+        tenancy::authorise_write(<Self as Model>::META.table, WriteKind::Update)
+            .until_next_statement();
         Ok(())
     }
 
@@ -168,7 +172,9 @@ pub trait BelongsToTenant: TenantModel {
     /// As [`ensure_current_tenant`](Self::ensure_current_tenant).
     fn tenant_deleting(&self) -> laravel::Result<()> {
         self.ensure_current_tenant()?;
-        tenancy::allow_write(<Self as Model>::META.table, WriteKind::Delete);
+        // Last, so that nothing in this hook can fail after authorising the write.
+        tenancy::authorise_write(<Self as Model>::META.table, WriteKind::Delete)
+            .until_next_statement();
         Ok(())
     }
 }

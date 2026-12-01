@@ -275,7 +275,6 @@ fn token_app() -> Application {
 /// consumed; the other stays in the scope and lets the next `UPDATE` on `users` through
 /// unchecked.
 #[laravel::test(app = token_app)]
-#[ignore = "R3-1: fails until TenantUsers stops leaving a write token behind"]
 async fn r3_1_a_password_change_leaves_no_write_token_behind(app: Application) {
     let Some(url) = database_url("r3_1") else {
         return;
