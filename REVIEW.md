@@ -20,7 +20,8 @@ TENANCY_TEST_DATABASE_URL=postgres://tenancy_test@127.0.0.1:5432/postgres cargo 
 
 | ID | Rating | Finding | Precondition |
 |---|---|---|---|
-| F1 | **Critical**, fixed | Sessions aren't bound to a tenant. A session from tenant A is accepted on tenant B, so a login carries across tenants | None. This is the default setup, and any mode is affected |
+| F1 | **Critical**, fixed for sessions (F1b open) | Sessions aren't bound to a tenant. A session from tenant A is accepted on tenant B, so a login carries across tenants | None. This is the default setup, and any mode is affected |
+| F1b | **High**, open | Single-database mode: tenant A's user is accepted on tenant B through remember-me cookies, password login and API-token guards (`tests/auth_replay.rs`, 3 ignored tests) | Single database with a shared users table |
 | F2 | **High** | A template URL with `?dbname=` sends every tenant to the template's database | The template URL uses the `dbname` query parameter |
 | F3 | **High** | Writes started from `for_tenant()`, and `Model::upsert`/`insert`, don't check the tenant column. Tenant B can overwrite tenant A's rows or move rows into A. The README presents `for_tenant()` as the safe path for these writes | Single-database mode. Code passes a tenant column value it didn't take from `require_key()`, or uses `upsert` |
 | F4 | **High** | `database_prefix = ""` is accepted. It turns off the manager's guard and lets a tenant key name any database, including the central one | The prefix is configured empty |
@@ -50,9 +51,15 @@ A request to `acme.example.test/login` stores `"admin of acme"` in the session. 
 - With the `database` driver, the boot check *requires* one central sessions table.
 - Nothing records which tenant a session belongs to, or checks it.
 
-**Impact:**
-- **Database per tenant:** user IDs repeat across tenant databases. The session's `user_id` is resolved inside the tenant scope, so an attacker who is user 1 in their own tenant becomes **user 1 of the victim tenant**, often its first user or owner. A self-service signup gives an attacker their own tenant and user 1 for free.
-- **Single database:** the session resolves to the attacker's own user. Inside tenant B's scope, every `for_tenant()` query then returns B's data to A's user, unless the application separately checks that the user belongs to the current tenant.
+**Impact, corrected after the follow-up in [`tests/auth_replay.rs`](tests/auth_replay.rs):**
+- **Session data** (anything an application stores in the session) crossed tenants in every mode.
+- **Database per tenant, authentication:** my original claim that an attacker "becomes user 1 of the victim tenant" was **wrong**. Laravel's session guard stores `{id, fingerprint}`, where the fingerprint is an HMAC of the user's password hash (`laravel-rust-http/src/auth/guard.rs:653`, `:837`). Tenant B's user 1 has a different hash, so a replayed session resolves to a guest, even without `BindSessionToTenant`. Remember-me cookies are checked against the user's own remember token (`guard.rs:712`) and are rejected too. API tokens live in each tenant's database.
+- **Single database, authentication:** the users table is shared, so tenant A's user is the same row on every host. Session replay is now rejected by `BindSessionToTenant`. But three paths **still log tenant A's user in on tenant B's host**, because the user lookup isn't tenant-scoped:
+  1. a remember-me cookie, which starts a fresh session bound to B and then logs in from the cookie
+  2. a password login on B's host
+  3. an application API-token guard
+
+  These are recorded as F1b and are not fixed yet.
 
 Browsers keep host-only cookies apart, but an attacker controls their own browser and can copy the cookie.
 
