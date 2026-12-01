@@ -225,6 +225,8 @@ Application::configure()
 | `tenants:create-database [--tenant=KEY] [--migrate]` | Create missing tenant databases, skipping existing ones, then optionally migrate. Safe to re-run after a partial failure |
 | `tenants:drop-database --tenant=KEY --force` | Drop one tenant's database |
 
+`tenants:migrate`, `tenants:migrate:status`, `tenants:create-database` and `tenants:drop-database` **only run in database-per-tenant mode**. In single-database mode they fail with `RequiresDatabaseMode`, which names the mode, rather than run tenant migrations on the shared database. Migrate a single-database application with the framework's own `migrate`.
+
 The commands that walk tenants read them with `TenantFinder::chunk(after, limit)`, `--chunk` at a time (default 100), so they never load every tenant at once. Implement `chunk` as a keyset query such as `WHERE key > $1 ORDER BY key LIMIT $2`.
 
 ## Tenant models

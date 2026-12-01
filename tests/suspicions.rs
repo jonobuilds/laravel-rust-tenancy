@@ -358,10 +358,10 @@ fn single_commands_app() -> Application {
 /// The per-tenant database commands have nothing to do in single-database mode and should say
 /// so, rather than migrate the shared database once per tenant or drop a `tenant_*` database.
 #[laravel::test(app = single_commands_app)]
-#[ignore = "suspicion confirmed: database commands don't check the mode"]
 async fn database_commands_refuse_to_run_in_single_database_mode(app: Application) {
     for command in [
         "tenants:migrate --tenant=acme",
+        "tenants:migrate:status --tenant=acme",
         "tenants:create-database --tenant=acme",
         "tenants:drop-database --tenant=acme --force",
     ] {

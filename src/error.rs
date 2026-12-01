@@ -70,6 +70,17 @@ pub enum TenancyError {
         settings: Vec<String>,
     },
 
+    /// A per-tenant database command ran outside database-per-tenant mode.
+    #[error(
+        "`{command}` only runs in database-per-tenant mode (`Mode::Database`); this application is in {mode:?} mode"
+    )]
+    RequiresDatabaseMode {
+        /// The command.
+        command: &'static str,
+        /// The configured mode.
+        mode: crate::Mode,
+    },
+
     /// A request to a route behind `ValidateTenantSignature` had an invalid or expired signature.
     #[error("this URL's signature is invalid or has expired")]
     InvalidSignature,
@@ -325,6 +336,7 @@ impl TenancyError {
             | Self::CentralConnectionsUnset { .. }
             | Self::SharedDefaultCacheStore { .. }
             | Self::SignedUrlParameterReserved
+            | Self::RequiresDatabaseMode { .. }
             | Self::SignedUrlTenantIgnored
             | Self::EmptyCachePrefix { .. }
             | Self::InvalidDatabasePrefix { .. }

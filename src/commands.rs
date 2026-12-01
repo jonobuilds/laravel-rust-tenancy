@@ -141,6 +141,18 @@ async fn migrate(
     })
 }
 
+/// Fail unless the application is in database-per-tenant mode. These commands create, migrate and
+/// drop per-tenant databases; in single-database mode they would run tenant migrations on the
+/// shared database or drop a `tenant_*` database that the mode never uses.
+fn require_database_mode(command: &'static str) -> laravel::Result<()> {
+    let mode = with_config(|config| config.mode)?;
+    if mode == crate::Mode::Database {
+        Ok(())
+    } else {
+        Err(TenancyError::RequiresDatabaseMode { command, mode }.into_error())
+    }
+}
+
 fn database_name(key: &TenantKey) -> laravel::Result<String> {
     with_config(|config| config.database_name(key))?
 }
@@ -200,6 +212,7 @@ pub struct MigrateTenants {
 #[command]
 impl MigrateTenants {
     async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
+        require_database_mode("tenants:migrate")?;
         let migrations = tenant_migrations().await?;
         let mut targets = Targets::new(&tenants, &self.selection)?;
         let mut summary = Summary::default();
@@ -224,6 +237,7 @@ pub struct TenantMigrationStatus {
 #[command]
 impl TenantMigrationStatus {
     async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
+        require_database_mode("tenants:migrate:status")?;
         let migrations = tenant_migrations().await?;
         let mut targets = Targets::new(&tenants, &self.selection)?;
         let mut summary = Summary::default();
@@ -281,6 +295,7 @@ pub struct CreateTenantDatabases {
 #[command]
 impl CreateTenantDatabases {
     async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
+        require_database_mode("tenants:create-database")?;
         let manager = PostgresDatabaseManager::from_config()?;
         let migrations = if self.migrate {
             Some(tenant_migrations().await?)
@@ -330,6 +345,7 @@ pub struct DropTenantDatabase {
 #[command]
 impl DropTenantDatabase {
     async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
+        require_database_mode("tenants:drop-database")?;
         let key = TenantKey::parse(&self.tenant)?;
         let database = database_name(&key)?;
         if !self.force {
