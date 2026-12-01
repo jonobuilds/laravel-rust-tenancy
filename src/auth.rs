@@ -59,8 +59,9 @@ pub trait TenantUser {
     fn user_tenant_key(&self) -> Option<&str>;
 
     /// Whether the user belongs to the current tenant, or is a central user on a central route.
+    /// Fails closed: when the scope and the active connection disagree, no user belongs.
     fn belongs_to_current_tenant(&self) -> bool {
-        self.user_tenant_key() == tenancy::current_key().as_deref()
+        tenancy::checked_key().is_ok_and(|key| self.user_tenant_key() == key.as_deref())
     }
 }
 
@@ -132,7 +133,7 @@ where
     }
 
     async fn find_for_login(&self, login: &str) -> laravel::Result<Option<Self::User>> {
-        if tenancy::current_key().is_none() {
+        if tenancy::checked_key()?.is_none() {
             return Ok(None);
         }
         let column = laravel::db::col(format!(

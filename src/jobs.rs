@@ -104,19 +104,14 @@ impl JobTenant {
     ///
     /// # Errors
     ///
-    /// Returns [`TenancyError::TenantConnectionWithoutTenant`] when no tenant key is in scope but
+    /// Returns the errors of [`tenancy::checked_key`]. In particular,
+    /// [`TenancyError::TenantConnectionWithoutTenant`] when no tenant key is in scope but
     /// the default connection reaches a tenant's database. That happens in a task started with
     /// `laravel::task::spawn` inside a tenant scope, which keeps the tenant's connection but not
     /// the tenant. Recording a central job there would run tenant work centrally. Use
     /// [`tenancy::spawn`] instead.
     pub fn current() -> laravel::Result<Self> {
-        if let Some(key) = tenancy::current_tenant_key() {
-            return Ok(Self(Some(key)));
-        }
-        if let Some(connection) = crate::connections::tenant_connection_in_use() {
-            return Err(TenancyError::TenantConnectionWithoutTenant { connection }.into_error());
-        }
-        Ok(Self(None))
+        Ok(Self(tenancy::current_tenant_key()?))
     }
 
     /// The current tenant, for jobs that must not run centrally.

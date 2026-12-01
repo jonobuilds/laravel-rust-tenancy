@@ -44,10 +44,18 @@ enum Scope {
     Central,
 }
 
-/// The tenant a [`Scope::Tenant`] runs as.
+/// The tenant a [`Scope::Tenant`] runs as: one value for the key, the connection its queries
+/// must use, and the mode it was entered in.
 struct Current {
     key: TenantKey,
     tenant: Arc<dyn Any + Send + Sync>,
+    /// In database-per-tenant mode, the tenant's connection, which must be the default
+    /// connection whenever tenant-scoped code runs. `None` in single-database mode, or outside a
+    /// Laravel application.
+    connection: Option<String>,
+    /// The mode the scope was entered in, or `None` outside a Laravel application.
+    #[allow(dead_code)]
+    mode: Option<Mode>,
 }
 
 /// The current tenant's key, or `None` when no tenant is set.
@@ -62,11 +70,42 @@ pub fn current_key() -> Option<String> {
     current_scope().map(|current| current.key.as_str().to_owned())
 }
 
+/// The current tenant's key, **verified against the active connection**, or `None` for central
+/// code.
+///
+/// Every tenant-scoped helper in the package goes through this check. [`current_key`] only
+/// reads the scope; this also checks that the scope and the database connection agree:
+///
+/// - Inside a tenant scope in database-per-tenant mode, the default connection must be the
+///   tenant's. The framework can reset the connection without the scope, for example when it runs
+///   a job inline (`dispatch_sync`, the `sync` queue connection) or a queued listener in a fresh
+///   context. Then this fails with [`TenancyError::ScopeConnectionMismatch`] instead of letting
+///   tenant code read the central database.
+/// - With no tenant in scope, the default connection must not be a tenant's. A task started
+///   with `laravel::task::spawn` inside a tenant scope keeps the connection but loses the scope.
+///   Then this fails with [`TenancyError::TenantConnectionWithoutTenant`] instead of treating
+///   tenant work as central.
+///
+/// # Errors
+///
+/// As above.
+///
+/// ```
+/// use laravel_tenancy::tenancy;
+///
+/// assert_eq!(tenancy::checked_key()?, None);
+/// # Ok::<_, laravel::Error>(())
+/// ```
+pub fn checked_key() -> laravel::Result<Option<String>> {
+    Ok(checked_scope()?.map(|current| current.key.as_str().to_owned()))
+}
+
 /// The current tenant's key.
 ///
 /// # Errors
 ///
-/// Returns [`TenancyError::NoTenant`] when no tenant is set, including inside [`central`].
+/// Returns [`TenancyError::NoTenant`] when no tenant is set, including inside [`central`], and
+/// the errors of [`checked_key`] when the scope and the active connection disagree.
 ///
 /// ```
 /// use laravel_tenancy::{TenancyError, tenancy};
@@ -76,15 +115,16 @@ pub fn current_key() -> Option<String> {
 /// ```
 #[track_caller]
 pub fn require_key() -> laravel::Result<String> {
-    current_key().ok_or_else(|| TenancyError::NoTenant.into_error())
+    checked_key()?.ok_or_else(|| TenancyError::NoTenant.into_error())
 }
 
 /// The current tenant, as passed to [`run`].
 ///
 /// # Errors
 ///
-/// Returns [`TenancyError::NoTenant`] when no tenant is set, and
-/// [`TenancyError::WrongTenantType`] when the tenant isn't a `T`.
+/// Returns [`TenancyError::NoTenant`] when no tenant is set,
+/// [`TenancyError::WrongTenantType`] when the tenant isn't a `T`, and the errors of
+/// [`checked_key`] when the scope and the active connection disagree.
 ///
 /// ```
 /// use laravel_tenancy::{Tenant, tenancy};
@@ -106,7 +146,7 @@ pub fn require_key() -> laravel::Result<String> {
 /// ```
 #[track_caller]
 pub fn current<T: Tenant>() -> laravel::Result<T> {
-    let current = current_scope().ok_or_else(|| TenancyError::NoTenant.into_error())?;
+    let current = checked_scope()?.ok_or_else(|| TenancyError::NoTenant.into_error())?;
 
     current.tenant.downcast_ref::<T>().cloned().ok_or_else(|| {
         TenancyError::WrongTenantType {
@@ -160,9 +200,12 @@ pub async fn run<T: Tenant, F: Future>(tenant: &T, future: F) -> laravel::Result
         None => None,
     };
     let _mirror = Mirror::set(Some(key.as_str()));
+    let mode = Context::current().and_then(|_| with_config(|config| config.mode).ok());
     let scope = Scope::Tenant(Arc::new(Current {
         key,
         tenant: Arc::new(tenant.clone()),
+        connection: connection.as_ref().map(|(name, _)| name.clone()),
+        mode,
     }));
     let scoped = SCOPE.scope(scope, future);
 
@@ -269,8 +312,34 @@ where
 }
 
 /// The current tenant's validated key, for the crate's own use.
-pub(crate) fn current_tenant_key() -> Option<TenantKey> {
-    current_scope().map(|current| current.key.clone())
+pub(crate) fn current_tenant_key() -> laravel::Result<Option<TenantKey>> {
+    Ok(checked_scope()?.map(|current| current.key.clone()))
+}
+
+/// The current tenant scope, checked against the active default connection. See
+/// [`checked_key`].
+fn checked_scope() -> laravel::Result<Option<Arc<Current>>> {
+    let Some(current) = current_scope() else {
+        if let Some(connection) = crate::connections::tenant_connection_in_use() {
+            return Err(TenancyError::TenantConnectionWithoutTenant { connection }.into_error());
+        }
+        return Ok(None);
+    };
+
+    if let Some(expected) = &current.connection
+        && Context::current().is_some()
+    {
+        let actual = laravel::db::manager().default_connection_name();
+        if actual != *expected {
+            return Err(TenancyError::ScopeConnectionMismatch {
+                key: current.key.to_string(),
+                expected: expected.clone(),
+                actual,
+            }
+            .into_error());
+        }
+    }
+    Ok(Some(current))
 }
 
 /// The tenant of the current scope, if a tenant scope is current.

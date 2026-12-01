@@ -217,6 +217,20 @@ pub enum TenancyError {
         connection: String,
     },
 
+    /// Tenant-scoped code ran inside a tenant scope, but the default connection isn't the
+    /// tenant's, as when the framework runs a job inline in a fresh context.
+    #[error(
+        "tenant `{key}` is in scope but queries would use connection `{actual}`, not `{expected}`"
+    )]
+    ScopeConnectionMismatch {
+        /// The tenant in scope.
+        key: String,
+        /// The tenant's connection.
+        expected: String,
+        /// The default connection in effect.
+        actual: String,
+    },
+
     /// A PostgreSQL-only operation was given a connection to another database.
     #[error("connection `{connection}` isn't PostgreSQL; {operation} needs PostgreSQL")]
     NotPostgres {
@@ -256,6 +270,7 @@ impl TenancyError {
             | Self::UnsupportedTemplate { .. }
             | Self::ConnectionNameTaken { .. }
             | Self::NotEnumerable
+            | Self::ScopeConnectionMismatch { .. }
             | Self::TenantConnectionWithoutTenant { .. }
             | Self::UncheckedTenantWrite { .. }
             | Self::TenantFlush

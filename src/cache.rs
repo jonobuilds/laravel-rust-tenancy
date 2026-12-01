@@ -316,18 +316,23 @@ impl<S: Store> TenantStore<S> {
     }
 }
 
-/// `key` under the current tenant's segment, or the central segment.
-fn segment(key: &str) -> String {
-    match tenancy::current_key() {
+/// `key` under the current tenant's segment, or the central segment for central code. Fails
+/// where the scope and the active connection disagree (see [`tenancy::checked_key`]) rather than
+/// put tenant work in the central segment.
+fn segment(key: &str) -> laravel::Result<String> {
+    Ok(match tenancy::checked_key()? {
         Some(tenant) => format!("tenant:{tenant}:{key}"),
         None => format!("central:{key}"),
-    }
+    })
 }
 
 impl<S: Store> Store for TenantStore<S> {
     fn get(&self, key: &str) -> impl Future<Output = laravel::Result<Option<String>>> + Send {
         let key = segment(key);
-        async move { self.inner.get(&key).await }
+        async move {
+            let key = key?;
+            self.inner.get(&key).await
+        }
     }
 
     fn put(
@@ -337,7 +342,10 @@ impl<S: Store> Store for TenantStore<S> {
         ttl: Duration,
     ) -> impl Future<Output = laravel::Result<()>> + Send {
         let key = segment(key);
-        async move { self.inner.put(&key, value, ttl).await }
+        async move {
+            let key = key?;
+            self.inner.put(&key, value, ttl).await
+        }
     }
 
     fn add(
@@ -347,7 +355,10 @@ impl<S: Store> Store for TenantStore<S> {
         ttl: Duration,
     ) -> impl Future<Output = laravel::Result<bool>> + Send {
         let key = segment(key);
-        async move { self.inner.add(&key, value, ttl).await }
+        async move {
+            let key = key?;
+            self.inner.add(&key, value, ttl).await
+        }
     }
 
     fn increment(
@@ -356,18 +367,24 @@ impl<S: Store> Store for TenantStore<S> {
         by: i64,
     ) -> impl Future<Output = laravel::Result<Option<i64>>> + Send {
         let key = segment(key);
-        async move { self.inner.increment(&key, by).await }
+        async move {
+            let key = key?;
+            self.inner.increment(&key, by).await
+        }
     }
 
     fn forget(&self, key: &str) -> impl Future<Output = laravel::Result<bool>> + Send {
         let key = segment(key);
-        async move { self.inner.forget(&key).await }
+        async move {
+            let key = key?;
+            self.inner.forget(&key).await
+        }
     }
 
     fn flush(&self) -> impl Future<Output = laravel::Result<()>> + Send {
-        let in_tenant = tenancy::current_key().is_some();
+        let in_tenant = tenancy::checked_key().map(|key| key.is_some());
         async move {
-            if in_tenant {
+            if in_tenant? {
                 return Err(TenancyError::TenantFlush.into_error());
             }
             self.inner.flush().await
@@ -381,7 +398,10 @@ impl<S: Store> Store for TenantStore<S> {
         ttl: Duration,
     ) -> impl Future<Output = laravel::Result<i64>> + Send {
         let key = segment(key);
-        async move { self.inner.increment_or_add(&key, by, ttl).await }
+        async move {
+            let key = key?;
+            self.inner.increment_or_add(&key, by, ttl).await
+        }
     }
 
     fn compare_and_swap(
@@ -394,6 +414,7 @@ impl<S: Store> Store for TenantStore<S> {
         let key = segment(key);
         let current = current.map(str::to_owned);
         async move {
+            let key = key?;
             self.inner
                 .compare_and_swap(&key, current.as_deref(), new, ttl)
                 .await
@@ -406,15 +427,18 @@ impl<S: Store> Store for TenantStore<S> {
         ttl: Duration,
     ) -> impl Future<Output = laravel::Result<bool>> + Send {
         let key = segment(key);
-        async move { self.inner.touch(&key, ttl).await }
+        async move {
+            let key = key?;
+            self.inner.touch(&key, ttl).await
+        }
     }
 
     fn many(
         &self,
         keys: &[String],
     ) -> impl Future<Output = laravel::Result<Vec<Option<String>>>> + Send {
-        let keys: Vec<String> = keys.iter().map(|key| segment(key)).collect();
-        async move { self.inner.many(&keys).await }
+        let keys: laravel::Result<Vec<String>> = keys.iter().map(|key| segment(key)).collect();
+        async move { self.inner.many(&keys?).await }
     }
 
     fn put_many(
@@ -422,11 +446,11 @@ impl<S: Store> Store for TenantStore<S> {
         values: Vec<(String, String)>,
         ttl: Duration,
     ) -> impl Future<Output = laravel::Result<()>> + Send {
-        let values = values
+        let values: laravel::Result<Vec<(String, String)>> = values
             .into_iter()
-            .map(|(key, value)| (segment(&key), value))
+            .map(|(key, value)| Ok((segment(&key)?, value)))
             .collect();
-        async move { self.inner.put_many(values, ttl).await }
+        async move { self.inner.put_many(values?, ttl).await }
     }
 
     fn prune(&self) -> impl Future<Output = laravel::Result<bool>> + Send {
@@ -441,7 +465,10 @@ impl<S: Store> Store for TenantStore<S> {
     ) -> impl Future<Output = laravel::Result<bool>> + Send {
         let name = segment(name);
         let owner = owner.to_owned();
-        async move { self.inner.acquire_lock(&name, &owner, ttl).await }
+        async move {
+            let name = name?;
+            self.inner.acquire_lock(&name, &owner, ttl).await
+        }
     }
 
     fn release_lock(
@@ -451,12 +478,18 @@ impl<S: Store> Store for TenantStore<S> {
     ) -> impl Future<Output = laravel::Result<bool>> + Send {
         let name = segment(name);
         let owner = owner.to_owned();
-        async move { self.inner.release_lock(&name, &owner).await }
+        async move {
+            let name = name?;
+            self.inner.release_lock(&name, &owner).await
+        }
     }
 
     fn force_release_lock(&self, name: &str) -> impl Future<Output = laravel::Result<()>> + Send {
         let name = segment(name);
-        async move { self.inner.force_release_lock(&name).await }
+        async move {
+            let name = name?;
+            self.inner.force_release_lock(&name).await
+        }
     }
 
     fn refresh_lock(
@@ -467,7 +500,10 @@ impl<S: Store> Store for TenantStore<S> {
     ) -> impl Future<Output = laravel::Result<bool>> + Send {
         let name = segment(name);
         let owner = owner.to_owned();
-        async move { self.inner.refresh_lock(&name, &owner, ttl).await }
+        async move {
+            let name = name?;
+            self.inner.refresh_lock(&name, &owner, ttl).await
+        }
     }
 
     fn lock_owner(
@@ -475,6 +511,9 @@ impl<S: Store> Store for TenantStore<S> {
         name: &str,
     ) -> impl Future<Output = laravel::Result<Option<String>>> + Send {
         let name = segment(name);
-        async move { self.inner.lock_owner(&name).await }
+        async move {
+            let name = name?;
+            self.inner.lock_owner(&name).await
+        }
     }
 }

@@ -41,6 +41,8 @@ tenancy::run(&team, async {
 ```
 
 - **Tenant keys** must match `[A-Za-z0-9_-]{1,64}`. The package builds connection names, database names and cache keys only from validated keys.
+- **One scope, checked on every use.** A tenant scope records the tenant key, and in database-per-tenant mode the tenant's connection. Every tenant-scoped helper (`require_key`, `current`, `for_tenant`, `TenantRef::load`, `TenantStore`, `TenantCache`, `JobTenant`) goes through `tenancy::checked_key()`. That errors when the active default connection isn't the scope's (`ScopeConnectionMismatch`), or when a tenant connection is active with no tenant in scope (`TenantConnectionWithoutTenant`). Code that loses half of the scope fails instead of reading the wrong database.
+- **Jobs run inline** (`dispatch_sync`, the `sync` queue connection, queued listeners, mail and notifications on `sync`) run in a fresh framework context, which resets the connection but not the package's scope. Tenant helpers there fail with `ScopeConnectionMismatch`. Give tenant jobs `TenantAware`, which re-enters the tenant properly.
 - **Spawned tasks:** raw `tokio::spawn` **and** `laravel::task::spawn` do not carry the tenant. Use `tenancy::spawn`.
 - **The `tenant` context value is a log label only.** Laravel shares one context between every task of a request, so never read the tenant from `laravel::context::get("tenant")`. Use `tenancy::current_key()`, `tenancy::require_key()` or `tenancy::current::<T>()`.
 
