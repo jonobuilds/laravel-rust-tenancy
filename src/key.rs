@@ -1,0 +1,98 @@
+use std::fmt;
+
+use crate::TenancyError;
+
+/// A validated tenant key: 1 to 64 ASCII letters, digits, `_` or `-`.
+///
+/// The package only builds connection names, database names and cache keys from a `TenantKey`,
+/// never from an unvalidated string.
+///
+/// ```
+/// use laravel_tenancy::TenantKey;
+///
+/// let key = TenantKey::parse("acme-01")?;
+/// assert_eq!(key.as_str(), "acme-01");
+///
+/// assert!(TenantKey::parse("").is_err());
+/// assert!(TenantKey::parse("acme; DROP DATABASE").is_err());
+/// # Ok::<_, laravel::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TenantKey(String);
+
+impl TenantKey {
+    /// The longest key allowed, in bytes.
+    pub const MAX_LEN: usize = 64;
+
+    /// Validate `key`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TenancyError::InvalidKey`] when `key` is empty, longer than
+    /// [`MAX_LEN`](Self::MAX_LEN), or contains anything but ASCII letters, digits, `_` or `-`.
+    ///
+    /// ```
+    /// use laravel_tenancy::TenantKey;
+    ///
+    /// assert!(TenantKey::parse("tenant_42").is_ok());
+    /// assert!(TenantKey::parse("ténant").is_err());
+    /// ```
+    pub fn parse(key: impl AsRef<str>) -> laravel::Result<Self> {
+        let key = key.as_ref();
+        if Self::is_valid(key) {
+            Ok(Self(key.to_owned()))
+        } else {
+            Err(TenancyError::InvalidKey {
+                key: key.chars().take(Self::MAX_LEN).collect(),
+            }
+            .into_error())
+        }
+    }
+
+    /// Whether `key` would pass [`parse`](Self::parse).
+    ///
+    /// ```
+    /// use laravel_tenancy::TenantKey;
+    ///
+    /// assert!(TenantKey::is_valid("acme"));
+    /// assert!(!TenantKey::is_valid("a".repeat(65).as_str()));
+    /// ```
+    #[must_use]
+    pub fn is_valid(key: &str) -> bool {
+        (1..=Self::MAX_LEN).contains(&key.len())
+            && key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    }
+
+    /// The key as a string slice.
+    ///
+    /// ```
+    /// use laravel_tenancy::TenantKey;
+    ///
+    /// assert_eq!(TenantKey::parse("acme")?.as_str(), "acme");
+    /// # Ok::<_, laravel::Error>(())
+    /// ```
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for TenantKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for TenantKey {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<TenantKey> for String {
+    fn from(key: TenantKey) -> Self {
+        key.0
+    }
+}

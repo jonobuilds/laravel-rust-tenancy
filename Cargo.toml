@@ -1,0 +1,28 @@
+[package]
+name = "laravel-tenancy"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+description = "Multi-tenancy for Laravel Rust: database-per-tenant and single-database isolation that fails closed."
+keywords = ["laravel", "tenancy", "multi-tenant", "saas"]
+categories = ["web-programming"]
+
+[dependencies]
+laravel = { version = "=0.1.2", package = "laravel-rust", default-features = false }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+# Same range as laravel-rust 0.1.2 (`tokio = "1"`), so both resolve to one tokio. Only the
+# task-local scope is used directly.
+tokio = { version = "1", features = ["rt"] }
+
+[dev-dependencies]
+futures-util = "0.3"
+tokio = { version = "1", features = ["macros", "time"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }

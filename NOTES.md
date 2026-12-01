@@ -1,0 +1,132 @@
+# Milestone 0 findings
+
+Read against `laravel-rust` 0.1.2 on 1st December 2026, with Rust 1.100.1.
+
+Paths are relative to `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/`. `umbrella/` stands for `laravel-rust-0.1.2/src`. Other crates are written as `<crate>/`, meaning `laravel-rust-<crate>-0.1.2/src`.
+
+## Summary
+
+| # | Question | Answer | Effect on the plan |
+|---|---|---|---|
+| 1 | Provider hooks; registering migrations, commands and middleware aliases | Clean, except that **middleware has no aliases** | Middleware is attached by value |
+| 2 | Running a migrator on a named connection with a separate migration set | **Not possible through the public API** | Blocks the tenant-migration part of milestones 3 and 5. A decision is needed |
+| 3 | Defining console commands | Clean: clap plus `#[command]` | `tenants:run` cannot call another command in-process. A decision is needed |
+| 4 | Sending a test request with a custom `Host` | Clean | None |
+| 5 | Whether `using_connection` also moves sessions, the database cache and the database queue | **Yes, unless each has an explicit connection.** This is a data-leak risk | The provider must fail closed at boot |
+| 6 | A statement that runs before each query, for row-level security | No per-query SQL hook. There is per-connection `init_sql`, plus a veto-only `before_executing` hook | Deferred to 0.2, with a transaction-scoped `set_config` design (see Decisions). The per-tenant-pool option in section 6 is rejected |
+
+---
+
+## 1. ServiceProvider and registration
+
+- Trait: `umbrella/foundation/provider.rs:66`. Every method has a default.
+  - `fn config(&self, config: &mut Config, env: &Env)` at `:71`. It sets section defaults, and the application's config files override them afterwards.
+  - `fn register(&self, app: &mut Registrar)` at `:80`. Config is final by this point.
+  - `fn boot(&self, app: &Container) -> impl Future<Output = Result<()>> + Send` at `:109`. Returning an error stops the application from booting.
+- Registrar accessors (`umbrella/container/registrar.rs`):
+  - `app.middleware() -> &mut MiddlewareConfig` at `:335`
+  - `app.commands() -> &mut Commands` at `:386`, used as `.add::<C>()` (`console/console/mod.rs:344`)
+  - `app.migrations() -> &mut db::Migrations` at `:437`, used as `.add(laravel::db::migrations!("dir"))`. **Migrations added here run with the application's central `migrate`** (doc comment at `:428`). They suit the package's central tables, such as a `tenants` table, but not per-tenant migrations.
+- **There are no middleware aliases.** `MiddlewareConfig` (`http/http/middleware/pipeline.rs:687`) only has `append`, `prepend`, `replace`, `remove`, `web` and `api` (`:758`–`:795`). Routes attach middleware by value: `router.middleware(..)` at `http/routing/router.rs:338` and `route.middleware(..)` at `:454`. The framework docs say this is deliberate, so that parameters are checked by the compiler (`pipeline.rs:44`). The usage is therefore `.middleware(InitializeTenancy::new(SubdomainResolver::new(..)))`.
+- `router.domain(..)` exists (`http/routing/router.rs:333`, `:436`) and may be enough for `EnsureCentral` route groups.
+- Correction to the spec: `Next::run` returns `Response`, not `Result` (`pipeline.rs:114`), so middleware ends with `Ok(next.run(request).await)`. `next.run` awaits the downstream service inline (`call_next`, `pipeline.rs:226`), so wrapping it in `tenancy::run` / `using_connection` scopes the handler as intended.
+
+## 2. Running a migrator for a named connection and a custom directory: blocked
+
+- `Migrator { pub connection: AnyConnection, pub migrations: &Migrations }` with `migrate(&self, starting)` is defined at `database/db/migrations.rs:170`, `:232`.
+- **The umbrella does not export it.** `umbrella/db/mod.rs:41` brings in `laravel_database::db::*` only as `pub(crate)`. The public list at `:48`–`:58` includes `Migrations` but not `Migrator` or `migrations::*`.
+- I also can't run the migrations without `Migrator`. `Migration`'s fields `name` and `step` are private (`migrations.rs:134`), and `Migrations::by_name` is `#[doc(hidden)]` (`:122`). The only public operation on `Migrations` is `add`.
+- The built-in commands build the migrator internally (`umbrella/db/commands.rs:507`). `migrate --database=X` runs the **application's** migration set on X, not a separate tenant set.
+- The spec says to depend only on the umbrella, so the internal crates can't be used to get around this.
+
+**Options (decision needed before milestone 3 or 5):**
+
+- **A. Recommended for now:** the package ships its own small tenant migrator. Tenant migrations are listed explicitly, for example `TenantMigrations::new().add("2026_12_01_000001_create_projects", m1::migrate)`, where each migration is `async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()>`. The migrator records them in a `migrations` table inside each tenant database. It only needs public API: `db::connection(name)`, `transaction` and the schema builder. The drawback is that it doesn't scan a directory the way `migrations!` does, unless the package also adds a proc-macro crate.
+- **B. In parallel:** open an upstream issue or PR asking `laravel/rust` to export `Migrator`, or to add `Migrations::migrate_on(&AnyConnection)`. Switch to it after a future re-pin.
+
+## 3. Console commands
+
+- `Command: clap::Parser + Send + 'static` with `fn handle(self, console: &mut Console) -> impl Future<Output = Result<u8>> + Send`. It's defined at `console/console/mod.rs:168`, and the umbrella re-exports it at `umbrella/console.rs:67`.
+- In practice you derive `clap::Parser` with `#[command(name = "tenants:migrate")]` and put `#[laravel::console::command]` on the `impl` block's `async fn handle(self, ..)` (example at `umbrella/container/registrar.rs:366`–`:384`). Arguments and options are plain clap fields, such as `#[arg(long)] tenant: Option<String>`. A handler can return `()`, `u8`, `Result<()>` or `Result<u8>`, so a non-zero exit code is just returning a `u8` (`mod.rs:261`–`:290`).
+- Each command run boots the application and gets a fresh context (`mod.rs:165`).
+- **`tenants:run <command>` has no public in-process API.** The framework's way to run another command, `Invoke`, is reached through `pub(crate) use` (`umbrella/console.rs:65`), and `Application::run_command` is `pub(crate)` (`umbrella/foundation/console.rs:105`). The alternatives are:
+  - (a) Spawn the app binary (`std::env::current_exe()`) for each tenant. There's no public hook around a command, though, so the child process can't enter tenancy without the app's cooperation.
+  - (b) Limit `tenants:run` to commands that implement a package trait such as `TenantCommand`.
+  - (c) Defer it to 0.2.
+
+  **Recommendation: (c).** Ship `tenants:list`, `tenants:migrate` and the create and drop commands in v0.1.
+
+## 4. HTTP tests with a custom Host
+
+- `app.get(uri)` returns a `TestRequest`. `TestRequest::header(name, value)` is at `umbrella/testing/request.rs:195`.
+- Either pass a full URL such as `app.get("http://acme.example.test/dashboard")`, or send a path with a `Host` header: "When the request has a `Host` header, it goes to that host instead" (`request.rs:38`–`:41`). `Request::host()` reads the effective origin (`http/http/request.rs:453`).
+- `TrustHosts` checks nothing in `local` and `testing`, so tests aren't affected (`http/http/middleware/hosts.rs:14`). **In production it trusts only the `APP_URL` host and its subdomains**, which means requests for custom tenant domains get a 400 unless the app calls `middleware.trust_hosts(..)` (`pipeline.rs:748`). The README needs to cover this for `DomainResolver`.
+
+## 5. What `using_connection` covers: risk confirmed
+
+`using_connection` overrides `default_connection_name()` for the task (`database/db.rs:575`, `:634`). Every framework driver that falls back to the default connection therefore follows the tenant connection:
+
+| Subsystem | Fallback | Config to pin it |
+|---|---|---|
+| Sessions (database driver) | `umbrella/session/database.rs:53` | `SESSION_CONNECTION` / `session.connection` (`core/config/session.rs:37`) |
+| Cache (database store) | `umbrella/cache/database.rs:65` | `DB_CACHE_CONNECTION` (`core/config/cache.rs:274`, `:307`) |
+| Queue (database driver) | `queue/queue/database.rs:346` | `DB_QUEUE_CONNECTION` (`core/config/queue.rs:23`) |
+| Job batches | `queue/queue/batch.rs:210` | queue config |
+| Feature flags (database store) | `core/config/features.rs:17` | `DB_FEATURE_CONNECTION` |
+| Workflows (database store) | `core/config/workflow.rs:215` | `DB_WORKFLOW_CONNECTION` |
+
+These connections are `None` by default, which means "use the default connection". Without a fix, a tenant request in database-per-tenant mode writes its session row and dispatched jobs to the **tenant** database, and the worker on the central connection never sees those jobs.
+
+**Plan:** in `boot`, while in `Database` mode, the provider checks each enabled database-backed driver. If one has no explicit connection, the provider either fails to boot with a clear error, or (an option) pins it to `central_connection` in `config`. Failing closed matches the spec's goal. I'll add a test for each subsystem in milestone 3.
+
+## 6. A statement before each query, for row-level security
+
+- **`Builder` has no per-query SQL hook.**
+- `DatabaseManager::before_executing(Fn(&QueryInfo) -> Result<()>)` (`database/db/diagnostics.rs:233`) runs before every query, but it's synchronous and can only **inspect or veto**. It can't run SQL. `QueryInfo.connection` gives the connection name (`diagnostics.rs:28`–`:30`). This is still useful as an extra fail-closed guard. For example, it can reject a query on a `tenant_*` connection when the context's tenant doesn't match. I plan to use it from milestone 3.
+- `ConnectionConfig::init_sql` / `.initialize(sql)` runs trusted SQL on **every new physical connection** (`core/config/database.rs:189`, `:327`; applied in `database/db/pools.rs:561`).
+- **Rejected on 1st December 2026, kept for the record:** in single-database plus RLS mode, register one connection per tenant, cloned from the central config, with `.initialize(format!("SET app.tenant_id = '{key}'"))`. Wrap the SQL in `sqlx::AssertSqlSafe`, which is safe because keys are validated against `[A-Za-z0-9_-]{1,64}`. Then reuse the same `using_connection` and LRU machinery as database-per-tenant mode. Each tenant has its own pool, so a connection can't carry another tenant's setting.
+- Caveats:
+  - Every tenant gets its own pool, which the LRU size bounds.
+  - Postgres table owners bypass RLS unless the table uses `FORCE ROW LEVEL SECURITY`, so the migration helpers must emit that.
+  - The setting is lost behind a transaction-mode PgBouncer.
+
+  RLS is deferred to 0.2 with a different design. See Decisions.
+
+## Decisions (1st December 2026)
+
+1. **Tenant migrations: option A, on condition.** First check whether the built-in `migrate` command accepts a connection or path flag. If it does, report back before building anything. See "Built-in migrate flags" below for the result. It accepts a connection flag. After seeing that, Jonathan confirmed the package migrator anyway, scheduled for milestone 3 with tenant migrations registered explicitly. The agreed design:
+   - Migrations use the same function signature as framework migrations.
+   - Migrations run forward only, and there's also a status command.
+   - Each migration runs in its own transaction.
+   - Each tenant database has its own `tenant_migrations` table.
+   - A Postgres advisory lock is taken for each tenant while its migrations run.
+   - An upstream issue asks for `Migrator` to be exported.
+2. **`tenants:run` is deferred to 0.2.**
+3. **Boot check: agreed.** It's enforced only in database-per-tenant mode, and it lists every missing connection setting in a single error.
+4. **RLS moves to 0.2, and connection-per-tenant RLS will not be built.** The intended design is a transaction-scoped helper that runs `SELECT set_config('app.tenant_id', $1, true)` with the tenant key as a **bound parameter**, as the first statement of each tenant transaction. The third argument, `is_local = true`, scopes the setting to that transaction, so it can't leak to the next user of the pooled connection. That makes it safe behind a transaction-mode PgBouncer, and it needs no per-tenant pools. Open questions for 0.2: how to make sure every tenant query runs inside such a transaction (with a `before_executing` guard?), and the `FORCE ROW LEVEL SECURITY` migration helper.
+
+## Built-in migrate flags (checked for decision 1)
+
+- `migrate` and `migrate:fresh` share `MigrateOptions` (`umbrella/db/commands.rs:186`):
+  - `--database <CONNECTION>` at `:188`
+  - `--force`
+  - `--schema-path <PATH>` at `:238`. This is a **schema dump (SQL) file** to load into a new database, not a migrations directory.
+  - `--schema-only`
+  - `--seed`
+- `migrate:status` has `--database <CONNECTION>` (`commands.rs:282`).
+- `--database` builds the migrator on that connection and runs the command inside `using_connection(name, ..)` (`commands.rs:507`, `:522`–`:531`). It always runs the **single application `Migrations` set** injected from the container (`:148`). Nothing selects a different migration set or directory.
+- So the built-in command could run the application's own migrations against a tenant connection. It can't run a separate tenant set. Two practical limits also apply:
+  - A tenant connection only exists after `add_connection` at runtime. A plain `migrate` process wouldn't have it unless the package registers tenant connections in `boot`.
+  - Running `migrate` from inside `tenants:migrate` has no public in-process API (finding 3), so it would need one process per tenant.
+
+## Milestone 1 findings
+
+- **The Laravel context is shared, not copied, by `laravel::task::spawn`** (`core/task.rs:186`–`:212`; `Context::scope`, `core/context/mod.rs:254`). Context values are therefore per request, not per task. If two concurrent tasks in one request each call `context::add("tenant", ..)`, the last write wins.
+- So the authoritative tenant scope is a `tokio::task_local!` owned by the package (`src/tenancy.rs`). `tenancy::run` and `central` mirror the key into context value `tenant` only for log lines and job payloads, and restore it on drop. `current_key`, `require_key` and `current` never read the context. A test covers this (`the_context_value_alone_does_not_set_a_tenant`).
+- `laravel::task::spawn` does **not** carry the package's scope, though it does carry `using_connection`. `tenancy::spawn` carries both. Tests cover both cases.
+- **Decided for milestone 4:** `TenantAware` captures the key from the package task-local at dispatch and serialises it in the job's own data. The worker re-enters the scope from that field and never reads the context payload. A test covers one request dispatching jobs for two tenants concurrently.
+
+## Other notes for later milestones
+
+- `context::*` and job payload context were listed as verified in the spec. I didn't re-check them here. I'll confirm them, along with how job middleware is registered, at the start of milestone 4.
+- `Cargo.toml` pins `laravel = { package = "laravel-rust", version = "=0.1.2" }`. The `rust-version`, licence and lint settings will come in milestone 1.

@@ -1,0 +1,49 @@
+//! Multi-tenancy for [Laravel Rust](https://laravel.com/rust/docs).
+//!
+//! `laravel-tenancy` makes an application tenant-aware and **fails closed**: when no tenant is
+//! set, tenant-scoped helpers return [`TenancyError::NoTenant`] instead of running unscoped.
+//!
+//! Implement [`Tenant`] on your tenant model, add [`TenancyServiceProvider`], and run tenant work
+//! inside [`tenancy::run`]:
+//!
+//! ```no_run
+//! use laravel_tenancy::{Tenant, tenancy};
+//!
+//! #[derive(Clone)]
+//! struct Team { slug: String }
+//!
+//! impl Tenant for Team {
+//!     fn tenant_key(&self) -> String { self.slug.clone() }
+//! }
+//!
+//! # async fn example() -> laravel::Result<()> {
+//! let acme = Team { slug: "acme".into() };
+//!
+//! tenancy::run(&acme, async {
+//!     assert_eq!(tenancy::require_key()?, "acme");
+//!     Ok::<_, laravel::Error>(())
+//! })
+//! .await??;
+//! # Ok(()) }
+//! ```
+//!
+//! # Scope and spawned tasks
+//!
+//! The current tenant belongs to the async task that entered [`tenancy::run`]. **A task started
+//! with raw `tokio::spawn` or `laravel::task::spawn` does not inherit it.** Start tasks with
+//! [`tenancy::spawn`], which carries the tenant into the new task.
+
+#![forbid(unsafe_code)]
+
+mod config;
+mod error;
+mod key;
+mod provider;
+pub mod tenancy;
+mod tenant;
+
+pub use config::{Mode, TenancyConfig, Unresolved};
+pub use error::TenancyError;
+pub use key::TenantKey;
+pub use provider::TenancyServiceProvider;
+pub use tenant::Tenant;
