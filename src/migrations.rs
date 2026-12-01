@@ -1,6 +1,6 @@
 //! Tenant migrations: a separate migration set that runs in each tenant database.
 //!
-//! The framework's own migrator isn't public in `laravel-rust` 0.1.2 and runs only the
+//! The framework's own migrator isn't public in `laravel-rust` 0.1.3 and runs only the
 //! application's single migration set, so the package ships its own. Tenant migrations:
 //!
 //! - have the framework's signature, `async fn migrate(tx: &mut AnyTransaction<'_>) ->

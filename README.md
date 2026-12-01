@@ -1,6 +1,6 @@
 # laravel-tenancy
 
-Multi-tenancy for [Laravel Rust](https://laravel.com/rust/docs) (`laravel-rust` 0.1.2, beta).
+Multi-tenancy for [Laravel Rust](https://laravel.com/rust/docs) (`laravel-rust` 0.1.3, beta).
 
 Working title, unreleased, in development. The package **fails closed**: when no tenant is set, tenant-scoped work errors instead of running unscoped. The full design is in [SPEC.md](SPEC.md), and findings from the framework source are in [NOTES.md](NOTES.md).
 
@@ -19,7 +19,7 @@ Working title, unreleased, in development. The package **fails closed**: when no
 ## Requirements
 
 - Rust 1.99 or newer
-- `laravel-rust` pinned to `=0.1.2`
+- `laravel-rust` pinned to `=0.1.3`
 - PostgreSQL, for database-per-tenant mode in v0.1
 
 ## Essentials
@@ -181,7 +181,7 @@ impl SendInvoice {
 SendInvoice { tenant: JobTenant::require()?, invoice_id: 7 }.dispatch().await?;
 ```
 
-> **⚠ Queued mail and notifications can't be made tenant-aware in Laravel Rust 0.1.2. Send them from a `TenantAware` job.** `laravel::mail::queue(..)` and `laravel::notification::to(..).queue(..)` push framework-built delivery jobs (`laravel.mail.deliver.v1`, and one per notification channel). Those jobs carry no `JobTenant` and accept no job middleware, so on the worker they run **with no tenant, on the central connection**, and the package can't change that. The message is rendered when it's queued, so data read while building it comes from the right tenant, but everything at delivery time doesn't: a notification channel whose `send` reads or writes data, delivery failures, retries and anything they log. Instead, dispatch your own job with a `JobTenant` and `TenantAware`, and send inline from its `handle` with `laravel::mail::to(..).send(..)` or `laravel::notification::to(..).send(..)`:
+> **⚠ Queued mail and notifications can't be made tenant-aware in Laravel Rust 0.1.3. Send them from a `TenantAware` job.** `laravel::mail::queue(..)` and `laravel::notification::to(..).queue(..)` push framework-built delivery jobs (`laravel.mail.deliver.v1`, and one per notification channel). Those jobs carry no `JobTenant` and accept no job middleware, so on the worker they run **with no tenant, on the central connection**, and the package can't change that. The message is rendered when it's queued, so data read while building it comes from the right tenant, but everything at delivery time doesn't: a notification channel whose `send` reads or writes data, delivery failures, retries and anything they log. Instead, dispatch your own job with a `JobTenant` and `TenantAware`, and send inline from its `handle` with `laravel::mail::to(..).send(..)` or `laravel::notification::to(..).send(..)`:
 >
 > ```rust
 > #[job(name = "invoices.mail")]
@@ -337,7 +337,7 @@ config.cache.add_store("tenant", StoreConfig::custom(cache::REDIS_DRIVER).settin
 config.cache.default = "tenant".into();
 ```
 
-To wrap a store of your own, register a driver that returns `TenantStore::new(your_store)` and list it in `tenant_cache_drivers`. **Laravel Rust 0.1.2 doesn't let a package wrap its built-in `database` or `redis` store** (see `UPSTREAM_ISSUE.md`, issue 3), which is why `tenancy-redis` is a store of its own.
+To wrap a store of your own, register a driver that returns `TenantStore::new(your_store)` and list it in `tenant_cache_drivers`. **Laravel Rust 0.1.3 doesn't let a package wrap its built-in `database` or `redis` store** (see `UPSTREAM_ISSUE.md`, issue 3), which is why `tenancy-redis` is a store of its own.
 
 **`TenantCache`** is a thin explicit wrapper for any store, including the built-in ones `TenantStore` can't wrap. It prefixes keys, locks and rate-limit keys the same way, but **fails with `NoTenant`** outside a tenant instead of using the central segment:
 
