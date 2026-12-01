@@ -316,6 +316,11 @@ pub(crate) fn current_tenant_key() -> laravel::Result<Option<TenantKey>> {
     Ok(checked_scope()?.map(|current| current.key.clone()))
 }
 
+/// Whether a tenant scope is active on this task, whatever the connection.
+pub(crate) fn in_tenant_scope() -> bool {
+    current_scope().is_some()
+}
+
 /// The current tenant scope, checked against the active default connection. See
 /// [`checked_key`].
 fn checked_scope() -> laravel::Result<Option<Arc<Current>>> {

@@ -12,6 +12,7 @@
 //! | `tenants:migrate:status [--tenant=KEY]` | Each tenant migration's batch, or `Pending` |
 //! | `tenants:create-database [--tenant=KEY] [--migrate]` | Create missing tenant databases, then optionally migrate |
 //! | `tenants:drop-database --tenant=KEY --force` | Drop one tenant's database |
+//! | `tenants:doctor` | List tenant tables that also exist in the central database |
 //!
 //! `tenants:create-database --migrate` is safe to run again after a partial failure: databases
 //! that exist are skipped, and migrations that ran are skipped.
@@ -351,5 +352,92 @@ impl DropTenantDatabase {
         manager.drop(&database).await?;
         console.success(format!("{key}: dropped database {database}"));
         Ok(0)
+    }
+}
+
+/// Check for tenant tables that also exist in the central database.
+///
+/// A tenant table (a model declared with `tenant_model!` or `belongs_to_tenant!`, or a table in
+/// `TenancyConfig::tenant_tables`) with the same name in the central database is where a query
+/// that lost its tenant scope would silently read or write central rows. The command lists each
+/// one, says whether it's in `shared_tables`, and exits with status 1 if any isn't.
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:doctor")]
+pub struct Doctor;
+
+#[command]
+impl Doctor {
+    async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
+        let (mut tables, shared, central) = with_config(|config| {
+            let tables: Vec<String> = crate::models::registered_tenant_tables()
+                .chain(
+                    config
+                        .tenant_tables
+                        .iter()
+                        .map(|table| table.to_ascii_lowercase()),
+                )
+                .collect();
+            let shared: Vec<String> = config
+                .shared_tables
+                .iter()
+                .map(|table| table.to_ascii_lowercase())
+                .collect();
+            let central = config
+                .central_connection
+                .clone()
+                .unwrap_or_else(|| laravel::config().database.default.clone());
+            (tables, shared, central)
+        })?;
+        tables.sort();
+        tables.dedup();
+
+        let connection = laravel::db::connection(&central)?;
+        let mut rows = Vec::new();
+        let mut unshared = 0;
+        for table in &tables {
+            let exists = connection
+                .query("SELECT to_regclass($1) IS NOT NULL")
+                .bind(table.as_str())
+                .scalar::<bool>()
+                .await?
+                .unwrap_or(false);
+            if !exists {
+                continue;
+            }
+            let is_shared = shared.contains(table);
+            if !is_shared {
+                unshared += 1;
+            }
+            let advice = if is_shared {
+                "listed in shared_tables: reach it from tenant code only through tenancy::central"
+            } else {
+                "rename one of the tables, or list it in shared_tables if both are intended"
+            };
+            rows.push([
+                table.clone(),
+                if is_shared { "yes" } else { "no" }.to_owned(),
+                advice.to_owned(),
+            ]);
+        }
+
+        if rows.is_empty() {
+            console.success(format!(
+                "No tenant table also exists in the central database (connection `{central}`)."
+            ));
+            return Ok(0);
+        }
+        console.table(
+            ["Tenant table in central database", "Shared", "Advice"],
+            rows,
+        );
+        if unshared == 0 {
+            console.warn("Every same-named table is listed in shared_tables.");
+            Ok(0)
+        } else {
+            console.error(format!(
+                "{unshared} tenant table(s) also exist in the central database and aren't in shared_tables."
+            ));
+            Ok(1)
+        }
     }
 }

@@ -205,6 +205,11 @@ These connections are `None` by default, which means "use the default connection
 - **Write guard:** `before_executing` sees SQL but not bound values (only `bind_visible` values are shown). Model `create` is `insert … returning *`, bulk `insert` has no `returning`, and `upsert` uses `on conflict`.
 - **Pre-commit hook:** git may run hooks without the login shell's PATH, so `.githooks/pre-commit` loads `~/.cargo/env` itself.
 
+## Second review follow-up
+
+- **Known limit, single-database mode (F13):** a task that loses the tenant scope can't be detected, because no connection identifies the tenant there. A per-tenant alias connection was considered and **not built** (it needs a pool per active tenant). Row-level security in 0.2 resolves it.
+- **Central-connection rule:** `before_executing` gives `QueryInfo.connection` and the SQL, but not bound values, and not whether the default or a named connection was used. So the rule matches the central connection by name. A second name, or an on-demand connection to the same database, isn't watched.
+
 ## Other notes for later milestones
 
 - `context::*` and job payload context were listed as verified in the spec. I didn't re-check them here. I'll confirm them, along with how job middleware is registered, at the start of milestone 4.

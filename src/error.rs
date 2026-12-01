@@ -231,6 +231,18 @@ pub enum TenancyError {
         actual: String,
     },
 
+    /// In database-per-tenant mode, a query on the central connection named a tenant table. See
+    /// [`CentralTableRule`](crate::CentralTableRule).
+    #[error(
+        "refused a query on the central connection `{connection}` that names tenant table `{table}`"
+    )]
+    TenantTableOnCentral {
+        /// The tenant table.
+        table: String,
+        /// The central connection.
+        connection: String,
+    },
+
     /// A PostgreSQL-only operation was given a connection to another database.
     #[error("connection `{connection}` isn't PostgreSQL; {operation} needs PostgreSQL")]
     NotPostgres {
@@ -270,6 +282,7 @@ impl TenancyError {
             | Self::UnsupportedTemplate { .. }
             | Self::ConnectionNameTaken { .. }
             | Self::NotEnumerable
+            | Self::TenantTableOnCentral { .. }
             | Self::ScopeConnectionMismatch { .. }
             | Self::TenantConnectionWithoutTenant { .. }
             | Self::UncheckedTenantWrite { .. }

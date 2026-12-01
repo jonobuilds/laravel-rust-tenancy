@@ -181,6 +181,13 @@ macro_rules! tenant_model {
                 <$model>::query()
             }
         }
+
+        $crate::__private::inventory::submit! {
+            $crate::models::__TenantTable {
+                table: <$model as ::laravel::model::Model>::META.table,
+                column: ::core::option::Option::None,
+            }
+        }
     };
 }
 
@@ -254,7 +261,7 @@ macro_rules! belongs_to_tenant {
         $crate::__private::inventory::submit! {
             $crate::models::__TenantTable {
                 table: <$model as ::laravel::model::Model>::META.table,
-                column: <$model>::$column.name(),
+                column: ::core::option::Option::Some(<$model>::$column.name()),
             }
         }
 
@@ -497,13 +504,20 @@ impl<M: Model> PartialEq for TenantRef<M> {
     }
 }
 
-/// A model's tenant table and column, which `belongs_to_tenant!` registers at compile time for
-/// the single-database write guard.
+/// A model's tenant table, and its tenant column for `belongs_to_tenant!`, registered at compile
+/// time by `tenant_model!` and `belongs_to_tenant!` for the query guards.
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct __TenantTable {
     pub table: &'static str,
-    pub column: &'static str,
+    pub column: Option<&'static str>,
+}
+
+/// Every table registered by `tenant_model!` and `belongs_to_tenant!`, in lower case.
+pub(crate) fn registered_tenant_tables() -> impl Iterator<Item = String> {
+    inventory::iter::<__TenantTable>
+        .into_iter()
+        .map(|table| table.table.to_ascii_lowercase())
 }
 
 inventory::collect!(__TenantTable);
@@ -526,8 +540,9 @@ pub(crate) fn guard_write(sql: &str) -> laravel::Result<()> {
     }
     let sql = sql.trim_start().to_ascii_lowercase();
     for table in inventory::iter::<__TenantTable> {
+        let Some(column) = table.column else { continue };
         let quoted = format!("\"{}\"", table.table.to_ascii_lowercase());
-        let column = format!("\"{}\"", table.column.to_ascii_lowercase());
+        let column = format!("\"{}\"", column.to_ascii_lowercase());
 
         if let Some(rest) = sql
             .strip_prefix("update ")

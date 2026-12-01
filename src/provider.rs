@@ -49,20 +49,29 @@ impl ServiceProvider for TenancyServiceProvider {
             .add::<crate::commands::MigrateTenants>()
             .add::<crate::commands::TenantMigrationStatus>()
             .add::<crate::commands::CreateTenantDatabases>()
-            .add::<crate::commands::DropTenantDatabase>();
+            .add::<crate::commands::DropTenantDatabase>()
+            .add::<crate::commands::Doctor>();
     }
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
         check_central_connections(app)?;
 
-        let single_database = app
-            .config()
-            .get::<TenancyConfig>()
-            .map(|tenancy| tenancy.mode)
-            == Some(Mode::SingleDatabase);
-        if single_database {
-            let manager = app.resolve::<laravel::db::DatabaseManager>().await?;
-            manager.before_executing(|query| crate::models::guard_write(&query.sql));
+        let Some(tenancy) = app.config().get::<TenancyConfig>().cloned() else {
+            return Ok(());
+        };
+        let manager = app.resolve::<laravel::db::DatabaseManager>().await?;
+        match tenancy.mode {
+            Mode::SingleDatabase => {
+                manager.before_executing(|query| crate::models::guard_write(&query.sql));
+            }
+            Mode::Database => {
+                let central = tenancy
+                    .central_connection
+                    .clone()
+                    .unwrap_or_else(|| app.config().database.default.clone());
+                let guard = crate::central_guard::CentralGuard::new(&tenancy, central);
+                manager.before_executing(move |query| guard.check(&query.connection, &query.sql));
+            }
         }
         Ok(())
     }

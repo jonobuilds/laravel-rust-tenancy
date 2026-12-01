@@ -38,6 +38,7 @@
 pub mod auth;
 mod boot_check;
 pub mod cache;
+mod central_guard;
 #[cfg(feature = "postgres")]
 pub mod commands;
 mod config;
@@ -53,10 +54,11 @@ pub mod migrations;
 pub mod models;
 mod provider;
 pub mod resolvers;
+mod sql;
 pub mod tenancy;
 mod tenant;
 
-pub use config::{Mode, TenancyConfig, Unresolved};
+pub use config::{CentralTableRule, Mode, TenancyConfig, Unresolved};
 pub use directory::{TenantEntry, TenantWalk, Tenants};
 pub use error::TenancyError;
 pub use key::TenantKey;

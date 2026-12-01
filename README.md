@@ -105,6 +105,21 @@ Before a new tenant connection is registered, the package connects once and chec
 
 Inside a tenant scope, every framework driver that uses the *default* connection would follow the tenant. That includes database sessions, cache stores, queues, failed jobs, job batches, feature flags and workflows. Without pinning, sessions and queued jobs would be written into tenant databases. In database-per-tenant mode the application **refuses to boot** until each database-backed driver has an explicit connection. The boot error lists every missing setting, for example `SESSION_CONNECTION`, `DB_CACHE_CONNECTION`, `DB_QUEUE_CONNECTION`, `DB_QUEUE_FAILED_CONNECTION`, `DB_FEATURE_CONNECTION`, `DB_WORKFLOW_CONNECTION`, and `queue.batches.connection` in config.
 
+### Tenant tables on the central connection
+
+**Avoid giving a central table the same name as a tenant table.** In database-per-tenant mode, a query that loses its tenant connection falls back to the central connection. If a table of the same name exists there, the query reads or writes central rows instead of failing. `tenants:doctor` lists every declared tenant table that also exists in the central database, and exits with 1 if any isn't listed in `shared_tables`.
+
+Tenant tables are declared automatically by `tenant_model!` and `belongs_to_tenant!`. Tables reached only through raw SQL go in `TenancyConfig::tenant_tables`.
+
+**The scope check comes first.** Every tenant-scoped helper refuses to run when the scope and the connection disagree (see Essentials). The central-connection rule is a **backstop** for code that doesn't use those helpers, such as plain model queries and raw SQL:
+
+| `central_table_rule` | Refuses a query on the central connection that names a tenant table… | Catches | Doesn't catch |
+|---|---|---|---|
+| `WhileInTenantScope` (rule A, default) | …while a tenant scope is active. `shared_tables` is ignored: use `tenancy::central` to reach a central table from tenant code | Tenant code whose connection the framework reset, such as a job run inline | Code that lost the scope entirely (streamed bodies, unscoped spawns) |
+| `Always` (rule B, opt-in) | …always, except tables in `shared_tables` | Also streamed bodies and tasks spawned without the scope | Central code that legitimately uses a same-named table, unless it's in `shared_tables` |
+
+Choose rule B when your tenant tables don't exist in the central database. The rule watches the central connection **by name**: a separate connection to the same database, on-demand or under another name, isn't watched.
+
 ### `connection_cache_size` bounds idle connections, not open connections
 
 `TenancyConfig::connection_cache_size` (default 100) limits how many **idle** tenant connections stay registered. When the limit is exceeded, the least recently used idle connection is unregistered and its pools close once nothing uses them.
@@ -189,7 +204,8 @@ The commands that walk tenants read them with `TenantFinder::chunk(after, limit)
 
 ## Tenant models
 
-> **Single-database mode is experimental in v0.1.** Laravel Rust has no global query scopes, so the package can only check writes it can see, and can't scope reads it doesn't start. **Enforcement arrives with PostgreSQL row-level security in 0.2.** For strong isolation in v0.1, use database-per-tenant mode.
+> **Single-database mode is experimental in v0.1.** Known limit: a task that loses the tenant scope (for example one started with `laravel::task::spawn`) looks like central code, because no connection identifies the tenant. A job it builds with `JobTenant::current()` is recorded as central. Row-level security in 0.2 resolves this.
+> Laravel Rust has no global query scopes, so the package can only check writes it can see, and can't scope reads it doesn't start. **Enforcement arrives with PostgreSQL row-level security in 0.2.** For strong isolation in v0.1, use database-per-tenant mode.
 
 ```rust
 #[model(hooks)]

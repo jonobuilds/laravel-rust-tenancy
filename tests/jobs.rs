@@ -216,6 +216,11 @@ async fn one_request_dispatching_for_two_tenants_runs_each_job_as_its_own_tenant
 
     with_keys(&url, keys, |teams| async move {
         prepare_queue().await;
+        // Register both tenants' connections first. A first registration waits on the database
+        // to verify the connection, which would let one tenant finish before the other starts.
+        for team in &teams[1..] {
+            tenancy::run(team, async {}).await.unwrap();
+        }
 
         let response = app.get("/dispatch").await;
         response.assert_status(200);

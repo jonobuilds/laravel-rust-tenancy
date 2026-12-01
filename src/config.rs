@@ -46,6 +46,18 @@ pub struct TenancyConfig {
     /// [`TenancyError::DatabaseMismatch`] unless the server reports the tenant's database. The
     /// default is `true`. Turn it off only in tests that register connections without a server.
     pub verify_tenant_database: bool,
+    /// Tables that exist only in tenant databases, in addition to the tables of models declared
+    /// with `tenant_model!` or `belongs_to_tenant!`. List tables reached only through raw SQL
+    /// here. See [`central_table_rule`](Self::central_table_rule).
+    pub tenant_tables: Vec<String>,
+    /// Tenant tables whose name also exists in the central database on purpose, such as
+    /// `users`. [`CentralTableRule::Always`] doesn't refuse them on the central connection.
+    /// [`CentralTableRule::WhileInTenantScope`] ignores this list: inside a tenant scope, reach a
+    /// central table through [`tenancy::central`](crate::tenancy::central).
+    pub shared_tables: Vec<String>,
+    /// In database-per-tenant mode, when a query on the central connection that names a tenant
+    /// table is refused. The default is [`CentralTableRule::WhileInTenantScope`].
+    pub central_table_rule: CentralTableRule,
     /// In single-database mode, the column that holds the tenant key. The default is
     /// `tenant_id`.
     pub tenant_column: String,
@@ -72,6 +84,9 @@ impl Default for TenancyConfig {
             template_connection: "tenant_template".into(),
             database_prefix: "tenant_".into(),
             verify_tenant_database: true,
+            tenant_tables: Vec::new(),
+            shared_tables: Vec::new(),
+            central_table_rule: CentralTableRule::WhileInTenantScope,
             tenant_column: "tenant_id".into(),
             connection_cache_size: NonZeroUsize::new(100).expect("100 is not zero"),
             unresolved: Unresolved::NotFound,
@@ -154,6 +169,36 @@ pub(crate) fn with_config<R>(read: impl FnOnce(&TenancyConfig) -> R) -> laravel:
         .ok_or_else(|| TenancyError::NotConfigured.into_error())?;
 
     Ok(read(section))
+}
+
+/// When the central-connection rule refuses a query that names a tenant table, in
+/// database-per-tenant mode.
+///
+/// Tenant tables are the tables of models declared with `tenant_model!` or `belongs_to_tenant!`,
+/// plus [`TenancyConfig::tenant_tables`]. The rule is a backstop behind the scope check that every
+/// tenant-scoped helper makes: it catches plain model queries and raw SQL, which don't go through
+/// those helpers.
+///
+/// ```
+/// use laravel_tenancy::CentralTableRule;
+///
+/// assert_eq!(CentralTableRule::default(), CentralTableRule::WhileInTenantScope);
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CentralTableRule {
+    /// Rule A, the default. While a tenant scope is active, refuse a query on the central
+    /// connection that names a tenant table. That catches tenant code whose connection the
+    /// framework reset, such as a job run inline. Central code is never affected.
+    /// [`TenancyConfig::shared_tables`] isn't consulted: use `tenancy::central` to reach a
+    /// central table from inside a tenant scope.
+    #[default]
+    WhileInTenantScope,
+    /// Rule B, opt-in. Refuse a query on the central connection that names a tenant table
+    /// **always**, except tables in [`TenancyConfig::shared_tables`]. That also catches tenant
+    /// code that lost its scope entirely, such as a streamed response body or a task spawned
+    /// without the scope. Use it when tenant tables don't exist in the central database.
+    Always,
 }
 
 /// How tenants are isolated.
