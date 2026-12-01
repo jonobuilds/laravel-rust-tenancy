@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use futures_util::FutureExt as _;
 use laravel::Application;
-use laravel_tenancy::{TenancyError, TenancyServiceProvider, Tenant, tenancy};
+use laravel_tenancy::{Mode, TenancyConfig, TenancyError, TenancyServiceProvider, Tenant, tenancy};
 
 #[derive(Clone, Debug, PartialEq)]
 struct Team(&'static str);
@@ -31,10 +31,14 @@ impl Tenant for OtherTenant {
     }
 }
 
+/// Single-database mode, so scopes don't need a database connection.
 fn create() -> Application {
     Application::configure()
         .with_providers(|providers| {
             providers.add(TenancyServiceProvider);
+        })
+        .with_config(|config, _env| {
+            config.section_mut::<TenancyConfig>().mode = Mode::SingleDatabase;
         })
         .create()
 }

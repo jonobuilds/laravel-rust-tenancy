@@ -26,7 +26,9 @@ use std::sync::Arc;
 use laravel::context::{self, Context};
 use tokio::task::JoinHandle;
 
-use crate::{TenancyError, Tenant, TenantKey};
+use crate::config::with_config;
+use crate::connections::{Lease, TenantConnections};
+use crate::{Mode, TenancyError, Tenant, TenantKey};
 
 /// The context key that mirrors the current tenant.
 const CONTEXT_KEY: &str = "tenant";
@@ -123,7 +125,15 @@ pub fn current<T: Tenant>() -> laravel::Result<T> {
 /// # Errors
 ///
 /// Returns [`TenancyError::InvalidKey`] without running `future` when the tenant's key isn't
-/// valid. See [`TenantKey`].
+/// valid. See [`TenantKey`]. In database-per-tenant mode, also returns an error without running
+/// `future` when the tenant's connection can't be registered, for example when the template
+/// connection is missing or [`Tenant::connection_name`] names a configured connection.
+///
+/// # Database per tenant
+///
+/// Inside a Laravel application in [`Mode::Database`], `run` registers the tenant's connection
+/// on first use, copied from the template connection with the database name swapped, and runs
+/// `future` with it as the default connection.
 ///
 /// ```
 /// use laravel_tenancy::{Tenant, tenancy};
@@ -145,18 +155,59 @@ pub fn current<T: Tenant>() -> laravel::Result<T> {
 /// ```
 pub async fn run<T: Tenant, F: Future>(tenant: &T, future: F) -> laravel::Result<F::Output> {
     let key = TenantKey::parse(tenant.tenant_key())?;
+    let connection = match Context::current() {
+        Some(_) => tenant_connection(tenant, &key).await?,
+        None => None,
+    };
     let _mirror = Mirror::set(Some(key.as_str()));
     let scope = Scope::Tenant(Arc::new(Current {
         key,
         tenant: Arc::new(tenant.clone()),
     }));
+    let scoped = SCOPE.scope(scope, future);
 
-    Ok(SCOPE.scope(scope, future).await)
+    Ok(match connection {
+        Some((name, _lease)) => laravel::db::using_connection(name, scoped).await,
+        None => scoped.await,
+    })
+}
+
+/// In database-per-tenant mode, register the tenant's connection and lease it.
+async fn tenant_connection<T: Tenant>(
+    tenant: &T,
+    key: &TenantKey,
+) -> laravel::Result<Option<(String, Lease)>> {
+    let config = with_config(Clone::clone)?;
+    if config.mode != Mode::Database {
+        return Ok(None);
+    }
+
+    let name = tenant.connection_name();
+    if laravel::config().database.connections.contains_key(&name) {
+        return Err(TenancyError::ConnectionNameTaken { name }.into_error());
+    }
+    let connections: Arc<TenantConnections> = laravel::resolve::<TenantConnections>().await?.into();
+    let lease = connections.enter(&name, key, &config)?;
+
+    Ok(Some((name, lease)))
+}
+
+/// The connection central work uses: the configured central connection, or the application's
+/// configured default.
+fn central_connection() -> Option<String> {
+    Context::current()?;
+    let configured = with_config(|config| (config.mode, config.central_connection.clone())).ok()?;
+    match configured {
+        (Mode::Database, Some(name)) => Some(name),
+        (Mode::Database, None) => Some(laravel::config().database.default.clone()),
+        _ => None,
+    }
 }
 
 /// Run `future` with tenancy suspended, as the central application.
 ///
-/// Inside `future`, [`current_key`] is `None` and tenant-scoped helpers fail. The surrounding
+/// Inside `future`, [`current_key`] is `None` and tenant-scoped helpers fail. In
+/// [`Mode::Database`], the default connection is the central connection again. The surrounding
 /// tenant applies again when `future` finishes, panics or is dropped.
 ///
 /// ```
@@ -180,8 +231,12 @@ pub async fn run<T: Tenant, F: Future>(tenant: &T, future: F) -> laravel::Result
 /// ```
 pub async fn central<F: Future>(future: F) -> F::Output {
     let _mirror = Mirror::set(None);
+    let scoped = SCOPE.scope(Scope::Central, future);
 
-    SCOPE.scope(Scope::Central, future).await
+    match central_connection() {
+        Some(name) => laravel::db::using_connection(name, scoped).await,
+        None => scoped.await,
+    }
 }
 
 /// Spawn a task that keeps the caller's tenant scope, with the caller's Laravel context.

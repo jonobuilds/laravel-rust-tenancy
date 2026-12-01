@@ -1,9 +1,18 @@
 use laravel::config::{Config, Env};
+use laravel::container::{Container, Registrar};
 use laravel::foundation::ServiceProvider;
 
-use crate::TenancyConfig;
+use crate::boot_check::missing_central_connections;
+use crate::connections::TenantConnections;
+use crate::{Mode, TenancyConfig, TenancyError};
 
 /// Registers the package with an application.
+///
+/// In [`Mode::Database`], the application fails to boot with
+/// [`TenancyError::CentralConnectionsUnset`] while any database-backed session, cache, queue,
+/// failed-job, batch, feature flag or workflow driver has no explicit connection. Without one,
+/// that driver would follow the tenant connection inside tenant scopes. The error lists every
+/// missing setting.
 ///
 /// ```no_run
 /// use laravel::Application;
@@ -21,5 +30,29 @@ pub struct TenancyServiceProvider;
 impl ServiceProvider for TenancyServiceProvider {
     fn config(&self, config: &mut Config, _env: &Env) {
         config.set(TenancyConfig::default());
+    }
+
+    fn register(&self, app: &mut Registrar) {
+        app.singleton(|_app| async { Ok(TenantConnections::default()) });
+    }
+
+    fn boot(&self, app: &Container) -> impl Future<Output = laravel::Result<()>> + Send {
+        std::future::ready(check_central_connections(app))
+    }
+}
+
+/// In [`Mode::Database`], fail when any database-backed driver has no explicit connection.
+fn check_central_connections(app: &Container) -> laravel::Result<()> {
+    let config = app.config();
+    let mode = config.get::<TenancyConfig>().map(|tenancy| tenancy.mode);
+    if mode != Some(Mode::Database) {
+        return Ok(());
+    }
+
+    let settings = missing_central_connections(config);
+    if settings.is_empty() {
+        Ok(())
+    } else {
+        Err(TenancyError::CentralConnectionsUnset { settings }.into_error())
     }
 }

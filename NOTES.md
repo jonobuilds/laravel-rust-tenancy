@@ -135,6 +135,17 @@ These connections are `None` by default, which means "use the default connection
 - `EnsureCentral` with no central domains configured fails closed with 500 (`NoCentralDomains`). It also runs the stack inside `tenancy::central`.
 - `PathResolver` leaves the segment in the path, so routes are declared as `/{tenant}/...`.
 
+## Milestone 3 findings
+
+- **Eviction uses `remove_connection`, not `purge`.** `purge` swaps in new pools but keeps the name registered (`database/db.rs:718`). `remove_connection` (`:732`) unregisters it, and existing handles and transactions keep working until they finish. A scope that is still running holds a lease, so its connection is never evicted. `connection_cache_size` therefore bounds idle connections only (see README).
+- `DatabaseManager::connect(config)` (`database/db.rs:689`) creates an unregistered, on-demand connection. The test sweep uses one for its admin queries.
+- `AnyConnection::outside_transaction()` (`database/db/neutral.rs:175`) keeps the migrator and database manager from joining a transaction the caller has open on the same name. A transaction open on a name is joined by every query on that name in the task.
+- **Advisory lock:** the lock is taken on a pool connection that is `detach()`ed from sqlx's pool (`sqlx-core-0.9.1/src/pool/connection.rs:113`). Dropping it closes the session, so a panic can't return a lock-holding connection to the pool. Advisory locks are scoped to their database, so one constant key gives one lock per tenant.
+- `CREATE DATABASE` and `DROP DATABASE` run with `.unprepared()` (the simple query protocol). Drops use `WITH (FORCE)`, which ends the tenant pools' open sessions.
+- **No superuser needed.** All 8 database tests pass as a role with only `LOGIN CREATEDB` (`tenancy_test`, created on Herd's PostgreSQL 18.6 on 1st December 2026). `DROP DATABASE … WITH (FORCE)` works for the owner because the sessions it ends belong to the same role.
+- Test connections use a 5-second acquire timeout. The default 30 seconds made the unreachable-URL test wait that long.
+- **Verified after the first runs:** Herd's 25 pre-existing databases were unchanged, and no `tenancy_test_*` databases were left behind.
+
 ## Other notes for later milestones
 
 - `context::*` and job payload context were listed as verified in the spec. I didn't re-check them here. I'll confirm them, along with how job middleware is registered, at the start of milestone 4.

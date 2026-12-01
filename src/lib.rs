@@ -35,10 +35,15 @@
 
 #![forbid(unsafe_code)]
 
+mod boot_check;
 mod config;
+mod connections;
+pub mod database;
 mod error;
 mod key;
 pub mod middleware;
+#[cfg(feature = "postgres")]
+pub mod migrations;
 mod provider;
 pub mod resolvers;
 pub mod tenancy;

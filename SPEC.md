@@ -105,7 +105,9 @@ Middleware is attached by value, for example `.middleware(InitializeTenancy::new
 ### Database per tenant
 
 - `tenancy::run` registers the tenant's connection on first use with `manager().add_connection`. It derives the `ConnectionConfig` from a template connection (`manager().configuration("tenant_template")`) with the database name swapped, then wraps the future in `db::using_connection`.
-- A bounded LRU holds the registered tenant connections, and evicted entries are `purge`d. The size is configurable and defaults to 100.
+- A bounded LRU holds the registered tenant connections. The size (`connection_cache_size`) is configurable and defaults to 100. It bounds **idle** connections: a connection in use by a running scope is never evicted. Evicted entries are unregistered with `remove_connection`, not `purge`d, because `purge` keeps the name registered. Their pools close once nothing uses them.
+- A tenant's `connection_name()` may not be an already-configured connection name, so a tenant can't replace the central connection. Templates with read or write endpoints are refused in v0.1.
+- `tenancy::central` switches the default connection back to `central_connection`, or to the application's configured default.
 - The `TenantDatabaseManager` trait has `create`, `drop` and `exists`, with a Postgres implementation.
 
 #### Boot check

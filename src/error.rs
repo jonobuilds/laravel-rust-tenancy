@@ -57,6 +57,77 @@ pub enum TenancyError {
         /// The requested type's name.
         expected: &'static str,
     },
+
+    /// In database-per-tenant mode, database-backed framework drivers have no explicit
+    /// connection, so they would follow the tenant connection inside tenant scopes.
+    #[error(
+        "database-per-tenant mode needs these framework drivers pinned to a central connection, \
+         or they would store central data in tenant databases: {}",
+        settings.join("; ")
+    )]
+    CentralConnectionsUnset {
+        /// Each missing setting, with how to set it.
+        settings: Vec<String>,
+    },
+
+    /// The configured database prefix isn't ASCII letters, digits and `_`.
+    #[error("invalid tenant database prefix `{prefix}`: expected ASCII letters, digits and `_`")]
+    InvalidDatabasePrefix {
+        /// The rejected prefix.
+        prefix: String,
+    },
+
+    /// A tenant database name would be longer than PostgreSQL allows.
+    #[error("tenant database name `{name}` is longer than 63 bytes")]
+    DatabaseNameTooLong {
+        /// The name that was too long.
+        name: String,
+    },
+
+    /// A database manager refused to touch a database outside its prefix.
+    #[error(
+        "refusing to {action} database `{database}`: it doesn't start with the prefix `{prefix}`"
+    )]
+    OutsidePrefix {
+        /// `create` or `drop`.
+        action: &'static str,
+        /// The database that was refused.
+        database: String,
+        /// The prefix the manager is restricted to.
+        prefix: String,
+    },
+
+    /// A database name contains characters outside ASCII letters, digits, `_` and `-`.
+    #[error("invalid database name `{name}`")]
+    InvalidDatabaseName {
+        /// The rejected name.
+        name: String,
+    },
+
+    /// The template connection can't be copied for a tenant.
+    #[error("template connection `{connection}` can't be used for tenants: {reason}")]
+    UnsupportedTemplate {
+        /// The template connection's name.
+        connection: String,
+        /// Why it can't be used.
+        reason: String,
+    },
+
+    /// A tenant's connection name is already a configured connection, such as the central one.
+    #[error("tenant connection name `{name}` is already a configured connection")]
+    ConnectionNameTaken {
+        /// The name.
+        name: String,
+    },
+
+    /// A PostgreSQL-only operation was given a connection to another database.
+    #[error("connection `{connection}` isn't PostgreSQL; {operation} needs PostgreSQL")]
+    NotPostgres {
+        /// The connection's name.
+        connection: String,
+        /// What needed PostgreSQL.
+        operation: &'static str,
+    },
 }
 
 impl TenancyError {
@@ -76,7 +147,15 @@ impl TenancyError {
             Self::NoTenant
             | Self::WrongTenantType { .. }
             | Self::NoCentralDomains
-            | Self::NotConfigured => StatusCode::INTERNAL_SERVER_ERROR,
+            | Self::NotConfigured
+            | Self::CentralConnectionsUnset { .. }
+            | Self::InvalidDatabasePrefix { .. }
+            | Self::DatabaseNameTooLong { .. }
+            | Self::OutsidePrefix { .. }
+            | Self::InvalidDatabaseName { .. }
+            | Self::UnsupportedTemplate { .. }
+            | Self::ConnectionNameTaken { .. }
+            | Self::NotPostgres { .. } => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 

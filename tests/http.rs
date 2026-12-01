@@ -15,7 +15,7 @@ use laravel_tenancy::resolvers::{
     find_with,
 };
 use laravel_tenancy::{
-    TenancyConfig, TenancyServiceProvider, Tenant, TenantKey, Unresolved, tenancy,
+    Mode, TenancyConfig, TenancyServiceProvider, Tenant, TenantKey, Unresolved, tenancy,
 };
 
 #[derive(Clone, Debug)]
@@ -73,6 +73,8 @@ fn app_with(
         })
         .with_config(|config, _env| {
             let tenancy = config.section_mut::<TenancyConfig>();
+            // These tests cover resolution, not databases.
+            tenancy.mode = Mode::SingleDatabase;
             tenancy.central_domains = vec!["example.test".into()];
             configure(tenancy);
         })

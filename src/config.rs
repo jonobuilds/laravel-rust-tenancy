@@ -1,5 +1,7 @@
 use std::num::NonZeroUsize;
 
+use crate::{TenancyError, TenantKey};
+
 /// The `tenancy` configuration section.
 ///
 /// [`TenancyServiceProvider`](crate::TenancyServiceProvider) sets the defaults. Change them in
@@ -33,6 +35,12 @@ pub struct TenancyConfig {
     /// In database-per-tenant mode, the connection that tenant connections copy, with the
     /// database name swapped. The default is `tenant_template`.
     pub template_connection: String,
+    /// In database-per-tenant mode, the prefix of every tenant database's name: tenant `acme`
+    /// uses database `tenant_acme`. The default is `tenant_`.
+    ///
+    /// [`PostgresDatabaseManager::from_config`](crate::database::PostgresDatabaseManager::from_config)
+    /// also refuses to create or drop any database whose name doesn't start with it.
+    pub database_prefix: String,
     /// In single-database mode, the column that holds the tenant key. The default is
     /// `tenant_id`.
     pub tenant_column: String,
@@ -57,6 +65,7 @@ impl Default for TenancyConfig {
             central_domains: Vec::new(),
             central_connection: None,
             template_connection: "tenant_template".into(),
+            database_prefix: "tenant_".into(),
             tenant_column: "tenant_id".into(),
             connection_cache_size: NonZeroUsize::new(100).expect("100 is not zero"),
             unresolved: Unresolved::NotFound,
@@ -85,12 +94,58 @@ impl TenancyConfig {
     }
 }
 
+impl TenancyConfig {
+    /// The longest database name PostgreSQL allows, in bytes.
+    pub const MAX_DATABASE_NAME_LEN: usize = 63;
+
+    /// The name of `key`'s database: the [database prefix](Self::database_prefix) followed by
+    /// the key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TenancyError::InvalidDatabasePrefix`] when the prefix isn't ASCII letters,
+    /// digits and `_`, and [`TenancyError::DatabaseNameTooLong`] when the name is longer than
+    /// [`MAX_DATABASE_NAME_LEN`](Self::MAX_DATABASE_NAME_LEN).
+    ///
+    /// ```
+    /// use laravel_tenancy::{TenancyConfig, TenantKey};
+    ///
+    /// let config = TenancyConfig::default();
+    /// assert_eq!(config.database_name(&TenantKey::parse("acme")?)?, "tenant_acme");
+    /// # Ok::<_, laravel::Error>(())
+    /// ```
+    pub fn database_name(&self, key: &TenantKey) -> laravel::Result<String> {
+        check_database_prefix(&self.database_prefix)?;
+        let name = format!("{}{key}", self.database_prefix);
+        if name.len() > Self::MAX_DATABASE_NAME_LEN {
+            return Err(TenancyError::DatabaseNameTooLong { name }.into_error());
+        }
+
+        Ok(name)
+    }
+}
+
+/// Check that a database prefix is ASCII letters, digits and `_`.
+pub(crate) fn check_database_prefix(prefix: &str) -> laravel::Result<()> {
+    if prefix
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        Ok(())
+    } else {
+        Err(TenancyError::InvalidDatabasePrefix {
+            prefix: prefix.to_owned(),
+        }
+        .into_error())
+    }
+}
+
 /// Read the application's `TenancyConfig` section.
 pub(crate) fn with_config<R>(read: impl FnOnce(&TenancyConfig) -> R) -> laravel::Result<R> {
     let config = laravel::config();
     let section = config
         .get::<TenancyConfig>()
-        .ok_or_else(|| crate::TenancyError::NotConfigured.into_error())?;
+        .ok_or_else(|| TenancyError::NotConfigured.into_error())?;
 
     Ok(read(section))
 }
