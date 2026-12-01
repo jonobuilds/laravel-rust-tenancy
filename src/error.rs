@@ -72,6 +72,17 @@ pub enum TenancyError {
         settings: Vec<String>,
     },
 
+    /// A query ran on a tenant's connection outside that tenant's scope, such as a `for_tenant()`
+    /// builder awaited after its scope ended, or a task that kept the connection but lost the
+    /// scope.
+    #[error(
+        "a query on the tenant connection `{connection}` ran outside that tenant's scope; run it inside `tenancy::run`, or wrap streams with `tenancy::stream` and tasks with `tenancy::spawn`"
+    )]
+    TenantConnectionOutsideScope {
+        /// The tenant connection.
+        connection: String,
+    },
+
     /// A per-tenant database command ran outside database-per-tenant mode.
     #[error(
         "`{command}` only runs in database-per-tenant mode (`Mode::Database`); this application is in {mode:?} mode"
@@ -339,6 +350,7 @@ impl TenancyError {
             | Self::SharedDefaultCacheStore { .. }
             | Self::SignedUrlParameterReserved
             | Self::RequiresDatabaseMode { .. }
+            | Self::TenantConnectionOutsideScope { .. }
             | Self::SignedUrlTenantIgnored
             | Self::EmptyCachePrefix { .. }
             | Self::InvalidDatabasePrefix { .. }

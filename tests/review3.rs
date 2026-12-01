@@ -655,7 +655,6 @@ fn held_app() -> Application {
 /// a value returned out of `tenancy::run`), it reads the central table. Rule A doesn't apply
 /// there, because no tenant scope is active.
 #[laravel::test(app = held_app)]
-#[ignore = "R3-5: fails until for_tenant() pins the tenant's connection"]
 async fn r3_5_a_for_tenant_query_never_reads_the_central_database(_app: Application) {
     with_notes("held", |team| async move {
         let query = Box::pin(tenancy::run(&team, async { Note::for_tenant() }))

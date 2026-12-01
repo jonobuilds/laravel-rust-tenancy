@@ -263,6 +263,22 @@ async fn verify_database(
 }
 
 impl TenantConnections {
+    /// The execution-time check, run before every query in database-per-tenant mode: a query on
+    /// a tenant connection this registry registered runs only inside that tenant's scope. A
+    /// query built in one scope and run after it (a `for_tenant()` builder awaited later, or a
+    /// task that kept the connection but lost the scope) is refused rather than reach a database
+    /// with no tenant checked.
+    pub(crate) fn check_query(&self, connection: &str) -> laravel::Result<()> {
+        let registered = self.lock().entries.contains_key(connection);
+        if registered && !crate::tenancy::in_scope_of(connection) {
+            return Err(TenancyError::TenantConnectionOutsideScope {
+                connection: connection.to_owned(),
+            }
+            .into_error());
+        }
+        Ok(())
+    }
+
     /// Unregister `name` and close its pools, such as before its database is dropped.
     pub(crate) fn forget(&self, name: &str) {
         let removed = self.lock().entries.remove(name).is_some();

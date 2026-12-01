@@ -90,7 +90,12 @@ impl ServiceProvider for TenancyServiceProvider {
                     .clone()
                     .unwrap_or_else(|| app.config().database.default.clone());
                 let guard = crate::central_guard::CentralGuard::new(&tenancy, central);
-                manager.before_executing(move |query| guard.check(&query.connection, &query.sql));
+                let connections: std::sync::Arc<TenantConnections> =
+                    app.resolve::<TenantConnections>().await?;
+                manager.before_executing(move |query| {
+                    connections.check_query(&query.connection)?;
+                    guard.check(&query.connection, &query.sql)
+                });
             }
         }
         Ok(())

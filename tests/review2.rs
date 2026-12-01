@@ -351,6 +351,12 @@ fn notes_app_for(test: &'static str) -> Application {
                             note.map_or_else(|error| format!("error: {error}"), |note| note.body)
                         }))
                     });
+                    // The same cursor, wrapped so that it's polled inside the scope.
+                    route.get("/cursor-wrapped", || async {
+                        Streamed::new(tenancy::stream(Note::query().cursor().map(|note| {
+                            note.map_or_else(|error| format!("error: {error}"), |note| note.body)
+                        })))
+                    });
                 });
         });
     })
@@ -454,14 +460,28 @@ fn cursor_notes_app() -> Application {
 }
 
 #[laravel::test(app = cursor_notes_app)]
-async fn sound_a_cursor_started_in_the_handler_streams_the_tenants_rows(app: Application) {
+async fn sound_a_cursor_started_in_the_handler_fails_closed_unless_wrapped(app: Application) {
     with_notes("cursor", "c", |team| async move {
         let response = app
             .get(format!("http://{}.example.test/cursor", team.0))
             .await;
 
-        // The cursor resolved its connection when the handler built it, inside the scope.
-        assert_eq!(response.text(), "tenant note");
+        // The cursor resolved the tenant's connection when the handler built it, but its query
+        // runs when the body is polled, after the scope has ended. Since REVIEW-3 R3-5, a query on
+        // a tenant connection outside that tenant's scope is refused: it fails closed, and never
+        // reads the central database. (Before R3-5 this read the tenant's rows.)
+        let body = response.text();
+        assert!(
+            body.contains("ran outside that tenant's scope"),
+            "the unwrapped cursor sent {body:?}"
+        );
+        assert!(!body.contains("central secret"));
+
+        // Wrapped in `tenancy::stream`, it's polled inside the scope and streams the tenant's rows.
+        let wrapped = app
+            .get(format!("http://{}.example.test/cursor-wrapped", team.0))
+            .await;
+        assert_eq!(wrapped.text(), "tenant note");
     })
     .await;
 }

@@ -438,6 +438,17 @@ pub(crate) fn scope_decided() -> bool {
     SCOPE.try_with(|_| ()).is_ok()
 }
 
+/// The current tenant scope's connection, checked as [`checked_key`] checks it: `None` outside a
+/// tenant scope and in single-database mode.
+pub(crate) fn current_connection() -> laravel::Result<Option<String>> {
+    Ok(checked_scope()?.and_then(|current| current.connection.clone()))
+}
+
+/// Whether the tenant scope active on this task is the one whose connection is `connection`.
+pub(crate) fn in_scope_of(connection: &str) -> bool {
+    current_scope().is_some_and(|current| current.connection.as_deref() == Some(connection))
+}
+
 /// Whether a tenant scope is active on this task, whatever the connection.
 pub(crate) fn in_tenant_scope() -> bool {
     current_scope().is_some()

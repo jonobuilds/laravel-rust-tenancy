@@ -72,12 +72,20 @@ pub trait TenantModel: Model {
 
     /// A query of the current tenant's rows.
     ///
+    /// In database-per-tenant mode the query is pinned to the tenant's connection, so it reaches
+    /// the tenant's database wherever it runs. Run after its tenant scope has ended (for example
+    /// in an unwrapped stream or a spawned task), it fails with
+    /// [`TenancyError::TenantConnectionOutsideScope`] instead of reading the central database.
+    ///
     /// # Errors
     ///
     /// Returns [`TenancyError::NoTenant`] when no tenant is set.
     fn for_tenant() -> laravel::Result<Builder<Self>> {
         tenancy::require_key()?;
-        Ok(Self::unscoped())
+        Ok(match tenancy::current_connection()? {
+            Some(connection) => Self::unscoped().connection(connection),
+            None => Self::unscoped(),
+        })
     }
 }
 
