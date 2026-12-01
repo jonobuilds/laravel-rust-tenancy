@@ -35,6 +35,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod auth;
 mod boot_check;
 pub mod cache;
 #[cfg(feature = "postgres")]

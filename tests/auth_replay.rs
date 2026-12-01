@@ -5,8 +5,7 @@
 //! - Single database: one `users` table with a `tenant_id` column. Tenant A's user is 1, and
 //!   tenant B's is 2.
 //!
-//! Tests marked `#[ignore = "F1 follow-up: .."]` assert the safe behaviour and fail today. They
-//! are reported in `REVIEW.md` before being fixed.
+//! F1b (these single-database replays) is fixed by `TenantUsers` and `EnsureUserBelongsToTenant`.
 
 // Tests stay async so `#[laravel::test]` runs them inside the application's context. Their
 // futures hold the framework's query futures, which are large; boxing them would only add noise.
@@ -15,16 +14,17 @@
 mod support;
 
 use laravel::Application;
-use laravel::auth::{Auth, Authenticatable, RememberToken, RequestGuard};
+use laravel::auth::{Auth, Authenticatable, Authenticate, RememberToken, RequestGuard};
 use laravel::config::Env;
 use laravel::hash::{Password, PasswordHash};
 use laravel::http::Request;
 use laravel::model::{self, model};
-use laravel::routing::Router;
+use laravel::routing::{Params, Router};
 use laravel::testing::MakesHttpRequests;
+use laravel_tenancy::auth::{EnsureUserBelongsToTenant, TenantUser, TenantUsers};
 use laravel_tenancy::middleware::{BindSessionToTenant, InitializeTenancy};
 use laravel_tenancy::resolvers::{HeaderResolver, find_with};
-use laravel_tenancy::{Mode, TenantKey, tenancy};
+use laravel_tenancy::{Mode, TenantKey, belongs_to_tenant, tenancy};
 use support::{
     PREFIX, Team, database_builder_on, database_url, execute, process_key, url_or_unreachable,
     with_database, with_database_name, with_keys,
@@ -32,7 +32,7 @@ use support::{
 
 const TEST_APP_KEY: &str = "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 
-#[model]
+#[model(hooks)]
 #[derive(Authenticatable)]
 pub struct User {
     pub id: i64,
@@ -42,6 +42,14 @@ pub struct User {
     pub password: PasswordHash,
     #[serde(skip)]
     pub remember_token: Option<RememberToken>,
+}
+
+belongs_to_tenant!(User, tenant_id);
+
+impl TenantUser for User {
+    fn user_tenant_key(&self) -> Option<&str> {
+        Some(&self.tenant_id)
+    }
 }
 
 /// An application's API-token guard: `Authorization: Bearer <token>` looked up in `api_tokens`.
@@ -78,49 +86,87 @@ fn describe(user: Option<User>) -> String {
     )
 }
 
-fn routes(bind: bool) -> impl FnOnce(&mut Router) + 'static {
+/// Which tenancy layers an application uses.
+#[derive(Clone, Copy)]
+struct Layers {
+    /// `BindSessionToTenant`.
+    bind_session: bool,
+    /// `TenantUsers` around the session guard's provider.
+    scoped_provider: bool,
+    /// `EnsureUserBelongsToTenant`.
+    ensure_user: bool,
+}
+
+const ALL_LAYERS: Layers = Layers {
+    bind_session: true,
+    scoped_provider: true,
+    ensure_user: true,
+};
+
+fn session_routes(route: &mut Router) {
+    // Logs in the user with this email, remembered.
+    route.get(
+        "/login/{email}",
+        |auth: Auth<User>, Params(email): Params<String>| async move {
+            let user = User::query()
+                .filter(User::email.eq(email))
+                .first()
+                .await?
+                .expect("a seeded user");
+            auth.login(&user).remember(true).await?;
+            Ok::<_, laravel::Error>("logged in")
+        },
+    );
+    // Logs in with a password, as a login form would.
+    route.get(
+        "/attempt/{email}/{password}",
+        |auth: Auth<User>, Params((email, password)): Params<(String, String)>| async move {
+            let user = auth.attempt(&email, &Password::from(password)).await?;
+            Ok::<_, laravel::Error>(describe(Some(user)))
+        },
+    );
+    route.get("/me", |auth: Auth<User>| async move {
+        Ok::<_, laravel::Error>(describe(auth.user().await?))
+    });
+}
+
+fn token_routes(route: &mut Router) {
+    route.get("/api/me", |request: Request| async move {
+        Ok::<_, laravel::Error>(describe(request.user::<User>().await?))
+    });
+}
+
+fn routes(layers: Layers) -> impl FnOnce(&mut Router) + 'static {
     move |route: &mut Router| {
         let teams = find_with(|key: TenantKey| async move { Ok(Some(Team(key.into()))) });
-        let group = |route: &mut Router| {
-            // Logs in the user with this email, remembered.
-            route.get("/login/{email}", |auth: Auth<User>, laravel::routing::Params(email): laravel::routing::Params<String>| async move {
-                let user = User::query().filter(User::email.eq(email)).first().await?.expect("a seeded user");
-                auth.login(&user).remember(true).await?;
-                Ok::<_, laravel::Error>("logged in")
-            });
-            // Logs in with a password, as a login form would.
-            route.get(
-                "/attempt/{email}/{password}",
-                |auth: Auth<User>,
-                 laravel::routing::Params((email, password)): laravel::routing::Params<(
-                    String,
-                    String,
-                )>| async move {
-                    let user = auth.attempt(&email, &Password::from(password)).await?;
-                    Ok::<_, laravel::Error>(describe(Some(user)))
-                },
-            );
-            route.get("/me", |auth: Auth<User>| async move {
-                Ok::<_, laravel::Error>(describe(auth.user().await?))
-            });
-            route.get("/api/me", |request: Request| async move {
-                Ok::<_, laravel::Error>(describe(TokenGuard.user(&request).await?))
-            });
-        };
-        if bind {
-            route
-                .middleware(InitializeTenancy::new(HeaderResolver::new(), teams))
-                .middleware(BindSessionToTenant)
-                .group(group);
+        let tenant = route.middleware(InitializeTenancy::new(HeaderResolver::new(), teams));
+        let tenant = if layers.bind_session {
+            tenant.middleware(BindSessionToTenant)
         } else {
-            route
-                .middleware(InitializeTenancy::new(HeaderResolver::new(), teams))
-                .group(group);
-        }
+            tenant
+        };
+        tenant.group(move |route| {
+            // Session guard: auth runs inside the handler, and the check after it.
+            if layers.ensure_user {
+                route
+                    .middleware(EnsureUserBelongsToTenant::<User>::new())
+                    .group(session_routes);
+            } else {
+                session_routes(route);
+            }
+            // Token guard: Authenticate::via, then the check.
+            let api = route.middleware(Authenticate::via::<TokenGuard>());
+            if layers.ensure_user {
+                api.middleware(EnsureUserBelongsToTenant::<User>::new())
+                    .group(token_routes);
+            } else {
+                api.group(token_routes);
+            }
+        });
     }
 }
 
-fn app(central: &str, mode: Mode, bind: bool) -> Application {
+fn app(central: &str, mode: Mode, layers: Layers) -> Application {
     let url = url_or_unreachable();
     database_builder_on(&url, &with_database_name(&url, central), move |config| {
         config.mode = mode;
@@ -129,11 +175,18 @@ fn app(central: &str, mode: Mode, bind: bool) -> Application {
         ("APP_ENV", "testing"),
         ("APP_KEY", TEST_APP_KEY),
     ]))
-    .with_auth(|auth, _config| {
-        auth.session::<model::Users<User>>();
+    .with_auth(move |auth, _config| {
+        if layers.scoped_provider {
+            auth.session::<TenantUsers<model::Users<User>>>();
+        } else {
+            auth.session::<model::Users<User>>();
+        }
+    })
+    .with_services(|app| {
+        app.instance(TokenGuard);
     })
     .with_routing(move |routing, _config| {
-        routing.web(routes(bind));
+        routing.web(routes(layers));
     })
     .create()
 }
@@ -184,7 +237,7 @@ fn single_central(test: &str) -> String {
 }
 
 fn single_app(test: &str) -> Application {
-    app(&single_central(test), Mode::SingleDatabase, true)
+    app(&single_central(test), Mode::SingleDatabase, ALL_LAYERS)
 }
 
 async fn with_single_users<Fut: Future<Output = ()>>(test: &str, body: Fut) {
@@ -230,7 +283,6 @@ fn single_app_rem() -> Application {
 }
 
 #[laravel::test(app = single_app_rem)]
-#[ignore = "F1 follow-up: a remember-me cookie from tenant A logs in on tenant B (single database)"]
 async fn single_db_remember_cookie_replay_is_rejected(app: Application) {
     with_single_users("rem", async {
         let login = app.get("/login/a@acme.test").header("x-tenant", A).await;
@@ -244,7 +296,7 @@ async fn single_db_remember_cookie_replay_is_rejected(app: Application) {
             .cookie("remember_web", &remember)
             .await;
 
-        // Safe behaviour: a guest. Today: tenant A's user, on tenant B.
+        // TenantUsers only resolves tenant B's users on B, so the cookie logs no one in.
         replay.assert_status(200).assert_see("guest");
     })
     .await;
@@ -255,7 +307,6 @@ fn single_app_login() -> Application {
 }
 
 #[laravel::test(app = single_app_login)]
-#[ignore = "F1 follow-up: tenant A's user can log in with a password on tenant B (single database)"]
 async fn single_db_a_user_from_tenant_a_cannot_log_in_on_tenant_b(app: Application) {
     with_single_users("login", async {
         let attempt = app
@@ -263,7 +314,7 @@ async fn single_db_a_user_from_tenant_a_cannot_log_in_on_tenant_b(app: Applicati
             .header("x-tenant", B)
             .await;
 
-        // Safe behaviour: refused. Today: logged in as tenant A's user on tenant B's host.
+        // TenantUsers only finds tenant B's users on B.
         assert_ne!(attempt.status(), 200, "logged in as: {}", attempt.text());
     })
     .await;
@@ -274,7 +325,6 @@ fn single_app_tok() -> Application {
 }
 
 #[laravel::test(app = single_app_tok)]
-#[ignore = "F1 follow-up: tenant A's API token authenticates on tenant B (single database)"]
 async fn single_db_api_token_replay_is_rejected(app: Application) {
     with_single_users("tok", async {
         app.get("/api/me")
@@ -289,8 +339,8 @@ async fn single_db_api_token_replay_is_rejected(app: Application) {
             .header("authorization", "Bearer token-a")
             .await;
 
-        // Safe behaviour: a guest. Today: tenant A's user, on tenant B.
-        replay.assert_status(200).assert_see("guest");
+        // Rejected by EnsureUserBelongsToTenant: the token's user belongs to tenant A.
+        replay.assert_status(403);
     })
     .await;
 }
@@ -312,7 +362,16 @@ fn per_tenant_keys(test: &str) -> Vec<String> {
 
 /// Without `BindSessionToTenant`, to see what the guard alone does.
 fn per_tenant_unbound_app(test: &str) -> Application {
-    app(&per_tenant_central(test), Mode::Database, false)
+    // `EnsureUserBelongsToTenant` stays on: it must do nothing in this mode.
+    app(
+        &per_tenant_central(test),
+        Mode::Database,
+        Layers {
+            bind_session: false,
+            scoped_provider: false,
+            ensure_user: true,
+        },
+    )
 }
 
 async fn with_per_tenant_users<F, Fut>(test: &str, body: F)
@@ -401,6 +460,88 @@ async fn per_tenant_api_tokens_resolve_in_the_tenants_own_database(app: Applicat
             .header("authorization", "Bearer token-1")
             .await
             .assert_see(&format!("b@globex.test of {b}"));
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Each layer on its own, and the same email in two tenants.
+// ---------------------------------------------------------------------------------------------
+
+fn same_email_app() -> Application {
+    single_app("same")
+}
+
+#[laravel::test(app = same_email_app)]
+async fn the_same_email_in_two_tenants_logs_each_user_into_their_own_tenant_only(app: Application) {
+    let Some(url) = database_url("same_email") else {
+        return;
+    };
+    with_database(&url, &single_central("same"), async {
+        create_users_table().await;
+        insert_user(1, A, "same@example.test", "password-acme").await;
+        insert_user(2, B, "same@example.test", "password-globex").await;
+
+        app.get("/attempt/same@example.test/password-acme")
+            .header("x-tenant", A)
+            .await
+            .assert_status(200)
+            .assert_see("same@example.test of acme");
+        app.get("/attempt/same@example.test/password-globex")
+            .header("x-tenant", B)
+            .await
+            .assert_status(200)
+            .assert_see("same@example.test of globex");
+
+        // Each password only works on its own tenant.
+        let crossed = app
+            .get("/attempt/same@example.test/password-acme")
+            .header("x-tenant", B)
+            .await;
+        assert_ne!(crossed.status(), 200, "{}", crossed.text());
+        let crossed = app
+            .get("/attempt/same@example.test/password-globex")
+            .header("x-tenant", A)
+            .await;
+        assert_ne!(crossed.status(), 200, "{}", crossed.text());
+    })
+    .await;
+}
+
+/// The middleware without the scoped provider: it alone must catch a replayed remember-me
+/// cookie.
+fn middleware_only_app() -> Application {
+    app(
+        &single_central("mw"),
+        Mode::SingleDatabase,
+        Layers {
+            bind_session: true,
+            scoped_provider: false,
+            ensure_user: true,
+        },
+    )
+}
+
+#[laravel::test(app = middleware_only_app)]
+async fn the_middleware_alone_rejects_a_remember_cookie_replay(app: Application) {
+    with_single_users("mw", async {
+        let login = app.get("/login/a@acme.test").header("x-tenant", A).await;
+        let remember = login.cookie("remember_web").expect("a remember cookie");
+
+        let replay = app
+            .get("/me")
+            .header("x-tenant", B)
+            .cookie("remember_web", &remember)
+            .await;
+        replay.assert_status(403);
+
+        // The user was logged out: the cookie no longer works anywhere.
+        app.get("/me")
+            .header("x-tenant", A)
+            .cookie("remember_web", &remember)
+            .await
+            .assert_status(200)
+            .assert_see("guest");
     })
     .await;
 }

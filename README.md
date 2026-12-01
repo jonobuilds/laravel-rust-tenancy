@@ -61,7 +61,37 @@ route
     .group(|route| { /* tenant routes */ });
 ```
 
-Binding the session doesn't check that the signed-in user belongs to the tenant. In single-database mode, also check the user's tenant column.
+Binding the session doesn't check that the signed-in user belongs to the tenant. In database-per-tenant mode it doesn't need to, because each tenant's users live in its own database: Laravel's guard fingerprints the session with the user's password hash, and checks remember-me cookies against the user's own token, so a user ID from another tenant doesn't match. In single-database mode, add the two layers below.
+
+### Single database: keep users inside their tenant
+
+Users of every tenant share one table, so without these layers tenant A's user can sign in on tenant B's host with a password, a remember-me cookie, or an API token.
+
+1. **`TenantUsers`** scopes the session guard's lookups. Implement `TenantUser` on the user model, and wrap the provider:
+
+   ```rust
+   impl TenantUser for User {
+       fn user_tenant_key(&self) -> Option<&str> { Some(&self.tenant_id) }
+   }
+
+   Application::configure().with_auth(|auth, _| {
+       auth.session::<TenantUsers<model::Users<User>>>();
+   });
+   ```
+
+   - A password login (`find_for_login`) searches only the current tenant's users, through `for_tenant()`, by `TenantUser::LOGIN_COLUMN` (default `email`). The same email can exist in two tenants, and each user signs in to their own tenant only.
+   - A user ID from the session or a remember-me cookie (`find`) resolves only to a user of the current tenant.
+   - Outside a tenant scope (central routes), it finds no one.
+
+2. **`EnsureUserBelongsToTenant::<User>`** runs **after** authentication and checks the signed-in user from **any** guard: session, remember-me, or a request guard behind `Authenticate::via`, such as an API-token guard. On a mismatch it logs the user out (rotating their remember token), invalidates the session, and responds `403`. It does nothing in database-per-tenant mode.
+
+The order:
+
+```text
+web group (StartSession) → InitializeTenancy → BindSessionToTenant → Authenticate / Authenticate::via::<G>() → EnsureUserBelongsToTenant → handler
+```
+
+`TenantUsers` stops logins and lookups across tenants at the source. `EnsureUserBelongsToTenant` is the backstop, and it's the only layer that covers request guards the package doesn't control.
 
 ## Database per tenant
 
@@ -254,6 +284,16 @@ CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs the full quality 
 - doc tests
 - rustdoc with `-D warnings`
 - a build check on Rust 1.99
+
+## Contributing
+
+Enable the pre-commit hook once per clone. It runs `cargo fmt --check` and `cargo clippy --all-targets --all-features -- -D warnings`, as CI does:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+The tests that need PostgreSQL are described under [Testing](#testing).
 
 ## Licence
 

@@ -21,7 +21,7 @@ TENANCY_TEST_DATABASE_URL=postgres://tenancy_test@127.0.0.1:5432/postgres cargo 
 | ID | Rating | Finding | Precondition |
 |---|---|---|---|
 | F1 | **Critical**, fixed for sessions (F1b open) | Sessions aren't bound to a tenant. A session from tenant A is accepted on tenant B, so a login carries across tenants | None. This is the default setup, and any mode is affected |
-| F1b | **High**, open | Single-database mode: tenant A's user is accepted on tenant B through remember-me cookies, password login and API-token guards (`tests/auth_replay.rs`, 3 ignored tests) | Single database with a shared users table |
+| F1b | **High**, fixed | Single-database mode: tenant A's user is accepted on tenant B through remember-me cookies, password login and API-token guards (`tests/auth_replay.rs`, 3 ignored tests) | Single database with a shared users table |
 | F2 | **High**, fixed | A template URL with `?dbname=` sends every tenant to the template's database | The template URL uses the `dbname` query parameter |
 | F3 | **High** | Writes started from `for_tenant()`, and `Model::upsert`/`insert`, don't check the tenant column. Tenant B can overwrite tenant A's rows or move rows into A. The README presents `for_tenant()` as the safe path for these writes | Single-database mode. Code passes a tenant column value it didn't take from `require_key()`, or uses `upsert` |
 | F4 | **High**, fixed | `database_prefix = ""` is accepted. It turns off the manager's guard and lets a tenant key name any database, including the central one | The prefix is configured empty |
@@ -59,7 +59,13 @@ A request to `acme.example.test/login` stores `"admin of acme"` in the session. 
   2. a password login on B's host
   3. an application API-token guard
 
-  These are recorded as F1b and are not fixed yet.
+  These are recorded as F1b.
+
+**F1b fixed** with two layers:
+- `TenantUsers<P>` wraps the user provider. Logins search only the current tenant's users, and session or remember-me IDs resolve only to the current tenant's users.
+- `EnsureUserBelongsToTenant::<U>` runs after any guard (session, remember-me, or `Authenticate::via` request guards), and logs out, invalidates and returns 403 on a mismatch.
+
+The three tests are un-ignored and pass. New tests cover the same email in two tenants (each user signs in to their own tenant only), and the middleware alone rejecting a replayed remember-me cookie.
 
 Browsers keep host-only cookies apart, but an attacker controls their own browser and can copy the cookie.
 

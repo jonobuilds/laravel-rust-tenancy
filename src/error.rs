@@ -187,6 +187,11 @@ pub enum TenancyError {
         key: String,
     },
 
+    /// The signed-in user doesn't belong to the current tenant. The user was logged out and the
+    /// session invalidated. See [`EnsureUserBelongsToTenant`](crate::auth::EnsureUserBelongsToTenant).
+    #[error("the signed-in user doesn't belong to this tenant")]
+    UserTenantMismatch,
+
     /// A PostgreSQL-only operation was given a connection to another database.
     #[error("connection `{connection}` isn't PostgreSQL; {operation} needs PostgreSQL")]
     NotPostgres {
@@ -208,7 +213,7 @@ impl TenancyError {
     #[must_use]
     pub const fn status(&self) -> StatusCode {
         match self {
-            Self::SessionTenantMismatch => StatusCode::FORBIDDEN,
+            Self::SessionTenantMismatch | Self::UserTenantMismatch => StatusCode::FORBIDDEN,
             Self::InvalidKey { .. }
             | Self::TenantNotFound
             | Self::WrongDomain
