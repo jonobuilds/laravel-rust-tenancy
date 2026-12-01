@@ -1,0 +1,907 @@
+//! Adversarial review tests. See `REVIEW.md`.
+//!
+//! Tests marked `#[ignore = "REVIEW F.."]` demonstrate a finding: each asserts the **safe**
+//! behaviour, so it fails until the finding is fixed. Run them with:
+//!
+//! ```text
+//! TENANCY_TEST_DATABASE_URL=postgres://tenancy_test@127.0.0.1:5432/postgres \
+//!     cargo test --all-features --test review -- --ignored
+//! ```
+//!
+//! Tests without `#[ignore]` check areas the review found sound, and pass.
+
+// Tests stay async so `#[laravel::test]` runs them inside the application's context. Their
+// futures hold the framework's query futures, which are large; boxing them would only add noise.
+#![allow(clippy::unused_async, clippy::large_futures, missing_docs)]
+
+mod support;
+
+use std::num::NonZeroUsize;
+
+use laravel::Application;
+use laravel::config::Env;
+use laravel::config::database::{ConnectionConfig, Source};
+use laravel::config::queue;
+use laravel::model::{HasMany, model};
+use laravel::queue::{Batch, job};
+use laravel::routing::Router;
+use laravel::session::Session;
+use laravel::testing::{MakesConsoleRequests, MakesHttpRequests};
+use laravel::time::ToSpan as _;
+use laravel_tenancy::database::{PostgresDatabaseManager, TenantDatabaseManager};
+use laravel_tenancy::jobs::{JobTenant, TenantAware};
+use laravel_tenancy::middleware::InitializeTenancy;
+use laravel_tenancy::models::TenantModel;
+use laravel_tenancy::resolvers::{FindWith, SubdomainResolver, find_with};
+use laravel_tenancy::{
+    Mode, TenancyConfig, TenancyError, TenancyServiceProvider, Tenant, TenantKey, Tenants,
+    belongs_to_tenant, tenancy,
+};
+use support::{
+    CENTRAL, PREFIX, Team, UNREACHABLE_URL, database_app, database_builder, database_builder_on,
+    database_url, execute, process_key, scalar, url_or_unreachable, with_database,
+    with_database_name, with_keys,
+};
+
+/// A throwaway key for these tests only.
+const TEST_APP_KEY: &str = "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+
+type Finder = FindWith<Team, fn(TenantKey) -> std::future::Ready<laravel::Result<Option<Team>>>>;
+
+/// Knows every tenant.
+fn teams() -> Finder {
+    fn find(key: TenantKey) -> std::future::Ready<laravel::Result<Option<Team>>> {
+        std::future::ready(Ok(Some(Team(key.into()))))
+    }
+    find_with(find as fn(_) -> _)
+}
+
+fn is(error: &laravel::Error, expected: &TenancyError) -> bool {
+    error.downcast_ref::<TenancyError>() == Some(expected)
+}
+
+fn url_of(connection: &str) -> String {
+    match laravel::db::manager()
+        .configuration(connection)
+        .unwrap()
+        .source
+    {
+        Source::Url(url) => url,
+        _ => panic!("expected a URL source"),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// F1 (critical): sessions are not bound to a tenant.
+// ---------------------------------------------------------------------------------------------
+
+fn session_app() -> Application {
+    Application::configure()
+        .replace_env(Env::from_iter([
+            ("APP_ENV", "testing"),
+            ("APP_KEY", TEST_APP_KEY),
+        ]))
+        .with_providers(|providers| {
+            providers.add(TenancyServiceProvider);
+        })
+        .with_config(|config, _env| {
+            let tenancy = config.section_mut::<TenancyConfig>();
+            tenancy.mode = Mode::SingleDatabase;
+            tenancy.central_domains = vec!["example.test".into()];
+        })
+        .with_routing(|routing, _config| {
+            routing.web(|route: &mut Router| {
+                route
+                    .middleware(InitializeTenancy::new(SubdomainResolver::new(), teams()))
+                    .group(|route| {
+                        // Stands in for a login: the session records who signed in, and where.
+                        route.get("/login", |session: Session| async move {
+                            session.put("user_id", format!("admin of {}", tenancy::require_key()?));
+                            Ok::<_, laravel::Error>("signed in")
+                        });
+                        route.get("/whoami", |session: Session| async move {
+                            session
+                                .get::<String>("user_id")
+                                .unwrap_or_else(|| "guest".into())
+                        });
+                    });
+            });
+        })
+        .create()
+}
+
+#[laravel::test(app = session_app)]
+#[ignore = "REVIEW F1: sessions are shared across tenants"]
+async fn f1_a_session_from_one_tenant_is_not_accepted_by_another(app: Application) {
+    let login = app.get("http://acme.example.test/login").await;
+    login.assert_status(200).assert_see("signed in");
+
+    // The attacker replays acme's session cookie on globex's host.
+    let replay = app
+        .get("http://globex.example.test/whoami")
+        .with_cookies_from(&login)
+        .await;
+
+    // Safe behaviour: globex sees a guest. Today it sees acme's signed-in user.
+    replay.assert_status(200).assert_see("guest");
+}
+
+// ---------------------------------------------------------------------------------------------
+// F2 (high): a template URL with `?dbname=` sends every tenant to the template's database.
+// ---------------------------------------------------------------------------------------------
+
+fn template_database() -> String {
+    format!("{PREFIX}{}", process_key("dbn_tpl"))
+}
+
+fn dbname_app() -> Application {
+    let url = url_or_unreachable();
+    let template = format!("{url}?dbname={}", template_database());
+    database_builder(&url, |_| {})
+        .with_config(move |config, _env| {
+            config.database.add_connection(
+                "tenant_template",
+                ConnectionConfig::new(template).acquire_timeout(5.seconds()),
+            );
+        })
+        .create()
+}
+
+#[laravel::test(app = dbname_app)]
+#[ignore = "REVIEW F2: ?dbname= in the template URL overrides the tenant database"]
+async fn f2_a_tenant_connects_to_its_own_database_even_with_dbname_in_the_template(
+    _app: Application,
+) {
+    let Some(url) = database_url("f2") else {
+        return;
+    };
+
+    with_database(&url, &template_database(), async {
+        with_keys(&url, vec![process_key("dbn_a")], |teams| async move {
+            let tenant = &teams[0];
+            let database = tenancy::run(tenant, scalar("SELECT current_database()::text"))
+                .await
+                .unwrap();
+
+            // Safe behaviour: the tenant's own database. Today: the template's.
+            assert_eq!(database, format!("{PREFIX}{}", tenant.0));
+        })
+        .await;
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Single-database fixtures for F3, F7, F12 and the sound checks.
+// ---------------------------------------------------------------------------------------------
+
+#[model(hooks)]
+pub struct Post {
+    pub id: i64,
+    pub tenant_id: String,
+    pub slug: String,
+    pub title: String,
+    pub views: i64,
+    #[has_many]
+    pub comments: HasMany<Comment>,
+}
+
+belongs_to_tenant!(Post, tenant_id);
+
+#[model(hooks)]
+pub struct Comment {
+    pub id: i64,
+    pub tenant_id: String,
+    pub post_id: i64,
+    pub body: String,
+}
+
+belongs_to_tenant!(Comment, tenant_id);
+
+const A: &str = "tenant_a";
+const B: &str = "tenant_b";
+
+fn shared_database(test: &str) -> String {
+    format!("{PREFIX}{}", process_key(&format!("rv_{test}")))
+}
+
+fn single_app_for(test: &'static str) -> Application {
+    let url = url_or_unreachable();
+    database_builder_on(
+        &url,
+        &with_database_name(&url, &shared_database(test)),
+        |config| {
+            config.mode = Mode::SingleDatabase;
+        },
+    )
+    .create()
+}
+
+/// Posts 1 (tenant A) and 2 (tenant B), both slug `hello`.
+async fn seed() {
+    execute(
+        "CREATE TABLE posts (id BIGSERIAL PRIMARY KEY, tenant_id TEXT NOT NULL, slug TEXT NOT NULL, \
+         title TEXT NOT NULL, views BIGINT NOT NULL DEFAULT 0, UNIQUE (tenant_id, slug))",
+    )
+    .await;
+    execute(
+        "CREATE TABLE comments (id BIGSERIAL PRIMARY KEY, tenant_id TEXT NOT NULL, post_id BIGINT NOT NULL, \
+         body TEXT NOT NULL)",
+    )
+    .await;
+    execute(
+        "INSERT INTO posts (tenant_id, slug, title) VALUES \
+         ('tenant_a', 'hello', 'A secret'), ('tenant_b', 'hello', 'B public')",
+    )
+    .await;
+}
+
+async fn with_shared<Fut: Future<Output = ()>>(test: &'static str, body: Fut) {
+    let Some(url) = database_url(test) else {
+        return;
+    };
+    with_database(&url, &shared_database(test), async {
+        seed().await;
+        Box::pin(body).await;
+    })
+    .await;
+}
+
+async fn post(id: i64) -> Post {
+    Post::find(id).await.unwrap().unwrap()
+}
+
+// ---------------------------------------------------------------------------------------------
+// F3 (high): queries started from `for_tenant()` don't constrain the values they write.
+// ---------------------------------------------------------------------------------------------
+
+fn f3_update_app() -> Application {
+    single_app_for("f3u")
+}
+
+#[laravel::test(app = f3_update_app)]
+#[ignore = "REVIEW F3: for_tenant() mass updates can move rows into another tenant"]
+async fn f3_a_scoped_mass_update_cannot_move_rows_into_another_tenant(_app: Application) {
+    with_shared("f3u", async {
+        // A post only B has, so the (tenant_id, slug) unique index doesn't block the move.
+        execute("INSERT INTO posts (id, tenant_id, slug, title) VALUES (3, 'tenant_b', 'b-only', 'Injected')").await;
+
+        let moved = Box::pin(tenancy::run(&Team(B.into()), async {
+            Post::for_tenant()?.filter(Post::slug.eq("b-only")).update().tenant_id(A).await
+        }))
+        .await
+        .unwrap();
+
+        // Safe behaviour: refused, and B's post stays B's. Today: the row moves into tenant A,
+        // where A's scoped queries now return content B wrote.
+        assert!(moved.is_err(), "the mass update moved {moved:?} rows");
+        assert_eq!(post(3).await.tenant_id, B);
+    })
+    .await;
+}
+
+fn f3_upsert_app() -> Application {
+    single_app_for("f3i")
+}
+
+#[laravel::test(app = f3_upsert_app)]
+#[ignore = "REVIEW F3: model upsert writes another tenant's rows without hooks"]
+async fn f3_an_upsert_inside_tenant_b_cannot_overwrite_tenant_as_row(_app: Application) {
+    with_shared("f3i", async {
+        let result = Box::pin(tenancy::run(&Team(B.into()), async {
+            Post::upsert(
+                [laravel::model::row!(Post {
+                    tenant_id: A.to_owned(),
+                    slug: "hello".to_owned(),
+                    title: "Overwritten by B".to_owned(),
+                    views: 0
+                })],
+                [Post::tenant_id, Post::slug],
+                [Post::title],
+            )
+            .await
+        }))
+        .await
+        .unwrap();
+
+        // Safe behaviour: refused, A's post untouched. Today: A's title is overwritten.
+        assert!(result.is_err(), "the upsert wrote {result:?} rows");
+        assert_eq!(post(1).await.title, "A secret");
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// F7 (medium): `first_or_create` searches every tenant's rows and returns another tenant's.
+// ---------------------------------------------------------------------------------------------
+
+fn f7_app() -> Application {
+    single_app_for("f7")
+}
+
+#[laravel::test(app = f7_app)]
+#[ignore = "REVIEW F7: first_or_create finds another tenant's row"]
+async fn f7_first_or_create_never_returns_another_tenants_row(_app: Application) {
+    with_shared("f7", async {
+        let found = Box::pin(tenancy::run(&Team(B.into()), async {
+            Post::first_or_create(Post::id.eq(1), Post::create().slug("other").title("Mine")).await
+        }))
+        .await
+        .unwrap()
+        .unwrap();
+
+        // Safe behaviour: B gets its own (new) row. Today: A's post, title "A secret".
+        assert_eq!(found.tenant_id, B, "B received {:?}", found.title);
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// F12 (low): relation queries filter by foreign key only.
+// ---------------------------------------------------------------------------------------------
+
+fn f12_app() -> Application {
+    single_app_for("f12")
+}
+
+#[laravel::test(app = f12_app)]
+#[ignore = "REVIEW F12: relation queries aren't tenant-scoped"]
+async fn f12_a_relation_only_returns_the_current_tenants_children(_app: Application) {
+    with_shared("f12", async {
+        // A child row of tenant B that points at A's post, as a bypass such as F3 could write.
+        execute("INSERT INTO comments (tenant_id, post_id, body) VALUES ('tenant_b', 1, 'B private note')").await;
+
+        let comments = Box::pin(tenancy::run(&Team(A.into()), async { post(1).await.comments().get().await }))
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Safe behaviour: A sees none of B's comments. Today: B's note.
+        assert!(
+            comments.iter().all(|comment| comment.tenant_id == A),
+            "A read {:?}",
+            comments.iter().map(|comment| &comment.body).collect::<Vec<_>>()
+        );
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// F4 (high): an empty `database_prefix` removes the drop guard and lets keys name any database.
+// ---------------------------------------------------------------------------------------------
+
+fn empty_prefix_app() -> Application {
+    database_app(UNREACHABLE_URL, |config| {
+        config.database_prefix = String::new();
+    })
+}
+
+#[laravel::test(app = empty_prefix_app)]
+#[ignore = "REVIEW F4: an empty database_prefix disables the guard"]
+async fn f4_an_empty_prefix_is_refused(_app: Application) {
+    // Nothing listens at the admin URL, so even the unguarded drop can't reach a server.
+    let manager = PostgresDatabaseManager::from_config();
+    let refused_drop = match &manager {
+        Ok(manager) => manager.drop("postgres").await.err().is_some_and(|error| {
+            matches!(
+                error.downcast_ref(),
+                Some(TenancyError::OutsidePrefix { .. })
+            )
+        }),
+        Err(_) => true,
+    };
+
+    // A tenant keyed like the central database would be routed to it. Connections are lazy, so
+    // this registers a connection without connecting.
+    let central_database = url::Url::parse(UNREACHABLE_URL)
+        .unwrap()
+        .path()
+        .trim_start_matches('/')
+        .to_owned();
+    let routed = tenancy::run(&Team(central_database.clone()), async {})
+        .await
+        .is_ok()
+        .then(|| url_of(&format!("tenant_{central_database}")));
+
+    // Safe behaviour: the manager refuses names outside a prefix, and a tenant can't be routed
+    // to a non-tenant database. Today: neither holds.
+    assert!(
+        refused_drop,
+        "an unprefixed manager tried to drop `postgres`"
+    );
+    assert_eq!(
+        routed, None,
+        "tenant `{central_database}` was routed to {routed:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// F8 (medium): the registry reuses a connection by name without checking whose it is.
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct CaseFolded(String);
+
+impl Tenant for CaseFolded {
+    fn tenant_key(&self) -> String {
+        self.0.clone()
+    }
+
+    // A plausible override: connection names in lower case.
+    fn connection_name(&self) -> String {
+        format!("tenant_{}", self.0.to_lowercase())
+    }
+}
+
+fn registry_app() -> Application {
+    database_app(UNREACHABLE_URL, |_| {})
+}
+
+#[laravel::test(app = registry_app)]
+#[ignore = "REVIEW F8: two tenants sharing a connection name share a database"]
+async fn f8_two_tenants_never_share_a_registered_connection(_app: Application) {
+    tenancy::run(&CaseFolded("Acme".into()), async {})
+        .await
+        .unwrap();
+    let second = tenancy::run(&CaseFolded("acme".into()), async { url_of("tenant_acme") }).await;
+
+    // Safe behaviour: refused, or routed to tenant `acme`'s own database. Today: `Acme`'s.
+    if let Ok(url) = second {
+        assert!(
+            url.ends_with(&format!("/{PREFIX}acme")),
+            "tenant `acme` was routed to {url}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// F11 (low): a task from `tenancy::spawn` that outlives its scope can lose its connection.
+// ---------------------------------------------------------------------------------------------
+
+fn one_connection_app() -> Application {
+    database_app(UNREACHABLE_URL, |config| {
+        config.connection_cache_size = NonZeroUsize::new(1).unwrap();
+    })
+}
+
+#[laravel::test(app = one_connection_app)]
+#[ignore = "REVIEW F11: spawned tasks don't hold a lease"]
+// The scope returns the spawned task's handle, to await after the scope ends.
+#[allow(clippy::async_yields_async)]
+async fn f11_a_spawned_task_keeps_its_tenant_connection_after_the_scope_ends(_app: Application) {
+    let (resume, wait) = tokio::sync::oneshot::channel::<()>();
+    let task = tenancy::run(&Team("a".into()), async move {
+        tenancy::spawn(async move {
+            let _ = wait.await;
+            laravel::db::default_connection().map(|connection| connection.name().to_owned())
+        })
+    })
+    .await
+    .unwrap();
+
+    // Another tenant enters; `a`'s lease ended with its scope, so `a` is evicted.
+    tenancy::run(&Team("b".into()), async {}).await.unwrap();
+    resume.send(()).unwrap();
+
+    // Safe behaviour: the task still has its connection. Today: "connection `tenant_a` isn't
+    // defined". This fails closed, but breaks the documented `tenancy::spawn` pattern.
+    assert_eq!(task.await.unwrap().unwrap(), "tenant_a");
+}
+
+// ---------------------------------------------------------------------------------------------
+// F6 (medium): framework features that use the plain cache share keys across tenants.
+// ---------------------------------------------------------------------------------------------
+
+fn cache_app() -> Application {
+    database_app(UNREACHABLE_URL, |config| config.mode = Mode::SingleDatabase)
+}
+
+#[laravel::test(app = cache_app)]
+#[ignore = "REVIEW F6: framework cache keys (e.g. password resets) are shared across tenants"]
+async fn f6_framework_cache_entries_are_not_visible_across_tenants(_app: Application) {
+    // Laravel's password broker stores `password_reset:web:{user id}` in the default store
+    // (laravel-rust auth/passwords.rs:290). User IDs repeat across tenant databases.
+    tenancy::run(
+        &Team(A.into()),
+        laravel::cache::put("password_reset:web:1", "A's pending reset", 1.minutes()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let seen_by_b = tenancy::run(
+        &Team(B.into()),
+        laravel::cache::get::<String>("password_reset:web:1"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    // Safe behaviour: B can't see, overwrite or consume A's entry. Today: it can.
+    assert_eq!(seen_by_b, None);
+}
+
+// ---------------------------------------------------------------------------------------------
+// F10 (low): a payload without its `tenant` field becomes a central job.
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+#[ignore = "REVIEW F10: a missing JobTenant field deserialises as central"]
+fn f10_a_missing_tenant_field_is_rejected() {
+    // `#[derive(Queueable)]` decodes a missing field from `null` (queueable.rs:453).
+    let decoded = serde_json::from_value::<JobTenant>(serde_json::Value::Null);
+
+    // Safe behaviour: an error. Today: `Ok(JobTenant::central())`.
+    assert!(decoded.is_err(), "decoded as {decoded:?}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// F5 (medium): a job's `failed` hook and batch callbacks run outside the tenant scope.
+// ---------------------------------------------------------------------------------------------
+
+const QUEUE_DB: &str = "queue_db";
+
+mod queue_tables {
+    laravel::queue::tables!();
+}
+
+async fn record(what: &str) -> laravel::Result<()> {
+    let database: String = laravel::db::default_connection()?
+        .query("SELECT current_database()::text")
+        .scalar()
+        .await?
+        .unwrap_or_default();
+    laravel::db::connection(QUEUE_DB)?
+        .query("INSERT INTO seen (what, tenant, database) VALUES ($1, $2, $3)")
+        .bind(what)
+        .bind(tenancy::current_key())
+        .bind(database)
+        .statement()
+        .await?;
+    Ok(())
+}
+
+#[derive(laravel::queue::Queueable)]
+struct AlwaysFails {
+    tenant: JobTenant,
+}
+
+#[job(name = "tenancy_review.always_fails", tries = 1)]
+impl AlwaysFails {
+    fn middleware(&self) -> TenantAware<Finder> {
+        TenantAware::new(&self.tenant, teams())
+    }
+
+    async fn handle(self) -> laravel::Result<()> {
+        record("handle").await?;
+        Err(laravel::Error::msg("fails on purpose"))
+    }
+
+    async fn failed(self, _error: &laravel::Error) -> laravel::Result<()> {
+        record("failed").await
+    }
+}
+
+#[derive(laravel::queue::Queueable)]
+struct Succeeds {
+    tenant: JobTenant,
+}
+
+#[job(name = "tenancy_review.succeeds")]
+impl Succeeds {
+    fn middleware(&self) -> TenantAware<Finder> {
+        TenantAware::new(&self.tenant, teams())
+    }
+
+    async fn handle(self) -> laravel::Result<()> {
+        record("batch job").await
+    }
+}
+
+#[derive(laravel::queue::Queueable)]
+struct BatchDone {
+    tenant: JobTenant,
+}
+
+#[laravel::queue::callback(name = "tenancy_review.batch_done")]
+impl BatchDone {
+    async fn then(self, _batch: &Batch) -> laravel::Result<()> {
+        let _ = self.tenant;
+        record("batch then").await
+    }
+}
+
+fn hooks_queue_key() -> String {
+    process_key("q_rv_hooks")
+}
+
+fn hooks_app() -> Application {
+    let url = url_or_unreachable();
+    let queue_url = with_database_name(&url, &format!("{PREFIX}{}", hooks_queue_key()));
+    database_builder(&url, |_| {})
+        .with_config(move |config, _env| {
+            config.database.add_connection(
+                QUEUE_DB,
+                ConnectionConfig::new(queue_url).acquire_timeout(5.seconds()),
+            );
+            config.queue.default = "database".into();
+            for connection in config.queue.connections.values_mut() {
+                if let queue::ConnectionConfig::Database(connection) = connection {
+                    connection.connection = Some(QUEUE_DB.into());
+                }
+            }
+            if let queue::FailedJobs::Database(failed) = &mut config.queue.failed {
+                failed.connection = Some(QUEUE_DB.into());
+            }
+            config.queue.batches.connection = Some(QUEUE_DB.into());
+        })
+        .create()
+}
+
+#[laravel::test(app = hooks_app)]
+#[ignore = "REVIEW F5: failed hooks and batch callbacks run with no tenant"]
+async fn f5_failed_hooks_and_batch_callbacks_run_as_the_tenant(app: Application) {
+    let Some(url) = database_url("f5") else {
+        return;
+    };
+
+    with_keys(
+        &url,
+        vec![hooks_queue_key(), process_key("rv_hooks_t")],
+        |teams| async move {
+            let connection = laravel::db::connection(QUEUE_DB).unwrap();
+            connection
+                .transaction(async |tx| queue_tables::migrate(tx).await)
+                .await
+                .unwrap();
+            connection
+                .query(
+                    "CREATE TABLE seen (what TEXT NOT NULL, tenant TEXT, database TEXT NOT NULL)",
+                )
+                .statement()
+                .await
+                .unwrap();
+
+            let tenant = &teams[1];
+            tenancy::run(tenant, async {
+                AlwaysFails {
+                    tenant: JobTenant::require()?,
+                }
+                .dispatch()
+                .on_queue("rv_hooks")
+                .await?;
+                laravel::queue::batch([Succeeds {
+                    tenant: JobTenant::require()?,
+                }])
+                .then(BatchDone {
+                    tenant: JobTenant::require()?,
+                })
+                .on_queue("rv_hooks")
+                .await?;
+                Ok::<_, laravel::Error>(())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+
+            app.command("queue:work database --queue=rv_hooks --stop-when-empty --sleep=0")
+                .await
+                .assert_successful();
+
+            let seen: Vec<(String, Option<String>, String)> = laravel::db::connection(QUEUE_DB)
+                .unwrap()
+                .query("SELECT what, tenant, database FROM seen ORDER BY what")
+                .select()
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| {
+                    (
+                        row.try_get("what").unwrap(),
+                        row.try_get("tenant").unwrap(),
+                        row.try_get("database").unwrap(),
+                    )
+                })
+                .collect();
+
+            // Safe behaviour: every step runs as the tenant, on its database. Today: `failed` and
+            // `batch then` run with no tenant, on the central database.
+            let database = format!("{PREFIX}{}", tenant.0);
+            for (what, key, db) in &seen {
+                assert_eq!(
+                    (key.as_deref(), db.as_str()),
+                    (Some(tenant.0.as_str()), database.as_str()),
+                    "`{what}` ran as {key:?} on {db}; everything seen: {seen:?}"
+                );
+            }
+            assert_eq!(seen.len(), 4, "{seen:?}");
+        },
+    )
+    .await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// F9 (low): `tenants:drop-database` drops any prefixed database, tenant or not.
+// ---------------------------------------------------------------------------------------------
+
+fn drop_app() -> Application {
+    database_builder(&url_or_unreachable(), |_| {})
+        .with_services(|app| {
+            // A finder that knows no tenants.
+            app.instance(Tenants::new(find_with(|_key: TenantKey| async {
+                Ok(None::<Team>)
+            })));
+        })
+        .create()
+}
+
+#[laravel::test(app = drop_app)]
+#[ignore = "REVIEW F9: drop-database doesn't require a known tenant"]
+async fn f9_drop_database_refuses_a_key_that_is_not_a_tenant(app: Application) {
+    let Some(url) = database_url("f9") else {
+        return;
+    };
+    let key = process_key("rv_notatenant");
+    let database = format!("{PREFIX}{key}");
+
+    with_database(&url, &database, async {
+        let result = app
+            .command(&format!("tenants:drop-database --tenant={key} --force"))
+            .await;
+        let manager = PostgresDatabaseManager::from_config().unwrap();
+        let still_there = manager.exists(&database).await.unwrap();
+
+        // Safe behaviour: refused, because no tenant has this key. Today: dropped.
+        assert!(
+            still_there,
+            "a database no tenant owns was dropped: {}",
+            result.output()
+        );
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Areas found sound. These pass.
+// ---------------------------------------------------------------------------------------------
+
+#[laravel::test(app = registry_app)]
+async fn sound_run_inside_central_inside_run_switches_and_restores_connections(_app: Application) {
+    let manager = laravel::db::manager;
+    let seen = tenancy::run(&Team("a".into()), async {
+        let outer = manager().default_connection_name();
+        let (central, inner, central_key, inner_key) = tenancy::central(async {
+            let central = manager().default_connection_name();
+            let central_key = tenancy::current_key();
+            let (inner, inner_key) = tenancy::run(&Team("b".into()), async {
+                (manager().default_connection_name(), tenancy::current_key())
+            })
+            .await
+            .unwrap();
+            (central, inner, central_key, inner_key)
+        })
+        .await;
+        let back = (manager().default_connection_name(), tenancy::current_key());
+        (outer, central, central_key, inner, inner_key, back)
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(seen.0, "tenant_a");
+    assert_eq!((seen.1.as_str(), seen.2), (CENTRAL, None));
+    assert_eq!(
+        (seen.3.as_str(), seen.4.as_deref()),
+        ("tenant_b", Some("b"))
+    );
+    assert_eq!(
+        (seen.5.0.as_str(), seen.5.1.as_deref()),
+        ("tenant_a", Some("a"))
+    );
+    assert_eq!(manager().default_connection_name(), CENTRAL);
+}
+
+#[laravel::test(app = registry_app)]
+async fn sound_spawned_tasks_stay_on_the_tenant_database_without_the_key(_app: Application) {
+    use laravel::db::manager;
+    let (raw, framework) = tenancy::run(&Team("a".into()), async {
+        // Raw tokio::spawn with the context, as the docs for `Context::scope` show.
+        let context = laravel::context::Context::current().unwrap();
+        let raw = tokio::spawn(
+            context.scope(async { (tenancy::current_key(), manager().default_connection_name()) }),
+        )
+        .await
+        .unwrap();
+        let framework = laravel::task::spawn(async {
+            (tenancy::current_key(), manager().default_connection_name())
+        })
+        .await
+        .unwrap();
+        (raw, framework)
+    })
+    .await
+    .unwrap();
+
+    // `Context::scope` re-applies the database default captured with the context, so both kinds
+    // of task keep tenant `a`'s connection but lose the key. Tenant helpers fail closed, and no
+    // query can reach another tenant's database. See F13 for the consequence for jobs.
+    assert_eq!(raw, (None, "tenant_a".to_owned()));
+    assert_eq!(framework, (None, "tenant_a".to_owned()));
+}
+
+// ---------------------------------------------------------------------------------------------
+// F13 (low): a job dispatched from a spawned task inside a tenant scope is recorded as central.
+// ---------------------------------------------------------------------------------------------
+
+#[laravel::test(app = registry_app)]
+#[ignore = "REVIEW F13: JobTenant::current() in a framework-spawned task records a central job"]
+async fn f13_a_job_built_in_a_spawned_task_keeps_the_tenant(_app: Application) {
+    let (captured, connection) = tenancy::run(&Team("a".into()), async {
+        laravel::task::spawn(async {
+            (
+                JobTenant::current(),
+                laravel::db::manager().default_connection_name(),
+            )
+        })
+        .await
+        .unwrap()
+    })
+    .await
+    .unwrap();
+
+    // The task still queries tenant `a`'s database...
+    assert_eq!(connection, "tenant_a");
+    // ...but a job it dispatches would run centrally. Safe behaviour: the tenant, or an error.
+    assert_ne!(
+        captured,
+        JobTenant::central(),
+        "the job was recorded as central"
+    );
+}
+
+#[test]
+fn sound_cache_prefixes_cannot_collide() {
+    // Tenant keys can't contain the `:` separator, so `tenant:{key}:{cache key}` is unambiguous
+    // whatever the cache key contains.
+    for key in ["a:b", "a:", ":a", "tenant:a"] {
+        assert!(TenantKey::parse(key).is_err(), "{key} parsed");
+    }
+}
+
+fn sound_writes_app() -> Application {
+    single_app_for("sw")
+}
+
+#[laravel::test(app = sound_writes_app)]
+async fn sound_instance_writes_through_other_apis_are_still_refused(_app: Application) {
+    with_shared("sw", async {
+        // update_or_create finds A's row unscoped, but updates it through the hooks.
+        let error = Box::pin(tenancy::run(&Team(B.into()), async {
+            Post::update_or_create(Post::id.eq(1), Post::create().title("Hijacked")).await
+        }))
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(is(&error, &TenancyError::WrongTenant), "{error}");
+
+        // increment goes through the update builder and its hooks.
+        let mut stolen = post(1).await;
+        let error = Box::pin(tenancy::run(&Team(B.into()), async {
+            stolen.increment(Post::views, 1).await
+        }))
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(is(&error, &TenancyError::WrongTenant), "{error}");
+
+        // destroy runs the deleting hook for each row.
+        let error = Box::pin(tenancy::run(&Team(B.into()), Post::destroy([1_i64])))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(is(&error, &TenancyError::WrongTenant), "{error}");
+
+        let row = post(1).await;
+        assert_eq!((row.title.as_str(), row.views), ("A secret", 0));
+        let _ = <Post as TenantModel>::unscoped;
+    })
+    .await;
+}
