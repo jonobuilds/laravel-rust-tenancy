@@ -382,6 +382,33 @@ mod tests {
         assert_eq!(state.entries.len(), 2);
     }
 
+    /// REVIEW-2 unverified suspicion: a lease taken before `forget` (as `tenants:drop-database`
+    /// does) and dropped after the tenant was entered again releases the *new* entry, so a
+    /// connection still in use could be evicted.
+    #[test]
+    #[ignore = "suspicion confirmed: a lease from before `forget` releases the re-registered entry"]
+    fn a_lease_from_before_forget_does_not_release_the_new_entry() {
+        let connections = Arc::new(TenantConnections::default());
+        let entry = || state(&[("acme", 1, 1)]).entries.remove("acme").unwrap();
+
+        connections.lock().entries.insert("acme".into(), entry());
+        let old = Lease {
+            connections: Arc::clone(&connections),
+            name: "acme".into(),
+        };
+        // What `forget` does to the registry, without the database manager.
+        connections.lock().entries.remove("acme");
+        // The tenant is entered again: a new entry, in use by a new scope.
+        connections.lock().entries.insert("acme".into(), entry());
+
+        drop(old);
+        assert_eq!(
+            connections.lock().entries["acme"].active,
+            1,
+            "the old lease released the new scope's connection"
+        );
+    }
+
     #[test]
     fn with_database_swaps_only_the_path() {
         assert_eq!(

@@ -315,6 +315,46 @@ mod tests {
         ));
     }
 
+    /// REVIEW-2 unverified suspicion: schema-qualified tables and `case` expressions. Each is
+    /// either recognised correctly or refused; none is let through unscoped.
+    #[test]
+    fn schema_qualified_tables_and_case_expressions_fail_closed() {
+        // A schema-qualified target is the same tenant table.
+        assert_eq!(
+            target_table(&normalise("update \"public\".\"posts\" set x = 1")).as_deref(),
+            Some("posts")
+        );
+        // A schema-qualified predicate isn't recognised: refused (a false positive, not a hole).
+        assert!(!scoped(
+            "update public.posts set title = $1 where public.posts.tenant_id = 'acme'"
+        ));
+        // A `case` in `SET` doesn't hide the `WHERE`, and the predicate is still required.
+        assert!(scoped(
+            "update posts set title = case when id = 1 then $1 else title end where posts.tenant_id = 'acme'"
+        ));
+        assert!(!scoped(
+            "update posts set title = case when posts.tenant_id = 'acme' then $1 end"
+        ));
+        // A `case` or `not` wrapping the predicate in `WHERE` isn't a top-level conjunct.
+        assert!(!scoped(
+            "delete from posts where case when 1 = 1 then true else posts.tenant_id = 'acme' end"
+        ));
+        assert!(!scoped(
+            "delete from posts where not posts.tenant_id = 'acme'"
+        ));
+        assert!(!scoped(
+            "delete from posts where posts.tenant_id = 'acme' = false"
+        ));
+        assert!(!scoped(
+            "delete from posts where (posts.tenant_id = 'acme' or true)"
+        ));
+        // A `case` in `SET` that assigns the tenant column is still an assignment.
+        assert!(assigns_column(
+            &normalise("update posts set tenant_id = case when id = 1 then 'globex' end where x"),
+            "tenant_id"
+        ));
+    }
+
     #[test]
     fn reads_targets_aliases_and_assignments() {
         assert_eq!(
