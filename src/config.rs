@@ -64,6 +64,37 @@ impl Default for TenancyConfig {
     }
 }
 
+impl TenancyConfig {
+    /// Whether `host` is one of the [central domains](Self::central_domains), ignoring ASCII
+    /// case.
+    ///
+    /// ```
+    /// use laravel_tenancy::TenancyConfig;
+    ///
+    /// let mut config = TenancyConfig::default();
+    /// config.central_domains = vec!["example.com".into()];
+    ///
+    /// assert!(config.is_central_domain("Example.COM"));
+    /// assert!(!config.is_central_domain("acme.example.com"));
+    /// ```
+    #[must_use]
+    pub fn is_central_domain(&self, host: &str) -> bool {
+        self.central_domains
+            .iter()
+            .any(|domain| domain.eq_ignore_ascii_case(host))
+    }
+}
+
+/// Read the application's `TenancyConfig` section.
+pub(crate) fn with_config<R>(read: impl FnOnce(&TenancyConfig) -> R) -> laravel::Result<R> {
+    let config = laravel::config();
+    let section = config
+        .get::<TenancyConfig>()
+        .ok_or_else(|| crate::TenancyError::NotConfigured.into_error())?;
+
+    Ok(read(section))
+}
+
 /// How tenants are isolated.
 ///
 /// ```

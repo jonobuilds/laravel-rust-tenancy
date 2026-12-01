@@ -1,0 +1,349 @@
+//! Finding which tenant a request is for.
+//!
+//! A [`TenantResolver`] reads a tenant key from a request, and a [`TenantFinder`] supplied by the
+//! application loads the tenant for that key.
+//! [`InitializeTenancy`](crate::middleware::InitializeTenancy) uses both.
+
+use std::future::Future;
+use std::marker::PhantomData;
+
+use laravel::http::Request;
+
+use crate::config::with_config;
+use crate::{Tenant, TenantKey};
+
+/// Reads a tenant key from a request.
+///
+/// Return `Ok(None)` when the request names no tenant. Keys that fail [`TenantKey`] validation
+/// are treated as unresolved, so a resolver may return whatever the request contains.
+///
+/// ```
+/// use laravel::http::Request;
+/// use laravel_tenancy::resolvers::TenantResolver;
+///
+/// /// Reads the tenant from a `?tenant=` query parameter.
+/// struct QueryResolver;
+///
+/// impl TenantResolver for QueryResolver {
+///     async fn resolve(&self, request: &Request) -> laravel::Result<Option<String>> {
+///         Ok(request.uri().query().and_then(|query| {
+///             query.split('&').find_map(|pair| pair.strip_prefix("tenant=").map(str::to_owned))
+///         }))
+///     }
+/// }
+/// ```
+pub trait TenantResolver: Send + Sync + 'static {
+    /// Read the request's tenant key, if it has one.
+    ///
+    /// # Errors
+    ///
+    /// An error fails the request with that error.
+    fn resolve(
+        &self,
+        request: &Request,
+    ) -> impl Future<Output = laravel::Result<Option<String>>> + Send;
+}
+
+/// Loads a tenant by its key. The application supplies one.
+///
+/// Implement it on a type, or wrap an async closure with [`find_with`].
+///
+/// ```
+/// use laravel_tenancy::resolvers::TenantFinder;
+/// use laravel_tenancy::{Tenant, TenantKey};
+///
+/// #[derive(Clone)]
+/// struct Team { slug: String }
+///
+/// impl Tenant for Team {
+///     fn tenant_key(&self) -> String { self.slug.clone() }
+/// }
+///
+/// struct Teams;
+///
+/// impl TenantFinder for Teams {
+///     type Tenant = Team;
+///
+///     async fn find(&self, key: &TenantKey) -> laravel::Result<Option<Team>> {
+///         Ok((key.as_str() == "acme").then(|| Team { slug: "acme".into() }))
+///     }
+/// }
+/// ```
+pub trait TenantFinder: Send + Sync + 'static {
+    /// The application's tenant type.
+    type Tenant: Tenant;
+
+    /// Load the tenant with `key`, or `None` when there is none.
+    ///
+    /// # Errors
+    ///
+    /// An error fails the request with that error.
+    fn find(
+        &self,
+        key: &TenantKey,
+    ) -> impl Future<Output = laravel::Result<Option<Self::Tenant>>> + Send;
+}
+
+/// A [`TenantFinder`] made from an async closure. See [`find_with`].
+pub struct FindWith<T, F> {
+    find: F,
+    tenant: PhantomData<fn() -> T>,
+}
+
+/// Make a [`TenantFinder`] from an async closure that takes the key.
+///
+/// ```
+/// use laravel_tenancy::resolvers::find_with;
+/// use laravel_tenancy::{Tenant, TenantKey};
+///
+/// #[derive(Clone)]
+/// struct Team(String);
+///
+/// impl Tenant for Team {
+///     fn tenant_key(&self) -> String { self.0.clone() }
+/// }
+///
+/// let finder = find_with(|key: TenantKey| async move {
+///     Ok(Some(Team(key.into())))
+/// });
+/// ```
+pub fn find_with<T, F, Fut>(find: F) -> FindWith<T, F>
+where
+    T: Tenant,
+    F: Fn(TenantKey) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = laravel::Result<Option<T>>> + Send,
+{
+    FindWith {
+        find,
+        tenant: PhantomData,
+    }
+}
+
+impl<T, F, Fut> TenantFinder for FindWith<T, F>
+where
+    T: Tenant,
+    F: Fn(TenantKey) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = laravel::Result<Option<T>>> + Send,
+{
+    type Tenant = T;
+
+    fn find(&self, key: &TenantKey) -> impl Future<Output = laravel::Result<Option<T>>> + Send {
+        (self.find)(key.clone())
+    }
+}
+
+/// Resolves the tenant from the subdomain of a central domain: `acme.example.com` is tenant
+/// `acme` when `example.com` is a central domain.
+///
+/// A central domain itself, a host outside every central domain, and a nested subdomain such as
+/// `a.b.example.com` resolve no tenant.
+///
+/// ```
+/// use laravel_tenancy::resolvers::SubdomainResolver;
+///
+/// // Uses `TenancyConfig::central_domains`.
+/// let resolver = SubdomainResolver::new();
+///
+/// // Or names the central domains itself.
+/// let resolver = SubdomainResolver::with_central_domains(["example.com"]);
+///
+/// assert_eq!(resolver.key_for_host("acme.example.com", &[]), Some("acme".into()));
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct SubdomainResolver {
+    central_domains: Option<Vec<String>>,
+}
+
+impl SubdomainResolver {
+    /// A resolver that reads the central domains from
+    /// [`TenancyConfig::central_domains`](crate::TenancyConfig::central_domains).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A resolver for the given central domains, ignoring the config.
+    #[must_use]
+    pub fn with_central_domains<I, S>(domains: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            central_domains: Some(domains.into_iter().map(Into::into).collect()),
+        }
+    }
+
+    /// The tenant key for `host`, given the configured central domains. Central domains set
+    /// with [`with_central_domains`](Self::with_central_domains) take precedence over
+    /// `config_domains`.
+    ///
+    /// ```
+    /// use laravel_tenancy::resolvers::SubdomainResolver;
+    ///
+    /// let resolver = SubdomainResolver::new();
+    /// let central = ["example.com".to_owned()];
+    ///
+    /// assert_eq!(resolver.key_for_host("acme.Example.com", &central), Some("acme".into()));
+    /// assert_eq!(resolver.key_for_host("example.com", &central), None);
+    /// assert_eq!(resolver.key_for_host("a.b.example.com", &central), None);
+    /// assert_eq!(resolver.key_for_host("acme.other.com", &central), None);
+    /// ```
+    #[must_use]
+    pub fn key_for_host(&self, host: &str, config_domains: &[String]) -> Option<String> {
+        let domains = self.central_domains.as_deref().unwrap_or(config_domains);
+        let host = host.to_ascii_lowercase();
+
+        domains.iter().find_map(|domain| {
+            let domain = domain.to_ascii_lowercase();
+            let subdomain = host.strip_suffix(&domain)?.strip_suffix('.')?;
+
+            (!subdomain.is_empty() && !subdomain.contains('.')).then(|| subdomain.to_owned())
+        })
+    }
+}
+
+impl TenantResolver for SubdomainResolver {
+    fn resolve(
+        &self,
+        request: &Request,
+    ) -> impl Future<Output = laravel::Result<Option<String>>> + Send {
+        let host = request.host();
+        let key = if self.central_domains.is_some() {
+            Ok(self.key_for_host(&host, &[]))
+        } else {
+            with_config(|config| self.key_for_host(&host, &config.central_domains))
+        };
+
+        std::future::ready(key)
+    }
+}
+
+/// Resolves the tenant from the request's full host through a lookup the application supplies,
+/// for tenants on their own domains such as `acme.com`.
+///
+/// In production, Laravel rejects hosts it doesn't trust with `400 Bad Request` before routing.
+/// Add tenant domains with `MiddlewareConfig::trust_hosts`.
+///
+/// ```
+/// use laravel_tenancy::resolvers::DomainResolver;
+///
+/// let resolver = DomainResolver::new(|host: String| async move {
+///     Ok(match host.as_str() {
+///         "acme.com" => Some("acme".to_owned()),
+///         _ => None,
+///     })
+/// });
+/// ```
+pub struct DomainResolver<F> {
+    lookup: F,
+}
+
+impl<F, Fut> DomainResolver<F>
+where
+    F: Fn(String) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = laravel::Result<Option<String>>> + Send,
+{
+    /// A resolver that passes the request's host, in lowercase and without its port, to
+    /// `lookup`.
+    pub fn new(lookup: F) -> Self {
+        Self { lookup }
+    }
+}
+
+impl<F, Fut> TenantResolver for DomainResolver<F>
+where
+    F: Fn(String) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = laravel::Result<Option<String>>> + Send,
+{
+    async fn resolve(&self, request: &Request) -> laravel::Result<Option<String>> {
+        (self.lookup)(request.host().to_ascii_lowercase()).await
+    }
+}
+
+/// Resolves the tenant from a request header, `X-Tenant` by default.
+///
+/// Use it for APIs whose clients are trusted to name their tenant, and authorise access to the
+/// tenant separately: the header is whatever the client sends.
+///
+/// ```
+/// use laravel_tenancy::resolvers::HeaderResolver;
+///
+/// let resolver = HeaderResolver::new();
+/// let custom = HeaderResolver::named("X-Workspace");
+/// ```
+#[derive(Debug, Clone)]
+pub struct HeaderResolver {
+    name: String,
+}
+
+impl HeaderResolver {
+    /// The header [`new`](Self::new) reads.
+    pub const DEFAULT: &'static str = "X-Tenant";
+
+    /// A resolver for the `X-Tenant` header.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::named(Self::DEFAULT)
+    }
+
+    /// A resolver for the header `name`.
+    #[must_use]
+    pub fn named(name: impl Into<String>) -> Self {
+        Self { name: name.into() }
+    }
+}
+
+impl Default for HeaderResolver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TenantResolver for HeaderResolver {
+    fn resolve(
+        &self,
+        request: &Request,
+    ) -> impl Future<Output = laravel::Result<Option<String>>> + Send {
+        let key = request
+            .header(self.name.as_str())
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+
+        std::future::ready(Ok(key))
+    }
+}
+
+/// Resolves the tenant from the first segment of the path: `/acme/projects` is tenant `acme`.
+///
+/// The segment stays in the path, so declare tenant routes under a `{tenant}` prefix.
+///
+/// ```
+/// use laravel_tenancy::resolvers::PathResolver;
+///
+/// assert_eq!(PathResolver::key_for_path("/acme/projects"), Some("acme".into()));
+/// assert_eq!(PathResolver::key_for_path("/"), None);
+/// ```
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PathResolver;
+
+impl PathResolver {
+    /// The first segment of `path`, if it has one.
+    #[must_use]
+    pub fn key_for_path(path: &str) -> Option<String> {
+        path.trim_start_matches('/')
+            .split('/')
+            .next()
+            .filter(|segment| !segment.is_empty())
+            .map(str::to_owned)
+    }
+}
+
+impl TenantResolver for PathResolver {
+    fn resolve(
+        &self,
+        request: &Request,
+    ) -> impl Future<Output = laravel::Result<Option<String>>> + Send {
+        std::future::ready(Ok(Self::key_for_path(request.path())))
+    }
+}

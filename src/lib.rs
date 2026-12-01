@@ -38,7 +38,9 @@
 mod config;
 mod error;
 mod key;
+pub mod middleware;
 mod provider;
+pub mod resolvers;
 pub mod tenancy;
 mod tenant;
 

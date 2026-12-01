@@ -126,6 +126,15 @@ These connections are `None` by default, which means "use the default connection
 - `laravel::task::spawn` does **not** carry the package's scope, though it does carry `using_connection`. `tenancy::spawn` carries both. Tests cover both cases.
 - **Decided for milestone 4:** `TenantAware` captures the key from the package task-local at dispatch and serialises it in the job's own data. The worker re-enters the scope from that field and never reads the context payload. A test covers one request dispatching jobs for two tenants concurrently.
 
+## Milestone 2 findings
+
+- An `Application::configure()` with no env is **not** in the `testing` environment, so `TrustHosts` rejects every host with 400. HTTP tests use `.replace_env(Env::from_iter([("APP_ENV", "testing")]))` to get a hermetic env.
+- The `web` route group needs `APP_KEY`, because of sessions and cookies. The tests register routes with `Routing::routes` (no group), which needs no key. The example app in milestone 7 must document `key:generate`.
+- Unresolved requests return `TenancyError::TenantNotFound` (404). Invalid keys from resolvers are treated as unresolved (404), never as 500.
+- A missing `TenancyServiceProvider` fails closed with `TenancyError::NotConfigured` (500), instead of panicking in `Config::section`.
+- `EnsureCentral` with no central domains configured fails closed with 500 (`NoCentralDomains`). It also runs the stack inside `tenancy::central`.
+- `PathResolver` leaves the segment in the path, so routes are declared as `/{tenant}/...`.
+
 ## Other notes for later milestones
 
 - `context::*` and job payload context were listed as verified in the spec. I didn't re-check them here. I'll confirm them, along with how job middleware is registered, at the start of milestone 4.

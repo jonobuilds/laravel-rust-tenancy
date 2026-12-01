@@ -30,6 +30,26 @@ pub enum TenancyError {
         key: String,
     },
 
+    /// No tenant matches the request, and the application responds `404` to unknown tenants.
+    #[error("no tenant matches this request")]
+    TenantNotFound,
+
+    /// The route is for tenants and the request came to a central domain, or the route is
+    /// central and the request came to another host.
+    #[error("this route isn't available on this host")]
+    WrongDomain,
+
+    /// A central-only route was reached, but no central domains are configured, so the package
+    /// can't tell central requests apart.
+    #[error("`EnsureCentral` needs `TenancyConfig::central_domains` to be set")]
+    NoCentralDomains,
+
+    /// The application didn't add [`TenancyServiceProvider`](crate::TenancyServiceProvider).
+    #[error(
+        "the `TenancyConfig` section isn't set; add `TenancyServiceProvider` to the application"
+    )]
+    NotConfigured,
+
     /// The current tenant isn't of the type that [`tenancy::current`](crate::tenancy::current)
     /// asked for.
     #[error("the current tenant is not a `{expected}`")]
@@ -50,8 +70,13 @@ impl TenancyError {
     #[must_use]
     pub const fn status(&self) -> StatusCode {
         match self {
-            Self::InvalidKey { .. } => StatusCode::NOT_FOUND,
-            Self::NoTenant | Self::WrongTenantType { .. } => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::InvalidKey { .. } | Self::TenantNotFound | Self::WrongDomain => {
+                StatusCode::NOT_FOUND
+            }
+            Self::NoTenant
+            | Self::WrongTenantType { .. }
+            | Self::NoCentralDomains
+            | Self::NotConfigured => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 
