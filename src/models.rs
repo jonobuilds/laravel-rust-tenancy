@@ -104,7 +104,7 @@ pub trait BelongsToTenant: TenantModel {
         let key = tenancy::require_key()?;
         let table = <Self as Model>::META.table;
         Ok(
-            match scoped_predicate(table, Self::TENANT_COLUMN.name(), &key) {
+            match scoped_predicate(table, Self::TENANT_COLUMN.name(), &key)? {
                 Some(predicate) => Self::unscoped().filter(predicate),
                 None => Self::unscoped().filter(Self::TENANT_COLUMN.eq(key)),
             },
@@ -515,13 +515,19 @@ impl<M: Model> PartialEq for TenantRef<M> {
 }
 
 /// `table.column = 'key'` as SQL text, so that the single-database guard can see which tenant a
-/// mass update or delete is scoped to. Bound values are invisible to query hooks. The key is
-/// validated (`[a-z0-9_-]`), so it can't break out of the literal. `None` when the table or
-/// column name isn't a plain identifier; the caller then binds the key, and the guard can't
-/// recognise mass writes on that table.
-fn scoped_predicate(table: &str, column: &str, key: &str) -> Option<laravel::db::Raw> {
-    use laravel::db::sqlx::SqlSafeStr as _;
-
+/// mass update or delete is scoped to. Bound values are invisible to query hooks.
+///
+/// The key is re-validated here, at the point it becomes an SQL literal, even though every scope
+/// already holds a validated key: a key that isn't `[a-z0-9_-]{1,64}` fails with
+/// [`TenancyError::InvalidKey`] before any SQL text exists. `Ok(None)` when the table or column
+/// name isn't a plain identifier; the caller then binds the key, and the guard can't recognise
+/// mass writes on that table, so it refuses them.
+fn scoped_predicate(
+    table: &str,
+    column: &str,
+    key: &str,
+) -> laravel::Result<Option<laravel::db::Raw>> {
+    let key = crate::TenantKey::parse(key)?;
     let plain = |name: &str| {
         name.bytes()
             .next()
@@ -530,14 +536,21 @@ fn scoped_predicate(table: &str, column: &str, key: &str) -> Option<laravel::db:
                 .bytes()
                 .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
     };
-    let key_is_safe = crate::TenantKey::is_valid(key);
-    if !(plain(table) && plain(column) && key_is_safe) {
-        return None;
+    if !(plain(table) && plain(column)) {
+        return Ok(None);
     }
+    Ok(Some(literal_predicate(table, column, &key)))
+}
+
+/// The SQL text of `table.column = 'key'`. Takes a [`TenantKey`](crate::TenantKey), so only a
+/// validated key can reach the literal.
+fn literal_predicate(table: &str, column: &str, key: &crate::TenantKey) -> laravel::db::Raw {
+    use laravel::db::sqlx::SqlSafeStr as _;
+
     // `#[doc(hidden)]` in the framework: the only way to put runtime SQL text into a condition.
-    Some(laravel::db::Raw::__verbatim(
+    laravel::db::Raw::__verbatim(
         laravel::db::sqlx::AssertSqlSafe(format!("{table}.{column} = '{key}'")).into_sql_str(),
-    ))
+    )
 }
 
 /// A model's tenant table, and its tenant column for `belongs_to_tenant!`, registered at compile
@@ -557,3 +570,57 @@ pub(crate) fn registered_tenant_tables() -> impl Iterator<Item = String> {
 }
 
 inventory::collect!(__TenantTable);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Hostile strings pushed through the path where the key becomes an SQL literal are refused
+    /// with `InvalidKey` before any SQL text is built: `scoped_predicate` returns an error, and
+    /// `literal_predicate`, the only code that writes the literal, accepts only a `TenantKey`.
+    #[test]
+    fn hostile_keys_are_refused_before_the_literal_is_built() {
+        let hostile = [
+            "",
+            "acme'",
+            "acme' or '1' = '1",
+            "acme'; drop table posts; --",
+            "acme/*",
+            "acme*/",
+            "acme\\",
+            "acme\0",
+            "acme\u{0}x",
+            "acme\u{2019}", // right single quotation mark
+            "acme\u{ff07}", // fullwidth apostrophe
+            "\u{0430}cme",  // Cyrillic a
+            "ａｃｍｅ",     // fullwidth letters
+            "acme\u{301}",  // combining accent
+            "acme\u{200b}", // zero-width space
+            "acme\n",
+            "acme $1",
+            "Acme",
+            &"a".repeat(65),
+        ];
+        for key in hostile {
+            let refused = scoped_predicate("posts", "tenant_id", key);
+            assert!(
+                matches!(
+                    refused.as_ref().map_err(|error| error.downcast_ref()),
+                    Err(Some(crate::TenancyError::InvalidKey { .. }))
+                ),
+                "{key:?} wasn't refused"
+            );
+        }
+        assert!(
+            scoped_predicate("posts", "tenant_id", "acme")
+                .unwrap()
+                .is_some()
+        );
+        // A table name that isn't a plain identifier binds the key instead of inlining it.
+        assert!(
+            scoped_predicate("Posts", "tenant_id", "acme")
+                .unwrap()
+                .is_none()
+        );
+    }
+}

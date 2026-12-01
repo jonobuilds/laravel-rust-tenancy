@@ -29,12 +29,22 @@ pub(crate) enum WriteKind {
     Delete,
 }
 
+/// The current tenant's key, re-validated: the guard compares it with an SQL literal, so it must
+/// be a key the literal could have been built from. `None` for central code, which isn't
+/// restricted, and for a mismatched scope, which the helpers refuse.
+fn scope_key() -> laravel::Result<Option<crate::TenantKey>> {
+    match tenancy::checked_key() {
+        Ok(Some(key)) => crate::TenantKey::parse(key).map(Some),
+        _ => Ok(None),
+    }
+}
+
 /// The guard, run before every query in single-database mode.
 pub(crate) fn check(sql: &str) -> laravel::Result<()> {
-    let Ok(Some(key)) = tenancy::checked_key() else {
-        // Central code isn't restricted, and a mismatched scope is refused by the helpers.
+    let Some(key) = scope_key()? else {
         return Ok(());
     };
+    let key = key.as_str();
     let normalised = normalise(sql);
     let referenced = referenced_tables(&normalised);
     let tenant_tables: Vec<(String, String)> = inventory::iter::<__TenantTable>
@@ -80,6 +90,7 @@ pub(crate) fn check(sql: &str) -> laravel::Result<()> {
         };
     };
 
+    let whitespace_normalised = sql.split_whitespace().collect::<Vec<_>>().join(" ");
     match verb {
         "insert" => {
             if tenancy::take_write(table, WriteKind::Insert) {
@@ -95,7 +106,6 @@ pub(crate) fn check(sql: &str) -> laravel::Result<()> {
             if tenancy::take_write(table, WriteKind::Update) {
                 return Ok(());
             }
-            let whitespace_normalised = sql.split_whitespace().collect::<Vec<_>>().join(" ");
             if has_alias(&normalised, table) {
                 return refuse(table, "updates through a table alias can't be checked");
             }
@@ -106,7 +116,7 @@ pub(crate) fn check(sql: &str) -> laravel::Result<()> {
                 &whitespace_normalised,
                 table,
                 column,
-                &key,
+                key,
                 referenced.len() == 1,
             ) {
                 Ok(())
@@ -118,12 +128,11 @@ pub(crate) fn check(sql: &str) -> laravel::Result<()> {
             if tenancy::take_write(table, WriteKind::Delete) {
                 return Ok(());
             }
-            let whitespace_normalised = sql.split_whitespace().collect::<Vec<_>>().join(" ");
             if is_scoped(
                 &whitespace_normalised,
                 table,
                 column,
-                &key,
+                key,
                 referenced.len() == 1,
             ) {
                 Ok(())
