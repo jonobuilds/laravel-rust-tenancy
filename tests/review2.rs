@@ -684,7 +684,6 @@ async fn sound_a_session_does_not_cross_between_the_central_domain_and_a_tenant(
 }
 
 #[laravel::test(app = scope_app)]
-#[ignore = "REVIEW-2 R2-8: a trailing dot on the central host passes `PreventAccessFromCentralDomains`"]
 async fn r2_8_prevent_access_from_central_domains_refuses_the_central_host_with_a_trailing_dot(
     app: Application,
 ) {
@@ -696,11 +695,12 @@ async fn r2_8_prevent_access_from_central_domains_refuses_the_central_host_with_
             .assert_status(404);
     }
 
-    // `example.test.` is the same host in DNS. Safe: 404. Today: 200.
+    // `example.test.` is the same host in DNS. Safe: 404.
     let response = app
         .get("/tenant-only")
         .header("host", "example.test.")
         .await;
+    response.assert_status(404);
     assert!(
         !response.text().contains("tenant only"),
         "the central host with a trailing dot reached a tenant-only route"
@@ -713,8 +713,10 @@ fn sound_the_subdomain_resolver_ignores_host_tricks() {
     let key = |host: &str| resolver.key_for_host(host, &[]);
 
     assert_eq!(key("ACME.Example.COM").as_deref(), Some("acme"));
-    // A lookalike suffix, a host that only contains the central domain, nested subdomains, an
-    // empty label and a trailing dot resolve no tenant.
+    // A trailing dot is the same host in DNS (item 6, R2-8: one normalisation everywhere).
+    assert_eq!(key("acme.example.com.").as_deref(), Some("acme"));
+    // A lookalike suffix, a host that only contains the central domain, nested subdomains and an
+    // empty label resolve no tenant.
     for host in [
         "acmeexample.com",
         "acme.notexample.com",
@@ -722,7 +724,7 @@ fn sound_the_subdomain_resolver_ignores_host_tricks() {
         "example.com.evil.com",
         "a.b.example.com",
         ".example.com",
-        "acme.example.com.",
+        "acme.example.com..",
         "example.com",
     ] {
         assert_eq!(key(host), None, "{host}");

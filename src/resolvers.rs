@@ -13,6 +13,36 @@ use laravel::http::Request;
 use crate::config::with_config;
 use crate::{TenancyError, Tenant, TenantKey};
 
+/// A host in the one form every resolver and central-domain check compares: ASCII lowercase,
+/// without a port, and without the trailing dot that DNS allows (`example.com.` is
+/// `example.com`).
+///
+/// ```
+/// use laravel_tenancy::resolvers::normalize_host;
+///
+/// assert_eq!(normalize_host("Acme.Example.COM."), "acme.example.com");
+/// assert_eq!(normalize_host("example.com:8080"), "example.com");
+/// assert_eq!(normalize_host("[::1]:8080"), "[::1]");
+/// assert_eq!(normalize_host("example.com.:443"), "example.com");
+/// ```
+#[must_use]
+pub fn normalize_host(host: &str) -> String {
+    let host = host.trim();
+    let without_port = if host.starts_with('[') {
+        // An IPv6 literal: the port, if any, follows the closing bracket.
+        host.find(']').map_or(host, |end| &host[..=end])
+    } else {
+        match host.rsplit_once(':') {
+            Some((name, port)) if port.bytes().all(|byte| byte.is_ascii_digit()) => name,
+            _ => host,
+        }
+    };
+    without_port
+        .strip_suffix('.')
+        .unwrap_or(without_port)
+        .to_ascii_lowercase()
+}
+
 /// Reads a tenant key from a request.
 ///
 /// Return `Ok(None)` when the request names no tenant. Keys that fail [`TenantKey`] validation
@@ -285,10 +315,10 @@ impl SubdomainResolver {
     #[must_use]
     pub fn key_for_host(&self, host: &str, config_domains: &[String]) -> Option<String> {
         let domains = self.central_domains.as_deref().unwrap_or(config_domains);
-        let host = host.to_ascii_lowercase();
+        let host = normalize_host(host);
 
         domains.iter().find_map(|domain| {
-            let domain = domain.to_ascii_lowercase();
+            let domain = normalize_host(domain);
             let subdomain = host.strip_suffix(&domain)?.strip_suffix('.')?;
 
             (!subdomain.is_empty() && !subdomain.contains('.')).then(|| subdomain.to_owned())
@@ -337,8 +367,8 @@ where
     F: Fn(String) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = laravel::Result<Option<String>>> + Send,
 {
-    /// A resolver that passes the request's host, in lowercase and without its port, to
-    /// `lookup`.
+    /// A resolver that passes the request's host, as [`normalize_host`] gives it (lowercase,
+    /// without its port or a trailing dot), to `lookup`.
     pub fn new(lookup: F) -> Self {
         Self { lookup }
     }
@@ -350,7 +380,7 @@ where
     Fut: Future<Output = laravel::Result<Option<String>>> + Send,
 {
     async fn resolve(&self, request: &Request) -> laravel::Result<Option<String>> {
-        (self.lookup)(request.host().to_ascii_lowercase()).await
+        (self.lookup)(normalize_host(&request.host())).await
     }
 }
 

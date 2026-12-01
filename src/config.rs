@@ -95,8 +95,9 @@ impl Default for TenancyConfig {
 }
 
 impl TenancyConfig {
-    /// Whether `host` is one of the [central domains](Self::central_domains), ignoring ASCII
-    /// case.
+    /// Whether `host` is one of the [central domains](Self::central_domains). Both sides are
+    /// compared through [`normalize_host`](crate::resolvers::normalize_host), so case, a port and
+    /// a trailing dot don't matter.
     ///
     /// ```
     /// use laravel_tenancy::TenancyConfig;
@@ -105,13 +106,15 @@ impl TenancyConfig {
     /// config.central_domains = vec!["example.com".into()];
     ///
     /// assert!(config.is_central_domain("Example.COM"));
+    /// assert!(config.is_central_domain("example.com."));
     /// assert!(!config.is_central_domain("acme.example.com"));
     /// ```
     #[must_use]
     pub fn is_central_domain(&self, host: &str) -> bool {
+        let host = crate::resolvers::normalize_host(host);
         self.central_domains
             .iter()
-            .any(|domain| domain.eq_ignore_ascii_case(host))
+            .any(|domain| crate::resolvers::normalize_host(domain) == host)
     }
 }
 
