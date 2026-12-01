@@ -793,7 +793,7 @@ fn sound_the_subdomain_resolver_ignores_host_tricks() {
 }
 
 #[test]
-fn sound_keys_reject_unicode_and_length_tricks_and_keep_case() {
+fn sound_keys_reject_unicode_length_and_case_tricks() {
     for key in [
         "",
         "ａｃｍｅ",
@@ -805,14 +805,13 @@ fn sound_keys_reject_unicode_and_length_tricks_and_keep_case() {
         "acme x",
         "acme\"",
         &"a".repeat(65),
+        // Lowercase only: an uppercase key is rejected, not folded.
+        "Acme",
+        "ACME",
+        "acmE",
     ] {
         assert!(TenantKey::parse(key).is_err(), "{key:?} was accepted");
     }
-    // Case is kept, so `Acme` and `acme` are different tenants with different names everywhere.
-    assert_ne!(
-        TenantKey::parse("Acme").unwrap(),
-        TenantKey::parse("acme").unwrap()
-    );
 
     // The longest key doesn't fit after the prefix, and is refused rather than truncated into
     // another tenant's database name.
@@ -824,14 +823,6 @@ fn sound_keys_reject_unicode_and_length_tricks_and_keep_case() {
         error.downcast_ref(),
         Some(TenancyError::DatabaseNameTooLong { .. })
     ));
-    assert_ne!(
-        config
-            .database_name(&TenantKey::parse("Acme").unwrap())
-            .unwrap(),
-        config
-            .database_name(&TenantKey::parse("acme").unwrap())
-            .unwrap()
-    );
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -15,7 +15,7 @@
 pub trait Tenant: Send + Sync + Clone + 'static {
     /// A stable identifier, stored in context and in job payloads.
     ///
-    /// It must be 1 to 64 ASCII letters, digits, `_` or `-`. [`tenancy::run`](crate::tenancy::run)
+    /// It must be 1 to 64 lowercase ASCII letters, digits, `_` or `-` (`[a-z0-9_-]`); an uppercase key is rejected, not folded. [`tenancy::run`](crate::tenancy::run)
     /// rejects any other key.
     fn tenant_key(&self) -> String;
 

@@ -307,39 +307,23 @@ async fn a_tenant_keyed_template_is_refused_with_connection_name_taken(_app: App
 // Keys that differ only in case.
 // ---------------------------------------------------------------------------------------------
 
-fn case_app() -> Application {
-    database_builder(&url_or_unreachable(), |_| {}).create()
-}
-
-/// On PostgreSQL, `Acme` and `acme` get distinct database and connection names, and each reads
-/// its own database. Case-insensitive servers (MySQL on some platforms) aren't testable here.
-#[laravel::test(app = case_app)]
-async fn keys_that_differ_only_in_case_reach_their_own_databases_on_postgres(_app: Application) {
-    let Some(url) =
-        database_url("keys_that_differ_only_in_case_reach_their_own_databases_on_postgres")
-    else {
-        return;
-    };
-    let lower = process_key("scase");
-    let upper = lower.replacen("scase", "SCASE", 1);
-    let config = laravel::config();
-    let tenancy_config = config.section::<TenancyConfig>();
-    let name = |key: &str| {
-        tenancy_config
-            .database_name(&TenantKey::parse(key).unwrap())
-            .unwrap()
-    };
-    assert_ne!(name(&lower), name(&upper));
-
-    with_keys(&url, vec![lower, upper], |teams| async move {
-        for team in &teams {
-            let database = Box::pin(tenancy::run(team, current_database()))
-                .await
-                .unwrap();
-            assert_eq!(database, format!("{PREFIX}{}", team.0));
-        }
-    })
-    .await;
+/// Keys are lowercase-only, so keys can't differ only in case: `Acme` is rejected at every entry
+/// point, never folded into `acme`. (This replaces the case-insensitive-database suspicion.)
+#[laravel::test(app = unreachable_app)]
+async fn uppercase_keys_are_rejected_not_folded(_app: Application) {
+    for key in ["Acme", "ACME", "acmE"] {
+        let error = TenantKey::parse(key).unwrap_err();
+        assert!(
+            matches!(error.downcast_ref(), Some(TenancyError::InvalidKey { .. })),
+            "{key}: {error}"
+        );
+        let error = tenancy::run(&Team(key.into()), async {}).await.unwrap_err();
+        assert!(
+            matches!(error.downcast_ref(), Some(TenancyError::InvalidKey { .. })),
+            "{key}: {error}"
+        );
+    }
+    tenancy::run(&Team("acme".into()), async {}).await.unwrap();
 }
 
 // ---------------------------------------------------------------------------------------------

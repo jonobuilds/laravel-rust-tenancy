@@ -23,8 +23,10 @@ pub enum TenancyError {
     #[error("no tenant is set; run tenant-scoped work inside `tenancy::run`")]
     NoTenant,
 
-    /// A tenant key isn't 1 to 64 ASCII letters, digits, `_` or `-`.
-    #[error("invalid tenant key `{key}`: expected 1 to 64 ASCII letters, digits, `_` or `-`")]
+    /// A tenant key isn't 1 to 64 lowercase ASCII letters, digits, `_` or `-`.
+    #[error(
+        "invalid tenant key `{key}`: expected 1 to 64 lowercase ASCII letters, digits, `_` or `-` (`[a-z0-9_-]`)"
+    )]
     InvalidKey {
         /// The rejected key, truncated to 64 characters.
         key: String,

@@ -516,7 +516,7 @@ impl<M: Model> PartialEq for TenantRef<M> {
 
 /// `table.column = 'key'` as SQL text, so that the single-database guard can see which tenant a
 /// mass update or delete is scoped to. Bound values are invisible to query hooks. The key is
-/// validated (`[A-Za-z0-9_-]`), so it can't break out of the literal. `None` when the table or
+/// validated (`[a-z0-9_-]`), so it can't break out of the literal. `None` when the table or
 /// column name isn't a plain identifier; the caller then binds the key, and the guard can't
 /// recognise mass writes on that table.
 fn scoped_predicate(table: &str, column: &str, key: &str) -> Option<laravel::db::Raw> {

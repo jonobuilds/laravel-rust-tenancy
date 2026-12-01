@@ -209,7 +209,7 @@ Each one needs a test.
 2. Two concurrent requests for different tenants never see each other's connection or context. Test with interleaved awaits.
 3. A job dispatched under tenant A runs under tenant A, including after a retry, and including when the same request dispatches jobs for tenant B concurrently.
 4. `tenancy::central` inside a tenant scope restores the tenant afterwards, including on panic or early return.
-5. Tenant keys are validated against `[A-Za-z0-9_-]{1,64}` before they're used in a connection name, database name or cache key. Database names are never built from unvalidated input.
+5. Tenant keys are validated against `[a-z0-9_-]{1,64}` (lowercase only; uppercase is rejected, not folded) before they're used in a connection name, database name or cache key. Database names are never built from unvalidated input.
 6. Raw `tokio::spawn` loses the scope. Document this prominently, and provide `tenancy::spawn`, which carries it.
 7. In database-per-tenant mode, the application doesn't boot while a database-backed session, cache, queue, feature or workflow driver has no explicit connection.
 

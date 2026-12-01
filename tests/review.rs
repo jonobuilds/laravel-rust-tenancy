@@ -590,16 +590,17 @@ async fn f4_the_central_database_is_read_the_way_the_driver_reads_it(_app: Appli
 // ---------------------------------------------------------------------------------------------
 
 #[derive(Clone)]
-struct CaseFolded(String);
+struct HyphenStripped(String);
 
-impl Tenant for CaseFolded {
+impl Tenant for HyphenStripped {
     fn tenant_key(&self) -> String {
         self.0.clone()
     }
 
-    // A plausible override: connection names in lower case.
+    // A plausible override: connection names without hyphens. (Keys are lowercase-only, so
+    // the original case-folding override can no longer collide.)
     fn connection_name(&self) -> String {
-        format!("tenant_{}", self.0.to_lowercase())
+        format!("tenant_{}", self.0.replace('-', ""))
     }
 }
 
@@ -609,11 +610,11 @@ fn registry_app() -> Application {
 
 #[laravel::test(app = registry_app)]
 async fn f8_two_tenants_never_share_a_registered_connection(_app: Application) {
-    tenancy::run(&CaseFolded("Acme".into()), async {})
+    tenancy::run(&HyphenStripped("ac-me".into()), async {})
         .await
         .unwrap();
     let mut ran = false;
-    let error = tenancy::run(&CaseFolded("acme".into()), async { ran = true })
+    let error = tenancy::run(&HyphenStripped("acme".into()), async { ran = true })
         .await
         .unwrap_err();
 
@@ -626,7 +627,7 @@ async fn f8_two_tenants_never_share_a_registered_connection(_app: Application) {
         "{error}"
     );
     assert!(
-        url_of("tenant_acme").ends_with(&format!("/{PREFIX}Acme")),
+        url_of("tenant_acme").ends_with(&format!("/{PREFIX}ac-me")),
         "the registered connection changed"
     );
 }
