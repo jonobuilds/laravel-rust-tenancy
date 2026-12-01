@@ -75,7 +75,7 @@ use crate::{TenancyError, TenantKey, tenancy};
 /// ```
 /// use laravel_tenancy::jobs::JobTenant;
 ///
-/// let central = JobTenant::current();
+/// let central = JobTenant::current()?;
 /// assert_eq!(central.key(), None);
 /// assert_eq!(serde_json::to_string(&central).unwrap(), r#"{"central":true}"#);
 ///
@@ -85,6 +85,7 @@ use crate::{TenancyError, TenantKey, tenancy};
 /// assert!(serde_json::from_str::<JobTenant>("null").is_err());
 /// assert!(serde_json::from_str::<JobTenant>("\"../etc\"").is_err());
 /// assert!(serde_json::from_str::<JobTenant>(r#"{"central":false}"#).is_err());
+/// # Ok::<_, laravel::Error>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "Stored", into = "Stored")]
@@ -100,9 +101,22 @@ enum Stored {
 
 impl JobTenant {
     /// The current tenant, or a central job when no tenant is set.
-    #[must_use]
-    pub fn current() -> Self {
-        Self(tenancy::current_tenant_key())
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TenancyError::TenantConnectionWithoutTenant`] when no tenant key is in scope but
+    /// the default connection reaches a tenant's database. That happens in a task started with
+    /// `laravel::task::spawn` inside a tenant scope, which keeps the tenant's connection but not
+    /// the tenant. Recording a central job there would run tenant work centrally. Use
+    /// [`tenancy::spawn`] instead.
+    pub fn current() -> laravel::Result<Self> {
+        if let Some(key) = tenancy::current_tenant_key() {
+            return Ok(Self(Some(key)));
+        }
+        if let Some(connection) = crate::connections::tenant_connection_in_use() {
+            return Err(TenancyError::TenantConnectionWithoutTenant { connection }.into_error());
+        }
+        Ok(Self(None))
     }
 
     /// The current tenant, for jobs that must not run centrally.
@@ -112,7 +126,7 @@ impl JobTenant {
     /// Returns [`TenancyError::NoTenant`] when no tenant is set.
     #[track_caller]
     pub fn require() -> laravel::Result<Self> {
-        let tenant = Self::current();
+        let tenant = Self::current()?;
         if tenant.0.is_none() {
             return Err(TenancyError::NoTenant.into_error());
         }

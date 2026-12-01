@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use laravel::config::database::{ConnectionConfig, Source};
 use laravel::db::Driver;
 
+use crate::config::with_config;
 use crate::{TenancyConfig, TenancyError, TenantKey};
 
 /// The tenant connections registered with the application's database manager.
@@ -185,7 +186,30 @@ fn central_database(config: &TenancyConfig) -> Option<String> {
         .central_connection
         .clone()
         .unwrap_or_else(|| laravel::config().database.default.clone());
-    let source = laravel::db::manager().configuration(&name).ok()?.source;
+    database_of(&name)
+}
+
+/// In database-per-tenant mode, the current default connection when it reaches a tenant's
+/// database: one whose name has the tenant prefix and isn't the central database.
+pub(crate) fn tenant_connection_in_use() -> Option<String> {
+    laravel::context::Context::current()?;
+    let config = with_config(Clone::clone).ok()?;
+    if config.mode != crate::Mode::Database || config.database_prefix.is_empty() {
+        return None;
+    }
+    let name = laravel::db::manager().default_connection_name();
+    let database = database_of(&name)?;
+    let is_tenant = database.starts_with(&config.database_prefix)
+        && Some(&database) != central_database(&config).as_ref();
+    is_tenant.then_some(name)
+}
+
+/// A connection's database name, as the driver reads it from its configuration.
+fn database_of(connection: &str) -> Option<String> {
+    let source = laravel::db::manager()
+        .configuration(connection)
+        .ok()?
+        .source;
     match source {
         #[cfg(feature = "postgres")]
         Source::Url(url) if url.starts_with("postgres") => url

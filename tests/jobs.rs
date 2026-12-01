@@ -404,5 +404,5 @@ async fn require_refuses_to_capture_outside_a_tenant() {
         error.downcast_ref(),
         Some(laravel_tenancy::TenancyError::NoTenant)
     ));
-    assert_eq!(JobTenant::current(), JobTenant::central());
+    assert_eq!(JobTenant::current().unwrap(), JobTenant::central());
 }

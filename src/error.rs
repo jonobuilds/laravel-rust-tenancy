@@ -207,6 +207,16 @@ pub enum TenancyError {
         reason: &'static str,
     },
 
+    /// No tenant key is in scope, but the default connection reaches a tenant's database, as in a
+    /// task from `laravel::task::spawn` inside a tenant scope.
+    #[error(
+        "connection `{connection}` is a tenant's, but no tenant is in scope; spawn with `tenancy::spawn`"
+    )]
+    TenantConnectionWithoutTenant {
+        /// The connection.
+        connection: String,
+    },
+
     /// A PostgreSQL-only operation was given a connection to another database.
     #[error("connection `{connection}` isn't PostgreSQL; {operation} needs PostgreSQL")]
     NotPostgres {
@@ -246,6 +256,7 @@ impl TenancyError {
             | Self::UnsupportedTemplate { .. }
             | Self::ConnectionNameTaken { .. }
             | Self::NotEnumerable
+            | Self::TenantConnectionWithoutTenant { .. }
             | Self::UncheckedTenantWrite { .. }
             | Self::TenantFlush
             | Self::ConnectionNameConflict { .. }

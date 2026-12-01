@@ -33,7 +33,7 @@ TENANCY_TEST_DATABASE_URL=postgres://tenancy_test@127.0.0.1:5432/postgres cargo 
 | F10 | Low, fixed | A job payload without its `tenant` field decodes as a central job | A tampered payload, or a job struct that gained the field while jobs were queued |
 | F11 | Low | A task from `tenancy::spawn` that outlives its scope holds no lease, so its connection can be evicted under it. It then fails closed | A detached `tenancy::spawn` task |
 | F12 | Low, deferred to 0.2 | Relation queries filter by foreign key only, so a child row of another tenant attached to a parent is returned | A cross-tenant foreign key already exists, for example one written through F3 |
-| F13 | Low | Inside a spawned task, `JobTenant::current()` records a central job, while the task's queries still go to the tenant's database | A job built inside `laravel::task::spawn` or a context-scoped `tokio::spawn` |
+| F13 | Low, fixed | Inside a spawned task, `JobTenant::current()` records a central job, while the task's queries still go to the tenant's database | A job built inside `laravel::task::spawn` or a context-scoped `tokio::spawn` |
 
 ---
 
@@ -214,7 +214,7 @@ This needs a cross-tenant foreign key to exist already (for example through F3, 
 
 `Context::scope` re-applies the database default captured with the context (`core/context/mod.rs:254`). So `laravel::task::spawn`, or a `tokio::spawn(context.scope(..))` started inside a tenant scope, keeps the **tenant's database** but loses the **tenant key**. `JobTenant::current()` there records a central job, which then writes to central. `JobTenant::require()` fails closed.
 
-**Direction:** document the split state next to the `tokio::spawn` warning, and recommend `require()` over `current()` for tenant jobs.
+**Fixed:** `JobTenant::current()` is now fallible. When no tenant key is in scope but the default connection reaches a tenant's database (prefixed and not central, read from the connection's configuration), it fails with `TenantConnectionWithoutTenant` instead of recording a central job. The test also checks that `tenancy::spawn` keeps the tenant, and that central code still records central jobs.
 
 ---
 

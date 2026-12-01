@@ -139,7 +139,7 @@ impl SendInvoice {
 SendInvoice { tenant: JobTenant::require()?, invoice_id: 7 }.dispatch().await?;
 ```
 
-- `JobTenant::require()` errors outside a tenant scope. `JobTenant::current()` records a central job instead.
+- `JobTenant::require()` errors outside a tenant scope. `JobTenant::current()` records a central job instead, except when the default connection is a tenant's but no tenant is in scope (a `laravel::task::spawn` task inside a tenant scope): then it errors rather than send tenant work to central.
 - **`failed` hooks and batch or chain callbacks run outside the tenant.** Laravel doesn't run job middleware around them. Re-enter the tenant explicitly from the stored key, and give callbacks a `JobTenant` field:
 
   ```rust

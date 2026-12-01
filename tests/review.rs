@@ -1145,7 +1145,6 @@ async fn sound_spawned_tasks_stay_on_the_tenant_database_without_the_key(_app: A
 // ---------------------------------------------------------------------------------------------
 
 #[laravel::test(app = registry_app)]
-#[ignore = "REVIEW F13: JobTenant::current() in a framework-spawned task records a central job"]
 async fn f13_a_job_built_in_a_spawned_task_keeps_the_tenant(_app: Application) {
     let (captured, connection) = tenancy::run(&Team("a".into()), async {
         laravel::task::spawn(async {
@@ -1160,14 +1159,30 @@ async fn f13_a_job_built_in_a_spawned_task_keeps_the_tenant(_app: Application) {
     .await
     .unwrap();
 
-    // The task still queries tenant `a`'s database...
+    // The task still queries tenant `a`'s database, so recording a central job is refused.
     assert_eq!(connection, "tenant_a");
-    // ...but a job it dispatches would run centrally. Safe behaviour: the tenant, or an error.
-    assert_ne!(
-        captured,
-        JobTenant::central(),
-        "the job was recorded as central"
+    let error = captured.unwrap_err();
+    assert!(
+        matches!(
+            error.downcast_ref(),
+            Some(TenancyError::TenantConnectionWithoutTenant { .. })
+        ),
+        "{error}"
     );
+
+    // With tenancy::spawn, the task keeps the tenant.
+    let captured = tenancy::run(&Team("a".into()), async {
+        tenancy::spawn(async { JobTenant::current() })
+            .await
+            .unwrap()
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(captured.key().map(TenantKey::as_str), Some("a"));
+
+    // Central code still records central jobs.
+    assert_eq!(JobTenant::current().unwrap(), JobTenant::central());
 }
 
 #[test]
