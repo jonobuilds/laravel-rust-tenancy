@@ -52,6 +52,8 @@
 //! silently deleted as "missing models". `TenantAware` can't detect model fields or prevent
 //! either outcome. Store tenant models' **keys** in a tenant job, and load the rows in `handle`.
 
+use std::future::Future;
+
 use laravel::queue::{Attempt, Middleware, Next};
 use serde::{Deserialize, Serialize};
 
@@ -112,6 +114,55 @@ impl JobTenant {
     #[must_use]
     pub const fn key(&self) -> Option<&TenantKey> {
         self.0.as_ref()
+    }
+
+    /// Run `future` as this tenant, loading it with `finder`, or centrally for a central job.
+    ///
+    /// Use it where [`TenantAware`] can't reach: Laravel doesn't wrap a job's `failed` hook in
+    /// job middleware, and batch and chain callbacks (`then`, `catch`, `finally`) have no
+    /// middleware at all. Without it, they run with no tenant, on the central connection. Give
+    /// callbacks a `JobTenant` field too.
+    ///
+    /// ```no_run
+    /// use laravel::queue::{Batch, callback};
+    /// use laravel_tenancy::jobs::JobTenant;
+    /// # use laravel_tenancy::resolvers::TenantFinder;
+    /// # fn teams() -> impl TenantFinder { laravel_tenancy::resolvers::find_with(|_key| async { Ok(None::<Team>) }) }
+    /// # #[derive(Clone)] struct Team;
+    /// # impl laravel_tenancy::Tenant for Team { fn tenant_key(&self) -> String { String::new() } }
+    ///
+    /// #[derive(laravel::queue::Queueable)]
+    /// pub struct ImportFinished { tenant: JobTenant }
+    ///
+    /// #[callback(name = "imports.finished")]
+    /// impl ImportFinished {
+    ///     async fn then(self, _batch: &Batch) -> laravel::Result<()> {
+    ///         self.tenant.scope(&teams(), async {
+    ///             // Runs as the tenant, on its database.
+    ///             Ok(())
+    ///         })
+    ///         .await?
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns the finder's error, [`TenancyError::TenantNotFound`] when the finder no longer
+    /// knows the tenant, or an error from entering the tenant scope.
+    pub async fn scope<F, Fut>(&self, finder: &F, future: Fut) -> laravel::Result<Fut::Output>
+    where
+        F: TenantFinder,
+        Fut: Future,
+    {
+        let Some(key) = &self.0 else {
+            return Ok(tenancy::central(future).await);
+        };
+        let tenant = finder
+            .find(key)
+            .await?
+            .ok_or_else(|| TenancyError::TenantNotFound.into_error())?;
+        tenancy::run(&tenant, future).await
     }
 }
 

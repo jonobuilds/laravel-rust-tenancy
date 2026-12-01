@@ -886,7 +886,7 @@ impl AlwaysFails {
     }
 
     async fn failed(self, _error: &laravel::Error) -> laravel::Result<()> {
-        record("failed").await
+        self.tenant.scope(&teams(), record("failed")).await?
     }
 }
 
@@ -914,8 +914,7 @@ struct BatchDone {
 #[laravel::queue::callback(name = "tenancy_review.batch_done")]
 impl BatchDone {
     async fn then(self, _batch: &Batch) -> laravel::Result<()> {
-        let _ = self.tenant;
-        record("batch then").await
+        self.tenant.scope(&teams(), record("batch then")).await?
     }
 }
 
@@ -947,7 +946,6 @@ fn hooks_app() -> Application {
 }
 
 #[laravel::test(app = hooks_app)]
-#[ignore = "REVIEW F5: failed hooks and batch callbacks run with no tenant"]
 async fn f5_failed_hooks_and_batch_callbacks_run_as_the_tenant(app: Application) {
     let Some(url) = database_url("f5") else {
         return;

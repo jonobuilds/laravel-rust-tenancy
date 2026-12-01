@@ -109,3 +109,32 @@ Any one of these would be enough:
 1. In `StoreDefinition` or the container, give a driver factory the **raw `Arc<dyn Store>`** of another configured store, for example `definition.inner_store("redis")`.
 2. Export constructors for the built-in stores (`DatabaseStore::new(config)`, `RedisStore::new(config)`).
 3. A per-call **key hook** on `Repository` or `CacheManager`, such as `with_key_scope(|| -> Option<String>)`, applied after the configured prefix.
+
+---
+
+# Draft upstream issue 4: not posted
+
+Target: https://github.com/laravel/rust-framework
+
+**Title:** Run job middleware around `failed` hooks and batch/chain callbacks, or give them a hook
+
+**Version:** `laravel-rust` 0.1.2
+
+### What I'm trying to do
+
+A multi-tenancy package switches the database connection and tenant context in job middleware, so a job's `handle` runs as its tenant. A job's `failed` hook, and a batch's or chain's `then`, `catch` and `finally` callbacks, usually touch the same tenant's data, for example marking the tenant's import as failed.
+
+### What happens today
+
+- The job middleware docs say middleware don't wrap the job's `failed` hook.
+- The `Callback` trait (`laravel-rust-queue/src/queue/callback.rs`) has no middleware at all.
+- These run with whatever context the worker has, which is central. Raw queries and models silently use the central database.
+
+The package works around it with an explicit helper (`JobTenant::scope`), but every application must remember to call it in every hook and callback.
+
+### Proposal
+
+Either of these would be enough:
+
+1. Run the job's `middleware()` around `failed` too, perhaps opt-in with `#[job(middleware_wraps_failed)]`.
+2. Add `fn middleware(&self) -> MiddlewareGroup` to `Callback`, as `Job` has, and run it around `then`, `catch` and `finally`.

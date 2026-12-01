@@ -140,6 +140,13 @@ SendInvoice { tenant: JobTenant::require()?, invoice_id: 7 }.dispatch().await?;
 ```
 
 - `JobTenant::require()` errors outside a tenant scope. `JobTenant::current()` records a central job instead.
+- **`failed` hooks and batch or chain callbacks run outside the tenant.** Laravel doesn't run job middleware around them. Re-enter the tenant explicitly from the stored key, and give callbacks a `JobTenant` field:
+
+  ```rust
+  async fn failed(self, _error: &laravel::Error) -> laravel::Result<()> {
+      self.tenant.scope(&Teams, async { /* as the tenant */ Ok(()) }).await?
+  }
+  ```
 - A job for a tenant that no longer exists fails without running.
 - **Warning: model fields in tenant jobs fail silently in database-per-tenant mode.** The worker reloads a job's model fields *before* any job middleware runs, so on the **central** connection, outside the tenant scope. If the central database happens to have a row with the same key, the job runs with that **wrong row**, with no error. If it doesn't, the job is **deleted** as "missing models", again with no error (unless it sets `fail_when_missing_models`). The package can't detect or prevent either (see `UPSTREAM_ISSUE.md`, issue 2). A test demonstrates the wrong-row case.
 

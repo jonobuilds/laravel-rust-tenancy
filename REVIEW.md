@@ -25,7 +25,7 @@ TENANCY_TEST_DATABASE_URL=postgres://tenancy_test@127.0.0.1:5432/postgres cargo 
 | F2 | **High**, fixed | A template URL with `?dbname=` sends every tenant to the template's database | The template URL uses the `dbname` query parameter |
 | F3 | **High**, mitigated | Writes started from `for_tenant()`, and `Model::upsert`/`insert`, don't check the tenant column. Tenant B can overwrite tenant A's rows or move rows into A. The README presents `for_tenant()` as the safe path for these writes | Single-database mode. Code passes a tenant column value it didn't take from `require_key()`, or uses `upsert` |
 | F4 | **High**, fixed | `database_prefix = ""` is accepted. It turns off the manager's guard and lets a tenant key name any database, including the central one | The prefix is configured empty |
-| F5 | Medium | A job's `failed` hook and batch or chain callbacks run with no tenant, on the central connection | Tenant jobs use `failed`, or batches with callbacks |
+| F5 | Medium, fixed | A job's `failed` hook and batch or chain callbacks run with no tenant, on the central connection | Tenant jobs use `failed`, or batches with callbacks |
 | F6 | Medium, fixed | Framework features that use the plain cache share keys across tenants. Password reset tokens are keyed by user ID, and user IDs repeat across tenant databases | Database-per-tenant mode with Laravel's password broker, or any other framework cache use keyed by user ID |
 | F7 | Medium, mitigated | `Model::first_or_create` searches every tenant's rows and can return another tenant's row | Single-database mode, and the condition matches another tenant's row |
 | F8 | Medium, fixed | The connection registry reuses a registered name without checking which tenant it was registered for, so two tenants with the same `connection_name()` share a database | An overridden `connection_name()` that isn't one-to-one |
@@ -134,7 +134,7 @@ The first attempt at the mass-update test was blocked by the `(tenant_id, slug)`
 
 Tenant helpers fail closed (`NoTenant`). Raw queries, and models in database-per-tenant mode, **silently use the central database**: a `failed` hook that marks a tenant's invoice as failed writes to central.
 
-**Direction:** provide `tenancy::job_scope(&self.tenant, finder, async { .. })` for use inside `failed` and callbacks. Document that both run centrally. Have callbacks carry a `JobTenant`.
+**Fixed:** `JobTenant::scope(&finder, future)` re-enters the stored tenant, or runs centrally for a central job, inside `failed` and callbacks. The README documents the pattern, and upstream issue 4 asks for middleware around both. The F5 test uses the helper and passes: all four steps run as the tenant, on its database.
 
 ### F6: Medium. Framework features keyed by user ID share the plain cache
 
