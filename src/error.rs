@@ -159,6 +159,18 @@ pub enum TenancyError {
         actual: Option<String>,
     },
 
+    /// In database-per-tenant mode, `database_prefix` is empty, so tenant keys would name
+    /// databases directly, and the database manager would have no prefix to restrict it.
+    #[error("database-per-tenant mode needs a non-empty `TenancyConfig::database_prefix`")]
+    EmptyDatabasePrefix,
+
+    /// A tenant's database is the central connection's database.
+    #[error("tenant database `{database}` is the central database")]
+    TenantIsCentral {
+        /// The database.
+        database: String,
+    },
+
     /// A PostgreSQL-only operation was given a connection to another database.
     #[error("connection `{connection}` isn't PostgreSQL; {operation} needs PostgreSQL")]
     NotPostgres {
@@ -198,6 +210,8 @@ impl TenancyError {
             | Self::UnsupportedTemplate { .. }
             | Self::ConnectionNameTaken { .. }
             | Self::NotEnumerable
+            | Self::EmptyDatabasePrefix
+            | Self::TenantIsCentral { .. }
             | Self::DatabaseMismatch { .. }
             | Self::ChunkOutOfOrder { .. }
             | Self::NotPostgres { .. } => StatusCode::INTERNAL_SERVER_ERROR,

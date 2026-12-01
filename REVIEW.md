@@ -24,7 +24,7 @@ TENANCY_TEST_DATABASE_URL=postgres://tenancy_test@127.0.0.1:5432/postgres cargo 
 | F1b | **High**, open | Single-database mode: tenant A's user is accepted on tenant B through remember-me cookies, password login and API-token guards (`tests/auth_replay.rs`, 3 ignored tests) | Single database with a shared users table |
 | F2 | **High**, fixed | A template URL with `?dbname=` sends every tenant to the template's database | The template URL uses the `dbname` query parameter |
 | F3 | **High** | Writes started from `for_tenant()`, and `Model::upsert`/`insert`, don't check the tenant column. Tenant B can overwrite tenant A's rows or move rows into A. The README presents `for_tenant()` as the safe path for these writes | Single-database mode. Code passes a tenant column value it didn't take from `require_key()`, or uses `upsert` |
-| F4 | **High** | `database_prefix = ""` is accepted. It turns off the manager's guard and lets a tenant key name any database, including the central one | The prefix is configured empty |
+| F4 | **High**, fixed | `database_prefix = ""` is accepted. It turns off the manager's guard and lets a tenant key name any database, including the central one | The prefix is configured empty |
 | F5 | Medium | A job's `failed` hook and batch or chain callbacks run with no tenant, on the central connection | Tenant jobs use `failed`, or batches with callbacks |
 | F6 | Medium | Framework features that use the plain cache share keys across tenants. Password reset tokens are keyed by user ID, and user IDs repeat across tenant databases | Database-per-tenant mode with Laravel's password broker, or any other framework cache use keyed by user ID |
 | F7 | Medium | `Model::first_or_create` searches every tenant's rows and can return another tenant's row | Single-database mode, and the condition matches another tenant's row |
@@ -106,7 +106,11 @@ The first attempt at the mass-update test was blocked by the `(tenant_id, slug)`
 - `database_name(key)` is then just the key.
 - Tenant keys often come from signup forms (subdomains), so a tenant called `laravel`, `postgres` or `app` gets the central database, and `tenants:drop-database` can drop it.
 
-**Direction:** reject an empty `database_prefix` in database-per-tenant mode at boot, and make `from_config` fail closed rather than unrestricted. Optionally, refuse tenant database names that equal the central or template connection's database.
+**Fixed:**
+- In database-per-tenant mode, an empty `database_prefix` fails boot with `EmptyDatabasePrefix`.
+- `PostgresDatabaseManager::from_config` always restricts to the prefix, and fails when it's empty.
+- A tenant whose database name equals the central connection's database is refused with `TenantIsCentral` before registration. The central database is read the way SQLx reads it, so `?dbname=` on the central URL counts.
+- Tests: `f4_an_empty_prefix_refuses_to_boot`, `f4_a_tenant_whose_database_is_the_central_one_is_refused` and `f4_the_central_database_is_read_the_way_the_driver_reads_it`.
 
 ### F5: Medium. `failed` hooks and batch or chain callbacks run outside the tenant
 

@@ -9,6 +9,7 @@ use crate::{Mode, TenancyConfig, TenancyError};
 /// Registers the package with an application.
 ///
 /// In [`Mode::Database`], the application fails to boot with
+/// [`TenancyError::EmptyDatabasePrefix`] when `database_prefix` is empty, and with
 /// [`TenancyError::CentralConnectionsUnset`] while any database-backed session, cache, queue,
 /// failed-job, batch, feature flag or workflow driver has no explicit connection. Without one,
 /// that driver would follow the tenant connection inside tenant scopes. The error lists every
@@ -52,9 +53,14 @@ impl ServiceProvider for TenancyServiceProvider {
 /// In [`Mode::Database`], fail when any database-backed driver has no explicit connection.
 fn check_central_connections(app: &Container) -> laravel::Result<()> {
     let config = app.config();
-    let mode = config.get::<TenancyConfig>().map(|tenancy| tenancy.mode);
-    if mode != Some(Mode::Database) {
+    let Some(tenancy) = config.get::<TenancyConfig>() else {
         return Ok(());
+    };
+    if tenancy.mode != Mode::Database {
+        return Ok(());
+    }
+    if tenancy.database_prefix.is_empty() {
+        return Err(TenancyError::EmptyDatabasePrefix.into_error());
     }
 
     let settings = missing_central_connections(config);

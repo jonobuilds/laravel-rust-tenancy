@@ -67,7 +67,7 @@ Binding the session doesn't check that the signed-in user belongs to the tenant.
 
 `tenancy::run` registers the tenant's connection on first use, copied from the `tenant_template` connection with the database name set to `database_prefix` + key (default `tenant_acme`). The future runs with that connection as its default. `tenancy::central` switches back to the central connection.
 
-Before a new tenant connection is registered, the package connects once and checks that the server reports the tenant's database (`verify_tenant_database`, on by default). A template URL with a `dbname` query parameter is refused, because it would override every tenant's database.
+Before a new tenant connection is registered, the package connects once and checks that the server reports the tenant's database (`verify_tenant_database`, on by default). A template URL with a `dbname` query parameter is refused, because it would override every tenant's database. `database_prefix` must not be empty in this mode (the app refuses to boot), and a tenant whose database would be the central connection's database is refused.
 
 ### Pin framework drivers to the central connection
 

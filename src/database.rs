@@ -129,12 +129,12 @@ mod postgres {
         }
 
         /// A manager for the application's central connection, restricted to
-        /// [`TenancyConfig::database_prefix`] unless that prefix is empty.
+        /// [`TenancyConfig::database_prefix`].
         ///
         /// # Errors
         ///
         /// Returns an error when the package isn't configured, the central connection isn't
-        /// defined or isn't PostgreSQL, or the prefix is invalid.
+        /// defined or isn't PostgreSQL, or the prefix is empty or invalid.
         ///
         /// # Panics
         ///
@@ -150,13 +150,8 @@ mod postgres {
                 Some(name) => laravel::db::connection(&name)?,
                 None => laravel::db::connection(&laravel::config().database.default)?,
             };
-            let manager = Self::new(admin)?;
-
-            if prefix.is_empty() {
-                Ok(manager)
-            } else {
-                manager.restrict_to_prefix(prefix)
-            }
+            // `restrict_to_prefix` refuses an empty prefix, so this never runs unrestricted.
+            Self::new(admin)?.restrict_to_prefix(prefix)
         }
 
         /// Refuse to create or drop any database whose name doesn't start with `prefix`.

@@ -72,6 +72,9 @@ impl TenantConnections {
             .configuration(&config.template_connection)
             .map_err(|_| unsupported(config, "it isn't defined"))?;
         let database = config.database_name(key)?;
+        if central_database(config).as_deref() == Some(database.as_str()) {
+            return Err(TenancyError::TenantIsCentral { database }.into_error());
+        }
         let tenant = tenant_config(template, &database, config)?;
         if config.verify_tenant_database {
             // Boxed: the query's future is large, and `tenancy::run` holds this one.
@@ -130,6 +133,30 @@ impl TenantConnections {
             manager.disconnect(&evicted);
             manager.remove_connection(&evicted);
         }
+    }
+}
+
+/// The central connection's database name, as the driver reads it from its configuration.
+fn central_database(config: &TenancyConfig) -> Option<String> {
+    let name = config
+        .central_connection
+        .clone()
+        .unwrap_or_else(|| laravel::config().database.default.clone());
+    let source = laravel::db::manager().configuration(&name).ok()?.source;
+    match source {
+        #[cfg(feature = "postgres")]
+        Source::Url(url) if url.starts_with("postgres") => url
+            .parse::<laravel::db::sqlx::postgres::PgConnectOptions>()
+            .ok()?
+            .get_database()
+            .map(str::to_owned),
+        Source::Url(url) => {
+            let url = url::Url::parse(&url).ok()?;
+            Some(url.path().trim_start_matches('/').to_owned()).filter(|name| !name.is_empty())
+        }
+        #[cfg(feature = "postgres")]
+        Source::Postgres(options) => options.get_database().map(str::to_owned),
+        _ => None,
     }
 }
 

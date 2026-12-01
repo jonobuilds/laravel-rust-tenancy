@@ -389,49 +389,74 @@ async fn f12_a_relation_only_returns_the_current_tenants_children(_app: Applicat
 // F4 (high): an empty `database_prefix` removes the drop guard and lets keys name any database.
 // ---------------------------------------------------------------------------------------------
 
-fn empty_prefix_app() -> Application {
-    database_app(UNREACHABLE_URL, |config| {
+#[laravel::test]
+async fn f4_an_empty_prefix_refuses_to_boot() {
+    let app = database_app(UNREACHABLE_URL, |config| {
         config.database_prefix = String::new();
+    });
+
+    let error = app.boot().await.unwrap_err();
+    assert!(
+        matches!(
+            error.downcast_ref(),
+            Some(TenancyError::EmptyDatabasePrefix)
+        ),
+        "{error}"
+    );
+}
+
+/// The prefix `tenancy_` makes tenant `unreachable`'s database `tenancy_unreachable`, which is
+/// the central connection's database.
+fn central_collision_app() -> Application {
+    database_app(UNREACHABLE_URL, |config| {
+        config.database_prefix = "tenancy_".into();
     })
 }
 
-#[laravel::test(app = empty_prefix_app)]
-#[ignore = "REVIEW F4: an empty database_prefix disables the guard"]
-async fn f4_an_empty_prefix_is_refused(_app: Application) {
-    // Nothing listens at the admin URL, so even the unguarded drop can't reach a server.
-    let manager = PostgresDatabaseManager::from_config();
-    let refused_drop = match &manager {
-        Ok(manager) => manager.drop("postgres").await.err().is_some_and(|error| {
-            matches!(
-                error.downcast_ref(),
-                Some(TenancyError::OutsidePrefix { .. })
-            )
-        }),
-        Err(_) => true,
-    };
-
-    // A tenant keyed like the central database would be routed to it. Connections are lazy, so
-    // this registers a connection without connecting.
-    let central_database = url::Url::parse(UNREACHABLE_URL)
-        .unwrap()
-        .path()
-        .trim_start_matches('/')
-        .to_owned();
-    let routed = tenancy::run(&Team(central_database.clone()), async {})
+#[laravel::test(app = central_collision_app)]
+async fn f4_a_tenant_whose_database_is_the_central_one_is_refused(_app: Application) {
+    let mut ran = false;
+    let error = tenancy::run(&Team("unreachable".into()), async { ran = true })
         .await
-        .is_ok()
-        .then(|| url_of(&format!("tenant_{central_database}")));
+        .unwrap_err();
 
-    // Safe behaviour: the manager refuses names outside a prefix, and a tenant can't be routed
-    // to a non-tenant database. Today: neither holds.
+    assert!(!ran);
     assert!(
-        refused_drop,
-        "an unprefixed manager tried to drop `postgres`"
+        matches!(
+            error.downcast_ref(),
+            Some(TenancyError::TenantIsCentral { .. })
+        ),
+        "{error}"
     );
-    assert_eq!(
-        routed, None,
-        "tenant `{central_database}` was routed to {routed:?}"
+}
+
+/// The central URL names its database with `dbname`, which overrides its path.
+fn central_dbname_app() -> Application {
+    database_builder_on(
+        UNREACHABLE_URL,
+        "postgres://tenancy@127.0.0.1:1/other?dbname=tenancy_app",
+        |config| {
+            config.database_prefix = "tenancy_".into();
+        },
+    )
+    .create()
+}
+
+#[laravel::test(app = central_dbname_app)]
+async fn f4_the_central_database_is_read_the_way_the_driver_reads_it(_app: Application) {
+    let error = tenancy::run(&Team("app".into()), async {})
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error.downcast_ref(),
+            Some(TenancyError::TenantIsCentral { .. })
+        ),
+        "{error}"
     );
+
+    // Tenant `other` maps to `tenancy_other`, which isn't the central database.
+    tenancy::run(&Team("other".into()), async {}).await.unwrap();
 }
 
 // ---------------------------------------------------------------------------------------------
