@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use laravel::config::database::{ConnectionConfig, Source};
+use laravel::db::Driver;
 
 use crate::{TenancyConfig, TenancyError, TenantKey};
 
@@ -50,49 +51,110 @@ impl TenantConnections {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Register the connection `name` for `key`'s database if it isn't registered, mark it in
-    /// use, and evict idle connections beyond the cache size.
-    pub(crate) fn enter(
+    /// Lease the connection `name` for `key`'s database, registering it first if it isn't
+    /// registered, and evict idle connections beyond the cache size.
+    ///
+    /// A new connection is built from the template and, unless
+    /// [`TenancyConfig::verify_tenant_database`] is off, connected once to check that the server
+    /// reports the expected database, before it's registered.
+    pub(crate) async fn enter(
         self: &Arc<Self>,
         name: &str,
         key: &TenantKey,
         config: &TenancyConfig,
     ) -> laravel::Result<Lease> {
+        if let Some(lease) = self.lease_registered(name, config) {
+            return Ok(lease);
+        }
+
         let manager = laravel::db::manager();
+        let template = manager
+            .configuration(&config.template_connection)
+            .map_err(|_| unsupported(config, "it isn't defined"))?;
+        let database = config.database_name(key)?;
+        let tenant = tenant_config(template, &database, config)?;
+        if config.verify_tenant_database {
+            // Boxed: the query's future is large, and `tenancy::run` holds this one.
+            Box::pin(verify_database(
+                &manager.connect(tenant.clone())?,
+                &database,
+            ))
+            .await?;
+        }
+
+        // Another request may have registered the connection while this one verified it.
+        if let Some(lease) = self.lease_registered(name, config) {
+            return Ok(lease);
+        }
         let mut state = self.lock();
         state.clock += 1;
         let now = state.clock;
+        manager.add_connection(name, tenant);
+        state.entries.insert(
+            name.to_owned(),
+            Entry {
+                active: 1,
+                last_used: now,
+            },
+        );
+        Self::evict_idle(&mut state, config);
 
-        if let Some(entry) = state.entries.get_mut(name) {
-            entry.active += 1;
-            entry.last_used = now;
-        } else {
-            let template = manager
-                .configuration(&config.template_connection)
-                .map_err(|_| unsupported(config, "it isn't defined"))?;
-            let database = config.database_name(key)?;
-            manager.add_connection(name, tenant_config(template, &database, config)?);
-            state.entries.insert(
-                name.to_owned(),
-                Entry {
-                    active: 1,
-                    last_used: now,
-                },
-            );
-        }
+        Ok(Lease {
+            connections: Arc::clone(self),
+            name: name.to_owned(),
+        })
+    }
 
-        for evicted in evict(&mut state, config.connection_cache_size.get()) {
+    /// Lease `name` if it's registered.
+    fn lease_registered(self: &Arc<Self>, name: &str, config: &TenancyConfig) -> Option<Lease> {
+        let mut state = self.lock();
+        state.clock += 1;
+        let now = state.clock;
+        let entry = state.entries.get_mut(name)?;
+        entry.active += 1;
+        entry.last_used = now;
+        Self::evict_idle(&mut state, config);
+
+        Some(Lease {
+            connections: Arc::clone(self),
+            name: name.to_owned(),
+        })
+    }
+
+    fn evict_idle(state: &mut State, config: &TenancyConfig) {
+        let manager = laravel::db::manager();
+        for evicted in evict(state, config.connection_cache_size.get()) {
             // Close the pools now, rather than when the last handle drops: application code may
             // still hold a handle to the connection. Evicted connections are idle, so nothing
             // checked out is interrupted.
             manager.disconnect(&evicted);
             manager.remove_connection(&evicted);
         }
+    }
+}
 
-        Ok(Lease {
-            connections: Arc::clone(self),
-            name: name.to_owned(),
-        })
+/// Fail unless `connection` reaches `expected`, as the server reports it.
+async fn verify_database(
+    connection: &laravel::db::AnyConnection,
+    expected: &str,
+) -> laravel::Result<()> {
+    let sql = match connection.driver() {
+        Driver::Postgres => "SELECT current_database()::text",
+        Driver::MySql | Driver::MariaDb => "SELECT DATABASE()",
+        Driver::Sqlite => return Ok(()),
+    };
+    let actual = connection.query(sql).scalar::<String>().await;
+    connection.close().await;
+
+    let actual = actual?;
+    if actual.as_deref() == Some(expected) {
+        Ok(())
+    } else {
+        Err(TenancyError::DatabaseMismatch {
+            expected: expected.to_owned(),
+            actual,
+        }
+        .into_error())
     }
 }
 
@@ -158,10 +220,21 @@ fn tenant_config(
 }
 
 /// `url` with its path replaced by `/database`.
+///
+/// Refuses a URL with a `dbname` query parameter: `SQLx` applies it after the path, so every
+/// tenant would connect to the template's database.
 pub(crate) fn with_database(url: &str, database: &str) -> Result<String, &'static str> {
     let mut url = url::Url::parse(url).map_err(|_| "its URL can't be parsed")?;
     if url.cannot_be_a_base() {
         return Err("its URL has no database path");
+    }
+    if url
+        .query_pairs()
+        .any(|(key, _)| key.eq_ignore_ascii_case("dbname"))
+    {
+        return Err(
+            "its URL has a `dbname` parameter, which would override every tenant's database",
+        );
     }
     url.set_path(&format!("/{database}"));
     Ok(url.into())
@@ -219,6 +292,17 @@ mod tests {
             with_database("postgres://root@localhost", "tenant_acme").unwrap(),
             "postgres://root@localhost/tenant_acme"
         );
+    }
+
+    #[test]
+    fn with_database_rejects_a_dbname_parameter() {
+        for url in [
+            "postgres://root@localhost/app?dbname=central",
+            "postgres://root@localhost/app?sslmode=disable&DbName=central",
+            "postgres://root@localhost/app?%64bname=central",
+        ] {
+            assert!(with_database(url, "tenant_acme").is_err(), "{url}");
+        }
     }
 
     #[test]

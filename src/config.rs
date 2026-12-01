@@ -41,6 +41,11 @@ pub struct TenancyConfig {
     /// [`PostgresDatabaseManager::from_config`](crate::database::PostgresDatabaseManager::from_config)
     /// also refuses to create or drop any database whose name doesn't start with it.
     pub database_prefix: String,
+    /// In database-per-tenant mode, whether a tenant's connection is checked on first
+    /// registration: the package connects once and fails with
+    /// [`TenancyError::DatabaseMismatch`] unless the server reports the tenant's database. The
+    /// default is `true`. Turn it off only in tests that register connections without a server.
+    pub verify_tenant_database: bool,
     /// In single-database mode, the column that holds the tenant key. The default is
     /// `tenant_id`.
     pub tenant_column: String,
@@ -66,6 +71,7 @@ impl Default for TenancyConfig {
             central_connection: None,
             template_connection: "tenant_template".into(),
             database_prefix: "tenant_".into(),
+            verify_tenant_database: true,
             tenant_column: "tenant_id".into(),
             connection_cache_size: NonZeroUsize::new(100).expect("100 is not zero"),
             unresolved: Unresolved::NotFound,

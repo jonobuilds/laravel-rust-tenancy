@@ -128,6 +128,7 @@ pub fn database_builder_on(
     configure: impl FnOnce(&mut TenancyConfig) + 'static,
 ) -> ApplicationBuilder {
     let (url, central_url) = (url.to_owned(), central_url.to_owned());
+    let url_is_reachable = url != UNREACHABLE_URL;
     Application::configure()
         .replace_env(Env::from_iter([("APP_ENV", "testing")]))
         .with_providers(|providers| {
@@ -152,6 +153,8 @@ pub fn database_builder_on(
             tenancy.mode = Mode::Database;
             tenancy.central_connection = Some(CENTRAL.into());
             tenancy.database_prefix = PREFIX.into();
+            // Apps on the unreachable URL register connections without ever connecting.
+            tenancy.verify_tenant_database = url_is_reachable;
             configure(tenancy);
         })
 }

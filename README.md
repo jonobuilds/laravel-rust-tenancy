@@ -67,6 +67,8 @@ Binding the session doesn't check that the signed-in user belongs to the tenant.
 
 `tenancy::run` registers the tenant's connection on first use, copied from the `tenant_template` connection with the database name set to `database_prefix` + key (default `tenant_acme`). The future runs with that connection as its default. `tenancy::central` switches back to the central connection.
 
+Before a new tenant connection is registered, the package connects once and checks that the server reports the tenant's database (`verify_tenant_database`, on by default). A template URL with a `dbname` query parameter is refused, because it would override every tenant's database.
+
 ### Pin framework drivers to the central connection
 
 Inside a tenant scope, every framework driver that uses the *default* connection would follow the tenant. That includes database sessions, cache stores, queues, failed jobs, job batches, feature flags and workflows. Without pinning, sessions and queued jobs would be written into tenant databases. In database-per-tenant mode the application **refuses to boot** until each database-backed driver has an explicit connection. The boot error lists every missing setting, for example `SESSION_CONNECTION`, `DB_CACHE_CONNECTION`, `DB_QUEUE_CONNECTION`, `DB_QUEUE_FAILED_CONNECTION`, `DB_FEATURE_CONNECTION`, `DB_WORKFLOW_CONNECTION`, and `queue.batches.connection` in config.

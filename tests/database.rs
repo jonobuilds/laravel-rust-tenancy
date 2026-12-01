@@ -524,3 +524,35 @@ async fn an_evicted_tenant_connection_closes_its_sessions(_app: Application) {
     })
     .await;
 }
+
+// The tenant database is verified once, on first registration.
+
+fn verify_app() -> Application {
+    database_app(&url_or_unreachable(), |_| {})
+}
+
+#[laravel::test(app = verify_app)]
+async fn a_new_tenant_connection_is_verified_once_before_registration(_app: Application) {
+    let Some(url) = database_url("a_new_tenant_connection_is_verified_once_before_registration")
+    else {
+        return;
+    };
+
+    with_tenants(&url, &["verify"], |teams| async move {
+        let checks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&checks);
+        laravel::db::listen(move |query| {
+            if query.connection == "on-demand" && query.sql.contains("current_database()") {
+                counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+
+        for _ in 0..3 {
+            Box::pin(tenancy::run(&teams[0], scalar("SELECT 1::text")))
+                .await
+                .unwrap();
+        }
+        assert_eq!(checks.load(std::sync::atomic::Ordering::Relaxed), 1);
+    })
+    .await;
+}

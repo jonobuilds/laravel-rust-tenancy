@@ -150,6 +150,15 @@ pub enum TenancyError {
     #[error("this session belongs to another tenant")]
     SessionTenantMismatch,
 
+    /// A new tenant connection reached a different database than the tenant's.
+    #[error("tenant connection reached database {actual:?}, expected `{expected}`")]
+    DatabaseMismatch {
+        /// The tenant's database.
+        expected: String,
+        /// The database the server reported.
+        actual: Option<String>,
+    },
+
     /// A PostgreSQL-only operation was given a connection to another database.
     #[error("connection `{connection}` isn't PostgreSQL; {operation} needs PostgreSQL")]
     NotPostgres {
@@ -189,6 +198,7 @@ impl TenancyError {
             | Self::UnsupportedTemplate { .. }
             | Self::ConnectionNameTaken { .. }
             | Self::NotEnumerable
+            | Self::DatabaseMismatch { .. }
             | Self::ChunkOutOfOrder { .. }
             | Self::NotPostgres { .. } => StatusCode::INTERNAL_SERVER_ERROR,
         }

@@ -187,7 +187,8 @@ async fn tenant_connection<T: Tenant>(
         return Err(TenancyError::ConnectionNameTaken { name }.into_error());
     }
     let connections: Arc<TenantConnections> = laravel::resolve::<TenantConnections>().await?.into();
-    let lease = connections.enter(&name, key, &config)?;
+    // Boxed: first registration runs a query, and its future is large.
+    let lease = Box::pin(connections.enter(&name, key, &config)).await?;
 
     Ok(Some((name, lease)))
 }

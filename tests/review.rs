@@ -161,23 +161,29 @@ fn dbname_app() -> Application {
 }
 
 #[laravel::test(app = dbname_app)]
-#[ignore = "REVIEW F2: ?dbname= in the template URL overrides the tenant database"]
-async fn f2_a_tenant_connects_to_its_own_database_even_with_dbname_in_the_template(
-    _app: Application,
-) {
+async fn f2_a_template_url_with_dbname_is_refused(_app: Application) {
     let Some(url) = database_url("f2") else {
         return;
     };
 
     with_database(&url, &template_database(), async {
         with_keys(&url, vec![process_key("dbn_a")], |teams| async move {
-            let tenant = &teams[0];
-            let database = tenancy::run(tenant, scalar("SELECT current_database()::text"))
-                .await
-                .unwrap();
+            let error = Box::pin(tenancy::run(
+                &teams[0],
+                scalar("SELECT current_database()::text"),
+            ))
+            .await
+            .unwrap_err();
 
-            // Safe behaviour: the tenant's own database. Today: the template's.
-            assert_eq!(database, format!("{PREFIX}{}", tenant.0));
+            // Refused before any tenant query runs: the template would override every tenant's
+            // database.
+            assert!(
+                matches!(
+                    error.downcast_ref(),
+                    Some(TenancyError::UnsupportedTemplate { .. })
+                ),
+                "{error}"
+            );
         })
         .await;
     })

@@ -22,7 +22,7 @@ TENANCY_TEST_DATABASE_URL=postgres://tenancy_test@127.0.0.1:5432/postgres cargo 
 |---|---|---|---|
 | F1 | **Critical**, fixed for sessions (F1b open) | Sessions aren't bound to a tenant. A session from tenant A is accepted on tenant B, so a login carries across tenants | None. This is the default setup, and any mode is affected |
 | F1b | **High**, open | Single-database mode: tenant A's user is accepted on tenant B through remember-me cookies, password login and API-token guards (`tests/auth_replay.rs`, 3 ignored tests) | Single database with a shared users table |
-| F2 | **High** | A template URL with `?dbname=` sends every tenant to the template's database | The template URL uses the `dbname` query parameter |
+| F2 | **High**, fixed | A template URL with `?dbname=` sends every tenant to the template's database | The template URL uses the `dbname` query parameter |
 | F3 | **High** | Writes started from `for_tenant()`, and `Model::upsert`/`insert`, don't check the tenant column. Tenant B can overwrite tenant A's rows or move rows into A. The README presents `for_tenant()` as the safe path for these writes | Single-database mode. Code passes a tenant column value it didn't take from `require_key()`, or uses `upsert` |
 | F4 | **High** | `database_prefix = ""` is accepted. It turns off the manager's guard and lets a tenant key name any database, including the central one | The prefix is configured empty |
 | F5 | Medium | A job's `failed` hook and batch or chain callbacks run with no tenant, on the central connection | Tenant jobs use `failed`, or batches with callbacks |
@@ -77,7 +77,7 @@ Browsers keep host-only cookies apart, but an attacker controls their own browse
 
 `host`, `user` and `options` query parameters are kept as they are too. That's intended, but `options=-c search_path=…` could also point tenants at shared schemas.
 
-**Direction:** parse the URL into `PgConnectOptions` and call `.database(..)`, or reject templates whose URL has a `dbname` parameter. Add a test that `current_database()` matches after registration.
+**Fixed:** a template URL with a `dbname` query parameter (in any case, or percent-encoded) is refused with `UnsupportedTemplate`. Every new tenant connection is also connected once before it's registered, and refused with `DatabaseMismatch` unless `current_database()` (or MySQL's `DATABASE()`) is the tenant's database. `verify_tenant_database` turns that off, for tests without a server only. The F2 test now asserts the refusal, and `a_new_tenant_connection_is_verified_once_before_registration` checks that the verification runs exactly once.
 
 ### F3: High. Writes from `for_tenant()`, and upserts, bypass the tenant column
 
