@@ -1,0 +1,119 @@
+//! A tripwire for `TenantUsers`, which wraps the framework's `UserProvider` and must forward every
+//! method to the inner provider.
+//!
+//! `UserProvider` has methods with default bodies, two of them `#[doc(hidden)]`. If the framework
+//! adds another defaulted method, `TenantUsers` still compiles but silently uses the default
+//! instead of the inner provider's version. This test reads the trait from the framework's source
+//! in the Cargo registry and compares its items with the snapshot below. When it fails, review
+//! `TenantUsers` in `src/auth.rs`, forward or deliberately handle each new item, then update the
+//! snapshot.
+
+use std::path::PathBuf;
+use std::process::Command;
+
+/// The `UserProvider` items `TenantUsers` was reviewed against, in source order.
+const REVIEWED: &[&str] = &[
+    "type User",
+    "fn find",
+    "fn find_for_login",
+    "fn update_password",
+    "fn update_remember_token",
+    "fn mark_email_as_verified",
+    "fn __id_column",
+    "fn __resolve",
+];
+
+/// The source directory of the `laravel-rust-http` package this crate builds against.
+fn http_crate_source() -> PathBuf {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let output = Command::new(cargo)
+        .args(["metadata", "--format-version", "1"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("cargo metadata runs");
+    assert!(output.status.success(), "cargo metadata failed");
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("cargo metadata prints JSON");
+    let manifest = metadata["packages"]
+        .as_array()
+        .expect("a package list")
+        .iter()
+        .find(|package| package["name"] == "laravel-rust-http")
+        .and_then(|package| package["manifest_path"].as_str())
+        .expect("laravel-rust-http is a dependency");
+    PathBuf::from(manifest)
+        .parent()
+        .expect("a package directory")
+        .join("src")
+}
+
+/// The items declared directly in `pub trait UserProvider`'s body: `fn`, `type` and `const`
+/// names, skipping comments and anything nested in a default body.
+fn user_provider_items(source: &str) -> Vec<String> {
+    let start = source
+        .find("pub trait UserProvider")
+        .expect("`pub trait UserProvider` in the framework's auth module");
+    let mut items = Vec::new();
+    let mut depth = 0_usize;
+    for line in source[start..].lines() {
+        let code = line.split("//").next().unwrap_or_default().trim();
+        if depth == 1 {
+            let mut words = code
+                .trim_start_matches("async ")
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .filter(|word| !word.is_empty());
+            if let (Some(kind @ ("fn" | "type" | "const")), Some(name)) =
+                (words.next(), words.next())
+            {
+                items.push(format!("{kind} {name}"));
+            }
+        }
+        for character in code.chars() {
+            match character {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return items;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    items
+}
+
+#[test]
+fn the_user_provider_trait_is_the_one_tenant_users_was_reviewed_against() {
+    let path = http_crate_source().join("auth").join("mod.rs");
+    let source = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("reading {}: {error}", path.display()));
+    let items = user_provider_items(&source);
+
+    assert_eq!(
+        items,
+        REVIEWED,
+        "\n\nThe framework's `UserProvider` trait ({}) changed.\n\
+         Review `TenantUsers` in src/auth.rs: it must forward every method to the inner provider, \
+         hidden and defaulted ones included, or a new default will silently replace the inner \
+         provider's behaviour. Then update `REVIEWED` in tests/tripwire.rs.\n",
+        path.display()
+    );
+}
+
+#[test]
+fn tenant_users_implements_every_reviewed_method() {
+    let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/auth.rs"))
+        .expect("src/auth.rs");
+    let implementation = &source[source
+        .find("impl<P> UserProvider for TenantUsers<P>")
+        .expect("TenantUsers implements UserProvider")..];
+    for item in REVIEWED {
+        assert!(
+            implementation.contains(&format!("{item}("))
+                || implementation.contains(&format!("{item} =")),
+            "TenantUsers doesn't implement `{item}`: forward it to the inner provider"
+        );
+    }
+}

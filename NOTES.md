@@ -230,6 +230,8 @@ Checked against `laravel-rust` 0.1.2 on 1st December 2026. Recheck every item on
 
 Checked and found **public and documented**, so not listed: `DatabaseManager::{before_executing, connection_names, add_connection, remove_connection, disconnect, configuration, connect, default_connection_name, using_connection}`, `QueryInfo`, `laravel::db::sqlx` (documented at `laravel-rust-database-0.1.2/src/db.rs:377-379`; hidden only in `laravel-rust-core`, which the package doesn't use directly), `Context::{current, scope}`, `task::spawn`, `Drivers::extend`, `StoreDefinition::{name, settings}`, `RedisManager::connection`, `laravel::redis::client`, `Request::{host, has_valid_signature, into_http}`, `Model::META`, `RouteHandler`, `RouteParam::to_route_param`, and `url::{signed_route, temporary_signed_route}`.
 
+**Tripwire:** `tests/tripwire.rs` reads `UserProvider` from the framework source this crate builds against (found with `cargo metadata`) and compares its items with a reviewed snapshot. It fails, with instructions to review `TenantUsers`, when the framework adds, removes or renames an item, which catches a new defaulted method that `TenantUsers` would otherwise silently not forward.
+
 Not used, deliberately: `Request::validate_signature` (hidden; `ValidateTenantSignature` uses the public `has_valid_signature`), `laravel::url::__private` and `RouteParams::into_params` (hidden; the signed-URL helpers take named pairs instead), and `sign_path` (not exported).
 
 Test-only: the tests use the documented `laravel::queue::tables!` (`laravel-rust-0.1.2/src/queue.rs:117`) and nothing hidden.
