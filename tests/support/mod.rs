@@ -199,6 +199,16 @@ where
     F: FnOnce(Vec<Team>) -> Fut,
     Fut: Future<Output = ()>,
 {
+    let keys = labels.iter().map(|label| unique_key(label)).collect();
+    with_keys(url, keys, body).await;
+}
+
+/// [`with_tenants`] for exact keys, such as keys an application's config names in advance.
+pub async fn with_keys<F, Fut>(url: &str, keys: Vec<String>, body: F)
+where
+    F: FnOnce(Vec<Team>) -> Fut,
+    Fut: Future<Output = ()>,
+{
     sweep(url).await;
 
     let manager = PostgresDatabaseManager::from_config().expect("the test application's manager");
@@ -210,7 +220,7 @@ where
     let config = laravel::config();
     let tenancy = config.section::<TenancyConfig>();
 
-    let teams: Vec<Team> = labels.iter().map(|label| Team(unique_key(label))).collect();
+    let teams: Vec<Team> = keys.into_iter().map(Team).collect();
     let mut created = Vec::new();
     let mut failure = None;
     for team in &teams {
@@ -239,6 +249,12 @@ where
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic);
     }
+}
+
+/// A key that is the same for every call in this process, for databases an application's
+/// config must name before the test runs.
+pub fn process_key(label: &str) -> String {
+    format!("{label}_{}", std::process::id())
 }
 
 /// Run `sql` on the current default connection and return its first column as a string.

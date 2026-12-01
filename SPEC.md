@@ -143,7 +143,9 @@ Decided on 1st December 2026: the package ships its own migrator. The built-in `
 
 The framework shares one context between all the tasks of a request, so the context payload can carry the wrong tenant when one request works for several tenants concurrently (see `NOTES.md`, "Milestone 1 findings"). Therefore:
 
-- `TenantAware` **captures the tenant key from the package's own task-local at dispatch time** and serialises it in the job's own data.
+- A `JobTenant` field **captures the tenant key from the package's own task-local at dispatch time** (`JobTenant::current()` or `JobTenant::require()`) and serialises it in the job's own data. `TenantAware::new(&self.tenant, finder)` is the job's middleware.
+- A tenant the finder no longer knows fails the job for good, without retries.
+- A job's model fields are reloaded before middleware runs, outside the tenant scope, so tenant jobs in database-per-tenant mode carry model keys, not models.
 - In the worker, `TenantAware` re-enters `tenancy::run` from that field before the job body runs.
 - **The tenant is never read from the job's context payload.**
 - A job dispatched with no tenant records none and runs centrally.

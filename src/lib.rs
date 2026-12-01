@@ -40,6 +40,7 @@ mod config;
 mod connections;
 pub mod database;
 mod error;
+pub mod jobs;
 mod key;
 pub mod middleware;
 #[cfg(feature = "postgres")]

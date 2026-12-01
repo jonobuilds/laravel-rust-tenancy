@@ -267,6 +267,11 @@ where
     }
 }
 
+/// The current tenant's validated key, for the crate's own use.
+pub(crate) fn current_tenant_key() -> Option<TenantKey> {
+    current_scope().map(|current| current.key.clone())
+}
+
 /// The tenant of the current scope, if a tenant scope is current.
 fn current_scope() -> Option<Arc<Current>> {
     SCOPE

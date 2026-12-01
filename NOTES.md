@@ -146,6 +146,16 @@ These connections are `None` by default, which means "use the default connection
 - Test connections use a 5-second acquire timeout. The default 30 seconds made the unreachable-URL test wait that long.
 - **Verified after the first runs:** Herd's 25 pre-existing databases were unchanged, and no `tenancy_test_*` databases were left behind.
 
+## Milestone 4 findings
+
+- **Job middleware wraps `handle` inline.** `MiddlewareGroup::run` (`queue/queue/middleware.rs:100`) builds the `handle` future first and passes it down as `Next`. A middleware that awaits `next.run()` inside `tenancy::run` therefore polls the job body inside the tenant scope and `using_connection`. `Next::run` uses `errors::panic::catch` (`core/errors/panic.rs:104`), which doesn't spawn.
+- The `#[job]` macro accepts a `middleware(&self)` method that returns any `Middleware` (`queue/queue.rs`, job macro docs). The method reads the job's own data, so `TenantAware::new(&self.tenant, finder)` sees the dispatch-time key.
+- **The tenant travels as a `JobTenant` field in the job's data.** It serialises as the key, or `null`, and a stored key that fails `TenantKey` validation fails deserialisation. `JobTenant::current`/`require` read the package's task-local. The context payload is never consulted.
+- A missing tenant fails the job for good with `attempt.fail(TenantNotFound)` (`queue/queue/attempt.rs:132`), with no retries.
+- **Limitation, documented in `src/jobs.rs`:** a job's model fields are reloaded (`Queueable::__restore`, `queue/queue/queueable.rs`) before its middleware runs, so outside the tenant scope. In database-per-tenant mode, tenant jobs should carry model keys rather than models.
+- **The test proves the hazard is real:** in `one_request_dispatching_for_two_tenants_runs_each_job_as_its_own_tenant`, the shared context's `tenant` label named the other tenant for some dispatches (the test asserts this happened), yet all 10 jobs ran as their own tenant on their own database.
+- Job tests keep the queue tables in a per-test `tenancy_test_q_*` database and use a per-test queue name, so the central `postgres` database is never written to. `queue:work database --queue=<q> --stop-when-empty --sleep=0` runs a real worker in tests.
+
 ## Other notes for later milestones
 
 - `context::*` and job payload context were listed as verified in the spec. I didn't re-check them here. I'll confirm them, along with how job middleware is registered, at the start of milestone 4.

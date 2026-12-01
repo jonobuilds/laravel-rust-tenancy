@@ -11,7 +11,7 @@ Working title, unreleased, in development. The package **fails closed**: when no
 | 1. Tenant scope, config, errors, key validation | Done |
 | 2. Resolvers and middleware | Done |
 | 3. Database per tenant: connections, boot check, database manager, tenant migrator | Done |
-| 4. Queued jobs | In progress |
+| 4. Queued jobs | Done |
 | 5–7. Console commands, single-database mode, example app | Not started |
 
 ## Requirements
@@ -65,6 +65,30 @@ The worst case is roughly (registered tenant connections) × `max_connections`, 
 
 - `database::PostgresDatabaseManager` creates, drops and checks tenant databases. `PostgresDatabaseManager::from_config()` **refuses to create or drop any database whose name doesn't start with `database_prefix`**.
 - `migrations::TenantMigrations` is a migration set registered explicitly, separate from the application's central migrations. Each migration runs in its own transaction and is recorded in the tenant database's `tenant_migrations` table, and a PostgreSQL advisory lock serialises runs against one tenant.
+
+## Queued jobs
+
+A job carries its tenant in its own data, as a `JobTenant` field captured when the job is built. `TenantAware` re-enters that tenant in the worker:
+
+```rust
+#[derive(laravel::queue::Queueable)]
+pub struct SendInvoice { tenant: JobTenant, invoice_id: i64 }
+
+#[job(name = "invoices.send")]
+impl SendInvoice {
+    fn middleware(&self) -> TenantAware<Teams> {
+        TenantAware::new(&self.tenant, Teams)
+    }
+
+    async fn handle(self) -> laravel::Result<()> { /* runs as the tenant */ Ok(()) }
+}
+
+SendInvoice { tenant: JobTenant::require()?, invoice_id: 7 }.dispatch().await?;
+```
+
+- `JobTenant::require()` errors outside a tenant scope. `JobTenant::current()` records a central job instead.
+- A job for a tenant that no longer exists fails without running.
+- The worker reloads model fields before the middleware runs, so outside the tenant scope. In database-per-tenant mode, give tenant jobs model **keys**, not models.
 
 ### Custom tenant domains in production
 
