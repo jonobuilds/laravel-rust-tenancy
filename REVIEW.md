@@ -26,7 +26,7 @@ TENANCY_TEST_DATABASE_URL=postgres://tenancy_test@127.0.0.1:5432/postgres cargo 
 | F3 | **High** | Writes started from `for_tenant()`, and `Model::upsert`/`insert`, don't check the tenant column. Tenant B can overwrite tenant A's rows or move rows into A. The README presents `for_tenant()` as the safe path for these writes | Single-database mode. Code passes a tenant column value it didn't take from `require_key()`, or uses `upsert` |
 | F4 | **High**, fixed | `database_prefix = ""` is accepted. It turns off the manager's guard and lets a tenant key name any database, including the central one | The prefix is configured empty |
 | F5 | Medium | A job's `failed` hook and batch or chain callbacks run with no tenant, on the central connection | Tenant jobs use `failed`, or batches with callbacks |
-| F6 | Medium | Framework features that use the plain cache share keys across tenants. Password reset tokens are keyed by user ID, and user IDs repeat across tenant databases | Database-per-tenant mode with Laravel's password broker, or any other framework cache use keyed by user ID |
+| F6 | Medium, fixed | Framework features that use the plain cache share keys across tenants. Password reset tokens are keyed by user ID, and user IDs repeat across tenant databases | Database-per-tenant mode with Laravel's password broker, or any other framework cache use keyed by user ID |
 | F7 | Medium | `Model::first_or_create` searches every tenant's rows and can return another tenant's row | Single-database mode, and the condition matches another tenant's row |
 | F8 | Medium, fixed | The connection registry reuses a registered name without checking which tenant it was registered for, so two tenants with the same `connection_name()` share a database | An overridden `connection_name()` that isn't one-to-one |
 | F9 | Low | `tenants:drop-database` drops any prefixed database, even one no tenant owns | An operator typing a wrong key, or a non-tenant database that has the prefix |
@@ -144,7 +144,9 @@ The test writes `password_reset:web:1` to the default store inside tenant A, and
 
 A token can't be used across tenants unless the email also matches, because it's signed over `token + email`. Any other framework or app feature that uses the plain cache with per-tenant IDs has the same collision. `TenantCache` only helps code that uses it.
 
-**Direction:** document it. Consider registering a tenant-aware cache store driver with `Drivers::extend` that prefixes keys with the current tenant, so framework internals are covered.
+**Fixed:** `TenantStore<S>` is a cache `Store` that segments every key and lock name by the current tenant at call time (`central:` outside a tenant). The package registers it over `MemoryStore` as `tenancy-memory`. With it as the default store, tests show password-reset keys, framework locks, the rate limiter and HTTP `Throttle` are all isolated per tenant, and a tenant can't flush the shared store.
+
+**Limitation:** the built-in `database` and `redis` stores can't be wrapped in 0.1.2 (upstream issue 3). `TenantCache` stays as an explicit wrapper for those.
 
 ### F7: Medium. `first_or_create` returns another tenant's row
 

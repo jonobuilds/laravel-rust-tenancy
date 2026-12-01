@@ -222,17 +222,27 @@ CREATE UNIQUE INDEX posts_tenant_slug ON posts (tenant_id, slug);
 
 ## Tenant cache, locks and rate limits
 
-Laravel's cache prefix is fixed at configuration time, and its locks and rate limiter use the names and keys you give them, with **no tenant prefix**. `TenantCache` prefixes all three with `tenant:{key}:`, and fails with `NoTenant` outside a tenant scope:
+Laravel's cache prefix is fixed at configuration time, and its locks, rate limiter and password-reset tokens use plain keys. In database-per-tenant mode, user IDs repeat across tenants, so those keys collide.
+
+**Recommended: make `TenantStore` the default store.** It puts every key, lock name and rate-limit key under `tenant:{key}:` (or `central:` outside a tenant) **inside the store**, so the framework's own features are isolated too: password resets, `laravel::cache::lock`, `laravel::rate_limit` and HTTP `Throttle`. Tests cover all four. Inside a tenant, `flush` is refused.
 
 ```rust
-let cache = TenantCache::default_store()?;            // or TenantCache::store("redis")?
-cache.put("report", &report, 10.minutes()).await?;    // key  tenant:acme:report
-let lock = cache.lock("import", 30.seconds())?;       // lock tenant:acme:import
-TenantCache::attempt("exports", Limit::per_minute(5)).await?;   // limit tenant:acme:exports
+.with_config(|config, _env| {
+    config.cache.add_store("tenant", StoreConfig::custom(TenantStore::<MemoryStore>::MEMORY_DRIVER));
+    config.cache.default = "tenant".into();
+})
 ```
 
-- Two tenants can hold a lock of the same name at once. Within one tenant the lock still excludes. Tests cover both.
-- **HTTP `Throttle` isn't tenant-aware.** It counts by user ID or IP address, and in database-per-tenant mode user IDs repeat across tenants. For per-tenant limits, use `Throttle::per_minute(n).by(format!("tenant:{key}|user:{id}"))` from a small middleware of your own.
+The package registers `TenantStore` over the in-memory store. To wrap a store of your own (for example your own Redis `Store`), register a driver that returns `TenantStore::new(your_store)`. **Laravel Rust 0.1.2 doesn't let a package wrap its built-in `database` or `redis` store** (see `UPSTREAM_ISSUE.md`, issue 3).
+
+**`TenantCache`** is a thin explicit wrapper for any store, including the built-in ones `TenantStore` can't wrap. It prefixes keys, locks and rate-limit keys the same way, but **fails with `NoTenant`** outside a tenant instead of using the central segment:
+
+```rust
+let cache = TenantCache::store("redis")?;
+cache.put("report", &report, 10.minutes()).await?;
+let lock = cache.lock("import", 30.seconds())?;
+TenantCache::attempt("exports", Limit::per_minute(5)).await?;
+```
 
 ### Custom tenant domains in production
 

@@ -192,6 +192,11 @@ pub enum TenancyError {
     #[error("the signed-in user doesn't belong to this tenant")]
     UserTenantMismatch,
 
+    /// A tenant tried to flush a [`TenantStore`](crate::cache::TenantStore), which would remove
+    /// every tenant's entries.
+    #[error("a tenant can't flush the shared cache store; flush from central code")]
+    TenantFlush,
+
     /// A PostgreSQL-only operation was given a connection to another database.
     #[error("connection `{connection}` isn't PostgreSQL; {operation} needs PostgreSQL")]
     NotPostgres {
@@ -231,6 +236,7 @@ impl TenancyError {
             | Self::UnsupportedTemplate { .. }
             | Self::ConnectionNameTaken { .. }
             | Self::NotEnumerable
+            | Self::TenantFlush
             | Self::ConnectionNameConflict { .. }
             | Self::EmptyDatabasePrefix
             | Self::TenantIsCentral { .. }

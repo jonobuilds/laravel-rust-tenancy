@@ -28,6 +28,7 @@ use laravel::routing::Router;
 use laravel::session::Session;
 use laravel::testing::{MakesConsoleRequests, MakesHttpRequests};
 use laravel::time::ToSpan as _;
+use laravel_tenancy::cache::TenantStore;
 use laravel_tenancy::database::{PostgresDatabaseManager, TenantDatabaseManager};
 use laravel_tenancy::jobs::{JobTenant, TenantAware};
 use laravel_tenancy::middleware::{BindSessionToTenant, InitializeTenancy};
@@ -562,12 +563,36 @@ async fn f11_a_spawned_task_keeps_its_tenant_connection_after_the_scope_ends(_ap
 // F6 (medium): framework features that use the plain cache share keys across tenants.
 // ---------------------------------------------------------------------------------------------
 
+/// `TenantStore` over the memory store as the default cache store.
 fn cache_app() -> Application {
-    database_app(UNREACHABLE_URL, |config| config.mode = Mode::SingleDatabase)
+    database_builder(UNREACHABLE_URL, |config| config.mode = Mode::SingleDatabase)
+        .with_config(|config, _env| {
+            config.cache.add_store(
+                "tenant",
+                laravel::config::cache::StoreConfig::custom(
+                    TenantStore::<laravel::cache::MemoryStore>::MEMORY_DRIVER,
+                ),
+            );
+            config.cache.default = "tenant".into();
+        })
+        .with_routing(|routing, _config| {
+            routing.routes(|route: &mut Router| {
+                route
+                    .middleware(InitializeTenancy::new(
+                        laravel_tenancy::resolvers::HeaderResolver::new(),
+                        teams(),
+                    ))
+                    .group(|route| {
+                        route.get("/limited", || async { "ok" }).middleware(
+                            laravel::http::middleware::Throttle::per_minute(1).global(),
+                        );
+                    });
+            });
+        })
+        .create()
 }
 
 #[laravel::test(app = cache_app)]
-#[ignore = "REVIEW F6: framework cache keys (e.g. password resets) are shared across tenants"]
 async fn f6_framework_cache_entries_are_not_visible_across_tenants(_app: Application) {
     // Laravel's password broker stores `password_reset:web:{user id}` in the default store
     // (laravel-rust auth/passwords.rs:290). User IDs repeat across tenant databases.
@@ -585,9 +610,98 @@ async fn f6_framework_cache_entries_are_not_visible_across_tenants(_app: Applica
     .await
     .unwrap()
     .unwrap();
-
-    // Safe behaviour: B can't see, overwrite or consume A's entry. Today: it can.
     assert_eq!(seen_by_b, None);
+
+    // Central code has its own segment too.
+    assert_eq!(
+        laravel::cache::get::<String>("password_reset:web:1")
+            .await
+            .unwrap(),
+        None
+    );
+    let seen_by_a = tenancy::run(
+        &Team(A.into()),
+        laravel::cache::get::<String>("password_reset:web:1"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(seen_by_a.as_deref(), Some("A's pending reset"));
+}
+
+#[laravel::test(app = cache_app)]
+async fn f6_two_tenants_hold_the_same_named_framework_lock(_app: Application) {
+    let lock = |team: &'static str| async move {
+        tenancy::run(&Team(team.into()), async {
+            laravel::cache::lock("import", 1.minutes())
+        })
+        .await
+        .unwrap()
+        .unwrap()
+    };
+    let (a, b, a_again) = (lock(A).await, lock(B).await, lock(A).await);
+
+    let acquire = |team: &'static str, lock: laravel::cache::Lock| async move {
+        tenancy::run(&Team(team.into()), async move { lock.acquire().await })
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    assert!(acquire(A, a).await);
+    assert!(
+        acquire(B, b).await,
+        "B takes the same name at the same time"
+    );
+    assert!(
+        !acquire(A, a_again).await,
+        "within A the lock still excludes"
+    );
+}
+
+#[laravel::test(app = cache_app)]
+async fn f6_the_rate_limiter_counts_per_tenant(_app: Application) {
+    let attempt = |team: &'static str| async move {
+        tenancy::run(
+            &Team(team.into()),
+            laravel::rate_limit::attempt("exports", laravel::rate_limit::Limit::per_minute(1)),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    };
+    assert!(attempt(A).await.is_ok());
+    assert!(attempt(A).await.is_err(), "A is over its limit");
+    assert!(attempt(B).await.is_ok(), "B has its own limit");
+}
+
+#[laravel::test(app = cache_app)]
+async fn f6_http_throttle_counts_per_tenant(app: Application) {
+    // A global throttle counts every client together, so only the tenant segment separates them.
+    app.get("/limited")
+        .header("x-tenant", A)
+        .await
+        .assert_status(200);
+    app.get("/limited")
+        .header("x-tenant", A)
+        .await
+        .assert_status(429);
+    app.get("/limited")
+        .header("x-tenant", B)
+        .await
+        .assert_status(200);
+}
+
+#[laravel::test(app = cache_app)]
+async fn f6_a_tenant_cannot_flush_the_shared_store(_app: Application) {
+    let error = tenancy::run(&Team(A.into()), laravel::cache::flush())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(error.downcast_ref(), Some(TenancyError::TenantFlush)),
+        "{error}"
+    );
+    laravel::cache::flush().await.unwrap();
 }
 
 // ---------------------------------------------------------------------------------------------

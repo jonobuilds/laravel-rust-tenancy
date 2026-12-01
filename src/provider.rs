@@ -2,7 +2,10 @@ use laravel::config::{Config, Env};
 use laravel::container::{Container, Registrar};
 use laravel::foundation::ServiceProvider;
 
+use laravel::cache::MemoryStore;
+
 use crate::boot_check::missing_central_connections;
+use crate::cache::TenantStore;
 use crate::connections::TenantConnections;
 use crate::{Mode, TenancyConfig, TenancyError};
 
@@ -35,6 +38,10 @@ impl ServiceProvider for TenancyServiceProvider {
 
     fn register(&self, app: &mut Registrar) {
         app.singleton(|_app| async { Ok(TenantConnections::default()) });
+        app.cache().extend(
+            TenantStore::<MemoryStore>::MEMORY_DRIVER,
+            |_app, _definition| async { Ok(TenantStore::new(MemoryStore::default())) },
+        );
 
         #[cfg(feature = "postgres")]
         app.commands()

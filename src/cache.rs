@@ -10,14 +10,16 @@
 //! by a tenant-qualified key with `Throttle::per_minute(n).by(..)`, because in
 //! database-per-tenant mode user IDs repeat across tenants.
 
-use laravel::cache::{Lock, Repository};
+use std::time::Duration;
+
+use laravel::cache::{Lock, Repository, Store};
 use laravel::rate_limit::{Limit, Quota, TooManyAttempts};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use laravel::time::ZonedDateTimeArithmetic;
 
-use crate::tenancy;
+use crate::{TenancyError, tenancy};
 
 /// A cache store whose keys, locks and rate limits belong to the current tenant.
 ///
@@ -87,7 +89,7 @@ impl TenantCache {
     ///
     /// # Errors
     ///
-    /// Returns [`TenancyError::NoTenant`](crate::TenancyError::NoTenant) outside a tenant scope.
+    /// Returns [`TenancyError::NoTenant`] outside a tenant scope.
     pub fn key(key: &str) -> laravel::Result<String> {
         tenant_key(key)
     }
@@ -245,5 +247,234 @@ impl TenantCache {
     /// Fails outside a tenant scope, or when the limiter's store fails.
     pub async fn clear(key: &str) -> laravel::Result<()> {
         laravel::rate_limit::clear(&tenant_key(key)?).await
+    }
+}
+
+/// A cache store that keeps each tenant's entries apart, for use as the application's default
+/// store.
+///
+/// It wraps another [`Store`] and, on every call, puts each key and lock name under a segment for
+/// the current tenant, read from the package's own scope: `tenant:{key}:` inside a tenant, and
+/// `central:` outside one. Because the segment is applied inside the store, **everything that uses
+/// the store is isolated**, including Laravel's own features: password reset tokens, atomic locks,
+/// the rate limiter and the HTTP `Throttle` middleware. Tenant keys can't contain `:`, so segments
+/// can't collide.
+///
+/// Inside a tenant, `flush` is refused, because it would remove every tenant's entries. Flush from
+/// central code.
+///
+/// The package registers it over Laravel's [`MemoryStore`](laravel::cache::MemoryStore) as the driver
+/// [`MEMORY_DRIVER`](Self::MEMORY_DRIVER). To make that the default store:
+///
+/// ```no_run
+/// use laravel::Application;
+/// use laravel::cache::MemoryStore;
+/// use laravel::config::cache::StoreConfig;
+/// use laravel_tenancy::TenancyServiceProvider;
+/// use laravel_tenancy::cache::TenantStore;
+///
+/// Application::configure()
+///     .with_providers(|providers| {
+///         providers.add(TenancyServiceProvider);
+///     })
+///     .with_config(|config, _env| {
+///         config
+///             .cache
+///             .add_store("tenant", StoreConfig::custom(TenantStore::<MemoryStore>::MEMORY_DRIVER));
+///         config.cache.default = "tenant".into();
+///     })
+///     .create();
+/// ```
+///
+/// To wrap a store of your own, such as a Redis store, register a driver:
+///
+/// ```no_run
+/// # use laravel::cache::MemoryStore as MyRedisStore;
+/// use laravel_tenancy::cache::TenantStore;
+///
+/// laravel::Application::configure().with_services(|app| {
+///     app.cache().extend("tenant-redis", |_app, _definition| async {
+///         Ok(TenantStore::new(MyRedisStore::default()))
+///     });
+/// });
+/// ```
+///
+/// Laravel Rust 0.1.2 doesn't let a package construct its built-in `database` and `redis`
+/// stores, so they can't be wrapped yet (see `UPSTREAM_ISSUE.md`). Use [`TenantCache`] with them.
+#[derive(Debug, Clone, Default)]
+pub struct TenantStore<S> {
+    inner: S,
+}
+
+impl<S: Store> TenantStore<S> {
+    /// The driver name the package registers for `TenantStore<MemoryStore>`.
+    pub const MEMORY_DRIVER: &'static str = "tenancy-memory";
+
+    /// Wrap `inner`.
+    pub const fn new(inner: S) -> Self {
+        Self { inner }
+    }
+}
+
+/// `key` under the current tenant's segment, or the central segment.
+fn segment(key: &str) -> String {
+    match tenancy::current_key() {
+        Some(tenant) => format!("tenant:{tenant}:{key}"),
+        None => format!("central:{key}"),
+    }
+}
+
+impl<S: Store> Store for TenantStore<S> {
+    fn get(&self, key: &str) -> impl Future<Output = laravel::Result<Option<String>>> + Send {
+        let key = segment(key);
+        async move { self.inner.get(&key).await }
+    }
+
+    fn put(
+        &self,
+        key: &str,
+        value: String,
+        ttl: Duration,
+    ) -> impl Future<Output = laravel::Result<()>> + Send {
+        let key = segment(key);
+        async move { self.inner.put(&key, value, ttl).await }
+    }
+
+    fn add(
+        &self,
+        key: &str,
+        value: String,
+        ttl: Duration,
+    ) -> impl Future<Output = laravel::Result<bool>> + Send {
+        let key = segment(key);
+        async move { self.inner.add(&key, value, ttl).await }
+    }
+
+    fn increment(
+        &self,
+        key: &str,
+        by: i64,
+    ) -> impl Future<Output = laravel::Result<Option<i64>>> + Send {
+        let key = segment(key);
+        async move { self.inner.increment(&key, by).await }
+    }
+
+    fn forget(&self, key: &str) -> impl Future<Output = laravel::Result<bool>> + Send {
+        let key = segment(key);
+        async move { self.inner.forget(&key).await }
+    }
+
+    fn flush(&self) -> impl Future<Output = laravel::Result<()>> + Send {
+        let in_tenant = tenancy::current_key().is_some();
+        async move {
+            if in_tenant {
+                return Err(TenancyError::TenantFlush.into_error());
+            }
+            self.inner.flush().await
+        }
+    }
+
+    fn increment_or_add(
+        &self,
+        key: &str,
+        by: i64,
+        ttl: Duration,
+    ) -> impl Future<Output = laravel::Result<i64>> + Send {
+        let key = segment(key);
+        async move { self.inner.increment_or_add(&key, by, ttl).await }
+    }
+
+    fn compare_and_swap(
+        &self,
+        key: &str,
+        current: Option<&str>,
+        new: String,
+        ttl: Duration,
+    ) -> impl Future<Output = laravel::Result<bool>> + Send {
+        let key = segment(key);
+        let current = current.map(str::to_owned);
+        async move {
+            self.inner
+                .compare_and_swap(&key, current.as_deref(), new, ttl)
+                .await
+        }
+    }
+
+    fn touch(
+        &self,
+        key: &str,
+        ttl: Duration,
+    ) -> impl Future<Output = laravel::Result<bool>> + Send {
+        let key = segment(key);
+        async move { self.inner.touch(&key, ttl).await }
+    }
+
+    fn many(
+        &self,
+        keys: &[String],
+    ) -> impl Future<Output = laravel::Result<Vec<Option<String>>>> + Send {
+        let keys: Vec<String> = keys.iter().map(|key| segment(key)).collect();
+        async move { self.inner.many(&keys).await }
+    }
+
+    fn put_many(
+        &self,
+        values: Vec<(String, String)>,
+        ttl: Duration,
+    ) -> impl Future<Output = laravel::Result<()>> + Send {
+        let values = values
+            .into_iter()
+            .map(|(key, value)| (segment(&key), value))
+            .collect();
+        async move { self.inner.put_many(values, ttl).await }
+    }
+
+    fn prune(&self) -> impl Future<Output = laravel::Result<bool>> + Send {
+        self.inner.prune()
+    }
+
+    fn acquire_lock(
+        &self,
+        name: &str,
+        owner: &str,
+        ttl: Duration,
+    ) -> impl Future<Output = laravel::Result<bool>> + Send {
+        let name = segment(name);
+        let owner = owner.to_owned();
+        async move { self.inner.acquire_lock(&name, &owner, ttl).await }
+    }
+
+    fn release_lock(
+        &self,
+        name: &str,
+        owner: &str,
+    ) -> impl Future<Output = laravel::Result<bool>> + Send {
+        let name = segment(name);
+        let owner = owner.to_owned();
+        async move { self.inner.release_lock(&name, &owner).await }
+    }
+
+    fn force_release_lock(&self, name: &str) -> impl Future<Output = laravel::Result<()>> + Send {
+        let name = segment(name);
+        async move { self.inner.force_release_lock(&name).await }
+    }
+
+    fn refresh_lock(
+        &self,
+        name: &str,
+        owner: &str,
+        ttl: Duration,
+    ) -> impl Future<Output = laravel::Result<bool>> + Send {
+        let name = segment(name);
+        let owner = owner.to_owned();
+        async move { self.inner.refresh_lock(&name, &owner, ttl).await }
+    }
+
+    fn lock_owner(
+        &self,
+        name: &str,
+    ) -> impl Future<Output = laravel::Result<Option<String>>> + Send {
+        let name = segment(name);
+        async move { self.inner.lock_owner(&name).await }
     }
 }

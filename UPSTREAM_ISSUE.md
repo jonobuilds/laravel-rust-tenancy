@@ -82,3 +82,30 @@ Any one of these would be enough:
 3. **A signal:** a public `Queueable::HAS_MODELS` constant, or `Attempt::has_model_fields()`, so middleware can refuse jobs that would read models on the wrong connection.
 
 Happy to send a PR.
+
+---
+
+# Draft upstream issue 3: not posted
+
+Target: https://github.com/laravel/rust-framework
+
+**Title:** Let a cache driver wrap a configured store (for per-tenant key segments)
+
+**Version:** `laravel-rust` 0.1.2
+
+### What I'm trying to do
+
+A multi-tenancy package needs every cache key, lock name and rate-limit key to carry the current tenant, including the framework's own: password reset tokens (`password_reset:web:{id}`), `Throttle` and `rate_limit`, and locks. The cache prefix is fixed at configuration time, so the package registers a driver with `Drivers::extend` whose `Store` prefixes keys per call and forwards to an inner store.
+
+### What stops it today
+
+- The built-in `database` and `redis` stores aren't public, so a driver can't construct one to wrap. Only `MemoryStore` and `DiscardStore` are exported.
+- A driver can get another configured store only as a `Repository`. `Repository::compare_and_swap` is `pub(crate)` (`laravel-rust-cache/src/cache/repository.rs:387`), and there's no public way to read a lock's current owner, so a `Repository`-backed wrapper can't implement `Store::compare_and_swap` or `Store::lock_owner`. The rate limiter needs the first, and `Lock`'s ownership checks need the second.
+
+### Proposal
+
+Any one of these would be enough:
+
+1. In `StoreDefinition` or the container, give a driver factory the **raw `Arc<dyn Store>`** of another configured store, for example `definition.inner_store("redis")`.
+2. Export constructors for the built-in stores (`DatabaseStore::new(config)`, `RedisStore::new(config)`).
+3. A per-call **key hook** on `Repository` or `CacheManager`, such as `with_key_scope(|| -> Option<String>)`, applied after the configured prefix.
