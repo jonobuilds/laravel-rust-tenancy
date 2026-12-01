@@ -54,6 +54,7 @@ pub mod migrations;
 pub mod models;
 mod provider;
 pub mod resolvers;
+pub mod signed;
 mod single_guard;
 mod sql;
 pub mod tenancy;

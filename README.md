@@ -55,6 +55,22 @@ tenancy::run(&team, async {
 - **Spawned tasks:** raw `tokio::spawn` **and** `laravel::task::spawn` do not carry the tenant. Use `tenancy::spawn`.
 - **The `tenant` context value is a log label only.** Laravel shares one context between every task of a request, so never read the tenant from `laravel::context::get("tenant")`. Use `tenancy::current_key()`, `tenancy::require_key()` or `tenancy::current::<T>()`.
 
+## `HeaderResolver` and signed URLs
+
+> **⚠ `HeaderResolver` trusts a header the client chooses.** Anyone can send `X-Tenant: globex`. Use it only behind authentication that checks the caller may act for that tenant (for example `EnsureUserBelongsToTenant`, or an API token scoped to one tenant), never as the only thing standing between a client and a tenant's data.
+
+Laravel's URL signature covers the scheme, host, path and query, so a signed URL is tied to its tenant only when the tenant is in the URL (subdomain, domain or path resolution). With `HeaderResolver`, **a URL signed for one tenant opens the same route for another**. Sign tenant URLs with `signed::signed_route` (or `signed::temporary_signed_route`), which signs the tenant key into a `_tenant` query parameter, and protect the route with `ValidateTenantSignature` after `InitializeTenancy`. It checks the signature itself and returns `403` when `_tenant` is missing or isn't the resolved tenant:
+
+```rust
+route.middleware(ValidateTenantSignature).group(|route| {
+    route.get("/invoices/{invoice}", invoices::download);
+});
+
+let url = signed::signed_route(invoices::download, [("invoice", "42")])?;
+```
+
+Don't list `_tenant` in `app.signed_url_ignore`: the middleware refuses to run if you do.
+
 ## Sessions: bind them to the tenant
 
 Laravel's session middleware runs before `InitializeTenancy`, and one session store (or, with the default `cookie` driver, one `APP_KEY`) serves every tenant. **Without binding, a session cookie from tenant A is accepted on tenant B's host**, and in database-per-tenant mode it resolves to the user with the same ID in tenant B.

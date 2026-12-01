@@ -70,6 +70,24 @@ pub enum TenancyError {
         settings: Vec<String>,
     },
 
+    /// A request to a route behind `ValidateTenantSignature` had an invalid or expired signature.
+    #[error("this URL's signature is invalid or has expired")]
+    InvalidSignature,
+
+    /// A tenant-signed URL was used for another tenant, or carried no tenant.
+    #[error("this signed URL belongs to another tenant")]
+    SignedUrlTenantMismatch,
+
+    /// A route parameter passed to a tenant-signed URL helper was named `_tenant`.
+    #[error("`_tenant` is reserved in tenant-signed URLs: give the parameter another name")]
+    SignedUrlParameterReserved,
+
+    /// `_tenant` is in the application's `signed_url_ignore`, so clients could change it.
+    #[error(
+        "`_tenant` is listed in `app.signed_url_ignore`, so a client could change a signed URL's tenant: remove it"
+    )]
+    SignedUrlTenantIgnored,
+
     /// In database-per-tenant mode, the default cache store doesn't keep tenants' keys apart.
     #[error(
         "the default cache store `{store}` doesn't keep tenants' keys apart, so framework cache \
@@ -291,7 +309,10 @@ impl TenancyError {
     #[must_use]
     pub const fn status(&self) -> StatusCode {
         match self {
-            Self::SessionTenantMismatch | Self::UserTenantMismatch => StatusCode::FORBIDDEN,
+            Self::SessionTenantMismatch
+            | Self::UserTenantMismatch
+            | Self::SignedUrlTenantMismatch
+            | Self::InvalidSignature => StatusCode::FORBIDDEN,
             Self::InvalidKey { .. }
             | Self::TenantNotFound
             | Self::WrongDomain
@@ -303,6 +324,8 @@ impl TenancyError {
             | Self::NotConfigured
             | Self::CentralConnectionsUnset { .. }
             | Self::SharedDefaultCacheStore { .. }
+            | Self::SignedUrlParameterReserved
+            | Self::SignedUrlTenantIgnored
             | Self::EmptyCachePrefix { .. }
             | Self::InvalidDatabasePrefix { .. }
             | Self::DatabaseNameTooLong { .. }

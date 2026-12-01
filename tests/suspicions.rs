@@ -18,7 +18,6 @@ use laravel::config::Env;
 use laravel::config::database::ConnectionConfig;
 use laravel::config::queue;
 use laravel::event::{Event, listener};
-use laravel::http::middleware::ValidateSignature;
 use laravel::routing::Router;
 use laravel::testing::{MakesConsoleRequests, MakesHttpRequests};
 use laravel::time::ToSpan as _;
@@ -26,6 +25,7 @@ use laravel_tenancy::jobs::{JobTenant, TenantAware};
 use laravel_tenancy::middleware::InitializeTenancy;
 use laravel_tenancy::migrations::TenantMigrations;
 use laravel_tenancy::resolvers::{FindWith, HeaderResolver, find_with};
+use laravel_tenancy::signed::ValidateTenantSignature;
 use laravel_tenancy::{
     Mode, TenancyConfig, TenancyError, TenancyServiceProvider, TenantKey, Tenants, tenancy,
 };
@@ -214,9 +214,15 @@ fn signed_app() -> Application {
                     .middleware(InitializeTenancy::new(HeaderResolver::new(), teams()))
                     .group(|route| {
                         route.get("/link", || async {
+                            laravel_tenancy::signed::signed_route(
+                                download,
+                                Vec::<(&str, &str)>::new(),
+                            )
+                        });
+                        route.get("/plain-link", || async {
                             laravel::url::signed_route(download, ())
                         });
-                        route.middleware(ValidateSignature).group(|route| {
+                        route.middleware(ValidateTenantSignature).group(|route| {
                             route.get("/download", download);
                         });
                     });
@@ -228,7 +234,6 @@ fn signed_app() -> Application {
 /// A URL signed for one tenant shouldn't open another tenant's resource. The signature covers
 /// scheme, host, path and query; with `HeaderResolver` the tenant is in none of them.
 #[laravel::test(app = signed_app)]
-#[ignore = "suspicion confirmed: with HeaderResolver, a URL signed in one tenant verifies in another"]
 async fn a_signed_url_from_one_tenant_does_not_verify_in_another_with_header_resolver(
     app: Application,
 ) {
@@ -248,6 +253,30 @@ async fn a_signed_url_from_one_tenant_does_not_verify_in_another_with_header_res
         !other.text().contains("download for globex"),
         "acme's signed URL opened globex's download"
     );
+    other.assert_status(403);
+
+    // The tenant parameter can't be edited: the signature covers it.
+    let edited = path.replace("_tenant=acme", "_tenant=globex");
+    assert_ne!(edited, path);
+    app.get(&edited)
+        .header("X-Tenant", "globex")
+        .await
+        .assert_status(403);
+
+    // A URL signed without the tenant (the framework's helper) is refused on the route.
+    let plain = app
+        .get("/plain-link")
+        .header("X-Tenant", "acme")
+        .await
+        .text();
+    let plain = &plain[plain.find("/download").expect("a download URL")..];
+    app.get(plain)
+        .header("X-Tenant", "acme")
+        .await
+        .assert_status(403);
+
+    // No tenant at all.
+    app.get(path).await.assert_status(404);
 }
 
 // ---------------------------------------------------------------------------------------------
