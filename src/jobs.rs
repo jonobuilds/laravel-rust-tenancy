@@ -64,24 +64,39 @@ use crate::{TenancyError, TenantKey, tenancy};
 ///
 /// Capture it when building the job with [`current`](Self::current) or
 /// [`require`](Self::require), which read the package's own tenant scope, never the context.
-/// It serialises as the tenant key, or `null` for a central job. A stored key that fails
-/// [`TenantKey`] validation fails to deserialise, so the job fails rather than run.
+/// It serialises as the tenant key, such as `"acme"`, or as `{"central":true}` for a central
+/// job.
+///
+/// **A missing or `null` field fails to deserialise**, so the job fails rather than run
+/// centrally. Laravel's `Queueable` derive decodes a missing field as `null`, which is why central
+/// jobs aren't `null`: that way a payload that lost its tenant can't pass as central. A stored key
+/// that fails [`TenantKey`] validation also fails.
 ///
 /// ```
 /// use laravel_tenancy::jobs::JobTenant;
 ///
 /// let central = JobTenant::current();
 /// assert_eq!(central.key(), None);
-/// assert_eq!(serde_json::to_string(&central).unwrap(), "null");
+/// assert_eq!(serde_json::to_string(&central).unwrap(), r#"{"central":true}"#);
 ///
 /// let acme: JobTenant = serde_json::from_str("\"acme\"").unwrap();
 /// assert_eq!(acme.key().map(|key| key.as_str()), Some("acme"));
 ///
+/// assert!(serde_json::from_str::<JobTenant>("null").is_err());
 /// assert!(serde_json::from_str::<JobTenant>("\"../etc\"").is_err());
+/// assert!(serde_json::from_str::<JobTenant>(r#"{"central":false}"#).is_err());
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "Option<String>", into = "Option<String>")]
+#[serde(try_from = "Stored", into = "Stored")]
 pub struct JobTenant(Option<TenantKey>);
+
+/// How a [`JobTenant`] is stored.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Stored {
+    Tenant(String),
+    Central { central: bool },
+}
 
 impl JobTenant {
     /// The current tenant, or a central job when no tenant is set.
@@ -166,19 +181,28 @@ impl JobTenant {
     }
 }
 
-impl TryFrom<Option<String>> for JobTenant {
+impl TryFrom<Stored> for JobTenant {
     type Error = String;
 
-    fn try_from(key: Option<String>) -> Result<Self, Self::Error> {
-        key.map(|key| TenantKey::parse(&key).map_err(|error| error.to_string()))
-            .transpose()
-            .map(Self)
+    fn try_from(stored: Stored) -> Result<Self, Self::Error> {
+        match stored {
+            Stored::Tenant(key) => TenantKey::parse(&key)
+                .map(|key| Self(Some(key)))
+                .map_err(|error| error.to_string()),
+            Stored::Central { central: true } => Ok(Self(None)),
+            Stored::Central { central: false } => {
+                Err("a central job is stored as {\"central\":true}".to_owned())
+            }
+        }
     }
 }
 
-impl From<JobTenant> for Option<String> {
+impl From<JobTenant> for Stored {
     fn from(tenant: JobTenant) -> Self {
-        tenant.0.map(String::from)
+        match tenant.0 {
+            Some(key) => Self::Tenant(key.into()),
+            None => Self::Central { central: true },
+        }
     }
 }
 

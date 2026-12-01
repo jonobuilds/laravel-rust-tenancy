@@ -30,7 +30,7 @@ TENANCY_TEST_DATABASE_URL=postgres://tenancy_test@127.0.0.1:5432/postgres cargo 
 | F7 | Medium, mitigated | `Model::first_or_create` searches every tenant's rows and can return another tenant's row | Single-database mode, and the condition matches another tenant's row |
 | F8 | Medium, fixed | The connection registry reuses a registered name without checking which tenant it was registered for, so two tenants with the same `connection_name()` share a database | An overridden `connection_name()` that isn't one-to-one |
 | F9 | Low | `tenants:drop-database` drops any prefixed database, even one no tenant owns | An operator typing a wrong key, or a non-tenant database that has the prefix |
-| F10 | Low | A job payload without its `tenant` field decodes as a central job | A tampered payload, or a job struct that gained the field while jobs were queued |
+| F10 | Low, fixed | A job payload without its `tenant` field decodes as a central job | A tampered payload, or a job struct that gained the field while jobs were queued |
 | F11 | Low | A task from `tenancy::spawn` that outlives its scope holds no lease, so its connection can be evicted under it. It then fails closed | A detached `tenancy::spawn` task |
 | F12 | Low, deferred to 0.2 | Relation queries filter by foreign key only, so a child row of another tenant attached to a parent is returned | A cross-tenant foreign key already exists, for example one written through F3 |
 | F13 | Low | Inside a spawned task, `JobTenant::current()` records a central job, while the task's queries still go to the tenant's database | A job built inside `laravel::task::spawn` or a context-scoped `tokio::spawn` |
@@ -188,7 +188,7 @@ The finder knows no tenants, yet `tenants:drop-database --tenant=rv_notatenant -
 
 The `Queueable` derive decodes a missing field from `null` (`queue/queue/queueable.rs:453`), and `JobTenant` accepts `null` as central. A tampered payload, or a job that gained the field while old jobs were queued, runs centrally. Anyone who can write the jobs table can already pick any tenant, so this matters mostly for schema changes.
 
-**Direction:** distinguish "no field" from an explicit central job, for example `{"central": true}` versus a key.
+**Fixed:** a central job is stored as `{"central":true}`, and a tenant job as its key. `null` fails to deserialise, and so does a missing field, which the `Queueable` derive decodes as `null`. This deviates from "explicit `null` means central": the derive can't tell a missing field from an explicit `null`, so `null` can't mean central if a missing field is to fail. Payloads queued before this change with `null` will fail, which is acceptable for an unreleased package.
 
 ### F11: Low. `tenancy::spawn` tasks don't hold a connection lease
 

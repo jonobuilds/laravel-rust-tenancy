@@ -834,13 +834,19 @@ async fn f6_a_tenant_cannot_flush_the_shared_store(_app: Application) {
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-#[ignore = "REVIEW F10: a missing JobTenant field deserialises as central"]
 fn f10_a_missing_tenant_field_is_rejected() {
-    // `#[derive(Queueable)]` decodes a missing field from `null` (queueable.rs:453).
+    // `#[derive(Queueable)]` decodes a missing field from `null` (queueable.rs:453), so `null`
+    // must fail.
     let decoded = serde_json::from_value::<JobTenant>(serde_json::Value::Null);
-
-    // Safe behaviour: an error. Today: `Ok(JobTenant::central())`.
     assert!(decoded.is_err(), "decoded as {decoded:?}");
+
+    // A central job is explicit, and round-trips.
+    let central = serde_json::to_value(JobTenant::central()).unwrap();
+    assert_eq!(central, serde_json::json!({ "central": true }));
+    assert_eq!(
+        serde_json::from_value::<JobTenant>(central).unwrap(),
+        JobTenant::central()
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
