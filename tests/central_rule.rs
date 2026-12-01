@@ -284,7 +284,7 @@ async fn doctor_reports_tenant_tables_that_exist_centrally(app: Application) {
 
 fn doctor_shared_app() -> Application {
     app_for("doctor_shared", |config| {
-        config.shared_tables = vec!["notes".into()]
+        config.shared_tables = vec!["notes".into()];
     })
 }
 
