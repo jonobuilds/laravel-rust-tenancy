@@ -181,3 +181,81 @@ impl Middleware for EnsureCentral {
         Ok(tenancy::central(next.run(request)).await)
     }
 }
+
+/// Binds the session to the tenant it was first used with, and rejects it anywhere else.
+///
+/// Without this, a session started on one tenant's host is accepted on every other tenant's
+/// host. Laravel's session middleware runs outside `InitializeTenancy`, and one session store
+/// (or, with the default `cookie` driver, one `APP_KEY`) serves every tenant. A user signed in to
+/// tenant A could replay their session cookie on tenant B and be treated as signed in there, as
+/// the user with the same ID in database-per-tenant mode.
+///
+/// On a session's first request, the middleware records the current tenant's key in the session,
+/// or `null` for a central request. On every later request it compares. On a mismatch it
+/// **invalidates the session** (clearing its data and giving it a new ID) and responds `403`
+/// with [`TenancyError::SessionTenantMismatch`].
+///
+/// # Order
+///
+/// It reads the session and the tenant scope, so it must run **after** Laravel's `StartSession`
+/// (in the `web` group) and **after** [`InitializeTenancy`] or [`EnsureCentral`], and **before**
+/// anything that reads the signed-in user:
+///
+/// ```text
+/// web group (StartSession) → InitializeTenancy → BindSessionToTenant → auth → handler
+/// ```
+///
+/// Add it to central routes too, so that a tenant's session isn't accepted centrally. It fails
+/// with a `500` when there's no session, such as on a route outside the `web` group, rather than
+/// pass the request through unchecked.
+///
+/// ```no_run
+/// use laravel::routing::Router;
+/// use laravel_tenancy::middleware::{BindSessionToTenant, InitializeTenancy};
+/// use laravel_tenancy::resolvers::{SubdomainResolver, find_with};
+/// use laravel_tenancy::{Tenant, TenantKey};
+///
+/// #[derive(Clone)]
+/// struct Team(String);
+///
+/// impl Tenant for Team {
+///     fn tenant_key(&self) -> String { self.0.clone() }
+/// }
+///
+/// fn routes(route: &mut Router) {
+///     let teams = find_with(|key: TenantKey| async move { Ok(Some(Team(key.into()))) });
+///
+///     route
+///         .middleware(InitializeTenancy::new(SubdomainResolver::new(), teams))
+///         .middleware(BindSessionToTenant)
+///         .group(|route| {
+///             route.get("/dashboard", || async { "Dashboard" });
+///         });
+/// }
+/// ```
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BindSessionToTenant;
+
+impl BindSessionToTenant {
+    /// The session key that holds the tenant the session is bound to.
+    pub const SESSION_KEY: &'static str = "_tenancy_tenant";
+}
+
+impl Middleware for BindSessionToTenant {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let session = request.session()?.clone();
+        let current = tenancy::current_key();
+
+        if session.exists(Self::SESSION_KEY) {
+            let bound = session.get::<Option<String>>(Self::SESSION_KEY).flatten();
+            if bound != current {
+                session.invalidate()?;
+                return Err(TenancyError::SessionTenantMismatch.into_error());
+            }
+        } else {
+            session.put(Self::SESSION_KEY, &current);
+        }
+
+        Ok(next.run(request).await)
+    }
+}

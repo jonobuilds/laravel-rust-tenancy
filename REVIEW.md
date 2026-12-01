@@ -20,7 +20,7 @@ TENANCY_TEST_DATABASE_URL=postgres://tenancy_test@127.0.0.1:5432/postgres cargo 
 
 | ID | Rating | Finding | Precondition |
 |---|---|---|---|
-| F1 | **Critical** | Sessions aren't bound to a tenant. A session from tenant A is accepted on tenant B, so a login carries across tenants | None. This is the default setup, and any mode is affected |
+| F1 | **Critical**, fixed | Sessions aren't bound to a tenant. A session from tenant A is accepted on tenant B, so a login carries across tenants | None. This is the default setup, and any mode is affected |
 | F2 | **High** | A template URL with `?dbname=` sends every tenant to the template's database | The template URL uses the `dbname` query parameter |
 | F3 | **High** | Writes started from `for_tenant()`, and `Model::upsert`/`insert`, don't check the tenant column. Tenant B can overwrite tenant A's rows or move rows into A. The README presents `for_tenant()` as the safe path for these writes | Single-database mode. Code passes a tenant column value it didn't take from `require_key()`, or uses `upsert` |
 | F4 | **High** | `database_prefix = ""` is accepted. It turns off the manager's guard and lets a tenant key name any database, including the central one | The prefix is configured empty |
@@ -56,7 +56,9 @@ A request to `acme.example.test/login` stores `"admin of acme"` in the session. 
 
 Browsers keep host-only cookies apart, but an attacker controls their own browser and can copy the cookie.
 
-**Direction (not implemented):** bind the session to its tenant. For example, `InitializeTenancy` stores the tenant key in the session on first use and rejects (and regenerates) a session whose stored key differs. Alternatively, scope the session cookie name or ID by tenant. Document that an application must also check that the authenticated user belongs to the current tenant.
+**Fixed:** `BindSessionToTenant` middleware. The test now asserts that the replay is rejected with 403, that the session is invalidated, and that the session still works on its own tenant.
+
+**Original direction:** bind the session to its tenant. For example, `InitializeTenancy` stores the tenant key in the session on first use and rejects (and regenerates) a session whose stored key differs. Alternatively, scope the session cookie name or ID by tenant. Document that an application must also check that the authenticated user belongs to the current tenant.
 
 ### F2: High. `?dbname=` in the template URL overrides the tenant database
 

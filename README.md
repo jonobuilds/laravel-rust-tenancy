@@ -44,6 +44,25 @@ tenancy::run(&team, async {
 - **Spawned tasks:** raw `tokio::spawn` **and** `laravel::task::spawn` do not carry the tenant. Use `tenancy::spawn`.
 - **The `tenant` context value is a log label only.** Laravel shares one context between every task of a request, so never read the tenant from `laravel::context::get("tenant")`. Use `tenancy::current_key()`, `tenancy::require_key()` or `tenancy::current::<T>()`.
 
+## Sessions: bind them to the tenant
+
+Laravel's session middleware runs before `InitializeTenancy`, and one session store (or, with the default `cookie` driver, one `APP_KEY`) serves every tenant. **Without binding, a session cookie from tenant A is accepted on tenant B's host**, and in database-per-tenant mode it resolves to the user with the same ID in tenant B.
+
+Add `BindSessionToTenant` to every route group in the `web` group, central routes included. On a session's first request it records the tenant, or central. On a mismatch it invalidates the session and responds `403`. Order matters:
+
+```text
+web group (StartSession) → InitializeTenancy / EnsureCentral → BindSessionToTenant → auth → handler
+```
+
+```rust
+route
+    .middleware(InitializeTenancy::new(SubdomainResolver::new(), teams))
+    .middleware(BindSessionToTenant)
+    .group(|route| { /* tenant routes */ });
+```
+
+Binding the session doesn't check that the signed-in user belongs to the tenant. In single-database mode, also check the user's tenant column.
+
 ## Database per tenant
 
 `tenancy::run` registers the tenant's connection on first use, copied from the `tenant_template` connection with the database name set to `database_prefix` + key (default `tenant_acme`). The future runs with that connection as its default. `tenancy::central` switches back to the central connection.

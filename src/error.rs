@@ -145,6 +145,11 @@ pub enum TenancyError {
     #[error("the current tenant has no such row")]
     TenantRowNotFound,
 
+    /// The session belongs to another tenant, or to the central application. The session was
+    /// invalidated. See [`BindSessionToTenant`](crate::middleware::BindSessionToTenant).
+    #[error("this session belongs to another tenant")]
+    SessionTenantMismatch,
+
     /// A PostgreSQL-only operation was given a connection to another database.
     #[error("connection `{connection}` isn't PostgreSQL; {operation} needs PostgreSQL")]
     NotPostgres {
@@ -166,6 +171,7 @@ impl TenancyError {
     #[must_use]
     pub const fn status(&self) -> StatusCode {
         match self {
+            Self::SessionTenantMismatch => StatusCode::FORBIDDEN,
             Self::InvalidKey { .. }
             | Self::TenantNotFound
             | Self::WrongDomain

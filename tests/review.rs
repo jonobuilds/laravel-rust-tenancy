@@ -30,7 +30,7 @@ use laravel::testing::{MakesConsoleRequests, MakesHttpRequests};
 use laravel::time::ToSpan as _;
 use laravel_tenancy::database::{PostgresDatabaseManager, TenantDatabaseManager};
 use laravel_tenancy::jobs::{JobTenant, TenantAware};
-use laravel_tenancy::middleware::InitializeTenancy;
+use laravel_tenancy::middleware::{BindSessionToTenant, InitializeTenancy};
 use laravel_tenancy::models::TenantModel;
 use laravel_tenancy::resolvers::{FindWith, SubdomainResolver, find_with};
 use laravel_tenancy::{
@@ -93,6 +93,7 @@ fn session_app() -> Application {
             routing.web(|route: &mut Router| {
                 route
                     .middleware(InitializeTenancy::new(SubdomainResolver::new(), teams()))
+                    .middleware(BindSessionToTenant)
                     .group(|route| {
                         // Stands in for a login: the session records who signed in, and where.
                         route.get("/login", |session: Session| async move {
@@ -111,19 +112,31 @@ fn session_app() -> Application {
 }
 
 #[laravel::test(app = session_app)]
-#[ignore = "REVIEW F1: sessions are shared across tenants"]
 async fn f1_a_session_from_one_tenant_is_not_accepted_by_another(app: Application) {
     let login = app.get("http://acme.example.test/login").await;
     login.assert_status(200).assert_see("signed in");
 
-    // The attacker replays acme's session cookie on globex's host.
+    // The attacker replays acme's session cookie on globex's host: rejected, and the session is
+    // invalidated.
     let replay = app
         .get("http://globex.example.test/whoami")
         .with_cookies_from(&login)
         .await;
+    replay.assert_status(403);
 
-    // Safe behaviour: globex sees a guest. Today it sees acme's signed-in user.
-    replay.assert_status(200).assert_see("guest");
+    // Following the rejection, the session holds nothing from acme.
+    app.get("http://globex.example.test/whoami")
+        .with_cookies_from(&replay)
+        .await
+        .assert_status(200)
+        .assert_see("guest");
+
+    // The session still works on the tenant it belongs to.
+    app.get("http://acme.example.test/whoami")
+        .with_cookies_from(&login)
+        .await
+        .assert_status(200)
+        .assert_see("admin of acme");
 }
 
 // ---------------------------------------------------------------------------------------------
