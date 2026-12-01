@@ -444,15 +444,25 @@ impl Doctor {
         let mut rows = Vec::new();
         let mut unshared = 0;
         for table in &tables {
-            let exists = connection
-                .query("SELECT to_regclass($1) IS NOT NULL")
+            // Match names as the guards do, ignoring case, so a central table created as
+            // `"Notes"` is found for a declared `notes`. Only schemas on the search path count,
+            // as for an unqualified name in a query.
+            let found = connection
+                .query(
+                    "SELECT string_agg(quote_ident(c.relname), ', ' ORDER BY c.relname) \
+                     FROM pg_catalog.pg_class c \
+                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE lower(c.relname) = lower($1) \
+                     AND n.nspname = ANY (current_schemas(false)) \
+                     AND c.relkind IN ('r', 'p', 'v', 'm', 'f')",
+                )
                 .bind(table.as_str())
-                .scalar::<bool>()
+                .scalar::<Option<String>>()
                 .await?
-                .unwrap_or(false);
-            if !exists {
+                .flatten();
+            let Some(found) = found else {
                 continue;
-            }
+            };
             let is_shared = shared.contains(table);
             if !is_shared {
                 unshared += 1;
@@ -463,7 +473,11 @@ impl Doctor {
                 "rename one of the tables, or list it in shared_tables if both are intended"
             };
             rows.push([
-                table.clone(),
+                if found == *table {
+                    table.clone()
+                } else {
+                    format!("{table} (central: {found})")
+                },
                 if is_shared { "yes" } else { "no" }.to_owned(),
                 advice.to_owned(),
             ]);

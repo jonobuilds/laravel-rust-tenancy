@@ -43,6 +43,15 @@ pub(crate) fn strip_comments(sql: &str) -> String {
     stripped
 }
 
+/// Whether `sql` has a dollar-quoted body (`$$ … $$`, `$tag$ … $tag$`) or an escape string
+/// (`E'…'`). The guards' text matching only understands plain `'…'` strings, so a statement with
+/// either can't be read reliably.
+pub(crate) fn has_opaque_string(sql: &str) -> bool {
+    let mut lexer = Lexer::new(sql);
+    while lexer.next_span().is_some() {}
+    lexer.opaque_string
+}
+
 /// The statement in lower case, without comments, with every run of whitespace collapsed to
 /// one space.
 pub(crate) fn normalise(sql: &str) -> String {
@@ -253,6 +262,8 @@ struct Lexer<'a> {
     sql: &'a str,
     bytes: &'a [u8],
     at: usize,
+    /// Whether a dollar-quoted body or an `E'…'` string has been read.
+    opaque_string: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -261,6 +272,7 @@ impl<'a> Lexer<'a> {
             sql,
             bytes: sql.as_bytes(),
             at: 0,
+            opaque_string: false,
         }
     }
 
@@ -291,6 +303,7 @@ impl<'a> Lexer<'a> {
                 Span::Token(Token::Literal)
             }
             b'e' | b'E' if self.peek(1) == Some(b'\'') => {
+                self.opaque_string = true;
                 self.at += 2;
                 self.quoted(b'\'', true);
                 Span::Token(Token::Literal)
@@ -391,6 +404,7 @@ impl<'a> Lexer<'a> {
             return;
         }
         self.at += 1;
+        self.opaque_string = true;
         let tag = &self.sql[start..self.at];
         match self.sql[self.at..].find(tag) {
             Some(end) => self.at += end + tag.len(),
@@ -440,6 +454,15 @@ mod tests {
             "select   1"
         );
         assert_eq!(strip_comments("a /* x /* y */ z */ b"), "a   b");
+    }
+
+    #[test]
+    fn opaque_strings_are_detected() {
+        assert!(has_opaque_string("select $$ x $$"));
+        assert!(has_opaque_string("select $tag$ x $tag$"));
+        assert!(has_opaque_string("select E'a\\'b'"));
+        assert!(!has_opaque_string("select $1, 'plain', \"e\""));
+        assert!(!has_opaque_string("select e from t where x = 'e'"));
     }
 
     #[test]

@@ -205,6 +205,7 @@ SendInvoice { tenant: JobTenant::require()?, invoice_id: 7 }.dispatch().await?;
   }
   ```
 - A job for a tenant that no longer exists fails without running.
+- **Debounced jobs dispatched inside a tenant scope aren't debounced** when the default cache store is a tenant store, as database-per-tenant mode requires. The framework writes the debounce key through the default store at dispatch (the tenant's segment) and checks it on the worker before any job middleware runs (the central segment), so every dispatch runs. Nothing crosses tenants. Dispatch debounced jobs from central code, or deduplicate in the job.
 - **Warning: model fields in tenant jobs fail silently in database-per-tenant mode.** The worker reloads a job's model fields *before* any job middleware runs, so on the **central** connection, outside the tenant scope. If the central database happens to have a row with the same key, the job runs with that **wrong row**, with no error. If it doesn't, the job is **deleted** as "missing models", again with no error (unless it sets `fail_when_missing_models`). The package can't detect or prevent either (see `UPSTREAM_ISSUE.md`, issue 2). A test demonstrates the wrong-row case.
 
   **Use `TenantRef<M>` instead of a model field.** It stores only the key, and the queue treats it as plain JSON, not as a model. `.load().await` reads the row inside the job's tenant scope, and fails with `NoTenant` outside one:

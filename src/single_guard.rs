@@ -22,7 +22,8 @@
 
 use crate::models::__TenantTable;
 use crate::sql::{
-    Token, bare_identifier, normalise, referenced_tables, strip_comments, table_at, tokens,
+    Token, bare_identifier, has_opaque_string, normalise, referenced_tables, strip_comments,
+    table_at, tokens,
 };
 use crate::{TenancyError, tenancy};
 
@@ -102,6 +103,7 @@ pub(crate) fn check(sql: &str) -> laravel::Result<()> {
         normalised: &normalised,
         original: stripped.split_whitespace().collect::<Vec<_>>().join(" "),
         set_follows: target.set_follows,
+        opaque_strings: has_opaque_string(&stripped),
         key,
         only_table: referenced.len() == 1,
         vouched: token.as_ref().map(|(table, kind)| (table.as_str(), *kind)),
@@ -118,6 +120,9 @@ struct Statement<'a> {
     original: String,
     /// For an update: whether `SET` follows the table directly (no alias).
     set_follows: bool,
+    /// Whether the statement has a dollar-quoted body or an `E'…'` string, which the predicate
+    /// matching can't read past.
+    opaque_strings: bool,
     /// The current tenant's validated key.
     key: &'a str,
     /// Whether the statement names no table but its target.
@@ -144,13 +149,14 @@ fn check_write(
 ) -> laravel::Result<()> {
     let vouched = |kind| statement.vouched == Some((table, kind));
     let scoped = || {
-        is_scoped(
-            &statement.original,
-            table,
-            column,
-            statement.key,
-            statement.only_table,
-        )
+        !statement.opaque_strings
+            && is_scoped(
+                &statement.original,
+                table,
+                column,
+                statement.key,
+                statement.only_table,
+            )
     };
     match verb {
         "insert" if vouched(WriteKind::Insert) => Ok(()),

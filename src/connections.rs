@@ -222,19 +222,28 @@ pub(crate) fn database_of(connection: &str) -> Option<String> {
         .source;
     match source {
         #[cfg(feature = "postgres")]
-        Source::Url(url) if url.starts_with("postgres") => url
-            .parse::<laravel::db::sqlx::postgres::PgConnectOptions>()
-            .ok()?
-            .get_database()
-            .map(str::to_owned),
+        Source::Url(url) if url.starts_with("postgres") => Some(postgres_database(
+            &url.parse::<laravel::db::sqlx::postgres::PgConnectOptions>()
+                .ok()?,
+        )),
         Source::Url(url) => {
             let url = url::Url::parse(&url).ok()?;
             Some(url.path().trim_start_matches('/').to_owned()).filter(|name| !name.is_empty())
         }
         #[cfg(feature = "postgres")]
-        Source::Postgres(options) => options.get_database().map(str::to_owned),
+        Source::Postgres(options) => Some(postgres_database(&options)),
         _ => None,
     }
+}
+
+/// The database PostgreSQL connects to with `options`: the one named, or, when none is (as in
+/// `postgres://app@host`), the user name, as the server defaults to.
+#[cfg(feature = "postgres")]
+fn postgres_database(options: &laravel::db::sqlx::postgres::PgConnectOptions) -> String {
+    options
+        .get_database()
+        .unwrap_or_else(|| options.get_username())
+        .to_owned()
 }
 
 /// Fail unless `connection` reaches `expected`, as the server reports it.
