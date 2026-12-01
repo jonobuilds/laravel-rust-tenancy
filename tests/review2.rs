@@ -516,7 +516,6 @@ async fn r2_6_a_framework_task_inside_a_tenant_scope_does_not_share_its_cache_wi
 // ---------------------------------------------------------------------------------------------
 
 #[laravel::test(app = default_cache_app)]
-#[ignore = "REVIEW-2 F6 incomplete: with the default cache store, framework cache keys still cross tenants"]
 async fn f6_incomplete_the_default_cache_store_keeps_framework_keys_apart(_app: Application) {
     // The key Laravel's password broker uses for user 1 (`auth/passwords.rs:291`).
     const KEY: &str = "password_reset:web:1";
@@ -538,12 +537,69 @@ async fn f6_incomplete_the_default_cache_store_keeps_framework_keys_apart(_app: 
     .unwrap()
     .unwrap();
 
-    // An application that adds the provider and changes nothing else gets no isolation: the
-    // fix only applies after opting in to the in-memory `tenancy-memory` driver.
+    // An application that adds the provider and changes nothing else no longer boots (see the
+    // boot tests below); this one, like every database-mode test app, makes its default store a
+    // `tenancy-memory` store, so framework keys are kept apart.
     assert_eq!(
         read, None,
         "globex read acme's password reset entry from the default store"
     );
+}
+
+/// A database-per-tenant app whose default cache store is `default`, after `configure`.
+fn cache_boot_app(
+    default: &'static str,
+    configure: impl FnOnce(&mut TenancyConfig) + 'static,
+) -> Application {
+    database_builder(UNREACHABLE_URL, configure)
+        .with_config(move |config, _env| {
+            config
+                .cache
+                .add_store("mine", StoreConfig::custom("my-tenant-store"))
+                .add_store("both", StoreConfig::failover(["tenant", "discard"]))
+                .add_store("mixed", StoreConfig::failover(["tenant", "memory"]));
+            config.cache.default = default.into();
+        })
+        .with_services(|app| {
+            app.cache()
+                .extend("my-tenant-store", |_app, _definition| async {
+                    Ok(laravel_tenancy::cache::TenantStore::new(
+                        laravel::cache::MemoryStore::default(),
+                    ))
+                });
+        })
+        .create()
+}
+
+#[laravel::test]
+async fn f6_database_mode_refuses_to_boot_with_a_shared_default_cache_store() {
+    for store in ["memory", "mixed", "mine"] {
+        let error = cache_boot_app(store, |_| {}).boot().await.unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref(),
+                Some(TenancyError::SharedDefaultCacheStore { store: name }) if name == store
+            ),
+            "{store}: {error}"
+        );
+    }
+}
+
+#[laravel::test]
+async fn f6_database_mode_boots_with_a_tenant_scoped_or_opted_out_default_cache_store() {
+    cache_boot_app("tenant", |_| {}).boot().await.unwrap();
+    cache_boot_app("both", |_| {}).boot().await.unwrap();
+    cache_boot_app("discard", |_| {}).boot().await.unwrap();
+    cache_boot_app("mine", |config| {
+        config.tenant_cache_drivers = vec!["my-tenant-store".into()];
+    })
+    .boot()
+    .await
+    .unwrap();
+    cache_boot_app("memory", |config| config.allow_shared_default_cache = true)
+        .boot()
+        .await
+        .unwrap();
 }
 
 fn single_scope_app() -> Application {

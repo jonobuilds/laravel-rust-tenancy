@@ -148,6 +148,12 @@ pub fn database_builder_on(
                 .database
                 .add_connection("tenant_template", connection(url));
             pin_central(config, CENTRAL);
+            // The boot check refuses a default cache store that doesn't keep tenants apart.
+            config.cache.add_store(
+                "tenant",
+                cache::StoreConfig::custom(laravel_tenancy::cache::MEMORY_DRIVER),
+            );
+            config.cache.default = "tenant".into();
 
             let tenancy = config.section_mut::<TenancyConfig>();
             tenancy.mode = Mode::Database;

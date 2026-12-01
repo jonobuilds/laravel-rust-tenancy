@@ -4,7 +4,7 @@ use laravel::foundation::ServiceProvider;
 
 use laravel::cache::MemoryStore;
 
-use crate::boot_check::missing_central_connections;
+use crate::boot_check::{missing_central_connections, shared_default_cache_store};
 use crate::cache::TenantStore;
 use crate::connections::TenantConnections;
 use crate::{Mode, TenancyConfig, TenancyError};
@@ -16,7 +16,9 @@ use crate::{Mode, TenancyConfig, TenancyError};
 /// [`TenancyError::CentralConnectionsUnset`] while any database-backed session, cache, queue,
 /// failed-job, batch, feature flag or workflow driver has no explicit connection. Without one,
 /// that driver would follow the tenant connection inside tenant scopes. The error lists every
-/// missing setting.
+/// missing setting. It also fails with [`TenancyError::SharedDefaultCacheStore`] while the
+/// default cache store doesn't keep tenants' keys apart, unless
+/// [`allow_shared_default_cache`](TenancyConfig::allow_shared_default_cache) is set.
 ///
 /// ```no_run
 /// use laravel::Application;
@@ -38,10 +40,28 @@ impl ServiceProvider for TenancyServiceProvider {
 
     fn register(&self, app: &mut Registrar) {
         app.singleton(|_app| async { Ok(TenantConnections::default()) });
-        app.cache().extend(
-            TenantStore::<MemoryStore>::MEMORY_DRIVER,
-            |_app, _definition| async { Ok(TenantStore::new(MemoryStore::default())) },
-        );
+        app.cache()
+            .extend(crate::cache::MEMORY_DRIVER, |_app, _definition| async {
+                Ok(TenantStore::new(MemoryStore::default()))
+            });
+        #[cfg(feature = "redis")]
+        app.cache()
+            .extend(crate::cache::REDIS_DRIVER, |app, definition| async move {
+                use crate::cache::{RedisStore, RedisStoreSettings};
+                let mut settings = definition
+                    .settings::<RedisStoreSettings>()
+                    .cloned()
+                    .unwrap_or_default();
+                if settings.prefix.is_empty() {
+                    settings.prefix.clone_from(&app.config().cache.prefix);
+                }
+                let redis = app.resolve::<laravel::redis::RedisManager>().await?;
+                Ok(TenantStore::new(RedisStore::new(
+                    redis,
+                    definition.name(),
+                    &settings,
+                )?))
+            });
 
         #[cfg(feature = "postgres")]
         app.commands()
@@ -91,9 +111,13 @@ fn check_central_connections(app: &Container) -> laravel::Result<()> {
     }
 
     let settings = missing_central_connections(config);
-    if settings.is_empty() {
-        Ok(())
-    } else {
-        Err(TenancyError::CentralConnectionsUnset { settings }.into_error())
+    if !settings.is_empty() {
+        return Err(TenancyError::CentralConnectionsUnset { settings }.into_error());
     }
+    if !tenancy.allow_shared_default_cache
+        && let Some(store) = shared_default_cache_store(config, &tenancy.tenant_cache_drivers)
+    {
+        return Err(TenancyError::SharedDefaultCacheStore { store }.into_error());
+    }
+    Ok(())
 }

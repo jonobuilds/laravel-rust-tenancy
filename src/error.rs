@@ -70,6 +70,26 @@ pub enum TenancyError {
         settings: Vec<String>,
     },
 
+    /// In database-per-tenant mode, the default cache store doesn't keep tenants' keys apart.
+    #[error(
+        "the default cache store `{store}` doesn't keep tenants' keys apart, so framework cache \
+         entries such as password resets would be shared between tenants: make the default a \
+         store with the `tenancy-memory` or `tenancy-redis` driver, list your own tenant-scoped \
+         driver in `tenant_cache_drivers`, or set `allow_shared_default_cache`"
+    )]
+    SharedDefaultCacheStore {
+        /// The default store's name.
+        store: String,
+    },
+
+    /// A `tenancy-redis` cache store was configured without a key prefix, so `flush` couldn't
+    /// tell its keys from others in the same Redis database.
+    #[error("the `tenancy-redis` cache store `{store}` needs a non-empty key prefix")]
+    EmptyCachePrefix {
+        /// The store's name.
+        store: String,
+    },
+
     /// The configured database prefix isn't ASCII letters, digits and `_`.
     #[error("invalid tenant database prefix `{prefix}`: expected ASCII letters, digits and `_`")]
     InvalidDatabasePrefix {
@@ -282,6 +302,8 @@ impl TenancyError {
             | Self::NoCentralDomains
             | Self::NotConfigured
             | Self::CentralConnectionsUnset { .. }
+            | Self::SharedDefaultCacheStore { .. }
+            | Self::EmptyCachePrefix { .. }
             | Self::InvalidDatabasePrefix { .. }
             | Self::DatabaseNameTooLong { .. }
             | Self::OutsidePrefix { .. }

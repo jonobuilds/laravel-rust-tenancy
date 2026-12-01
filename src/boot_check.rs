@@ -72,3 +72,43 @@ pub(crate) fn missing_central_connections(config: &Config) -> Vec<String> {
 
     missing
 }
+
+/// The default cache store's name when it doesn't keep tenants' keys apart.
+pub(crate) fn shared_default_cache_store(
+    config: &Config,
+    tenant_drivers: &[String],
+) -> Option<String> {
+    let name = &config.cache.default;
+    (!store_is_tenant_scoped(config, name, tenant_drivers, 0)).then(|| name.clone())
+}
+
+fn store_is_tenant_scoped(
+    config: &Config,
+    name: &str,
+    tenant_drivers: &[String],
+    depth: usize,
+) -> bool {
+    let Some(store) = config.cache.stores.get(name) else {
+        // The framework refuses to start without the default store; nothing to add.
+        return true;
+    };
+    match store {
+        cache::StoreConfig::Discard => true,
+        cache::StoreConfig::Custom(custom) => {
+            let driver = custom.driver.to_ascii_lowercase();
+            driver == crate::cache::MEMORY_DRIVER
+                || driver == crate::cache::REDIS_DRIVER
+                || tenant_drivers
+                    .iter()
+                    .any(|tenant| tenant.eq_ignore_ascii_case(&driver))
+        }
+        cache::StoreConfig::Failover(failover) => {
+            depth < 8
+                && failover
+                    .stores
+                    .iter()
+                    .all(|store| store_is_tenant_scoped(config, store, tenant_drivers, depth + 1))
+        }
+        _ => false,
+    }
+}

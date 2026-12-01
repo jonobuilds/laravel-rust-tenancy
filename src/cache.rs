@@ -21,6 +21,18 @@ use laravel::time::ZonedDateTimeArithmetic;
 
 use crate::{TenancyError, tenancy};
 
+#[cfg(feature = "redis")]
+mod redis;
+#[cfg(feature = "redis")]
+pub use self::redis::{RedisStore, RedisStoreSettings};
+
+/// The driver name the package registers for `TenantStore<MemoryStore>`.
+pub const MEMORY_DRIVER: &str = "tenancy-memory";
+
+/// The driver name the package registers, with the `redis` feature, for
+/// `TenantStore<RedisStore>`.
+pub const REDIS_DRIVER: &str = "tenancy-redis";
+
 /// A cache store whose keys, locks and rate limits belong to the current tenant.
 ///
 /// ```no_run
@@ -299,8 +311,10 @@ impl TenantCache {
 /// });
 /// ```
 ///
+/// With the `redis` feature, the package registers a `tenancy-redis` driver: a
+/// `TenantStore<RedisStore>` on the framework's Redis connections (see [`REDIS_DRIVER`]).
 /// Laravel Rust 0.1.2 doesn't let a package construct its built-in `database` and `redis`
-/// stores, so they can't be wrapped yet (see `UPSTREAM_ISSUE.md`). Use [`TenantCache`] with them.
+/// stores, so those can't be wrapped (see `UPSTREAM_ISSUE.md`). Use [`TenantCache`] with them.
 #[derive(Debug, Clone, Default)]
 pub struct TenantStore<S> {
     inner: S,
@@ -308,7 +322,7 @@ pub struct TenantStore<S> {
 
 impl<S: Store> TenantStore<S> {
     /// The driver name the package registers for `TenantStore<MemoryStore>`.
-    pub const MEMORY_DRIVER: &'static str = "tenancy-memory";
+    pub const MEMORY_DRIVER: &'static str = MEMORY_DRIVER;
 
     /// Wrap `inner`.
     pub const fn new(inner: S) -> Self {

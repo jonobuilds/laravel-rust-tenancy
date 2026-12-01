@@ -12,6 +12,8 @@ categories = ["web-programming"]
 default = ["postgres"]
 ## PostgreSQL support: `PostgresDatabaseManager`, the tenant migrator and its advisory lock.
 postgres = ["laravel/database-postgres"]
+## The `tenancy-redis` cache driver: a tenant-segmented Redis store.
+redis = ["laravel/redis"]
 
 [dependencies]
 laravel = { version = "=0.1.2", package = "laravel-rust", default-features = false, features = ["database"] }

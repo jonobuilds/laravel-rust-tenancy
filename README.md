@@ -274,7 +274,9 @@ CREATE UNIQUE INDEX posts_tenant_slug ON posts (tenant_id, slug);
 
 Laravel's cache prefix is fixed at configuration time, and its locks, rate limiter and password-reset tokens use plain keys. In database-per-tenant mode, user IDs repeat across tenants, so those keys collide.
 
-**Recommended: make `TenantStore` the default store.** It puts every key, lock name and rate-limit key under `tenant:{key}:` (or `central:` outside a tenant) **inside the store**, so the framework's own features are isolated too: password resets, `laravel::cache::lock`, `laravel::rate_limit` and HTTP `Throttle`. Tests cover all four. Inside a tenant, `flush` is refused.
+**In database-per-tenant mode the default store must keep tenants apart, or the app refuses to boot** (`SharedDefaultCacheStore`). A `tenancy-memory` or `tenancy-redis` store, `discard`, or a failover whose stores all qualify passes. List a driver of your own that returns a `TenantStore` in `tenant_cache_drivers`. Set `allow_shared_default_cache = true` only if nothing tenant-specific uses the default store.
+
+**Make `TenantStore` the default store.** It puts every key, lock name and rate-limit key under `tenant:{key}:` (or `central:` outside a tenant) **inside the store**, so the framework's own features are isolated too: password resets, `laravel::cache::lock`, `laravel::rate_limit` and HTTP `Throttle`. Tests cover all four. Inside a tenant, `flush` is refused.
 
 ```rust
 .with_config(|config, _env| {
@@ -283,7 +285,20 @@ Laravel's cache prefix is fixed at configuration time, and its locks, rate limit
 })
 ```
 
-The package registers `TenantStore` over the in-memory store. To wrap a store of your own (for example your own Redis `Store`), register a driver that returns `TenantStore::new(your_store)`. **Laravel Rust 0.1.2 doesn't let a package wrap its built-in `database` or `redis` store** (see `UPSTREAM_ISSUE.md`, issue 3).
+The package registers two drivers:
+
+- **`tenancy-memory`:** `TenantStore` over the in-memory store.
+- **`tenancy-redis`** (the `redis` feature): `TenantStore` over the package's own Redis store, on the framework's Redis connections. Every key starts with the store's prefix (the application's cache prefix unless `RedisStoreSettings::prefix` says otherwise), and a central `flush` deletes only keys with that prefix, never the whole Redis database.
+
+```rust
+config.cache.add_store("tenant", StoreConfig::custom(cache::REDIS_DRIVER).settings(RedisStoreSettings {
+    prefix: "my_app_tenancy:".into(),
+    ..RedisStoreSettings::default()
+}));
+config.cache.default = "tenant".into();
+```
+
+To wrap a store of your own, register a driver that returns `TenantStore::new(your_store)` and list it in `tenant_cache_drivers`. **Laravel Rust 0.1.2 doesn't let a package wrap its built-in `database` or `redis` store** (see `UPSTREAM_ISSUE.md`, issue 3), which is why `tenancy-redis` is a store of its own.
 
 **`TenantCache`** is a thin explicit wrapper for any store, including the built-in ones `TenantStore` can't wrap. It prefixes keys, locks and rate-limit keys the same way, but **fails with `NoTenant`** outside a tenant instead of using the central segment:
 
@@ -304,7 +319,7 @@ Laravel's `TrustHosts` middleware rejects hosts other than `APP_URL` and its sub
 cargo test --all-features
 ```
 
-Tests that need PostgreSQL read the server from **`TENANCY_TEST_DATABASE_URL` only**, never `DATABASE_URL`. If it's unset, they print `SKIPPED …` and pass locally, and they fail when `CI=true`.
+Tests that need PostgreSQL read the server from **`TENANCY_TEST_DATABASE_URL` only**, never `DATABASE_URL`. If it's unset, they print `SKIPPED …` and pass locally, and they fail when `CI=true`. The `tenancy-redis` tests work the same way with **`TENANCY_TEST_REDIS_URL`** (use a spare database number, such as `redis://127.0.0.1:6379/15`). They only write keys starting with `tenancy_test_`, and check that the store's `flush` leaves a key outside its prefix alone.
 
 The tests only create, migrate and drop databases named `tenancy_test_*`. Each run first sweeps leftovers with that prefix, and each test drops its databases even when it fails. The test database manager is restricted to the prefix, so it refuses to touch anything else.
 

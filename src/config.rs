@@ -65,6 +65,18 @@ pub struct TenancyConfig {
     pub connection_cache_size: NonZeroUsize,
     /// What a request for an unknown tenant gets. The default is [`Unresolved::NotFound`].
     pub unresolved: Unresolved,
+    /// Cache drivers the application registered that keep tenants' keys apart, such as its own
+    /// driver that returns a [`TenantStore`](crate::cache::TenantStore). The package's own
+    /// `tenancy-memory` and `tenancy-redis` drivers always count. Read by the default-cache boot
+    /// check in database-per-tenant mode.
+    pub tenant_cache_drivers: Vec<String>,
+    /// Lets a database-per-tenant application boot with a default cache store that doesn't keep
+    /// tenants' keys apart. The default is `false`: the application refuses to boot with
+    /// [`TenancyError::SharedDefaultCacheStore`](crate::TenancyError::SharedDefaultCacheStore),
+    /// because framework features that cache through the default store (password resets, rate
+    /// limiting, `remember`) would share entries between tenants whose user IDs repeat. Set it
+    /// only when nothing tenant-specific uses the default store.
+    pub allow_shared_default_cache: bool,
 }
 
 impl Default for TenancyConfig {
@@ -90,6 +102,8 @@ impl Default for TenancyConfig {
             tenant_column: "tenant_id".into(),
             connection_cache_size: NonZeroUsize::new(100).expect("100 is not zero"),
             unresolved: Unresolved::NotFound,
+            tenant_cache_drivers: Vec::new(),
+            allow_shared_default_cache: false,
         }
     }
 }
