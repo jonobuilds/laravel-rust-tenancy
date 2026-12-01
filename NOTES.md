@@ -213,6 +213,25 @@ These connections are `None` by default, which means "use the default connection
 - **Single-database allowlist:** `for_tenant()` puts the key in the SQL as a literal through the `#[doc(hidden)]` `laravel::db::Raw::__verbatim`, because the builder binds every condition value invisibly. The key is validated, so it can't escape the literal. Recheck this on every re-pin, along with `__resolve` and `__id_column`. If the table or column isn't a plain lower-case identifier, `for_tenant()` binds the key instead, and mass writes on that table are refused.
 - The framework's `model::Users::update_remember_token` writes with a bare update, which the allowlist refuses inside a tenant scope. In single-database mode, applications must use `TenantUsers`, which vouches for those writes.
 
+## Hidden and undocumented framework APIs relied on
+
+Checked against `laravel-rust` 0.1.2 on 1st December 2026. Recheck every item on each re-pin; a hidden item can change or disappear in a patch release. Paths on the framework side are relative to each crate in `~/.cargo/registry/src/index.crates.io-*/`.
+
+| API | Status | Framework | Used in the package | Why |
+|---|---|---|---|---|
+| `laravel::db::Raw::__verbatim(SqlStr)` | `#[doc(hidden)]` | `laravel-rust-database-0.1.2/src/db/builder/expr.rs:1523-1524` | `src/models.rs:551` (`literal_predicate`, called by `scoped_predicate` for `for_tenant()`) | The only way to put runtime SQL text into a builder condition. The single-database guard can't see bound values, so `for_tenant()` writes the tenant key as a literal. The key is re-validated as a `TenantKey` immediately before |
+| `UserProvider::__id_column()` | `#[doc(hidden)]` trait method with a default | `laravel-rust-http-0.1.2/src/auth/mod.rs:430-431` | `src/auth.rs:189` (`TenantUsers<P>` forwards it) | `model::Users` overrides it to return the model's key column. Without forwarding, `TenantUsers<model::Users>` would report `id` |
+| `UserProvider::__resolve(Container)` | `#[doc(hidden)]` trait method with a default | `laravel-rust-http-0.1.2/src/auth/mod.rs:437-438` | `src/auth.rs:195` (`TenantUsers<P>` forwards it) | `model::Users` builds itself rather than coming from the container. Without forwarding, resolving `TenantUsers<model::Users>` fails |
+| `laravel::axum` (re-export of the `axum` crate) | Public, but the re-export has no documentation | `laravel-rust-0.1.2/src/lib.rs:140` | `src/models.rs:54-55` (`TenantBound<M>` implements `FromRequestParts`), `src/auth.rs:31` (the `Auth` extractor, to log a mismatched user out) | The framework's route-model binding and `Auth` extractor are `axum` extractors; there's no framework-level trait to implement instead |
+
+Checked and found **public and documented**, so not listed: `DatabaseManager::{before_executing, connection_names, add_connection, remove_connection, disconnect, configuration, connect, default_connection_name, using_connection}`, `QueryInfo`, `laravel::db::sqlx` (documented at `laravel-rust-database-0.1.2/src/db.rs:377-379`; hidden only in `laravel-rust-core`, which the package doesn't use directly), `Context::{current, scope}`, `task::spawn`, `Drivers::extend`, `StoreDefinition::{name, settings}`, `RedisManager::connection`, `laravel::redis::client`, `Request::{host, has_valid_signature, into_http}`, `Model::META`, `RouteHandler`, `RouteParam::to_route_param`, and `url::{signed_route, temporary_signed_route}`.
+
+Not used, deliberately: `Request::validate_signature` (hidden; `ValidateTenantSignature` uses the public `has_valid_signature`), `laravel::url::__private` and `RouteParams::into_params` (hidden; the signed-URL helpers take named pairs instead), and `sign_path` (not exported).
+
+Test-only: the tests use the documented `laravel::queue::tables!` (`laravel-rust-0.1.2/src/queue.rs:117`) and nothing hidden.
+
+Undocumented framework *behaviour* the package relies on (rather than APIs) is listed under "Framework details relied on" above, and in the second-review notes.
+
 ## Other notes for later milestones
 
 - `context::*` and job payload context were listed as verified in the spec. I didn't re-check them here. I'll confirm them, along with how job middleware is registered, at the start of milestone 4.
