@@ -1,10 +1,18 @@
 #!/bin/sh
-# Pre-commit checks for laravel-tenancy: formatting and clippy, as CI runs them.
+# Pre-commit checks for laravel-tenancy: formatting, clippy and rustdoc, as CI runs them.
 # Enable once per clone with:  git config core.hooksPath .githooks
 set -e
+
+# Git may run hooks without the shell profile that puts cargo on PATH.
+if ! command -v cargo >/dev/null 2>&1 && [ -f "$HOME/.cargo/env" ]; then
+    . "$HOME/.cargo/env"
+fi
 
 echo "pre-commit: cargo fmt --check"
 cargo fmt --check
 
 echo "pre-commit: cargo clippy --all-targets --all-features -- -D warnings"
 cargo clippy --quiet --all-targets --all-features -- -D warnings
+
+echo "pre-commit: cargo doc (warnings are errors)"
+RUSTDOCFLAGS="-D warnings" cargo doc --quiet --no-deps --all-features

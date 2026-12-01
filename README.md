@@ -297,7 +297,7 @@ CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs the full quality 
 
 ## Contributing
 
-Enable the pre-commit hook once per clone. It runs `cargo fmt --check` and `cargo clippy --all-targets --all-features -- -D warnings`, as CI does:
+Enable the pre-commit hook once per clone. It runs `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` and rustdoc with warnings as errors, as CI does:
 
 ```bash
 git config core.hooksPath .githooks
