@@ -28,7 +28,7 @@ TENANCY_TEST_DATABASE_URL=postgres://tenancy_test@127.0.0.1:5432/postgres cargo 
 | F5 | Medium | A job's `failed` hook and batch or chain callbacks run with no tenant, on the central connection | Tenant jobs use `failed`, or batches with callbacks |
 | F6 | Medium | Framework features that use the plain cache share keys across tenants. Password reset tokens are keyed by user ID, and user IDs repeat across tenant databases | Database-per-tenant mode with Laravel's password broker, or any other framework cache use keyed by user ID |
 | F7 | Medium | `Model::first_or_create` searches every tenant's rows and can return another tenant's row | Single-database mode, and the condition matches another tenant's row |
-| F8 | Medium | The connection registry reuses a registered name without checking which tenant it was registered for, so two tenants with the same `connection_name()` share a database | An overridden `connection_name()` that isn't one-to-one |
+| F8 | Medium, fixed | The connection registry reuses a registered name without checking which tenant it was registered for, so two tenants with the same `connection_name()` share a database | An overridden `connection_name()` that isn't one-to-one |
 | F9 | Low | `tenants:drop-database` drops any prefixed database, even one no tenant owns | An operator typing a wrong key, or a non-tenant database that has the prefix |
 | F10 | Low | A job payload without its `tenant` field decodes as a central job | A tampered payload, or a job struct that gained the field while jobs were queued |
 | F11 | Low | A task from `tenancy::spawn` that outlives its scope holds no lease, so its connection can be evicted under it. It then fails closed | A detached `tenancy::spawn` task |
@@ -160,7 +160,7 @@ A token can't be used across tenants unless the email also matches, because it's
 
 **Why:** `TenantConnections::enter` reuses an existing entry by name without recording or checking its key or database. The taken-name check also looks only at *configured* connections (`laravel::config().database.connections`), not connections an application registered at runtime.
 
-**Direction:** store the key (or database name) in each registry entry and fail on a mismatch. Check `manager().connection_names()` as well as the config.
+**Fixed:** each registry entry records its tenant key and database. A second tenant asking for the same connection name is refused with `ConnectionNameConflict`, and the registered connection is left unchanged. A name already registered with the database manager by anything else, such as application code at runtime, is refused with `ConnectionNameTaken`. The final check and the registration happen under one lock. Tests: `f8_two_tenants_never_share_a_registered_connection` and `f8_a_connection_registered_at_runtime_cannot_be_taken_over`.
 
 ### F9: Low. `tenants:drop-database` doesn't require a known tenant
 

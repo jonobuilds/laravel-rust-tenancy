@@ -171,6 +171,22 @@ pub enum TenancyError {
         database: String,
     },
 
+    /// Two tenants' `connection_name()` is the same name, which is already registered for the
+    /// other tenant.
+    #[error(
+        "tenant connection `{name}` is registered for tenant `{registered}` (database `{database}`), not `{key}`"
+    )]
+    ConnectionNameConflict {
+        /// The connection name.
+        name: String,
+        /// The tenant it's registered for.
+        registered: String,
+        /// That tenant's database.
+        database: String,
+        /// The tenant that asked for it.
+        key: String,
+    },
+
     /// A PostgreSQL-only operation was given a connection to another database.
     #[error("connection `{connection}` isn't PostgreSQL; {operation} needs PostgreSQL")]
     NotPostgres {
@@ -210,6 +226,7 @@ impl TenancyError {
             | Self::UnsupportedTemplate { .. }
             | Self::ConnectionNameTaken { .. }
             | Self::NotEnumerable
+            | Self::ConnectionNameConflict { .. }
             | Self::EmptyDatabasePrefix
             | Self::TenantIsCentral { .. }
             | Self::DatabaseMismatch { .. }

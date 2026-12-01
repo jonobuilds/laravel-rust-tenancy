@@ -482,20 +482,46 @@ fn registry_app() -> Application {
 }
 
 #[laravel::test(app = registry_app)]
-#[ignore = "REVIEW F8: two tenants sharing a connection name share a database"]
 async fn f8_two_tenants_never_share_a_registered_connection(_app: Application) {
     tenancy::run(&CaseFolded("Acme".into()), async {})
         .await
         .unwrap();
-    let second = tenancy::run(&CaseFolded("acme".into()), async { url_of("tenant_acme") }).await;
+    let mut ran = false;
+    let error = tenancy::run(&CaseFolded("acme".into()), async { ran = true })
+        .await
+        .unwrap_err();
 
-    // Safe behaviour: refused, or routed to tenant `acme`'s own database. Today: `Acme`'s.
-    if let Ok(url) = second {
-        assert!(
-            url.ends_with(&format!("/{PREFIX}acme")),
-            "tenant `acme` was routed to {url}"
-        );
-    }
+    assert!(!ran);
+    assert!(
+        matches!(
+            error.downcast_ref(),
+            Some(TenancyError::ConnectionNameConflict { .. })
+        ),
+        "{error}"
+    );
+    assert!(
+        url_of("tenant_acme").ends_with(&format!("/{PREFIX}Acme")),
+        "the registered connection changed"
+    );
+}
+
+#[laravel::test(app = registry_app)]
+async fn f8_a_connection_registered_at_runtime_cannot_be_taken_over(_app: Application) {
+    let reports = "postgres://reports@127.0.0.1:1/reports";
+    laravel::db::manager().add_connection("tenant_reports", ConnectionConfig::new(reports));
+
+    let error = tenancy::run(&Team("reports".into()), async {})
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            error.downcast_ref(),
+            Some(TenancyError::ConnectionNameTaken { .. })
+        ),
+        "{error}"
+    );
+    assert_eq!(url_of("tenant_reports"), reports);
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -25,6 +25,10 @@ struct State {
 
 #[derive(Debug)]
 struct Entry {
+    /// The tenant the connection was registered for.
+    key: TenantKey,
+    /// The database the connection reaches.
+    database: String,
     /// Scopes currently using the connection.
     active: usize,
     /// When the connection was last entered, on `State::clock`.
@@ -63,8 +67,8 @@ impl TenantConnections {
         key: &TenantKey,
         config: &TenancyConfig,
     ) -> laravel::Result<Lease> {
-        if let Some(lease) = self.lease_registered(name, config) {
-            return Ok(lease);
+        if let Some(lease) = self.lease_registered(name, key, config) {
+            return lease;
         }
 
         let manager = laravel::db::manager();
@@ -85,17 +89,31 @@ impl TenantConnections {
             .await?;
         }
 
-        // Another request may have registered the connection while this one verified it.
-        if let Some(lease) = self.lease_registered(name, config) {
-            return Ok(lease);
-        }
         let mut state = self.lock();
+        // Another request may have registered the connection while this one verified it.
+        if let Some(lease) = self.lease_entry(&mut state, name, key, config) {
+            return lease;
+        }
+        if manager
+            .connection_names()
+            .iter()
+            .any(|existing| existing == name)
+        {
+            // Registered by something other than this registry, such as application code at
+            // runtime. Replacing it would hijack that connection.
+            return Err(TenancyError::ConnectionNameTaken {
+                name: name.to_owned(),
+            }
+            .into_error());
+        }
         state.clock += 1;
         let now = state.clock;
         manager.add_connection(name, tenant);
         state.entries.insert(
             name.to_owned(),
             Entry {
+                key: key.clone(),
+                database,
                 active: 1,
                 last_used: now,
             },
@@ -108,20 +126,45 @@ impl TenantConnections {
         })
     }
 
-    /// Lease `name` if it's registered.
-    fn lease_registered(self: &Arc<Self>, name: &str, config: &TenancyConfig) -> Option<Lease> {
+    /// Lease `name` if it's registered, or fail when it's registered for another tenant.
+    fn lease_registered(
+        self: &Arc<Self>,
+        name: &str,
+        key: &TenantKey,
+        config: &TenancyConfig,
+    ) -> Option<laravel::Result<Lease>> {
         let mut state = self.lock();
+        self.lease_entry(&mut state, name, key, config)
+    }
+
+    /// [`lease_registered`](Self::lease_registered) with the lock held.
+    fn lease_entry(
+        self: &Arc<Self>,
+        state: &mut State,
+        name: &str,
+        key: &TenantKey,
+        config: &TenancyConfig,
+    ) -> Option<laravel::Result<Lease>> {
         state.clock += 1;
         let now = state.clock;
         let entry = state.entries.get_mut(name)?;
+        if entry.key != *key {
+            return Some(Err(TenancyError::ConnectionNameConflict {
+                name: name.to_owned(),
+                registered: entry.key.to_string(),
+                database: entry.database.clone(),
+                key: key.to_string(),
+            }
+            .into_error()));
+        }
         entry.active += 1;
         entry.last_used = now;
-        Self::evict_idle(&mut state, config);
+        Self::evict_idle(state, config);
 
-        Some(Lease {
+        Some(Ok(Lease {
             connections: Arc::clone(self),
             name: name.to_owned(),
-        })
+        }))
     }
 
     fn evict_idle(state: &mut State, config: &TenancyConfig) {
@@ -283,7 +326,17 @@ mod tests {
         State {
             entries: entries
                 .iter()
-                .map(|&(name, active, last_used)| (name.to_owned(), Entry { active, last_used }))
+                .map(|&(name, active, last_used)| {
+                    (
+                        name.to_owned(),
+                        Entry {
+                            key: TenantKey::parse(name).unwrap(),
+                            database: name.to_owned(),
+                            active,
+                            last_used,
+                        },
+                    )
+                })
                 .collect(),
             clock: 0,
         }
