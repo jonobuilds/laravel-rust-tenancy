@@ -193,7 +193,7 @@ These connections are `None` by default, which means "use the default connection
 ### Deferred findings
 
 - **F9 (low): `tenants:drop-database` drops any prefixed database, tenant or not.** It doesn't ask the finder whether the key is a tenant, so an operator typo, or a non-tenant database that has the prefix (for example a template named `tenant_template`), can be dropped. Planned fix: require the finder to know the key, or an explicit `--orphan` flag, and refuse names equal to the template's or central connection's database. Test: `f9_drop_database_refuses_a_key_that_is_not_a_tenant` (ignored).
-- **F11 (low): `tenancy::spawn` tasks don't hold a connection lease.** A detached task that outlives its `tenancy::run` can have its tenant connection evicted, after which its queries fail with "connection isn't defined". It fails closed. Planned fix: carry a `Lease` clone into the spawned task. Test: `f11_a_spawned_task_keeps_its_tenant_connection_after_the_scope_ends` (ignored).
+- **F11 (low), fixed by REVIEW-2 item 3: `tenancy::spawn` tasks didn't hold a connection lease.** A detached task that outlives its `tenancy::run` can have its tenant connection evicted, after which its queries fail with "connection isn't defined". It fails closed. Planned fix: carry a `Lease` clone into the spawned task. Test: `f11_a_spawned_task_keeps_its_tenant_connection_after_the_scope_ends` (ignored).
 - **F12 (low): relations and eager loads aren't tenant-scoped.** Deferred to row-level security in 0.2, with composite foreign keys documented meanwhile.
 
 ### Framework details relied on

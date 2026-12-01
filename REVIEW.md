@@ -31,7 +31,7 @@ TENANCY_TEST_DATABASE_URL=postgres://tenancy_test@127.0.0.1:5432/postgres cargo 
 | F8 | Medium, fixed | The connection registry reuses a registered name without checking which tenant it was registered for, so two tenants with the same `connection_name()` share a database | An overridden `connection_name()` that isn't one-to-one |
 | F9 | Low | `tenants:drop-database` drops any prefixed database, even one no tenant owns | An operator typing a wrong key, or a non-tenant database that has the prefix |
 | F10 | Low, fixed | A job payload without its `tenant` field decodes as a central job | A tampered payload, or a job struct that gained the field while jobs were queued |
-| F11 | Low | A task from `tenancy::spawn` that outlives its scope holds no lease, so its connection can be evicted under it. It then fails closed | A detached `tenancy::spawn` task |
+| F11 | Low, fixed | A task from `tenancy::spawn` that outlives its scope holds no lease, so its connection can be evicted under it. It then fails closed | A detached `tenancy::spawn` task |
 | F12 | Low, deferred to 0.2 | Relation queries filter by foreign key only, so a child row of another tenant attached to a parent is returned | A cross-tenant foreign key already exists, for example one written through F3 |
 | F13 | Low, fixed | Inside a spawned task, `JobTenant::current()` records a central job, while the task's queries still go to the tenant's database | A job built inside `laravel::task::spawn` or a context-scoped `tokio::spawn` |
 
@@ -196,7 +196,7 @@ The `Queueable` derive decodes a missing field from `null` (`queue/queue/queueab
 
 **Evidence:** with a cache size of 1, a detached task spawned in tenant `a`'s scope failed with ``database connection `tenant_a` isn't defined`` after another tenant evicted `a`. It fails closed, with no leak, but it breaks the documented pattern.
 
-**Direction:** have `tenancy::spawn` carry a `Lease` clone into the task.
+**Fixed** as a side effect of REVIEW-2 item 3: the tenant scope now owns the connection lease, so a task from `tenancy::spawn` (and a body from `tenancy::stream`) keeps the connection registered for as long as it runs. The test is no longer ignored.
 
 ### F12: Low. Relations aren't tenant-scoped
 

@@ -332,8 +332,9 @@ fn notes_app_for(test: &'static str) -> Application {
                 .middleware(InitializeTenancy::new(SubdomainResolver::new(), teams()))
                 .group(|route| {
                     // The body is produced as it is sent, and queries as it goes.
+                    // Wrapped as the package documents, so the body runs as the tenant.
                     route.get("/export", || async {
-                        Streamed::new(stream! {
+                        Streamed::new(tenancy::stream(stream! {
                             match Note::query().get().await {
                                 Ok(notes) => {
                                     for note in notes {
@@ -342,7 +343,7 @@ fn notes_app_for(test: &'static str) -> Application {
                                 }
                                 Err(error) => yield format!("error: {error}"),
                             }
-                        })
+                        }))
                     });
                     // The cursor is started in the handler, inside the tenant scope.
                     route.get("/cursor", || async {
@@ -430,7 +431,6 @@ fn stream_notes_app() -> Application {
 }
 
 #[laravel::test(app = stream_notes_app)]
-#[ignore = "REVIEW-2 R2-2: a streamed response body runs after the tenant scope ends, on the central connection"]
 async fn r2_2_a_streamed_response_body_queries_the_tenants_database(app: Application) {
     with_notes("stream", "s", |team| async move {
         let response = app

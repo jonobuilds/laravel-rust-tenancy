@@ -56,6 +56,9 @@ struct Current {
     /// The mode the scope was entered in, or `None` outside a Laravel application.
     #[allow(dead_code)]
     mode: Option<Mode>,
+    /// Keeps the tenant's connection registered for as long as anything holds this scope: the
+    /// `run` itself, tasks from [`spawn`], and bodies from [`stream`].
+    _lease: Option<Lease>,
 }
 
 /// The current tenant's key, or `None` when no tenant is set.
@@ -201,16 +204,18 @@ pub async fn run<T: Tenant, F: Future>(tenant: &T, future: F) -> laravel::Result
     };
     let _mirror = Mirror::set(Some(key.as_str()));
     let mode = Context::current().and_then(|_| with_config(|config| config.mode).ok());
+    let (name, lease) = connection.unzip();
     let scope = Scope::Tenant(Arc::new(Current {
         key,
         tenant: Arc::new(tenant.clone()),
-        connection: connection.as_ref().map(|(name, _)| name.clone()),
+        connection: name.clone(),
         mode,
+        _lease: lease,
     }));
     let scoped = SCOPE.scope(scope, future);
 
-    Ok(match connection {
-        Some((name, _lease)) => laravel::db::using_connection(name, scoped).await,
+    Ok(match name {
+        Some(name) => laravel::db::using_connection(name, scoped).await,
         None => scoped.await,
     })
 }
@@ -345,6 +350,77 @@ fn checked_scope() -> laravel::Result<Option<Arc<Current>>> {
         }
     }
     Ok(Some(current))
+}
+
+/// Carry the current tenant scope into a streamed response body.
+///
+/// **A streamed body runs after the tenant scope has ended.** `InitializeTenancy` scopes the
+/// handler, which only *builds* the response. Laravel polls a `Streamed`, `JsonStream`,
+/// `EventStream` or `Download::stream` body later, after every middleware has returned, with no
+/// tenant and the central connection. A plain model query inside an unwrapped stream reads the
+/// **central** database and sends its rows to the tenant's client.
+///
+/// Wrap the stream in the handler, inside the scope:
+///
+/// ```no_run
+/// use laravel::http::Streamed;
+/// use laravel::stream::stream;
+/// use laravel_tenancy::tenancy;
+///
+/// async fn export() -> Streamed {
+///     Streamed::new(tenancy::stream(stream! {
+///         // Runs as the tenant, on its connection, on every poll.
+///         yield "rows".to_owned();
+///     }))
+/// }
+/// ```
+///
+/// The wrapper captures the tenant scope and the request's context (with its database
+/// connection), and re-enters both around every poll. It also keeps the tenant's connection from
+/// being evicted while the body streams. A cursor started in the handler (`Model::query().cursor()`)
+/// already holds its connection, but wrapping it does no harm.
+pub fn stream<S: laravel::stream::Stream>(stream: S) -> TenantStream<S> {
+    TenantStream {
+        inner: Box::pin(stream),
+        scope: SCOPE.try_with(Clone::clone).ok(),
+        context: Context::current(),
+    }
+}
+
+/// A stream that runs in the scope it was created in. See [`stream`].
+#[must_use = "streams do nothing unless polled"]
+pub struct TenantStream<S> {
+    inner: std::pin::Pin<Box<S>>,
+    scope: Option<Scope>,
+    context: Option<Context>,
+}
+
+impl<S> std::fmt::Debug for TenantStream<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TenantStream").finish_non_exhaustive()
+    }
+}
+
+impl<S: laravel::stream::Stream> laravel::stream::Stream for TenantStream<S> {
+    type Item = S::Item;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<S::Item>> {
+        let this = self.get_mut();
+        let inner = &mut this.inner;
+        let next = std::future::poll_fn(|cx| inner.as_mut().poll_next(cx));
+
+        match (this.scope.clone(), this.context.clone()) {
+            (Some(scope), Some(context)) => {
+                std::pin::pin!(context.scope(SCOPE.scope(scope, next))).poll(cx)
+            }
+            (Some(scope), None) => std::pin::pin!(SCOPE.scope(scope, next)).poll(cx),
+            (None, Some(context)) => std::pin::pin!(context.scope(next)).poll(cx),
+            (None, None) => std::pin::pin!(next).poll(cx),
+        }
+    }
 }
 
 /// The tenant of the current scope, if a tenant scope is current.

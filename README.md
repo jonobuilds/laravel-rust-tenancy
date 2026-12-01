@@ -24,6 +24,14 @@ Working title, unreleased, in development. The package **fails closed**: when no
 
 ## Essentials
 
+> **⚠ Streamed response bodies run outside the tenant scope.** A `Streamed`, `JsonStream`, `EventStream` or `Download::stream` body is polled after the handler and every middleware have returned, so with no tenant and on the **central** connection. A plain model query inside it reads the central database and sends those rows to the tenant's client. **Wrap every streamed body that touches tenant data in `tenancy::stream(..)`** inside the handler. It re-enters the tenant and its connection on every poll:
+>
+> ```rust
+> Streamed::new(tenancy::stream(stream! { /* tenant queries */ }))
+> ```
+>
+> Rule B of the central-connection rule (below) refuses such queries on declared tenant tables as a backstop.
+
 ```rust
 use laravel_tenancy::{Tenant, tenancy};
 

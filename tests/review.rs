@@ -661,7 +661,6 @@ fn one_connection_app() -> Application {
 }
 
 #[laravel::test(app = one_connection_app)]
-#[ignore = "REVIEW F11: spawned tasks don't hold a lease"]
 // The scope returns the spawned task's handle, to await after the scope ends.
 #[allow(clippy::async_yields_async)]
 async fn f11_a_spawned_task_keeps_its_tenant_connection_after_the_scope_ends(_app: Application) {
