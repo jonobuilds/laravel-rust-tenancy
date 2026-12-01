@@ -353,6 +353,12 @@ pub(crate) fn take_write(table: &str, kind: WriteKind) -> bool {
     found.map(|index| writes.remove(index)).is_some()
 }
 
+/// Whether a tenant or central decision has been made for this task: [`run`] or [`central`]
+/// is in effect.
+pub(crate) fn scope_decided() -> bool {
+    SCOPE.try_with(|_| ()).is_ok()
+}
+
 /// Whether a tenant scope is active on this task, whatever the connection.
 pub(crate) fn in_tenant_scope() -> bool {
     current_scope().is_some()

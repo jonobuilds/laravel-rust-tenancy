@@ -621,20 +621,20 @@ fn misordered_session_app() -> Application {
 }
 
 #[laravel::test(app = misordered_session_app)]
-#[ignore = "REVIEW-2 R2-7: `BindSessionToTenant` before `InitializeTenancy` silently protects nothing"]
 async fn r2_7_bind_session_to_tenant_in_the_wrong_order_does_not_pass_requests_unchecked(
     app: Application,
 ) {
+    // The misordered binding fails every request with a 500 naming the misconfiguration.
     let login = app.get("http://acme.example.test/login").await;
-    login.assert_status(200);
+    login.assert_status(500);
 
     let replay = app
         .get("http://globex.example.test/whoami")
         .with_cookies_from(&login)
         .await;
+    replay.assert_status(500);
 
-    // Safe: a 500 that names the misconfiguration, or a 403. Today: 200, and globex serves
-    // acme's session.
+    // Safe: a 500 that names the misconfiguration, or a 403.
     assert!(
         !replay.text().contains("admin of"),
         "acme's session was accepted on globex: {:?}",

@@ -58,7 +58,7 @@ tenancy::run(&team, async {
 
 Laravel's session middleware runs before `InitializeTenancy`, and one session store (or, with the default `cookie` driver, one `APP_KEY`) serves every tenant. **Without binding, a session cookie from tenant A is accepted on tenant B's host**, and in database-per-tenant mode it resolves to the user with the same ID in tenant B.
 
-Add `BindSessionToTenant` to every route group in the `web` group, central routes included. On a session's first request it records the tenant, or central. On a mismatch it invalidates the session and responds `403`. Order matters:
+Add `BindSessionToTenant` to every route group in the `web` group, central routes included. On a session's first request it records the tenant, or central. On a mismatch it invalidates the session and responds `403`. Order matters: placed before `InitializeTenancy` or `EnsureCentral`, it can't tell which tenant the request is for, so it fails every request with a `500` (`NoTenancyDecision`) rather than protect nothing.
 
 ```text
 web group (StartSession) → InitializeTenancy / EnsureCentral → BindSessionToTenant → auth → handler

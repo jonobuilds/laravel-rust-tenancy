@@ -206,8 +206,9 @@ impl Middleware for EnsureCentral {
 /// ```
 ///
 /// Add it to central routes too, so that a tenant's session isn't accepted centrally. It fails
-/// with a `500` when there's no session, such as on a route outside the `web` group, rather than
-/// pass the request through unchecked.
+/// with a `500` rather than pass the request through unchecked when there's no session, such as on
+/// a route outside the `web` group, and when neither [`InitializeTenancy`] nor [`EnsureCentral`]
+/// ran before it ([`TenancyError::NoTenancyDecision`]).
 ///
 /// ```no_run
 /// use laravel::routing::Router;
@@ -243,6 +244,11 @@ impl BindSessionToTenant {
 
 impl Middleware for BindSessionToTenant {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        // Without InitializeTenancy or EnsureCentral before it, every request looks central and
+        // the binding would pass everything. Fail loudly instead.
+        if !tenancy::scope_decided() {
+            return Err(TenancyError::NoTenancyDecision.into_error());
+        }
         let session = request.session()?.clone();
         let current = tenancy::current_key();
 

@@ -243,6 +243,13 @@ pub enum TenancyError {
         connection: String,
     },
 
+    /// `BindSessionToTenant` ran before any tenant or central decision, so it couldn't tell which
+    /// tenant the session belongs to. Put `InitializeTenancy` or `EnsureCentral` before it.
+    #[error(
+        "`BindSessionToTenant` ran before `InitializeTenancy` or `EnsureCentral`; put one of them first"
+    )]
+    NoTenancyDecision,
+
     /// A PostgreSQL-only operation was given a connection to another database.
     #[error("connection `{connection}` isn't PostgreSQL; {operation} needs PostgreSQL")]
     NotPostgres {
@@ -282,6 +289,7 @@ impl TenancyError {
             | Self::UnsupportedTemplate { .. }
             | Self::ConnectionNameTaken { .. }
             | Self::NotEnumerable
+            | Self::NoTenancyDecision
             | Self::TenantTableOnCentral { .. }
             | Self::ScopeConnectionMismatch { .. }
             | Self::TenantConnectionWithoutTenant { .. }
