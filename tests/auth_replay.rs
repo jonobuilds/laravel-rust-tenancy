@@ -139,6 +139,20 @@ fn token_routes(route: &mut Router) {
 fn routes(layers: Layers) -> impl FnOnce(&mut Router) + 'static {
     move |route: &mut Router| {
         let teams = find_with(|key: TenantKey| async move { Ok(Some(Team(key.into()))) });
+        // Central sign-in, for the middleware-only test: in single-database mode an unscoped
+        // provider can't write a remember token inside a tenant scope.
+        route.get(
+            "/central-login/{email}",
+            |auth: Auth<User>, Params(email): Params<String>| async move {
+                let user = User::query()
+                    .filter(User::email.eq(email))
+                    .first()
+                    .await?
+                    .expect("a seeded user");
+                auth.login(&user).remember(true).await?;
+                Ok::<_, laravel::Error>("logged in centrally")
+            },
+        );
         let tenant = route.middleware(InitializeTenancy::new(HeaderResolver::new(), teams));
         let tenant = if layers.bind_session {
             tenant.middleware(BindSessionToTenant)
@@ -525,7 +539,8 @@ fn middleware_only_app() -> Application {
 #[laravel::test(app = middleware_only_app)]
 async fn the_middleware_alone_rejects_a_remember_cookie_replay(app: Application) {
     with_single_users("mw", async {
-        let login = app.get("/login/a@acme.test").header("x-tenant", A).await;
+        let login = app.get("/central-login/a@acme.test").await;
+        login.assert_status(200);
         let remember = login.cookie("remember_web").expect("a remember cookie");
 
         let replay = app

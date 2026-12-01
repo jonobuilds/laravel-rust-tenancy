@@ -974,7 +974,6 @@ fn insert_id_app() -> Application {
 }
 
 #[laravel::test(app = insert_id_app)]
-#[ignore = "REVIEW-2 R2-3: `insert_get_id` passes the write guard and plants a row in another tenant"]
 async fn r2_3_the_write_guard_refuses_an_insert_get_id_for_another_tenant(_app: Application) {
     with_posts("insid", async {
         let result = Box::pin(tenancy::run(&team(B), async {
@@ -1005,7 +1004,6 @@ fn alias_app() -> Application {
 }
 
 #[laravel::test(app = alias_app)]
-#[ignore = "REVIEW-2 R2-3: an update through a table alias passes the write guard and moves a row into another tenant"]
 async fn r2_3_the_write_guard_refuses_an_aliased_update_that_sets_the_tenant_column(
     _app: Application,
 ) {
@@ -1036,7 +1034,6 @@ fn raw_app() -> Application {
 }
 
 #[laravel::test(app = raw_app)]
-#[ignore = "REVIEW-2 R2-3: unquoted raw SQL passes the write guard"]
 async fn r2_3_the_write_guard_refuses_raw_sql_that_sets_the_tenant_column(_app: Application) {
     with_posts("raw", async {
         let result = Box::pin(tenancy::run(&team(B), async {
@@ -1066,7 +1063,6 @@ fn truncate_app() -> Application {
 }
 
 #[laravel::test(app = truncate_app)]
-#[ignore = "REVIEW-2 R2-4: `for_tenant()?.truncate()` empties the table for every tenant"]
 async fn r2_4_truncating_a_tenant_scoped_query_leaves_other_tenants_rows(_app: Application) {
     with_posts("trunc", async {
         let result = Box::pin(tenancy::run(&team(B), async {
@@ -1092,17 +1088,17 @@ fn multiline_app() -> Application {
 }
 
 #[laravel::test(app = multiline_app)]
-#[ignore = "REVIEW-2 R2-5: the write guard refuses a legitimate update whose `where` starts on a new line"]
 async fn r2_5_the_write_guard_allows_a_tenants_update_of_its_own_rows(_app: Application) {
     with_posts("multi", async {
-        let result = Box::pin(tenancy::run(&team(B), async {
+        // Whitespace is normalised: a multi-line statement with the tenant's own literal
+        // predicate is recognised as scoped.
+        let literal = Box::pin(tenancy::run(&team(B), async {
             laravel::db::default_connection()?
                 .query(
                     "update \"posts\" set \"title\" = $1\n\
-                     where \"tenant_id\" = $2 and \"slug\" = $3",
+                     where \"tenant_id\" = 'tenant_b'\n   and \"slug\" = $2",
                 )
                 .bind("B edits its own post")
-                .bind(B)
                 .bind("hello")
                 .statement()
                 .await
@@ -1110,14 +1106,45 @@ async fn r2_5_the_write_guard_allows_a_tenants_update_of_its_own_rows(_app: Appl
         }))
         .await
         .unwrap();
-
-        // The statement only filters on the tenant column. The guard splits assignments from
-        // the filter on " where " with spaces, so the newline makes the filter look like an
-        // assignment.
         assert!(
-            result.is_ok(),
-            "a tenant's update of its own row was refused: {}",
-            outcome(&result)
+            literal.is_ok(),
+            "a tenant's scoped update was refused: {}",
+            outcome(&literal)
+        );
+
+        // The builder's scoped mass update is allowed too.
+        let scoped = Box::pin(tenancy::run(&team(B), async {
+            Post::for_tenant()?
+                .filter(Post::slug.eq("hello"))
+                .update()
+                .title("B again")
+                .await
+        }))
+        .await
+        .unwrap();
+        assert!(
+            scoped.is_ok(),
+            "`for_tenant()` mass update was refused: {}",
+            outcome(&scoped)
+        );
+
+        // With the tenant bound as a parameter, the guard can't see whose rows the statement
+        // touches, so the allowlist refuses it. This is the trade-off of the allowlist.
+        let bound = Box::pin(tenancy::run(&team(B), async {
+            laravel::db::default_connection()?
+                .query("update \"posts\" set \"title\" = $1\nwhere \"tenant_id\" = $2")
+                .bind("unverifiable")
+                .bind(B)
+                .statement()
+                .await
+                .map(|_| ())
+        }))
+        .await
+        .unwrap();
+        assert!(
+            is_refused(&bound),
+            "an unverifiable update returned {}",
+            outcome(&bound)
         );
     })
     .await;

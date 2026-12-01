@@ -154,7 +154,11 @@ where
         user: &Self::User,
         password: &PasswordHash,
     ) -> impl Future<Output = laravel::Result<()>> + Send {
-        self.inner.update_password(user, password)
+        let vouched = vouch_for_write(user);
+        async move {
+            vouched?;
+            self.inner.update_password(user, password).await
+        }
     }
 
     fn update_remember_token(
@@ -162,14 +166,22 @@ where
         user: &Self::User,
         token: &str,
     ) -> impl Future<Output = laravel::Result<()>> + Send {
-        self.inner.update_remember_token(user, token)
+        let vouched = vouch_for_write(user);
+        async move {
+            vouched?;
+            self.inner.update_remember_token(user, token).await
+        }
     }
 
     fn mark_email_as_verified(
         &self,
         user: &Self::User,
     ) -> impl Future<Output = laravel::Result<()>> + Send {
-        self.inner.mark_email_as_verified(user)
+        let vouched = vouch_for_write(user);
+        async move {
+            vouched?;
+            self.inner.mark_email_as_verified(user).await
+        }
     }
 
     // `#[doc(hidden)]` in the framework, but part of the public trait: forward to the inner
@@ -185,6 +197,24 @@ where
             inner: P::__resolve(container).await?,
         }))
     }
+}
+
+/// Before the inner provider updates `user`'s row (password, remember token, verification),
+/// check that the user belongs to the current tenant and tell the single-database write guard
+/// that the update is tenant-checked.
+fn vouch_for_write<U: TenantUser + TenantModel>(user: &U) -> laravel::Result<()> {
+    if tenancy::checked_key()?.is_none() {
+        // Central code isn't guarded.
+        return Ok(());
+    }
+    if !user.belongs_to_current_tenant() {
+        return Err(TenancyError::UserTenantMismatch.into_error());
+    }
+    tenancy::allow_write(
+        <U as laravel::model::Model>::META.table,
+        crate::single_guard::WriteKind::Update,
+    );
+    Ok(())
 }
 
 /// Rejects a signed-in user who doesn't belong to the current tenant, from any guard.
@@ -272,7 +302,9 @@ where
         let session = request.session().ok().cloned();
         let (mut parts, _body) = request.into_http().into_parts();
         let logged_out = match Auth::<U>::from_request_parts(&mut parts, &()).await {
-            Ok(auth) => auth.logout().await.is_ok(),
+            // Centrally: rotating the user's remember token writes to another tenant's row, which
+            // the single-database write guard refuses inside this tenant's scope.
+            Ok(auth) => tenancy::central(auth.logout()).await.is_ok(),
             Err(_) => false,
         };
         if !logged_out && let Some(session) = session {

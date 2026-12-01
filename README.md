@@ -225,14 +225,13 @@ belongs_to_tenant!(Post, tenant_id);         // single-database mode
 
 **Reads.** `Post::for_tenant()?` is a query of the current tenant's rows, and errors with `NoTenant` outside a tenant scope. Everything else reads **every tenant's** rows: `Post::query()`, `find`, `all`, `first_or_create`, relation methods such as `post.comments()`, and eager loads with `with(..)`. Use `for_tenant()` wherever tenant data is read. For relations, add a tenant condition yourself, or use composite foreign keys `(tenant_id, post_id)` so that a child can't point at another tenant's parent.
 
-**Writes.**
+**Writes.** In single-database mode, use `TenantUsers` for the session guard (see Sessions). The framework's own provider writes remember tokens with a bare update, which the guard refuses inside a tenant scope.
 - **Single-model writes** (create, update, `delete`, `destroy`, `increment`, `update_or_create`) run the model hooks that `belongs_to_tenant!` installs. A create fills `tenant_id`. Creating a row for another tenant, updating or deleting another tenant's row, and changing a row's `tenant_id` are all refused with `WrongTenant` (a 404). Outside a tenant scope, every write is refused.
-- **`for_tenant()` filters which rows a query matches. It does not check the values a query writes.** `for_tenant()?.update().tenant_id(other)` would move rows into another tenant, and `insert` and `upsert` have no filter at all. So in a tenant scope, a query guard refuses the writes whose values can't be checked on tables registered by `belongs_to_tenant!`:
-  - mass updates that set the tenant column
-  - upserts
-  - bulk inserts
+- **`for_tenant()` filters which rows a query matches. It does not check the values a query writes**, and `truncate` ignores its filter entirely. So in a tenant scope, a query guard works as an **allowlist** on tables registered by `belongs_to_tenant!`. A write is allowed only when the guard can positively recognise it as tenant-checked:
+  - a single-model create, update or delete whose hook checked the row (the hook leaves a one-use token the guard consumes)
+  - a mass update or delete whose `WHERE` clause has the current tenant's predicate as a top-level condition and no top-level `OR`, and that doesn't set the tenant column. `for_tenant()` writes the key into the SQL as a literal so the guard can see it.
 
-  It judges the statement's shape, because bound values aren't visible to it. Central code isn't restricted.
+  **Everything else on a tenant table is refused** inside a tenant scope, including `insert`, `insert_get_id`, `upsert`, `truncate`, updates through a table alias, writes in a CTE, and raw SQL that binds the tenant instead of spelling it out. Whitespace is normalised before matching. Central code isn't restricted. Reads aren't restricted either, so scope them with `for_tenant()`.
 - **Use the scoped helpers** that `belongs_to_tenant!` adds:
 
   | Instead of | Use |

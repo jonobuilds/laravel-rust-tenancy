@@ -210,6 +210,9 @@ These connections are `None` by default, which means "use the default connection
 - **Known limit, single-database mode (F13):** a task that loses the tenant scope can't be detected, because no connection identifies the tenant there. A per-tenant alias connection was considered and **not built** (it needs a pool per active tenant). Row-level security in 0.2 resolves it.
 - **Central-connection rule:** `before_executing` gives `QueryInfo.connection` and the SQL, but not bound values, and not whether the default or a named connection was used. So the rule matches the central connection by name. A second name, or an on-demand connection to the same database, isn't watched.
 
+- **Single-database allowlist:** `for_tenant()` puts the key in the SQL as a literal through the `#[doc(hidden)]` `laravel::db::Raw::__verbatim`, because the builder binds every condition value invisibly. The key is validated, so it can't escape the literal. Recheck this on every re-pin, along with `__resolve` and `__id_column`. If the table or column isn't a plain lower-case identifier, `for_tenant()` binds the key instead, and mass writes on that table are refused.
+- The framework's `model::Users::update_remember_token` writes with a bare update, which the allowlist refuses inside a tenant scope. In single-database mode, applications must use `TenantUsers`, which vouches for those writes.
+
 ## Other notes for later milestones
 
 - `context::*` and job payload context were listed as verified in the spec. I didn't re-check them here. I'll confirm them, along with how job middleware is registered, at the start of milestone 4.

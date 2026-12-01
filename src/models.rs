@@ -58,6 +58,7 @@ use laravel::model::{Changes, Column, Draft, Model};
 use laravel::routing::{Bound, RouteModel};
 use serde::{Deserialize, Serialize};
 
+use crate::single_guard::WriteKind;
 use crate::{TenancyError, tenancy};
 
 /// A model whose rows belong to tenants.
@@ -101,7 +102,13 @@ pub trait BelongsToTenant: TenantModel {
     /// Returns [`TenancyError::NoTenant`] when no tenant is set.
     fn tenant_rows() -> laravel::Result<Builder<Self>> {
         let key = tenancy::require_key()?;
-        Ok(Self::unscoped().filter(Self::TENANT_COLUMN.eq(key)))
+        let table = <Self as Model>::META.table;
+        Ok(
+            match scoped_predicate(table, Self::TENANT_COLUMN.name(), &key) {
+                Some(predicate) => Self::unscoped().filter(predicate),
+                None => Self::unscoped().filter(Self::TENANT_COLUMN.eq(key)),
+            },
+        )
     }
 
     /// Fail unless this row belongs to the current tenant.
@@ -128,13 +135,12 @@ pub trait BelongsToTenant: TenantModel {
     fn tenant_creating(draft: &mut Draft<Self>) -> laravel::Result<()> {
         let key = tenancy::require_key()?;
         match draft.get(Self::TENANT_COLUMN) {
-            None => {
-                draft.set(Self::TENANT_COLUMN, key);
-                Ok(())
-            }
-            Some(set) if *set == key => Ok(()),
-            Some(_) => Err(TenancyError::WrongTenant.into_error()),
+            None => draft.set(Self::TENANT_COLUMN, key),
+            Some(set) if *set == key => {}
+            Some(_) => return Err(TenancyError::WrongTenant.into_error()),
         }
+        tenancy::allow_write(<Self as Model>::META.table, WriteKind::Insert);
+        Ok(())
     }
 
     /// For `Hooks::updating`: refuse to update another tenant's row, or to move a row to another
@@ -150,7 +156,9 @@ pub trait BelongsToTenant: TenantModel {
             tenancy::require_key()?;
             return Err(TenancyError::WrongTenant.into_error());
         }
-        self.ensure_current_tenant()
+        self.ensure_current_tenant()?;
+        tenancy::allow_write(<Self as Model>::META.table, WriteKind::Update);
+        Ok(())
     }
 
     /// For `Hooks::deleting`: refuse to delete another tenant's row.
@@ -159,7 +167,9 @@ pub trait BelongsToTenant: TenantModel {
     ///
     /// As [`ensure_current_tenant`](Self::ensure_current_tenant).
     fn tenant_deleting(&self) -> laravel::Result<()> {
-        self.ensure_current_tenant()
+        self.ensure_current_tenant()?;
+        tenancy::allow_write(<Self as Model>::META.table, WriteKind::Delete);
+        Ok(())
     }
 }
 
@@ -504,6 +514,32 @@ impl<M: Model> PartialEq for TenantRef<M> {
     }
 }
 
+/// `table.column = 'key'` as SQL text, so that the single-database guard can see which tenant a
+/// mass update or delete is scoped to. Bound values are invisible to query hooks. The key is
+/// validated (`[A-Za-z0-9_-]`), so it can't break out of the literal. `None` when the table or
+/// column name isn't a plain identifier; the caller then binds the key, and the guard can't
+/// recognise mass writes on that table.
+fn scoped_predicate(table: &str, column: &str, key: &str) -> Option<laravel::db::Raw> {
+    use laravel::db::sqlx::SqlSafeStr as _;
+
+    let plain = |name: &str| {
+        name.bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_lowercase() || byte == b'_')
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+    };
+    let key_is_safe = crate::TenantKey::is_valid(key);
+    if !(plain(table) && plain(column) && key_is_safe) {
+        return None;
+    }
+    // `#[doc(hidden)]` in the framework: the only way to put runtime SQL text into a condition.
+    Some(laravel::db::Raw::__verbatim(
+        laravel::db::sqlx::AssertSqlSafe(format!("{table}.{column} = '{key}'")).into_sql_str(),
+    ))
+}
+
 /// A model's tenant table, and its tenant column for `belongs_to_tenant!`, registered at compile
 /// time by `tenant_model!` and `belongs_to_tenant!` for the query guards.
 #[doc(hidden)]
@@ -521,74 +557,3 @@ pub(crate) fn registered_tenant_tables() -> impl Iterator<Item = String> {
 }
 
 inventory::collect!(__TenantTable);
-
-/// The single-database write guard, run before every query.
-///
-/// Inside a tenant scope, for every table `belongs_to_tenant!` registered, it refuses the writes
-/// whose values the package can't check:
-///
-/// - an `UPDATE` that sets the tenant column, which would move rows into another tenant
-/// - an `INSERT … ON CONFLICT` (an upsert), which could overwrite another tenant's row
-/// - an `INSERT` without `RETURNING` (a bulk `insert`), which could write rows for another
-///   tenant. A model `create` returns its row, runs the hooks, and is allowed
-///
-/// Bound values aren't visible to the guard, so it judges the statement's shape. It's a
-/// best-effort backstop until row-level security arrives in 0.2.
-pub(crate) fn guard_write(sql: &str) -> laravel::Result<()> {
-    if tenancy::current_key().is_none() {
-        return Ok(());
-    }
-    let sql = sql.trim_start().to_ascii_lowercase();
-    for table in inventory::iter::<__TenantTable> {
-        let Some(column) = table.column else { continue };
-        let quoted = format!("\"{}\"", table.table.to_ascii_lowercase());
-        let column = format!("\"{}\"", column.to_ascii_lowercase());
-
-        if let Some(rest) = sql
-            .strip_prefix("update ")
-            .and_then(|rest| rest.strip_prefix(quoted.as_str()))
-        {
-            let assignments = rest
-                .trim_start()
-                .strip_prefix("set ")
-                .map(|set| set.split(" where ").next().unwrap_or(set));
-            if assignments.is_some_and(|set| set.contains(&format!("{column} ="))) {
-                return Err(TenancyError::UncheckedTenantWrite {
-                    table: table.table.to_owned(),
-                    reason: "it sets the tenant column",
-                }
-                .into_error());
-            }
-        }
-
-        if let Some(rest) = sql
-            .strip_prefix("insert into ")
-            .and_then(|rest| rest.strip_prefix(quoted.as_str()))
-        {
-            if rest.contains(" on conflict ") {
-                return Err(TenancyError::UncheckedTenantWrite {
-                    table: table.table.to_owned(),
-                    reason: "an upsert's values can't be checked; use `upsert_for_tenant`",
-                }
-                .into_error());
-            }
-            if !rest.contains(" returning ") {
-                return Err(TenancyError::UncheckedTenantWrite {
-                    table: table.table.to_owned(),
-                    reason: "a bulk insert's values can't be checked; use `insert_for_tenant`",
-                }
-                .into_error());
-            }
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod guard_tests {
-    #[test]
-    fn statements_without_a_registered_table_pass() {
-        // No `belongs_to_tenant!` in this crate, so nothing is registered.
-        assert!(super::guard_write("update \"posts\" set \"tenant_id\" = $1").is_ok());
-    }
-}

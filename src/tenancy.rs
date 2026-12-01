@@ -28,6 +28,7 @@ use tokio::task::JoinHandle;
 
 use crate::config::with_config;
 use crate::connections::{Lease, TenantConnections};
+use crate::single_guard::WriteKind;
 use crate::{Mode, TenancyError, Tenant, TenantKey};
 
 /// The context key that mirrors the current tenant.
@@ -59,6 +60,9 @@ struct Current {
     /// Keeps the tenant's connection registered for as long as anything holds this scope: the
     /// `run` itself, tasks from [`spawn`], and bodies from [`stream`].
     _lease: Option<Lease>,
+    /// One-use tokens the model hooks leave for the single-database write guard: the task,
+    /// the table and the kind of write each hook checked.
+    writes: std::sync::Mutex<Vec<(Option<tokio::task::Id>, String, WriteKind)>>,
 }
 
 /// The current tenant's key, or `None` when no tenant is set.
@@ -211,6 +215,7 @@ pub async fn run<T: Tenant, F: Future>(tenant: &T, future: F) -> laravel::Result
         connection: name.clone(),
         mode,
         _lease: lease,
+        writes: std::sync::Mutex::default(),
     }));
     let scoped = SCOPE.scope(scope, future);
 
@@ -319,6 +324,33 @@ where
 /// The current tenant's validated key, for the crate's own use.
 pub(crate) fn current_tenant_key() -> laravel::Result<Option<TenantKey>> {
     Ok(checked_scope()?.map(|current| current.key.clone()))
+}
+
+/// Record that a model hook checked a write of `kind` to `table` on this task.
+pub(crate) fn allow_write(table: &str, kind: WriteKind) {
+    if let Some(current) = current_scope() {
+        current
+            .writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((tokio::task::try_id(), table.to_ascii_lowercase(), kind));
+    }
+}
+
+/// Consume a token for a write of `kind` to `table` on this task, if a hook left one.
+pub(crate) fn take_write(table: &str, kind: WriteKind) -> bool {
+    let Some(current) = current_scope() else {
+        return false;
+    };
+    let task = tokio::task::try_id();
+    let mut writes = current
+        .writes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let found = writes.iter().position(|(id, written, written_kind)| {
+        *id == task && written == table && *written_kind == kind
+    });
+    found.map(|index| writes.remove(index)).is_some()
 }
 
 /// Whether a tenant scope is active on this task, whatever the connection.

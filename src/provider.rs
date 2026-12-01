@@ -62,7 +62,7 @@ impl ServiceProvider for TenancyServiceProvider {
         let manager = app.resolve::<laravel::db::DatabaseManager>().await?;
         match tenancy.mode {
             Mode::SingleDatabase => {
-                manager.before_executing(|query| crate::models::guard_write(&query.sql));
+                manager.before_executing(|query| crate::single_guard::check(&query.sql));
             }
             Mode::Database => {
                 let central = tenancy
