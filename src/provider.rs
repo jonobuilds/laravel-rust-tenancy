@@ -34,6 +34,14 @@ impl ServiceProvider for TenancyServiceProvider {
 
     fn register(&self, app: &mut Registrar) {
         app.singleton(|_app| async { Ok(TenantConnections::default()) });
+
+        #[cfg(feature = "postgres")]
+        app.commands()
+            .add::<crate::commands::ListTenants>()
+            .add::<crate::commands::MigrateTenants>()
+            .add::<crate::commands::TenantMigrationStatus>()
+            .add::<crate::commands::CreateTenantDatabases>()
+            .add::<crate::commands::DropTenantDatabase>();
     }
 
     fn boot(&self, app: &Container) -> impl Future<Output = laravel::Result<()>> + Send {

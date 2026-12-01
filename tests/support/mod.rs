@@ -277,3 +277,36 @@ pub async fn execute(sql: &'static str) {
         .await
         .unwrap_or_else(|error| panic!("{sql}: {error}"));
 }
+
+/// Run `body`, then drop the databases of `keys` that exist, even when `body` panics. For
+/// databases the code under test creates itself.
+pub async fn with_cleanup<Fut>(url: &str, keys: &[String], body: Fut)
+where
+    Fut: Future<Output = ()>,
+{
+    sweep(url).await;
+    let outcome = AssertUnwindSafe(body).catch_unwind().await;
+
+    let manager = PostgresDatabaseManager::from_config().expect("the test application's manager");
+    let config = laravel::config();
+    let tenancy = config.section::<TenancyConfig>();
+    for key in keys {
+        let name = tenancy
+            .database_name(&TenantKey::parse(key).expect("a valid key"))
+            .expect("a valid database name");
+        match manager.exists(&name).await {
+            Ok(true) => {
+                if let Err(error) = manager.drop(&name).await {
+                    let _ = writeln!(std::io::stderr(), "failed to drop {name}: {error}");
+                }
+            }
+            Ok(false) => {}
+            Err(error) => {
+                let _ = writeln!(std::io::stderr(), "failed to check {name}: {error}");
+            }
+        }
+    }
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}

@@ -44,3 +44,41 @@ A configurable bookkeeping table name (defaulting to `migrations`) would let a s
 - A hook for taking a lock around a run, or documentation saying callers should hold their own (for example a Postgres advisory lock), so that concurrent deploys don't race.
 
 Happy to send a PR for either option.
+
+---
+
+# Draft upstream issue 2: not posted
+
+Target: https://github.com/laravel/rust-framework
+
+**Title:** Let job middleware run before model fields are restored, or let a job opt out of model restoring
+
+**Version:** `laravel-rust` 0.1.2
+
+### What I'm trying to do
+
+A multi-tenancy package switches the default database connection inside job middleware, so a job runs against its tenant's database. With one database per tenant, a job's model fields must be read from the tenant database.
+
+### What happens today
+
+The worker restores the job before it builds the middleware (`laravel-rust-queue/src/queue/job.rs:374-379`): `restore::<J>(data).await?` reads every model field's row, and only then does `job.middleware()` run. The rows are therefore read on the **default connection outside any middleware**, which is the central database. Two failures follow, and neither surfaces as a tenant error:
+
+1. **Wrong row, silently:** if the central database has a row with the same key in a table of the same name, the job runs with that row.
+2. **Deleted, silently:** if there's no such row, the job ends as `MissingModels` and is deleted (`worker.rs:259`), unless it sets `fail_when_missing_models`.
+
+A package can't guard against this:
+
+- `#[derive(Queueable)]` chooses model handling by type through autoref specialization, with no field attribute to store a model as a plain key (`laravel-rust-queue-macros/src/queueable.rs`).
+- `#[job]` has no option to skip restoring.
+- Job middleware receives only `&Attempt`, which doesn't expose the payload, so it can't tell whether the job has model fields.
+- The only signal is the `#[doc(hidden)]` `Queueable::__store` plus `ModelRows`'s `Debug` output, which isn't an API.
+
+### Proposal
+
+Any one of these would be enough:
+
+1. **Restore inside the middleware chain:** run middleware around restoring as well as `handle`, or add a middleware hook that runs before restoring. Context set by middleware (such as `db::using_connection`) would then apply to model reads.
+2. **An opt-out:** `#[job(restore_models = false)]`, or a field attribute such as `#[queueable(key)]`, so the model's key is stored and the job loads the row itself.
+3. **A signal:** a public `Queueable::HAS_MODELS` constant, or `Attempt::has_model_fields()`, so middleware can refuse jobs that would read models on the wrong connection.
+
+Happy to send a PR.

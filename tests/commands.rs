@@ -1,0 +1,408 @@
+//! Milestone 5: tenant enumeration and the console commands.
+//!
+//! Tests that create databases need `TENANCY_TEST_DATABASE_URL`; enumeration tests don't.
+
+// Tests stay async so `#[laravel::test]` runs them inside the application's context. Their
+// futures hold the framework's query futures, which are large; boxing them would only add noise.
+#![allow(clippy::unused_async, clippy::large_futures)]
+
+mod support;
+
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+
+use laravel::Application;
+use laravel::db::AnyTransaction;
+use laravel::testing::MakesConsoleRequests;
+use laravel_tenancy::migrations::TenantMigrations;
+use laravel_tenancy::resolvers::find_with;
+use laravel_tenancy::{TenancyError, TenantKey, Tenants, tenancy, tenant_migration};
+use support::{
+    PREFIX, Team, UNREACHABLE_URL, database_builder, database_url, process_key, url_or_unreachable,
+    with_cleanup, with_keys,
+};
+
+/// A directory of exactly `keys`, enumerated in key order.
+fn directory(mut keys: Vec<String>) -> Tenants {
+    keys.sort();
+    let keys = Arc::new(keys);
+    let known = Arc::clone(&keys);
+    Tenants::new(
+        find_with(move |key: TenantKey| {
+            let known = Arc::clone(&known);
+            async move { Ok(known.contains(&key.to_string()).then(|| Team(key.into()))) }
+        })
+        .chunk_with(move |after: Option<TenantKey>, limit: NonZeroUsize| {
+            let keys = Arc::clone(&keys);
+            async move {
+                Ok(keys
+                    .iter()
+                    .filter(|key| {
+                        after
+                            .as_ref()
+                            .is_none_or(|after| key.as_str() > after.as_str())
+                    })
+                    .take(limit.get())
+                    .map(|key| Team(key.clone()))
+                    .collect())
+            }
+        }),
+    )
+}
+
+async fn create_projects(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+    tx.query("CREATE TABLE projects (id BIGSERIAL PRIMARY KEY)")
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// Fails for tenants whose key starts with `broken`.
+async fn create_tasks(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+    if tenancy::current_key().is_some_and(|key| key.starts_with("broken")) {
+        return Err(laravel::Error::msg(
+            "this tenant's migration fails on purpose",
+        ));
+    }
+    tx.query("CREATE TABLE tasks (id BIGSERIAL PRIMARY KEY)")
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// For tenants whose key starts with `rerun`, fails until an `allow_finish` table exists.
+async fn create_reports(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+    if tenancy::current_key().is_some_and(|key| key.starts_with("rerun")) {
+        let allowed = tx
+            .query("SELECT to_regclass('allow_finish') IS NOT NULL")
+            .scalar::<bool>()
+            .await?
+            .unwrap_or(false);
+        if !allowed {
+            return Err(laravel::Error::msg("not allowed to finish yet"));
+        }
+    }
+    tx.query("CREATE TABLE reports (id BIGSERIAL PRIMARY KEY)")
+        .statement()
+        .await?;
+    Ok(())
+}
+
+fn migrations() -> TenantMigrations {
+    TenantMigrations::new()
+        .add(
+            "2026_12_01_000001_create_projects",
+            tenant_migration!(create_projects),
+        )
+        .add(
+            "2026_12_01_000002_create_tasks",
+            tenant_migration!(create_tasks),
+        )
+        .add(
+            "2026_12_01_000003_create_reports",
+            tenant_migration!(create_reports),
+        )
+}
+
+fn commands_app(url: &str, keys: Vec<String>) -> Application {
+    database_builder(url, |_| {})
+        .with_services(move |app| {
+            app.instance(directory(keys));
+            app.instance(migrations());
+        })
+        .create()
+}
+
+/// Recorded tenant migrations in `team`'s database.
+async fn recorded(team: &Team) -> Vec<(String, i32)> {
+    tenancy::run(team, async {
+        laravel::db::default_connection()
+            .unwrap()
+            .query("SELECT migration, batch FROM tenant_migrations ORDER BY migration")
+            .select()
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row.try_get("migration").unwrap(),
+                    row.try_get("batch").unwrap(),
+                )
+            })
+            .collect()
+    })
+    .await
+    .unwrap()
+}
+
+// Enumeration, without a server.
+
+fn keys(count: usize) -> Vec<String> {
+    (0..count).map(|n| format!("tenant_{n:02}")).collect()
+}
+
+fn enumeration_app() -> Application {
+    commands_app(UNREACHABLE_URL, keys(7))
+}
+
+#[laravel::test(app = enumeration_app)]
+async fn walking_visits_every_tenant_once_in_order_for_any_chunk_size(_app: Application) {
+    let tenants = laravel::resolve::<Tenants>().await.unwrap();
+    for size in [1, 2, 3, 7, 8, 100] {
+        let mut seen = Vec::new();
+        let mut chunks = 0;
+        let mut walk = tenants.walk(NonZeroUsize::new(size).unwrap());
+        while let Some(chunk) = walk.next_chunk().await.unwrap() {
+            assert!(!chunk.is_empty() && chunk.len() <= size);
+            chunks += 1;
+            seen.extend(chunk.into_iter().map(|tenant| tenant.key().to_string()));
+        }
+        assert_eq!(seen, keys(7), "chunk size {size}");
+        assert_eq!(chunks, 7usize.div_ceil(size), "chunk size {size}");
+    }
+}
+
+#[laravel::test(app = enumeration_app)]
+async fn tenant_entries_run_as_the_applications_tenant_type(_app: Application) {
+    let tenants = laravel::resolve::<Tenants>().await.unwrap();
+    let entry = tenants
+        .find(&TenantKey::parse("tenant_03").unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.connection_name(), "tenant_tenant_03");
+
+    entry
+        .run(async {
+            assert_eq!(tenancy::current::<Team>()?, Team("tenant_03".into()));
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+fn unordered_app() -> Application {
+    database_builder(UNREACHABLE_URL, |_| {})
+        .with_services(|app| {
+            app.instance(Tenants::new(
+                find_with(|key: TenantKey| async move { Ok(Some(Team(key.into()))) }).chunk_with(
+                    |_after: Option<TenantKey>, _limit: NonZeroUsize| async {
+                        Ok(vec![Team("b".into()), Team("a".into())])
+                    },
+                ),
+            ));
+        })
+        .create()
+}
+
+#[laravel::test(app = unordered_app)]
+async fn a_chunk_out_of_order_fails_instead_of_looping(_app: Application) {
+    let tenants = laravel::resolve::<Tenants>().await.unwrap();
+    let error = tenants
+        .walk(NonZeroUsize::new(10).unwrap())
+        .next_chunk()
+        .await
+        .unwrap_err();
+
+    assert!(matches!(
+        error.downcast_ref(),
+        Some(TenancyError::ChunkOutOfOrder { .. })
+    ));
+}
+
+fn not_enumerable_app() -> Application {
+    database_builder(UNREACHABLE_URL, |_| {})
+        .with_services(|app| {
+            app.instance(Tenants::new(find_with(|key: TenantKey| async move {
+                Ok(Some(Team(key.into())))
+            })));
+            app.instance(migrations());
+        })
+        .create()
+}
+
+#[laravel::test(app = not_enumerable_app)]
+async fn commands_fail_clearly_when_the_finder_cant_enumerate(app: Application) {
+    app.command("tenants:migrate")
+        .await
+        .assert_failed()
+        .assert_error_output_contains("implement `TenantFinder::chunk`");
+}
+
+#[laravel::test(app = enumeration_app)]
+async fn drop_database_refuses_without_force(app: Application) {
+    app.command("tenants:drop-database --tenant=tenant_01")
+        .await
+        .assert_exit_code(1)
+        .assert_error_output_contains("without --force");
+}
+
+// tenants:migrate, tenants:migrate:status and tenants:list, against a server.
+
+fn migrate_keys() -> Vec<String> {
+    ["good_a", "broken_b", "good_c"].map(process_key).to_vec()
+}
+
+fn migrate_app() -> Application {
+    commands_app(&url_or_unreachable(), migrate_keys())
+}
+
+#[laravel::test(app = migrate_app)]
+async fn tenants_migrate_continues_past_a_failing_tenant_and_exits_non_zero(app: Application) {
+    let Some(url) =
+        database_url("tenants_migrate_continues_past_a_failing_tenant_and_exits_non_zero")
+    else {
+        return;
+    };
+
+    with_keys(&url, migrate_keys(), |teams| async move {
+        let [good_a, broken_b, good_c] = [&teams[0], &teams[1], &teams[2]];
+
+        let result = app.command("tenants:migrate --chunk=1").await;
+        result
+            .assert_exit_code(1)
+            .assert_output_contains(&format!("{}: migrated", good_a.0))
+            .assert_output_contains(&format!("{}: migrated", good_c.0))
+            .assert_error_output_contains(&format!("{}: failed", broken_b.0))
+            .assert_error_output_contains("Migrated 2 tenants, 1 failed.");
+
+        let all = vec![
+            ("2026_12_01_000001_create_projects".to_owned(), 1),
+            ("2026_12_01_000002_create_tasks".to_owned(), 1),
+            ("2026_12_01_000003_create_reports".to_owned(), 1),
+        ];
+        assert_eq!(recorded(good_a).await, all);
+        assert_eq!(recorded(good_c).await, all);
+        assert_eq!(recorded(broken_b).await, all[..1]);
+
+        let status = app.command("tenants:migrate:status").await;
+        status
+            .assert_successful()
+            .assert_output_contains(&format!("{}: 2 pending", broken_b.0))
+            .assert_output_contains(&format!("{}: 0 pending", good_a.0))
+            .assert_output_contains("Pending");
+
+        let list = app.command("tenants:list").await;
+        list.assert_successful();
+        for team in &teams {
+            list.assert_output_contains(&format!("{PREFIX}{}", team.0));
+        }
+
+        app.command(&format!("tenants:migrate --tenant={}", good_a.0))
+            .await
+            .assert_successful()
+            .assert_output_contains("nothing to migrate");
+    })
+    .await;
+}
+
+// tenants:create-database --migrate is safe to re-run after a partial failure.
+
+fn rerun_key() -> String {
+    process_key("rerun_x")
+}
+
+fn rerun_app() -> Application {
+    commands_app(&url_or_unreachable(), vec![rerun_key()])
+}
+
+#[laravel::test(app = rerun_app)]
+async fn create_then_migrate_can_be_rerun_after_a_partial_failure(app: Application) {
+    let Some(url) = database_url("create_then_migrate_can_be_rerun_after_a_partial_failure") else {
+        return;
+    };
+    let key = rerun_key();
+    let team = Team(key.clone());
+    let database = format!("{PREFIX}{key}");
+
+    with_cleanup(&url, std::slice::from_ref(&key), async {
+        let command = format!("tenants:create-database --tenant={key} --migrate");
+
+        // First run: the database is created, two migrations apply, the third fails.
+        app.command(&command)
+            .await
+            .assert_exit_code(1)
+            .assert_error_output_contains("not allowed to finish yet");
+        assert_eq!(recorded(&team).await.len(), 2);
+
+        // Running again before the cause is fixed changes nothing and fails the same way.
+        app.command(&command).await.assert_exit_code(1);
+        assert_eq!(recorded(&team).await.len(), 2);
+
+        // Fix the cause, then run again: the database is kept, and only the rest migrates.
+        tenancy::run(
+            &team,
+            support::execute("CREATE TABLE allow_finish (id INT)"),
+        )
+        .await
+        .unwrap();
+        app.command(&command)
+            .await
+            .assert_successful()
+            .assert_output_contains(&format!("database {database} exists"))
+            .assert_output_contains("migrated 2026_12_01_000003_create_reports");
+        assert_eq!(
+            recorded(&team).await,
+            [
+                ("2026_12_01_000001_create_projects".to_owned(), 1),
+                ("2026_12_01_000002_create_tasks".to_owned(), 1),
+                ("2026_12_01_000003_create_reports".to_owned(), 2),
+            ]
+        );
+
+        // And again: nothing left to do.
+        app.command(&command)
+            .await
+            .assert_successful()
+            .assert_output_contains("nothing to migrate");
+    })
+    .await;
+}
+
+// tenants:drop-database
+
+fn drop_key() -> String {
+    process_key("drop_x")
+}
+
+fn drop_app() -> Application {
+    commands_app(&url_or_unreachable(), vec![drop_key()])
+}
+
+#[laravel::test(app = drop_app)]
+async fn drop_database_drops_one_tenant_and_is_idempotent(app: Application) {
+    let Some(url) = database_url("drop_database_drops_one_tenant_and_is_idempotent") else {
+        return;
+    };
+    let key = drop_key();
+    let database = format!("{PREFIX}{key}");
+
+    with_cleanup(&url, std::slice::from_ref(&key), async {
+        app.command(&format!("tenants:create-database --tenant={key}"))
+            .await
+            .assert_successful()
+            .assert_output_contains(&format!("created database {database}"));
+
+        // Open the tenant's pool in this process, so dropping must close it first.
+        tenancy::run(&Team(key.clone()), support::scalar("SELECT 'open'"))
+            .await
+            .unwrap();
+
+        app.command(&format!("tenants:drop-database --tenant={key}"))
+            .await
+            .assert_exit_code(1);
+        app.command(&format!("tenants:drop-database --tenant={key} --force"))
+            .await
+            .assert_successful()
+            .assert_error_output_contains(&format!("dropped database {database}"));
+        app.command(&format!("tenants:drop-database --tenant={key} --force"))
+            .await
+            .assert_successful()
+            .assert_error_output_contains("doesn't exist");
+        app.command("tenants:list")
+            .await
+            .assert_successful()
+            .assert_output_contains("no");
+    })
+    .await;
+}

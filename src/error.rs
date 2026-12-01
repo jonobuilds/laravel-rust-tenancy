@@ -120,6 +120,21 @@ pub enum TenancyError {
         name: String,
     },
 
+    /// The application's finder doesn't implement
+    /// [`TenantFinder::chunk`](crate::resolvers::TenantFinder::chunk), so tenants can't be
+    /// enumerated.
+    #[error("the tenant finder can't enumerate tenants; implement `TenantFinder::chunk`")]
+    NotEnumerable,
+
+    /// A finder's chunk wasn't in ascending key order after its cursor.
+    #[error("tenant finder chunk out of order: `{key}` doesn't sort after `{after}`")]
+    ChunkOutOfOrder {
+        /// The cursor the chunk had to follow.
+        after: String,
+        /// The key that didn't.
+        key: String,
+    },
+
     /// A PostgreSQL-only operation was given a connection to another database.
     #[error("connection `{connection}` isn't PostgreSQL; {operation} needs PostgreSQL")]
     NotPostgres {
@@ -155,6 +170,8 @@ impl TenancyError {
             | Self::InvalidDatabaseName { .. }
             | Self::UnsupportedTemplate { .. }
             | Self::ConnectionNameTaken { .. }
+            | Self::NotEnumerable
+            | Self::ChunkOutOfOrder { .. }
             | Self::NotPostgres { .. } => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }

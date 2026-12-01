@@ -44,11 +44,13 @@
 //! # Ok(()) }
 //! ```
 //!
-//! # Model fields
+//! # Model fields fail silently
 //!
-//! The worker reads a job's model fields from the database **before** its middleware runs, so
-//! outside the tenant scope. In database-per-tenant mode, store tenant models' keys in a tenant
-//! job rather than the models, and load them in `handle`.
+//! The worker reads a job's model fields from the database **before** any job middleware runs,
+//! so on the central connection, outside the tenant scope. In database-per-tenant mode, a model
+//! field silently loads the central row with the same key, if there is one, or the job is
+//! silently deleted as "missing models". `TenantAware` can't detect model fields or prevent
+//! either outcome. Store tenant models' **keys** in a tenant job, and load the rows in `handle`.
 
 use laravel::queue::{Attempt, Middleware, Next};
 use serde::{Deserialize, Serialize};

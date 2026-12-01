@@ -82,6 +82,10 @@ impl TenantConnections {
         }
 
         for evicted in evict(&mut state, config.connection_cache_size.get()) {
+            // Close the pools now, rather than when the last handle drops: application code may
+            // still hold a handle to the connection. Evicted connections are idle, so nothing
+            // checked out is interrupted.
+            manager.disconnect(&evicted);
             manager.remove_connection(&evicted);
         }
 
@@ -89,6 +93,18 @@ impl TenantConnections {
             connections: Arc::clone(self),
             name: name.to_owned(),
         })
+    }
+}
+
+impl TenantConnections {
+    /// Unregister `name` and close its pools, such as before its database is dropped.
+    pub(crate) fn forget(&self, name: &str) {
+        let removed = self.lock().entries.remove(name).is_some();
+        if removed {
+            let manager = laravel::db::manager();
+            manager.disconnect(name);
+            manager.remove_connection(name);
+        }
     }
 }
 

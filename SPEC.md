@@ -105,7 +105,7 @@ Middleware is attached by value, for example `.middleware(InitializeTenancy::new
 ### Database per tenant
 
 - `tenancy::run` registers the tenant's connection on first use with `manager().add_connection`. It derives the `ConnectionConfig` from a template connection (`manager().configuration("tenant_template")`) with the database name swapped, then wraps the future in `db::using_connection`.
-- A bounded LRU holds the registered tenant connections. The size (`connection_cache_size`) is configurable and defaults to 100. It bounds **idle** connections: a connection in use by a running scope is never evicted. Evicted entries are unregistered with `remove_connection`, not `purge`d, because `purge` keeps the name registered. Their pools close once nothing uses them.
+- A bounded LRU holds the registered tenant connections. The size (`connection_cache_size`) is configurable and defaults to 100. It bounds **idle** connections: a connection in use by a running scope is never evicted. Evicted entries are disconnected, which closes their pools at once, and then unregistered with `remove_connection`. They're not `purge`d, because `purge` keeps the name registered. A test checks `pg_stat_activity` for this.
 - A tenant's `connection_name()` may not be an already-configured connection name, so a tenant can't replace the central connection. Templates with read or write endpoints are refused in v0.1.
 - `tenancy::central` switches the default connection back to `central_connection`, or to the application's configured default.
 - The `TenantDatabaseManager` trait has `create`, `drop` and `exists`, with a Postgres implementation.
@@ -145,7 +145,7 @@ The framework shares one context between all the tasks of a request, so the cont
 
 - A `JobTenant` field **captures the tenant key from the package's own task-local at dispatch time** (`JobTenant::current()` or `JobTenant::require()`) and serialises it in the job's own data. `TenantAware::new(&self.tenant, finder)` is the job's middleware.
 - A tenant the finder no longer knows fails the job for good, without retries.
-- A job's model fields are reloaded before middleware runs, outside the tenant scope, so tenant jobs in database-per-tenant mode carry model keys, not models.
+- A job's model fields are reloaded before middleware runs, on the central connection. In database-per-tenant mode this **fails silently**: either a wrong central row with the same key is loaded, or the job is deleted as missing models. No package-side guard is possible (see `NOTES.md`, milestone 5), so tenant jobs carry model keys, not models. Upstream issue 2 is drafted in `UPSTREAM_ISSUE.md`.
 - In the worker, `TenantAware` re-enters `tenancy::run` from that field before the job body runs.
 - **The tenant is never read from the job's context payload.**
 - A job dispatched with no tenant records none and runs centrally.
@@ -157,10 +157,13 @@ The framework shares one context between all the tasks of a request, so the cont
 
 ### Console
 
+The commands read tenants from the `Tenants` service, which wraps the application's `TenantFinder`. They walk tenants with `TenantFinder::chunk(after, limit)`, keyset pagination in key order, `--chunk` at a time (default 100). They never load every tenant at once. The application registers `Tenants::new(finder)` and its `TenantMigrations` with `with_services`.
+
 - `tenants:list`
 - `tenants:migrate [--tenant=KEY]` runs tenant migrations for one tenant or for all of them, **one tenant at a time**. It continues past failures, reports a summary, and exits non-zero if any tenant failed.
 - `tenants:migrate:status [--tenant=KEY]`
-- `tenants:create-database` and `tenants:drop-database` (database-per-tenant mode)
+- `tenants:create-database [--tenant=KEY] [--migrate]` creates missing databases and skips existing ones. It's safe to re-run after a partial failure.
+- `tenants:drop-database --tenant=KEY --force` (database-per-tenant mode). It closes this process's pool for the tenant first.
 
 ### Configuration
 

@@ -1,0 +1,355 @@
+//! Console commands for tenants, registered by
+//! [`TenancyServiceProvider`](crate::TenancyServiceProvider).
+//!
+//! Each command reads tenants from the [`Tenants`] service, which the application registers. They
+//! walk tenants one chunk at a time (`--chunk`, default 100) and one tenant at a time, continue
+//! past a tenant's failure, print a summary, and exit with status 1 when any tenant failed.
+//!
+//! | Command | What it does |
+//! |---|---|
+//! | `tenants:list` | Each tenant's key, connection, database and whether the database exists |
+//! | `tenants:migrate [--tenant=KEY]` | Run the [`TenantMigrations`] service's pending migrations |
+//! | `tenants:migrate:status [--tenant=KEY]` | Each tenant migration's batch, or `Pending` |
+//! | `tenants:create-database [--tenant=KEY] [--migrate]` | Create missing tenant databases, then optionally migrate |
+//! | `tenants:drop-database --tenant=KEY --force` | Drop one tenant's database |
+//!
+//! `tenants:create-database --migrate` is safe to run again after a partial failure: databases
+//! that exist are skipped, and migrations that ran are skipped.
+
+use std::num::NonZeroUsize;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use laravel::console::{Console, clap, command};
+use laravel::container::Inject;
+
+use crate::config::with_config;
+use crate::connections::TenantConnections;
+use crate::database::{PostgresDatabaseManager, TenantDatabaseManager};
+use crate::migrations::{MigrationStatus, TenantMigrations};
+use crate::{TenancyError, TenantEntry, TenantKey, Tenants};
+
+/// The options every command that walks tenants shares.
+#[derive(Debug, clap::Args)]
+pub struct Selection {
+    /// Only this tenant, by key.
+    #[arg(long, value_name = "KEY")]
+    tenant: Option<String>,
+    /// How many tenants to read at a time.
+    #[arg(long, value_name = "COUNT", default_value = "100")]
+    chunk: NonZeroUsize,
+}
+
+/// Visits the selected tenants one chunk at a time.
+enum Targets<'a> {
+    /// One tenant by key, until it has been returned.
+    Single {
+        tenants: &'a Tenants,
+        key: Option<TenantKey>,
+    },
+    /// Every tenant.
+    All(crate::TenantWalk<'a>),
+}
+
+impl<'a> Targets<'a> {
+    fn new(tenants: &'a Tenants, selection: &Selection) -> laravel::Result<Self> {
+        Ok(match &selection.tenant {
+            Some(key) => Self::Single {
+                tenants,
+                key: Some(TenantKey::parse(key)?),
+            },
+            None => Self::All(tenants.walk(selection.chunk)),
+        })
+    }
+
+    async fn next_chunk(&mut self) -> laravel::Result<Option<Vec<TenantEntry>>> {
+        match self {
+            Self::Single { tenants, key } => {
+                let Some(key) = key.take() else {
+                    return Ok(None);
+                };
+                let entry = tenants.find(&key).await?.ok_or_else(|| {
+                    TenancyError::TenantNotFound
+                        .into_error()
+                        .context(format!("tenant `{key}`"))
+                })?;
+                Ok(Some(vec![entry]))
+            }
+            Self::All(walk) => walk.next_chunk().await,
+        }
+    }
+}
+
+/// Counts tenants that succeeded and failed, and prints the summary.
+#[derive(Default)]
+struct Summary {
+    succeeded: usize,
+    failed: usize,
+}
+
+impl Summary {
+    fn record(&mut self, console: &mut Console, key: &TenantKey, result: laravel::Result<String>) {
+        match result {
+            Ok(message) => {
+                self.succeeded += 1;
+                console.line(format!("{key}: {message}"));
+            }
+            Err(error) => {
+                self.failed += 1;
+                console.error(format!("{key}: failed: {error}"));
+            }
+        }
+    }
+
+    fn finish(self, console: &mut Console, verb: &str) -> u8 {
+        let message = format!("{verb} {} tenants, {} failed.", self.succeeded, self.failed);
+        if self.failed == 0 {
+            console.success(message);
+            0
+        } else {
+            console.error(message);
+            1
+        }
+    }
+}
+
+/// Run `tenant`'s pending migrations and describe what ran.
+async fn migrate(
+    tenant: &TenantEntry,
+    migrations: Arc<TenantMigrations>,
+) -> laravel::Result<String> {
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&ran);
+    tenant
+        .run(async move {
+            let applied = migrations
+                .migrate(&laravel::db::default_connection()?)
+                .await?;
+            recorded
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(applied);
+            Ok(())
+        })
+        .await?;
+
+    let ran = ran.lock().unwrap_or_else(PoisonError::into_inner);
+    Ok(if ran.is_empty() {
+        "nothing to migrate".to_owned()
+    } else {
+        format!("migrated {}", ran.join(", "))
+    })
+}
+
+fn database_name(key: &TenantKey) -> laravel::Result<String> {
+    with_config(|config| config.database_name(key))?
+}
+
+async fn tenant_migrations() -> laravel::Result<Arc<TenantMigrations>> {
+    Ok(laravel::resolve::<TenantMigrations>().await?.into())
+}
+
+/// List tenants with their connection and database.
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:list")]
+pub struct ListTenants {
+    #[command(flatten)]
+    selection: Selection,
+}
+
+#[command]
+impl ListTenants {
+    async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
+        let manager = PostgresDatabaseManager::from_config()?;
+        let mut targets = Targets::new(&tenants, &self.selection)?;
+        let mut rows = Vec::new();
+        while let Some(chunk) = targets.next_chunk().await? {
+            for tenant in chunk {
+                let database = database_name(tenant.key())?;
+                let exists = if manager.exists(&database).await? {
+                    "yes"
+                } else {
+                    "no"
+                };
+                rows.push([
+                    tenant.key().to_string(),
+                    tenant.connection_name().to_owned(),
+                    database,
+                    exists.to_owned(),
+                ]);
+            }
+        }
+
+        if rows.is_empty() {
+            console.info("No tenants.");
+        } else {
+            console.table(["Tenant", "Connection", "Database", "Exists"], rows);
+        }
+        Ok(0)
+    }
+}
+
+/// Run pending tenant migrations, one tenant at a time.
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:migrate")]
+pub struct MigrateTenants {
+    #[command(flatten)]
+    selection: Selection,
+}
+
+#[command]
+impl MigrateTenants {
+    async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
+        let migrations = tenant_migrations().await?;
+        let mut targets = Targets::new(&tenants, &self.selection)?;
+        let mut summary = Summary::default();
+        while let Some(chunk) = targets.next_chunk().await? {
+            for tenant in chunk {
+                let result = migrate(&tenant, Arc::clone(&migrations)).await;
+                summary.record(console, tenant.key(), result);
+            }
+        }
+        Ok(summary.finish(console, "Migrated"))
+    }
+}
+
+/// Show which tenant migrations have run, for each tenant.
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:migrate:status")]
+pub struct TenantMigrationStatus {
+    #[command(flatten)]
+    selection: Selection,
+}
+
+#[command]
+impl TenantMigrationStatus {
+    async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
+        let migrations = tenant_migrations().await?;
+        let mut targets = Targets::new(&tenants, &self.selection)?;
+        let mut summary = Summary::default();
+        while let Some(chunk) = targets.next_chunk().await? {
+            for tenant in chunk {
+                let statuses = Arc::new(Mutex::new(Vec::new()));
+                let (recorded, migrations) = (Arc::clone(&statuses), Arc::clone(&migrations));
+                let result = tenant
+                    .run(async move {
+                        let status = migrations
+                            .status(&laravel::db::default_connection()?)
+                            .await?;
+                        *recorded.lock().unwrap_or_else(PoisonError::into_inner) = status;
+                        Ok(())
+                    })
+                    .await;
+
+                let statuses =
+                    std::mem::take(&mut *statuses.lock().unwrap_or_else(PoisonError::into_inner));
+                let pending = statuses.iter().filter(|status| status.is_pending()).count();
+                summary.record(
+                    console,
+                    tenant.key(),
+                    result.map(|()| format!("{pending} pending")),
+                );
+                if !statuses.is_empty() {
+                    console.table(["Migration", "Batch"], statuses.iter().map(status_row));
+                }
+            }
+        }
+        Ok(summary.finish(console, "Checked"))
+    }
+}
+
+fn status_row(status: &MigrationStatus) -> [String; 2] {
+    [
+        status.name.to_owned(),
+        status
+            .batch
+            .map_or_else(|| "Pending".to_owned(), |batch| batch.to_string()),
+    ]
+}
+
+/// Create tenant databases that don't exist yet, then optionally run tenant migrations.
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:create-database")]
+pub struct CreateTenantDatabases {
+    #[command(flatten)]
+    selection: Selection,
+    /// Run tenant migrations after creating each database, or on databases that already exist.
+    #[arg(long)]
+    migrate: bool,
+}
+
+#[command]
+impl CreateTenantDatabases {
+    async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
+        let manager = PostgresDatabaseManager::from_config()?;
+        let migrations = if self.migrate {
+            Some(tenant_migrations().await?)
+        } else {
+            None
+        };
+        let mut targets = Targets::new(&tenants, &self.selection)?;
+        let mut summary = Summary::default();
+        while let Some(chunk) = targets.next_chunk().await? {
+            for tenant in chunk {
+                let result = async {
+                    let database = database_name(tenant.key())?;
+                    let mut message = if manager.exists(&database).await? {
+                        format!("database {database} exists")
+                    } else {
+                        manager.create(&database).await?;
+                        format!("created database {database}")
+                    };
+                    if let Some(migrations) = &migrations {
+                        message = format!(
+                            "{message}; {}",
+                            migrate(&tenant, Arc::clone(migrations)).await?
+                        );
+                    }
+                    Ok(message)
+                }
+                .await;
+                summary.record(console, tenant.key(), result);
+            }
+        }
+        Ok(summary.finish(console, "Prepared"))
+    }
+}
+
+/// Drop one tenant's database.
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:drop-database")]
+pub struct DropTenantDatabase {
+    /// The tenant whose database to drop.
+    #[arg(long, value_name = "KEY")]
+    tenant: String,
+    /// Confirm dropping the database. Nothing is dropped without it.
+    #[arg(long)]
+    force: bool,
+}
+
+#[command]
+impl DropTenantDatabase {
+    async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
+        let key = TenantKey::parse(&self.tenant)?;
+        let database = database_name(&key)?;
+        if !self.force {
+            console.error(format!("Refusing to drop {database} without --force."));
+            return Ok(1);
+        }
+
+        let manager = PostgresDatabaseManager::from_config()?;
+        if !manager.exists(&database).await? {
+            console.info(format!("{key}: database {database} doesn't exist."));
+            return Ok(0);
+        }
+
+        // Close this process's pools for the tenant before dropping its database.
+        if let Some(tenant) = tenants.find(&key).await? {
+            let connections: Arc<TenantConnections> =
+                laravel::resolve::<TenantConnections>().await?.into();
+            connections.forget(tenant.connection_name());
+        }
+        manager.drop(&database).await?;
+        console.success(format!("{key}: dropped database {database}"));
+        Ok(0)
+    }
+}

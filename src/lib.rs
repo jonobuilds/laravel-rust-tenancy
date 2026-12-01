@@ -36,9 +36,12 @@
 #![forbid(unsafe_code)]
 
 mod boot_check;
+#[cfg(feature = "postgres")]
+pub mod commands;
 mod config;
 mod connections;
 pub mod database;
+mod directory;
 mod error;
 pub mod jobs;
 mod key;
@@ -51,6 +54,7 @@ pub mod tenancy;
 mod tenant;
 
 pub use config::{Mode, TenancyConfig, Unresolved};
+pub use directory::{TenantEntry, TenantWalk, Tenants};
 pub use error::TenancyError;
 pub use key::TenantKey;
 pub use provider::TenancyServiceProvider;

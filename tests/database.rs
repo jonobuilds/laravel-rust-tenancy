@@ -459,3 +459,68 @@ async fn tenants_have_separate_migration_state(_app: Application) {
     })
     .await;
 }
+
+// Eviction closes the evicted tenant's pool.
+
+fn one_connection_app() -> Application {
+    database_app(&url_or_unreachable(), |config| {
+        config.connection_cache_size = std::num::NonZeroUsize::new(1).unwrap();
+    })
+}
+
+/// Sessions open on `database`, counted on the central connection.
+async fn sessions_on(database: &str) -> i64 {
+    laravel::db::connection(support::CENTRAL)
+        .unwrap()
+        .query("SELECT count(*) FROM pg_stat_activity WHERE datname = $1")
+        .bind(database)
+        .scalar::<i64>()
+        .await
+        .unwrap()
+        .unwrap_or_default()
+}
+
+/// Wait up to five seconds for `database` to have `expected` sessions, and return the last count.
+async fn wait_for_sessions(database: &str, expected: i64) -> i64 {
+    let mut count = sessions_on(database).await;
+    for _ in 0..50 {
+        if count == expected {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        count = sessions_on(database).await;
+    }
+    count
+}
+
+#[laravel::test(app = one_connection_app)]
+async fn an_evicted_tenant_connection_closes_its_sessions(_app: Application) {
+    let Some(url) = database_url("an_evicted_tenant_connection_closes_its_sessions") else {
+        return;
+    };
+
+    with_tenants(&url, &["evict_a", "evict_b"], |teams| async move {
+        let [a, b] = [&teams[0], &teams[1]];
+        let (database_a, database_b) = (format!("{PREFIX}{}", a.0), format!("{PREFIX}{}", b.0));
+
+        tenancy::run(a, scalar("SELECT 'a'")).await.unwrap();
+        assert!(
+            sessions_on(&database_a).await > 0,
+            "the check can't see a's idle pool"
+        );
+
+        // The cache holds one idle connection, so entering `b` evicts `a`.
+        tenancy::run(b, scalar("SELECT 'b'")).await.unwrap();
+
+        assert_eq!(
+            wait_for_sessions(&database_a, 0).await,
+            0,
+            "the evicted pool is still connected"
+        );
+        assert!(
+            sessions_on(&database_b).await > 0,
+            "b's pool should stay open"
+        );
+    })
+    .await;
+}

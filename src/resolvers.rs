@@ -6,11 +6,12 @@
 
 use std::future::Future;
 use std::marker::PhantomData;
+use std::num::NonZeroUsize;
 
 use laravel::http::Request;
 
 use crate::config::with_config;
-use crate::{Tenant, TenantKey};
+use crate::{TenancyError, Tenant, TenantKey};
 
 /// Reads a tenant key from a request.
 ///
@@ -82,13 +83,41 @@ pub trait TenantFinder: Send + Sync + 'static {
         &self,
         key: &TenantKey,
     ) -> impl Future<Output = laravel::Result<Option<Self::Tenant>>> + Send;
+
+    /// Up to `limit` tenants whose keys sort after `after`, in ascending key order. `None`
+    /// starts from the first tenant. Fewer than `limit` tenants means there are no more.
+    ///
+    /// Console commands walk every tenant with this method one chunk at a time, so an
+    /// application never loads all its tenants at once. Implement it as a keyset query, such as
+    /// `WHERE key > $1 ORDER BY key LIMIT $2`. The package checks that each chunk is in
+    /// ascending key order after `after`, and fails otherwise rather than loop.
+    ///
+    /// The default implementation fails with [`TenancyError::NotEnumerable`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the tenants can't be read.
+    fn chunk(
+        &self,
+        after: Option<&TenantKey>,
+        limit: NonZeroUsize,
+    ) -> impl Future<Output = laravel::Result<Vec<Self::Tenant>>> + Send {
+        let _ = (after, limit);
+        std::future::ready(Err(TenancyError::NotEnumerable.into_error()))
+    }
 }
 
-/// A [`TenantFinder`] made from an async closure. See [`find_with`].
-pub struct FindWith<T, F> {
+/// A [`TenantFinder`] made from async closures. See [`find_with`] and
+/// [`chunk_with`](Self::chunk_with).
+pub struct FindWith<T, F, C = NotEnumerable> {
     find: F,
+    chunk: C,
     tenant: PhantomData<fn() -> T>,
 }
+
+/// The [`FindWith`] default: the finder can't enumerate tenants.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NotEnumerable;
 
 /// Make a [`TenantFinder`] from an async closure that takes the key.
 ///
@@ -115,11 +144,52 @@ where
 {
     FindWith {
         find,
+        chunk: NotEnumerable,
         tenant: PhantomData,
     }
 }
 
-impl<T, F, Fut> TenantFinder for FindWith<T, F>
+impl<T, F> FindWith<T, F, NotEnumerable> {
+    /// Enumerate tenants with an async closure that implements [`TenantFinder::chunk`].
+    ///
+    /// ```
+    /// use laravel_tenancy::resolvers::find_with;
+    /// use laravel_tenancy::{Tenant, TenantKey};
+    /// use std::num::NonZeroUsize;
+    ///
+    /// #[derive(Clone)]
+    /// struct Team(String);
+    ///
+    /// impl Tenant for Team {
+    ///     fn tenant_key(&self) -> String { self.0.clone() }
+    /// }
+    ///
+    /// const KEYS: [&str; 3] = ["acme", "globex", "initech"];
+    ///
+    /// let finder = find_with(|key: TenantKey| async move { Ok(Some(Team(key.into()))) })
+    ///     .chunk_with(|after: Option<TenantKey>, limit: NonZeroUsize| async move {
+    ///         Ok(KEYS
+    ///             .iter()
+    ///             .filter(|key| after.as_ref().is_none_or(|after| **key > after.as_str()))
+    ///             .take(limit.get())
+    ///             .map(|key| Team((*key).into()))
+    ///             .collect())
+    ///     });
+    /// ```
+    pub fn chunk_with<C, Fut>(self, chunk: C) -> FindWith<T, F, C>
+    where
+        C: Fn(Option<TenantKey>, NonZeroUsize) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = laravel::Result<Vec<T>>> + Send,
+    {
+        FindWith {
+            find: self.find,
+            chunk,
+            tenant: PhantomData,
+        }
+    }
+}
+
+impl<T, F, Fut> TenantFinder for FindWith<T, F, NotEnumerable>
 where
     T: Tenant,
     F: Fn(TenantKey) -> Fut + Send + Sync + 'static,
@@ -129,6 +199,29 @@ where
 
     fn find(&self, key: &TenantKey) -> impl Future<Output = laravel::Result<Option<T>>> + Send {
         (self.find)(key.clone())
+    }
+}
+
+impl<T, F, Fut, C, ChunkFut> TenantFinder for FindWith<T, F, C>
+where
+    T: Tenant,
+    F: Fn(TenantKey) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = laravel::Result<Option<T>>> + Send,
+    C: Fn(Option<TenantKey>, NonZeroUsize) -> ChunkFut + Send + Sync + 'static,
+    ChunkFut: Future<Output = laravel::Result<Vec<T>>> + Send,
+{
+    type Tenant = T;
+
+    fn find(&self, key: &TenantKey) -> impl Future<Output = laravel::Result<Option<T>>> + Send {
+        (self.find)(key.clone())
+    }
+
+    fn chunk(
+        &self,
+        after: Option<&TenantKey>,
+        limit: NonZeroUsize,
+    ) -> impl Future<Output = laravel::Result<Vec<T>>> + Send {
+        (self.chunk)(after.cloned(), limit)
     }
 }
 

@@ -12,7 +12,8 @@ Working title, unreleased, in development. The package **fails closed**: when no
 | 2. Resolvers and middleware | Done |
 | 3. Database per tenant: connections, boot check, database manager, tenant migrator | Done |
 | 4. Queued jobs | Done |
-| 5–7. Console commands, single-database mode, example app | Not started |
+| 5. Console commands | Done |
+| 6–7. Single-database mode, example app | Not started |
 
 ## Requirements
 
@@ -88,7 +89,30 @@ SendInvoice { tenant: JobTenant::require()?, invoice_id: 7 }.dispatch().await?;
 
 - `JobTenant::require()` errors outside a tenant scope. `JobTenant::current()` records a central job instead.
 - A job for a tenant that no longer exists fails without running.
-- The worker reloads model fields before the middleware runs, so outside the tenant scope. In database-per-tenant mode, give tenant jobs model **keys**, not models.
+- **Warning: model fields in tenant jobs fail silently in database-per-tenant mode.** The worker reloads a job's model fields *before* any job middleware runs, so on the **central** connection, outside the tenant scope. If the central database happens to have a row with the same key, the job runs with that **wrong row**, with no error. If it doesn't, the job is **deleted** as "missing models", again with no error (unless it sets `fail_when_missing_models`). The package can't detect or prevent either (see `UPSTREAM_ISSUE.md`, issue 2). Give tenant jobs model **keys**, and load the rows in `handle`.
+
+## Console commands
+
+Register your finder, with enumeration, and your tenant migrations:
+
+```rust
+Application::configure()
+    .with_providers(|providers| { providers.add(TenancyServiceProvider); })
+    .with_services(|app| {
+        app.instance(Tenants::new(Teams));        // Teams implements TenantFinder, including `chunk`
+        app.instance(tenant_migrations());        // a TenantMigrations
+    })
+```
+
+| Command | What it does |
+|---|---|
+| `tenants:list` | Each tenant's key, connection, database and whether the database exists |
+| `tenants:migrate [--tenant=KEY]` | Run pending tenant migrations, one tenant at a time. It continues past failures, prints a summary, and exits with 1 if any tenant failed |
+| `tenants:migrate:status [--tenant=KEY]` | Each tenant migration's batch, or `Pending` |
+| `tenants:create-database [--tenant=KEY] [--migrate]` | Create missing tenant databases, skipping existing ones, then optionally migrate. Safe to re-run after a partial failure |
+| `tenants:drop-database --tenant=KEY --force` | Drop one tenant's database |
+
+The commands that walk tenants read them with `TenantFinder::chunk(after, limit)`, `--chunk` at a time (default 100), so they never load every tenant at once. Implement `chunk` as a keyset query such as `WHERE key > $1 ORDER BY key LIMIT $2`.
 
 ### Custom tenant domains in production
 

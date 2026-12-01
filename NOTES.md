@@ -156,6 +156,27 @@ These connections are `None` by default, which means "use the default connection
 - **The test proves the hazard is real:** in `one_request_dispatching_for_two_tenants_runs_each_job_as_its_own_tenant`, the shared context's `tenant` label named the other tenant for some dispatches (the test asserts this happened), yet all 10 jobs ran as their own tenant on their own database.
 - Job tests keep the queue tables in a per-test `tenancy_test_q_*` database and use a per-test queue name, so the central `postgres` database is never written to. `queue:work database --queue=<q> --stop-when-empty --sleep=0` runs a real worker in tests.
 
+## Milestone 5 findings
+
+### Guarding model fields in tenant jobs: no workable guard
+
+- **(a) The job macro can't skip model reloading.** `#[derive(Queueable)]` decides per field, by type, whether to store a model key or a JSON value. It uses autoref specialization on `Field<T>`, and the only field attributes are serde's `default`, `rename` and `alias` (`queue-macros/src/queueable.rs`). `#[job]` has no option either.
+- **(b) `TenantAware` can't detect model fields robustly.** The worker restores the job, models included, at `queue/queue/job.rs:376`, *before* it calls `job.middleware()` at `:379`. Middleware gets `&Attempt`, which doesn't expose the payload. The only signal is to call the `#[doc(hidden)]` `Queueable::__store` and inspect `ModelRows`'s `Debug` output, whose fields are private. That isn't an API and could change in any patch release. It also can't catch the second failure mode: a missing central row makes the worker delete the job as `MissingModels` (`worker.rs:259`) before any middleware runs.
+- Outcome: drafted upstream issue 2 in `UPSTREAM_ISSUE.md`, which is not posted. The README, the `jobs` module docs and SPEC.md now say plainly that the failure is silent: either a wrong central row, or a silent delete.
+
+### Eviction closes pools
+
+- The test `an_evicted_tenant_connection_closes_its_sessions` checks `pg_stat_activity` for the evicted tenant's database. Before eviction it sees the idle pool's sessions, which proves the check works; after eviction, zero. It passed with `remove_connection` alone, because the pool closed once its last handle dropped. Eviction now also calls `manager.disconnect` first, so the pool closes even when application code still holds a handle to that connection. Evicted connections are idle, so nothing checked out is interrupted.
+
+### Enumeration and commands
+
+- `TenantFinder::chunk(after, limit)` is keyset pagination: the next `limit` tenants after `after`, in key order. Its default returns `TenancyError::NotEnumerable`. `Tenants::chunk` checks that each chunk is strictly ascending after the cursor and fails with `ChunkOutOfOrder` rather than loop. `FindWith::chunk_with` adds it to closure finders.
+- `Tenants` erases the tenant type for commands. Each `TenantEntry` runs work with the application's own tenant value, so `tenancy::current::<AppTenant>()` works inside commands.
+- Commands resolve `Tenants` (always) and `TenantMigrations` (only when they migrate) from the container. The application registers both with `with_services`.
+- `console.success` and `console.info` write to **stderr**, and `console.line` and `console.table` write to stdout.
+- `tenants:create-database --migrate` is idempotent: a database that exists is skipped, and migrations that ran are skipped. The test runs it four times. The first run creates the database, applies two migrations, then fails. The second run before the fix changes nothing. After the fix, the third run keeps the database and applies only the rest. The fourth run has nothing to do.
+- `tenants:drop-database` needs `--tenant` and `--force`. Before dropping, it closes this process's pool for the tenant.
+
 ## Other notes for later milestones
 
 - `context::*` and job payload context were listed as verified in the spec. I didn't re-check them here. I'll confirm them, along with how job middleware is registered, at the start of milestone 4.
