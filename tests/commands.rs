@@ -14,12 +14,13 @@ use std::sync::Arc;
 use laravel::Application;
 use laravel::db::AnyTransaction;
 use laravel::testing::MakesConsoleRequests;
+use laravel_tenancy::database::{PostgresDatabaseManager, TenantDatabaseManager as _};
 use laravel_tenancy::migrations::TenantMigrations;
 use laravel_tenancy::resolvers::find_with;
 use laravel_tenancy::{TenancyError, TenantKey, Tenants, tenancy, tenant_migration};
 use support::{
-    PREFIX, Team, UNREACHABLE_URL, database_builder, database_url, process_key, url_or_unreachable,
-    with_cleanup, with_keys,
+    PREFIX, Team, UNREACHABLE_URL, database_builder, database_builder_on, database_url,
+    process_key, url_or_unreachable, with_cleanup, with_database, with_database_name, with_keys,
 };
 
 /// A directory of exactly `keys`, enumerated in key order.
@@ -227,6 +228,50 @@ async fn commands_fail_clearly_when_the_finder_cant_enumerate(app: Application) 
         .await
         .assert_failed()
         .assert_error_output_contains("implement `TenantFinder::chunk`");
+}
+
+#[laravel::test(app = enumeration_app)]
+async fn drop_database_refuses_orphan_for_a_known_tenant(app: Application) {
+    app.command("tenants:drop-database --tenant=tenant_01 --force --orphan")
+        .await
+        .assert_exit_code(1)
+        .assert_error_output_contains("isn't an orphan");
+}
+
+fn central_key() -> String {
+    process_key("drop_central")
+}
+
+/// A database-per-tenant app whose central connection is the prefixed database of
+/// `central_key()`, with a finder that knows no tenants.
+fn prefixed_central_app() -> Application {
+    let url = url_or_unreachable();
+    let central = with_database_name(&url, &format!("{PREFIX}{}", central_key()));
+    database_builder_on(&url, &central, |_| {})
+        .with_services(|app| {
+            app.instance(directory(Vec::new()));
+        })
+        .create()
+}
+
+#[laravel::test(app = prefixed_central_app)]
+async fn drop_database_never_drops_the_central_database(app: Application) {
+    let Some(url) = database_url("drop_database_never_drops_the_central_database") else {
+        return;
+    };
+    let database = format!("{PREFIX}{}", central_key());
+    with_database(&url, &database, async {
+        app.command(&format!(
+            "tenants:drop-database --tenant={} --force --orphan",
+            central_key()
+        ))
+        .await
+        .assert_exit_code(1)
+        .assert_error_output_contains("central or template");
+        let manager = PostgresDatabaseManager::from_config().unwrap();
+        assert!(manager.exists(&database).await.unwrap());
+    })
+    .await;
 }
 
 #[laravel::test(app = enumeration_app)]

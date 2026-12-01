@@ -223,7 +223,7 @@ Application::configure()
 | `tenants:migrate [--tenant=KEY]` | Run pending tenant migrations, one tenant at a time. It continues past failures, prints a summary, and exits with 1 if any tenant failed |
 | `tenants:migrate:status [--tenant=KEY]` | Each tenant migration's batch, or `Pending` |
 | `tenants:create-database [--tenant=KEY] [--migrate]` | Create missing tenant databases, skipping existing ones, then optionally migrate. Safe to re-run after a partial failure |
-| `tenants:drop-database --tenant=KEY --force` | Drop one tenant's database |
+| `tenants:drop-database --tenant=KEY --force [--orphan]` | Drop one tenant's database. The finder must know the key; for a prefixed database whose tenant is gone, pass `--orphan` (refused for a known tenant). The central and template connections' databases are never dropped |
 
 `tenants:migrate`, `tenants:migrate:status`, `tenants:create-database` and `tenants:drop-database` **only run in database-per-tenant mode**. In single-database mode they fail with `RequiresDatabaseMode`, which names the mode, rather than run tenant migrations on the shared database. Migrate a single-database application with the framework's own `migrate`.
 

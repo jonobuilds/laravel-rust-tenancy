@@ -331,6 +331,10 @@ impl CreateTenantDatabases {
 }
 
 /// Drop one tenant's database.
+///
+/// The key must belong to a tenant the finder knows. To drop a prefixed database that no tenant
+/// owns any more, pass `--orphan` instead. The central connection's database and the template
+/// connection's database are never dropped.
 #[derive(Debug, clap::Parser)]
 #[command(name = "tenants:drop-database")]
 pub struct DropTenantDatabase {
@@ -340,6 +344,9 @@ pub struct DropTenantDatabase {
     /// Confirm dropping the database. Nothing is dropped without it.
     #[arg(long)]
     force: bool,
+    /// Drop the database of a key that no tenant has any more. Refused for a known tenant.
+    #[arg(long)]
+    orphan: bool,
 }
 
 #[command]
@@ -352,6 +359,34 @@ impl DropTenantDatabase {
             console.error(format!("Refusing to drop {database} without --force."));
             return Ok(1);
         }
+        let protected = with_config(|config| {
+            let template = crate::connections::database_of(&config.template_connection);
+            [crate::connections::central_database(config), template]
+        })?;
+        if protected.iter().flatten().any(|name| *name == database) {
+            console.error(format!(
+                "Refusing to drop {database}: it's the central or template connection's database."
+            ));
+            return Ok(1);
+        }
+
+        let tenant = tenants.find(&key).await?;
+        let connection = match (&tenant, self.orphan) {
+            (Some(tenant), false) => tenant.connection_name().to_owned(),
+            (None, true) => format!("tenant_{key}"),
+            (None, false) => {
+                console.error(format!(
+                    "No tenant has the key {key}, so {database} wasn't dropped. Pass --orphan to drop an orphaned database."
+                ));
+                return Ok(1);
+            }
+            (Some(_), true) => {
+                console.error(format!(
+                    "{key} is a tenant, so {database} isn't an orphan. Drop it without --orphan."
+                ));
+                return Ok(1);
+            }
+        };
 
         let manager = PostgresDatabaseManager::from_config()?;
         if !manager.exists(&database).await? {
@@ -360,11 +395,9 @@ impl DropTenantDatabase {
         }
 
         // Close this process's pools for the tenant before dropping its database.
-        if let Some(tenant) = tenants.find(&key).await? {
-            let connections: Arc<TenantConnections> =
-                laravel::resolve::<TenantConnections>().await?.into();
-            connections.forget(tenant.connection_name());
-        }
+        let connections: Arc<TenantConnections> =
+            laravel::resolve::<TenantConnections>().await?.into();
+        connections.forget(&connection);
         manager.drop(&database).await?;
         console.success(format!("{key}: dropped database {database}"));
         Ok(0)

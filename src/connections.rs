@@ -191,7 +191,7 @@ impl TenantConnections {
 }
 
 /// The central connection's database name, as the driver reads it from its configuration.
-fn central_database(config: &TenancyConfig) -> Option<String> {
+pub(crate) fn central_database(config: &TenancyConfig) -> Option<String> {
     let name = config
         .central_connection
         .clone()
@@ -215,7 +215,7 @@ pub(crate) fn tenant_connection_in_use() -> Option<String> {
 }
 
 /// A connection's database name, as the driver reads it from its configuration.
-fn database_of(connection: &str) -> Option<String> {
+pub(crate) fn database_of(connection: &str) -> Option<String> {
     let source = laravel::db::manager()
         .configuration(connection)
         .ok()?

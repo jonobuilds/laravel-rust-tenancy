@@ -1048,7 +1048,6 @@ fn drop_app() -> Application {
 }
 
 #[laravel::test(app = drop_app)]
-#[ignore = "REVIEW F9: drop-database doesn't require a known tenant"]
 async fn f9_drop_database_refuses_a_key_that_is_not_a_tenant(app: Application) {
     let Some(url) = database_url("f9") else {
         return;
@@ -1063,12 +1062,24 @@ async fn f9_drop_database_refuses_a_key_that_is_not_a_tenant(app: Application) {
         let manager = PostgresDatabaseManager::from_config().unwrap();
         let still_there = manager.exists(&database).await.unwrap();
 
-        // Safe behaviour: refused, because no tenant has this key. Today: dropped.
+        // Safe behaviour: refused, because no tenant has this key.
         assert!(
             still_there,
             "a database no tenant owns was dropped: {}",
             result.output()
         );
+        result
+            .assert_exit_code(1)
+            .assert_error_output_contains("--orphan");
+
+        // With --orphan, the orphaned prefixed database is dropped.
+        app.command(&format!(
+            "tenants:drop-database --tenant={key} --force --orphan"
+        ))
+        .await
+        .assert_successful()
+        .assert_error_output_contains(&format!("dropped database {database}"));
+        assert!(!manager.exists(&database).await.unwrap());
     })
     .await;
 }
