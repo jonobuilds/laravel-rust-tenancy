@@ -138,3 +138,33 @@ Either of these would be enough:
 
 1. Run the job's `middleware()` around `failed` too, perhaps opt-in with `#[job(middleware_wraps_failed)]`.
 2. Add `fn middleware(&self) -> MiddlewareGroup` to `Callback`, as `Job` has, and run it around `then`, `catch` and `finally`.
+
+---
+
+# Draft upstream issue 5: not posted
+
+Target: https://github.com/laravel/rust-framework
+
+**Title:** Let queued mail and notifications carry job middleware (or a payload extension)
+
+**Version:** `laravel-rust` 0.1.2
+
+### What I'm trying to do
+
+A multi-tenancy package re-enters a job's tenant (database connection and context) in job middleware, from a tenant key the job carries in its own data. That works for application jobs and for queued listeners, which can declare `middleware(event)`. Queued mail and notifications should run as the tenant that queued them too.
+
+### What happens today
+
+- `laravel::mail::queue(..)` renders the message at dispatch (`laravel-rust-notifications/src/mail/pending.rs:310-320`) and pushes `Deliver` (`mail/pending.rs:415-433`), a framework job with only the mailer name and the encrypted email.
+- `notification.queue(..)` prepares each channel's message at dispatch (`notification.rs:697-720`) and pushes `__Deliver<C>` (`notification.rs:387-405`), with only the encrypted route and message.
+- `PendingQueue` for both offers `on_connection`, `on_queue` and `delay`, and nothing else. Neither job has a `middleware()`, and neither carries any application data.
+
+So the delivery runs on the worker with no tenant, on the central connection. Rendering at dispatch avoids most data problems, but a package channel's `send`, delivery failures and retries, and anything they log run outside the tenant, and there's no way for a package to fix it. Applications have to wrap every queued mail and notification in their own tenant-aware job and send inline.
+
+### Proposal
+
+Any one of these would be enough:
+
+1. `PendingQueue::middleware(impl IntoMiddleware)` for mail and notifications, stored with the job and run around its delivery, as `Job::middleware` is.
+2. A **payload extension** hook: a function the application registers that returns extra serialisable data at dispatch (such as `{"tenant": "acme"}`) and a middleware that receives it on the worker, for every job the framework pushes. That would also cover queued listeners, broadcasts and any future framework job.
+3. Document that queued mail and notifications run in a fresh central context, and recommend sending from an application job.

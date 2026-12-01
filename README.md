@@ -181,6 +181,21 @@ impl SendInvoice {
 SendInvoice { tenant: JobTenant::require()?, invoice_id: 7 }.dispatch().await?;
 ```
 
+> **⚠ Queued mail and notifications can't be made tenant-aware in Laravel Rust 0.1.2. Send them from a `TenantAware` job.** `laravel::mail::queue(..)` and `notification.queue(..)` push framework-built delivery jobs (`laravel.mail.deliver.v1`, and one per notification channel). Those jobs carry no `JobTenant` and accept no job middleware, so on the worker they run **with no tenant, on the central connection**, and the package can't change that. The message is rendered when it's queued, so data read while building it comes from the right tenant, but everything at delivery time doesn't: a notification channel whose `send` reads or writes data, delivery failures, retries and anything they log. Instead, dispatch your own job with a `JobTenant` and `TenantAware`, and send inline from its `handle` with `laravel::mail::send(..)` or `notification.send(..)`:
+>
+> ```rust
+> #[job(name = "invoices.mail")]
+> impl MailInvoice {
+>     fn middleware(&self) -> TenantAware<Teams> { TenantAware::new(&self.tenant, Teams) }
+>     async fn handle(self) -> laravel::Result<()> {
+>         let invoice = self.invoice.load().await?;                 // as the tenant
+>         laravel::mail::to(&invoice.email).send(InvoiceMail::from(&invoice)).await
+>     }
+> }
+> ```
+>
+> Queued *listeners* are different: they can declare `middleware(event)` returning `TenantAware` (see `tests/suspicions.rs`). See `UPSTREAM_ISSUE.md`, issue 5.
+
 - `JobTenant::require()` errors outside a tenant scope. `JobTenant::current()` records a central job instead, except when the default connection is a tenant's but no tenant is in scope (a `laravel::task::spawn` task inside a tenant scope): then it errors rather than send tenant work to central.
 - **`failed` hooks and batch or chain callbacks run outside the tenant.** Laravel doesn't run job middleware around them. Re-enter the tenant explicitly from the stored key, and give callbacks a `JobTenant` field:
 
