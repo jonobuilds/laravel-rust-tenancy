@@ -1,0 +1,42 @@
+# Upgrade guide
+
+`laravel-tenancy` pins an exact `laravel-rust` version, because it relies on a few hidden framework APIs and on framework behaviour that can change in a patch release while Laravel Rust is in beta (see NOTES.md, "Hidden and undocumented framework APIs relied on"). Each release of this package names the one `laravel-rust` version it supports. **Upgrade the two together**: when you move your application to a new `laravel-rust`, move to the `laravel-tenancy` release that pins it.
+
+| `laravel-tenancy` | `laravel-rust` |
+|---|---|
+| 0.1.0 (unreleased) | `=0.1.3` |
+
+## Upgrading to 0.1.0
+
+0.1.0 is the first release, so there's nothing to upgrade from. If you used a git checkout during development, these changes may affect you. Each says how likely it is to.
+
+### Likely
+
+- **Tenant keys are lowercase-only: `[a-z0-9_-]{1,64}`.** An uppercase key is rejected with `InvalidKey`, never folded. Lower-case existing keys, and their tenant database names, before upgrading. Resolvers already lower-case hosts.
+- **The application refuses to boot in database-per-tenant mode unless the default cache store keeps tenants apart** (`SharedDefaultCacheStore`). Make the default a `tenancy-memory` or `tenancy-redis` store, list your own tenant-scoped driver in `tenant_cache_drivers`, or set `allow_shared_default_cache` if nothing tenant-specific uses the default store.
+- **A query on a tenant's connection outside that tenant's scope is refused** (`TenantConnectionOutsideScope`), and `for_tenant()` pins its query to the tenant's connection. Code that streamed a cursor built in a handler without `tenancy::stream`, or queried from a `laravel::task::spawn` task, used to read the tenant's rows and now fails. Wrap streams in `tenancy::stream` and spawn with `tenancy::spawn`.
+
+### Possible
+
+- **`BindSessionToTenant` responds `500` (`NoTenancyDecision`) when neither `InitializeTenancy` nor `EnsureCentral` ran before it.** Before, it silently passed every request. Fix the middleware order.
+- **`tenants:drop-database` requires a tenant the finder knows.** For a prefixed database whose tenant is gone, pass `--orphan`. It never drops the central or template connection's database.
+- **`tenants:migrate`, `tenants:migrate:status`, `tenants:create-database` and `tenants:drop-database` only run in database-per-tenant mode** (`RequiresDatabaseMode`).
+- **Hosts are normalised** (lowercase, no port, no trailing dot) by every resolver and central-domain check, and `DomainResolver` passes that form to your lookup. Store custom domains that way.
+- **With `HeaderResolver`, sign tenant URLs with `signed::signed_route`** and protect them with `ValidateTenantSignature`; a URL signed with the framework's helper isn't bound to a tenant.
+- **Single-database mode:** the write guard now refuses `UPDATE ONLY`, `DELETE FROM ONLY`, `table*`, row assignments (`SET (a, b) = …`), and mass writes containing dollar-quoted or `E'…'` strings, and it ignores comments when matching the tenant predicate. A model hook's write authorisation now covers only the next statement its task runs, so a custom hook must call the tenant helper last.
+
+## Re-pinning `laravel-rust` (for maintainers)
+
+Do this for every new `laravel-rust` version, before releasing a `laravel-tenancy` that pins it.
+
+1. **Diff the framework source.** Compare every crate's `src/` between the old and new version in `~/.cargo/registry/src/*/`. The 0.1.2 → 0.1.3 diff was empty (0.1.3 only ships the guides); don't assume the next one is.
+2. **Check the behaviour the safety model rests on.** These would fail unsafely and silently if they changed, so check them first:
+   - `DatabaseManager::before_executing` is called for every builder and raw `query` statement, with its final SQL text and connection name, including any new bulk, cursor or unprepared API. Both query guards and the execution-time scope check are built on it.
+   - `Context::current()` captures the database defaults and `Context::scope` restores them. `tenancy::stream` and the scope check depend on it.
+   - Inline jobs (`dispatch_sync`, the `sync` queue) still run in a fresh context, and job model fields are still reloaded before job middleware.
+   - Every database-backed framework driver still appears in the boot check (`src/boot_check.rs`): compare it with every config field that names a connection (session, cache stores and locks, queue connections, failed jobs, batches, features, workflow, and anything new). Do the same for every place the framework picks a cache store.
+3. **Check the hidden APIs** in NOTES.md's table (`Raw::__verbatim`, `UserProvider::__id_column` and `__resolve`, the `laravel::axum` re-export). `tests/tripwire.rs` fails if the `UserProvider` trait's items change: review `TenantUsers` in `src/auth.rs` before updating its snapshot.
+4. **Re-read the upstream drafts** in UPSTREAM_ISSUE.md. Where the framework now offers what an issue asked for (an exported migrator, a hook for queued mail, wrappable cache stores, middleware around `failed`), plan to adopt it.
+5. **Bump the pin** in `Cargo.toml`, `examples/saas/Cargo.toml`, this file's table, and the version references in README.md, SPEC.md and the source comments.
+6. **Run everything:** the quality bar (`cargo fmt --check`, clippy with `-D warnings`, `cargo test --all-features` against PostgreSQL, and with `TENANCY_TEST_REDIS_URL` set, `cargo test --doc`, rustdoc with `-D warnings`) and the example's `smoke.sh`.
+7. **Read the new guides** that ship in the crate (`laravel-rust-*/docs/`), especially `packages.md`, and update NOTES.md's list of departures from it.

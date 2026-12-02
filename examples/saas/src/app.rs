@@ -1,0 +1,67 @@
+//! The application's configuration.
+
+use laravel::Application;
+use laravel::config::cache::StoreConfig;
+use laravel::foundation::ApplicationBuilder;
+use laravel::routing::Router;
+use laravel_tenancy::middleware::{EnsureCentral, InitializeTenancy};
+use laravel_tenancy::resolvers::SubdomainResolver;
+use laravel_tenancy::{Mode, TenancyConfig, TenancyServiceProvider, Tenants};
+
+use crate::handlers;
+use crate::tenants::{Teams, tenant_migrations};
+
+/// The application, for `main` and for tests.
+pub fn configure() -> ApplicationBuilder {
+    Application::configure()
+        .with_providers(|providers| {
+            providers.add(TenancyServiceProvider);
+        })
+        // Central migrations. Tenant migrations are registered with the package below.
+        .with_migrations(laravel::db::migrations!("database/migrations"))
+        .with_config(|config, env| {
+            // `postgres` is the connection DATABASE_URL defines: the central database.
+            let central = config.database.default.clone();
+            // Tenant connections are copies of this template, each with its tenant's database.
+            if let Some(template) = config.database.connections.get(&central).cloned() {
+                config.database.add_connection("tenant_template", template);
+            }
+            // The one driver setting that has no environment variable (see .env.example).
+            config.queue.batches.connection = Some(central.clone());
+            // The default cache store must keep tenants apart in database-per-tenant mode.
+            config.cache.add_store(
+                "tenant",
+                StoreConfig::custom(laravel_tenancy::cache::MEMORY_DRIVER),
+            );
+            config.cache.default = "tenant".into();
+
+            let tenancy = config.section_mut::<TenancyConfig>();
+            tenancy.mode = Mode::Database;
+            tenancy.central_connection = Some(central);
+            tenancy.central_domains = vec!["localhost".into()];
+            tenancy.database_prefix = env
+                .get("TENANCY_DATABASE_PREFIX")
+                .unwrap_or_else(|| "example_tenant_".into());
+        })
+        .with_services(|app| {
+            app.instance(Tenants::new(Teams));
+            app.instance(tenant_migrations());
+        })
+        .with_routing(|routing, _config| {
+            routing.routes(|route: &mut Router| {
+                // Central routes: only on `localhost`, with tenancy suspended.
+                route.middleware(EnsureCentral).group(|route| {
+                    route.get("/", handlers::landing);
+                });
+
+                // Tenant routes: `acme.localhost` is the tenant `acme`. An unknown team is a 404.
+                route
+                    .middleware(InitializeTenancy::new(SubdomainResolver::new(), Teams))
+                    .group(|route| {
+                        route.get("/projects", handlers::projects);
+                        route.post("/projects", handlers::create_project);
+                        route.get("/visits", handlers::visits);
+                    });
+            });
+        })
+}

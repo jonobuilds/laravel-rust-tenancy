@@ -5,6 +5,8 @@ edition = "2024"
 rust-version = "1.99"
 license = "MIT"
 description = "Multi-tenancy for Laravel Rust: database-per-tenant and single-database isolation that fails closed."
+# The example application is its own crate, and isn't part of the published package.
+exclude = ["examples/saas", ".githooks", "REVIEW*.md", "compose.yaml"]
 keywords = ["laravel", "tenancy", "multi-tenant", "saas"]
 categories = ["web-programming"]
 

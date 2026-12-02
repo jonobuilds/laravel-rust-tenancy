@@ -239,7 +239,7 @@ Stop after each one, run the checks, and report before continuing.
 | 4 | Jobs: `TenantAware`, with the key captured from the task-local and carried in the job's own data | Invariant 3 tested with the database queue driver, including one request dispatching jobs for two tenants concurrently |
 | 5 | Console commands | `tenants:migrate` runs tenants one at a time. It's tested across two tenants, one with a failing migration, as is `tenants:migrate:status` |
 | 6 | Single database: `BelongsToTenant`, `TenantBound`, `TenantRef`, `TenantCache` | Cross-tenant read and write attempts fail in tests. An unscoped binding is shown to leak, and `TenantBound` doesn't. `TenantRef` loads the tenant's row. Two tenants hold the same named lock |
-| 7 | Example app under `examples/`, README, `UPGRADE.md` | A fresh clone runs the example with the documented steps |
+| 7 | Example app under `examples/`, README, `UPGRADE.md` | A fresh clone runs the example with the documented steps. Done 2nd December 2026: `examples/saas`, checked end to end by its `smoke.sh` locally and in CI |
 
 ## Quality bar
 

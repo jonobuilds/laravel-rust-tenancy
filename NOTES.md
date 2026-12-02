@@ -271,6 +271,15 @@ The overlap lock is a cache lock. Taken inside the tenant scope, it goes through
 
 Everything else in the guide (default features off, provider method order, `Clone` on the config section so applications can use `section_mut`, custom cache drivers through `app.cache().extend`, boot failures that name the provider, integration tests in `tests/`) the package follows.
 
+## Milestone 7 findings
+
+- **The example is its own crate** (`examples/saas`, `[workspace]` of its own, `[lib] name = "app"` as Laravel applications need), depending on the package by path. It's excluded from the published package. It builds separately, so a root `cargo test` doesn't compile it; CI's `example` job runs its `smoke.sh` against a fresh PostgreSQL.
+- **`Json<T>` needs `T: FromInput`**, which a plain `Deserialize` struct isn't: derive `laravel::validation::Validate` too (`validation/mod.rs:524-557`).
+- **`.env` values with spaces must be quoted** (`APP_NAME="Tenancy example"`); otherwise the application refuses to start with "line 1 (`APP_NAME`) is invalid".
+- **Console success and info messages go to standard error**, so a script that checks `tenants:doctor` output must capture `2>&1`.
+- `*.localhost` resolves to the loopback address in curl and browsers, so the example needs no `/etc/hosts` entries for `acme.localhost`.
+- **Not built:** the spec's `testing` feature (`tenancy::testing::as_tenant` and a per-test tenant database helper). The package's own tests use `tests/support/mod.rs`; a public version is a candidate for 0.2.
+
 ## Other notes for later milestones
 
 - `context::*` and job payload context were listed as verified in the spec. I didn't re-check them here. I'll confirm them, along with how job middleware is registered, at the start of milestone 4.

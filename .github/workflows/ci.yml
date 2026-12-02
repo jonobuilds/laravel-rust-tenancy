@@ -68,6 +68,51 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
+  example:
+    name: Example app (fresh clone, documented steps)
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: tenancy
+          POSTGRES_PASSWORD: tenancy
+          POSTGRES_DB: postgres
+        ports:
+          - 54329:5432
+        options: >-
+          --health-cmd "pg_isready -U tenancy -d postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: examples/saas
+
+      - name: Format and lint the example
+        working-directory: examples/saas
+        run: |
+          cargo fmt --check
+          cargo clippy -- -D warnings
+
+      - name: Create the central database
+        run: PGPASSWORD=tenancy createdb -h 127.0.0.1 -p 54329 -U tenancy tenancy_example
+
+      - name: Run the example's documented steps and check its responses
+        working-directory: examples/saas
+        run: |
+          cp .env.example .env
+          ./smoke.sh
+
   msrv:
     name: Minimum Rust version (1.99)
     runs-on: ubuntu-latest

@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Runs the example end to end and checks its responses: migrate, create and migrate the tenant
+# databases, serve, create projects in two tenants, and check that each sees only its own.
+#
+# Expects a .env (copied from .env.example) whose DATABASE_URL names an existing, empty central
+# database, and a role that may create databases. Drops the tenant databases it created when it
+# finishes. CI runs it; you can too.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+port="${SMOKE_PORT:-8765}"
+run() { cargo run -q -- "$@"; }
+fail() { echo "smoke: $*" >&2; exit 1; }
+expect() { # expect <description> <haystack> <needle>
+    grep -qF -- "$3" <<<"$2" || fail "$1: expected '$3' in: $2"
+}
+
+server=
+cleanup() {
+    if [ -n "$server" ]; then
+        kill "$server" 2>/dev/null || true
+        wait "$server" 2>/dev/null || true
+    fi
+    for team in acme globex; do run tenants:drop-database --tenant="$team" --force >/dev/null 2>&1 || true; done
+}
+trap cleanup EXIT
+
+cargo build -q
+run migrate
+run tenants:create-database --migrate
+# Console messages go to standard error.
+expect "doctor" "$(run tenants:doctor 2>&1)" "No tenant table also exists"
+
+SERVER_PORT="$port" cargo run -q &
+server=$!
+for _ in $(seq 1 120); do
+    curl -s -o /dev/null "http://127.0.0.1:$port/" && break
+    sleep 1
+done
+
+# curl resolves *.localhost to the loopback address without /etc/hosts entries.
+url() { echo "http://$1.localhost:$port$2"; }
+post() { curl -sf -X POST -H 'content-type: application/json' -d "{\"name\":\"$2\"}" "$(url "$1" /projects)"; }
+
+expect "central landing" "$(curl -sf "http://localhost:$port/")" "Acme at"
+post acme "Rocket skates" >/dev/null
+post globex "Doomsday device" >/dev/null
+acme=$(curl -sf "$(url acme /projects)")
+globex=$(curl -sf "$(url globex /projects)")
+expect "acme's projects" "$acme" "Rocket skates"
+expect "globex's projects" "$globex" "Doomsday device"
+grep -qF "Doomsday device" <<<"$acme" && fail "acme sees globex's project"
+grep -qF "Rocket skates" <<<"$globex" && fail "globex sees acme's project"
+
+curl -sf "$(url acme /visits)" >/dev/null
+expect "acme's visits" "$(curl -sf "$(url acme /visits)")" "visits to this team: 2"
+expect "globex's visits" "$(curl -sf "$(url globex /visits)")" "visits to this team: 1"
+
+status() { curl -s -o /dev/null -w "%{http_code}" "$1"; }
+[ "$(status "$(url initech /projects)")" = 404 ] || fail "an unknown team wasn't a 404"
+[ "$(status "http://localhost:$port/projects")" = 404 ] || fail "a tenant route answered on the central domain"
+[ "$(status "$(url acme /)")" = 404 ] || fail "a central route answered on a tenant domain"
+
+echo "smoke: ok"
