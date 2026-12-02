@@ -18,10 +18,12 @@
    ```ini
    APP_URL=http://saas.test
    APP_KEY=   # `cargo run -- key:generate`; signed URLs need it
-   DATABASE_URL=postgres://tenancy_test@127.0.0.1:5432/tenancy_test_example
-   TENANCY_DATABASE_PREFIX=tenancy_test_example_
+   DATABASE_URL=postgres://tenancy_test@127.0.0.1:5432/tenancy_example
+   TENANCY_DATABASE_PREFIX=example_tenant_
    TENANCY_CENTRAL_DOMAINS=saas.test
    ```
+
+   The example has its own central database, `tenancy_example`, and its own prefix, `example_tenant_`, so its tenants are `example_tenant_acme` and so on. Keep them apart from any other application's databases on the same server, and from the package's test databases (`tenancy_test_…`), which the test suites drop. The role needs `LOGIN CREATEDB`; create the central database once with `createdb -h 127.0.0.1 -U tenancy_test tenancy_example`.
 
    Copy the rest from `.env.example`: database-per-tenant mode won't boot without the central connection settings it lists.
 

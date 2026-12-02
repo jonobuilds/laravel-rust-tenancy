@@ -351,11 +351,9 @@ pub fn url_or_unreachable() -> String {
         .unwrap_or_else(unreachable_url)
 }
 
-/// Databases with this prefix belong to the example application, not to a test.
-const EXAMPLE_PREFIX: &str = "tenancy_test_example";
-
-/// Drop every leftover `tenancy_test_*` database, once per test process, except the example
-/// application's.
+/// Drop every leftover `tenancy_test_*` database, once per test process. The example
+/// application uses its own names (`tenancy_example`, `example_tenant_*`), so nothing else
+/// shares the prefix.
 pub async fn sweep(url: &str) {
     static SWEPT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
 
@@ -382,9 +380,7 @@ pub async fn sweep(url: &str) {
                     .collect(),
             }
             .into_iter()
-            // The example application's databases (see the Herd guide) share the prefix; they
-            // aren't the suites' to drop.
-            .filter(|name| name.starts_with(PREFIX) && !name.starts_with(EXAMPLE_PREFIX))
+            .filter(|name| name.starts_with(PREFIX))
             .collect();
 
             for name in &leftovers {
