@@ -153,7 +153,14 @@ async fn a_stored_identity_is_required_and_compared(_app: Application) {
             key: key.clone(),
             identity: Some("0123456789abcdef".into()),
         };
-        assert!(mismatch(&enter(&forged).await.unwrap_err()));
+        let error = enter(&forged).await.unwrap_err();
+        assert!(mismatch(&error));
+        assert!(
+            error
+                .to_string()
+                .contains("doesn't carry the identity stored"),
+            "{error}"
+        );
         // And one carrying none.
         let blank = Shop {
             key: key.clone(),

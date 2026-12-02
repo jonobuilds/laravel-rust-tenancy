@@ -71,7 +71,7 @@ A finder written by hand implements `store_database_identity` itself. If it does
 
 ## Upgrading existing tenants
 
-Tenants that existed before you turned this on have no identity stored, so requests for them are refused with `DatabaseIdentityMismatch` until it's recorded. Run, once, right after migrating the central database:
+Tenants that existed before you turned this on have no identity stored, so requests for them are refused with `DatabaseIdentityMismatch` until it's recorded. The error says the identity isn't recorded and names `tenants:record-identity --tenant=KEY`, and `tenants:doctor` lists every tenant whose database exists without one. Run, once, right after migrating the central database:
 
 ```bash
 cargo run -- tenants:record-identity --all

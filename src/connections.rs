@@ -183,12 +183,7 @@ impl TenantConnections {
             return Err(TenancyError::TenantIsCentral { database }.into_error());
         }
         let target = Target::new(driver, &database, config)?;
-        // With per-tenant MySQL users, the tenant logs in as its own user, or not at all.
-        let credentials = if driver == Driver::MySql && crate::mysql_users::enabled(config) {
-            Some(Box::pin(crate::mysql_users::require(key)).await?)
-        } else {
-            None
-        };
+        let credentials = Box::pin(credentials_for(driver, key, config)).await?;
         let tenant = tenant_config(template, &target, config, credentials.as_ref())?;
         let Checked {
             identity,
@@ -200,7 +195,9 @@ impl TenantConnections {
         match self.lease_entry(&mut state, name, key, config, purpose, false, stored) {
             Some(Ok(Looked::Lease(lease))) => return Ok(lease),
             Some(Err(error)) => return Err(error),
-            Some(Ok(Looked::Stale { .. })) => return Err(identity_mismatch(key, &database)),
+            Some(Ok(Looked::Stale { .. })) => {
+                return Err(identity_mismatch(key, &database, stored));
+            }
             Some(Ok(Looked::Due { .. })) => {
                 unreachable!("an entry leased without checks is never due")
             }
@@ -614,6 +611,20 @@ impl Target {
     }
 }
 
+/// With per-tenant MySQL users, the tenant's own user, which it logs in as or not at all;
+/// otherwise `None`, and it logs in as the template's user.
+async fn credentials_for(
+    driver: Driver,
+    key: &TenantKey,
+    config: &TenancyConfig,
+) -> laravel::Result<Option<crate::mysql_users::Credentials>> {
+    if driver == Driver::MySql && crate::mysql_users::enabled(config) {
+        Ok(Some(crate::mysql_users::require(key).await?))
+    } else {
+        Ok(None)
+    }
+}
+
 /// What a new registration learnt from the tenant's marker.
 #[derive(Default)]
 struct Checked {
@@ -659,7 +670,7 @@ async fn check_new(
         return Err(not_ready(key, config));
     }
     if !stored.accepts(marker.identity.as_deref()) {
-        return Err(identity_mismatch(key, &target.database));
+        return Err(identity_mismatch(key, &target.database, stored));
     }
     Ok(Checked {
         identity: marker.identity,
@@ -667,11 +678,12 @@ async fn check_new(
     })
 }
 
-/// The identity-mismatch error.
-fn identity_mismatch(key: &TenantKey, database: &str) -> laravel::Error {
+/// The identity-mismatch error, for a tenant that stored `stored`.
+fn identity_mismatch(key: &TenantKey, database: &str, stored: &StoredIdentity) -> laravel::Error {
     TenancyError::DatabaseIdentityMismatch {
         key: key.to_string(),
         database: database.to_owned(),
+        recorded: matches!(stored, StoredIdentity::Stored(_)),
     }
     .into_error()
 }

@@ -934,12 +934,18 @@ async fn report_orphans(console: &mut Console) -> laravel::Result<bool> {
     let manager = AnyDatabaseManager::from_config()?;
     let prefix = manager.prefix().unwrap_or_default().to_owned();
     let mut orphans = Vec::new();
+    let mut unrecorded = Vec::new();
     for database in manager.prefixed_databases().await? {
         let rest = database.get(prefix.len()..).unwrap_or_default();
         let (key, owned) = match TenantKey::parse(rest) {
             Ok(key) => {
-                let owned = tenants.find(&key).await?.is_some();
-                (key.to_string(), owned)
+                let tenant = tenants.find(&key).await?;
+                if tenant.as_ref().is_some_and(|tenant| {
+                    *tenant.database_identity() == crate::StoredIdentity::NotStored
+                }) {
+                    unrecorded.push([database.clone(), key.to_string()]);
+                }
+                (key.to_string(), tenant.is_some())
             }
             // Not a key any tenant could have, so no tenant owns it.
             Err(_) => (rest.to_owned(), false),
@@ -955,9 +961,10 @@ async fn report_orphans(console: &mut Console) -> laravel::Result<bool> {
         }
     }
 
+    let failed = report_unrecorded(console, unrecorded);
     if orphans.is_empty() {
         console.success(format!("No orphaned database under the prefix `{prefix}`."));
-        return Ok(false);
+        return Ok(failed);
     }
     let count = orphans.len();
     console.table(["Orphaned database", "Key", "Advice"], orphans);
@@ -965,6 +972,33 @@ async fn report_orphans(console: &mut Console) -> laravel::Result<bool> {
         "{count} database(s) under the prefix `{prefix}` belong to no tenant."
     ));
     Ok(true)
+}
+
+/// List tenants that track database identities, have none recorded, and have a database: what
+/// an upgrade to 0.1.0-beta.4 leaves until `tenants:record-identity` runs, or a tenant whose
+/// provisioning hasn't stored its identity yet. Returns whether any was found.
+fn report_unrecorded(console: &mut Console, unrecorded: Vec<[String; 2]>) -> bool {
+    if unrecorded.is_empty() {
+        return false;
+    }
+    let count = unrecorded.len();
+    let rows = unrecorded.into_iter().map(|[database, key]| {
+        [
+            database,
+            key.clone(),
+            format!(
+                "requests are refused until it's recorded: if the database is this tenant's, `tenants:record-identity --tenant={key}`"
+            ),
+        ]
+    });
+    console.table(
+        ["Database without a recorded identity", "Tenant", "Advice"],
+        rows,
+    );
+    console.error(format!(
+        "{count} tenant(s) have a database but no database identity recorded."
+    ));
+    true
 }
 
 /// The central database's tables (and views) whose name matches `table` ignoring case, joined

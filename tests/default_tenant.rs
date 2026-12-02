@@ -227,7 +227,27 @@ async fn the_default_tenant_model_never_serves_an_orphan_to_the_next_tenant(app:
             TenantRecord::register(&key, "Second").await.unwrap();
             // Its domain went with the old row; the new tenant attaches it again.
             let _ = TenantDomain::attach("orphan.example.test", &key).await;
-            assert_eq!(request(&app, "orphan.example.test", "/whoami").await.0, 500);
+            // The error says the identity isn't recorded, and names the command that records it.
+            let refused = app.get("http://orphan.example.test/whoami").await;
+            refused.assert_status(500);
+            match refused.error().and_then(laravel::Error::downcast_ref) {
+                Some(
+                    error @ TenancyError::DatabaseIdentityMismatch {
+                        recorded: false, ..
+                    },
+                ) => {
+                    let message = error.to_string();
+                    assert!(
+                        message.contains("no database identity recorded"),
+                        "{message}"
+                    );
+                    assert!(
+                        message.contains(&format!("tenants:record-identity --tenant={key}")),
+                        "{message}"
+                    );
+                }
+                other => panic!("{other:?}"),
+            }
             for command in [
                 format!("tenants:create-database --migrate --tenant={key}"),
                 format!("tenants:mark-ready --tenant={key}"),
@@ -235,9 +255,15 @@ async fn the_default_tenant_model_never_serves_an_orphan_to_the_next_tenant(app:
                 app.command(&command)
                     .await
                     .assert_exit_code(1)
-                    .assert_error_output_contains("doesn't carry the identity");
+                    .assert_error_output_contains("tenants:record-identity");
             }
             assert_eq!(row(&key).await.database_identity, None);
+            // `tenants:doctor` lists it, with the command.
+            app.command("tenants:doctor")
+                .await
+                .assert_exit_code(1)
+                .assert_error_output_contains("no database identity recorded")
+                .assert_output_contains(&format!("tenants:record-identity --tenant={key}"));
 
             // `tenants:record-identity` needs a tenant or `--all`; once told, it adopts.
             app.command("tenants:record-identity")
@@ -252,6 +278,11 @@ async fn the_default_tenant_model_never_serves_an_orphan_to_the_next_tenant(app:
                 .await
                 .assert_successful()
                 .assert_output_contains("already recorded");
+            // Recorded: no longer listed. (Other tests' databases share the server, so the
+            // command's exit code isn't this test's to assert.)
+            app.command("tenants:doctor")
+                .await
+                .assert_output_missing(&format!("tenants:record-identity --tenant={key}"));
         })
         .await;
     })

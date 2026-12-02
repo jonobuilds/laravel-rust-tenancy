@@ -262,7 +262,7 @@ async fn migrate_fresh_refuses_an_orphan_and_renews_the_identity(app: Applicatio
         app.command(&format!("tenants:migrate-fresh --tenant={key} --force"))
             .await
             .assert_exit_code(1)
-            .assert_error_output_contains("doesn't carry the identity");
+            .assert_error_output_contains("no database identity recorded");
         rows().insert(key.clone(), second);
         assert_eq!(
             notes(&key).await,

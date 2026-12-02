@@ -535,6 +535,7 @@ impl Owner {
             Err(TenancyError::DatabaseIdentityMismatch {
                 key: self.key.to_string(),
                 database: self.database.clone(),
+                recorded: matches!(self.stored, StoredIdentity::Stored(_)),
             }
             .into_error())
         }
@@ -895,6 +896,7 @@ pub(crate) async fn record_identity(
         StoredIdentity::Stored(_) => Err(TenancyError::DatabaseIdentityMismatch {
             key: tenant.key().to_string(),
             database,
+            recorded: true,
         }
         .into_error()),
         _ => {

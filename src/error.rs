@@ -433,14 +433,18 @@ pub enum TenancyError {
     /// wasn't dropped. It's refused, never served or migrated. Renders as `500`: an operator
     /// must check the database and drop it (`tenants:drop-database --orphan`) or, if it's this
     /// tenant's, record its identity (`tenants:record-identity`).
-    #[error(
-        "tenant `{key}`'s database `{database}` doesn't carry the identity stored for the tenant; refusing to use another tenant's database"
-    )]
+    ///
+    /// When `recorded` is `false` the tenant has no identity recorded at all. That's what an
+    /// upgrade to 0.1.0-beta.4 looks like before `tenants:record-identity` runs, and the
+    /// message says so and names the command.
+    #[error("{}", identity_message(key, database, *recorded))]
     DatabaseIdentityMismatch {
         /// The tenant's key.
         key: String,
         /// The database.
         database: String,
+        /// Whether the tenant had an identity recorded (a different one), rather than none.
+        recorded: bool,
     },
 
     /// A problem with [per-tenant MySQL users](crate::mysql_users): the settings are invalid or
@@ -701,5 +705,18 @@ impl TenancyError {
     #[track_caller]
     pub fn into_error(self) -> laravel::Error {
         laravel::Error::new(self.status(), self)
+    }
+}
+
+/// The message of [`TenancyError::DatabaseIdentityMismatch`].
+fn identity_message(key: &str, database: &str, recorded: bool) -> String {
+    if recorded {
+        format!(
+            "tenant `{key}`'s database `{database}` doesn't carry the identity stored for the tenant; refusing to use another tenant's database"
+        )
+    } else {
+        format!(
+            "tenant `{key}` has no database identity recorded, but its database `{database}` is already provisioned, so it's refused. If it's this tenant's own database (from before identities were recorded, as after upgrading to 0.1.0-beta.4), record it with `tenants:record-identity --tenant={key}`. If an earlier tenant with this key left it behind, check its data, then drop it with `tenants:drop-database --tenant={key} --force`"
+        )
     }
 }
