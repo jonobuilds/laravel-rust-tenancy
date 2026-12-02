@@ -4,8 +4,9 @@ version = "0.1.0-beta.1"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
-# TODO before publishing: the repository URL (no git remote is configured yet).
-# repository = "https://github.com/OWNER/laravel-tenancy"
+repository = "https://github.com/jonobuilds/laravel-rust-tenancy"
+homepage = "https://github.com/jonobuilds/laravel-rust-tenancy"
+documentation = "https://docs.rs/laravel-tenancy"
 description = "Multi-tenancy for Laravel Rust: a PostgreSQL database per tenant, checked on every query, failing closed."
 readme = "README.md"
 keywords = ["laravel", "tenancy", "multi-tenant", "saas", "postgres"]
