@@ -258,10 +258,20 @@ impl TenantMigrationStatus {
                 let statuses =
                     std::mem::take(&mut *statuses.lock().unwrap_or_else(PoisonError::into_inner));
                 let pending = statuses.iter().filter(|status| status.is_pending()).count();
+                let partial = statuses
+                    .iter()
+                    .filter(|status| status.partially_applied)
+                    .count();
                 summary.record(
                     console,
                     tenant.key(),
-                    result.map(|()| format!("{pending} pending")),
+                    result.map(|()| {
+                        if partial == 0 {
+                            format!("{pending} pending")
+                        } else {
+                            format!("{pending} pending, {partial} partially applied")
+                        }
+                    }),
                 );
                 if !statuses.is_empty() {
                     console.table(["Migration", "Batch"], statuses.iter().map(status_row));
@@ -273,12 +283,14 @@ impl TenantMigrationStatus {
 }
 
 fn status_row(status: &MigrationStatus) -> [String; 2] {
-    [
-        status.name.to_owned(),
+    let batch = if status.partially_applied {
+        "Partially applied".to_owned()
+    } else {
         status
             .batch
-            .map_or_else(|| "Pending".to_owned(), |batch| batch.to_string()),
-    ]
+            .map_or_else(|| "Pending".to_owned(), |batch| batch.to_string())
+    };
+    [status.name.to_owned(), batch]
 }
 
 /// Create tenant databases that don't exist yet, then optionally run tenant migrations.
@@ -448,6 +460,7 @@ impl Doctor {
             let Some(found) = found else {
                 continue;
             };
+            let unquoted = found.trim_matches(|c| c == '"' || c == '`');
             let is_shared = shared.contains(table);
             if !is_shared {
                 unshared += 1;
@@ -458,7 +471,7 @@ impl Doctor {
                 "rename one of the tables, or list it in shared_tables if both are intended"
             };
             rows.push([
-                if found == *table {
+                if unquoted == *table {
                     table.clone()
                 } else {
                     format!("{table} (central: {found})")
@@ -509,12 +522,12 @@ async fn central_table_matches(
              AND c.relkind IN ('r', 'p', 'v', 'm', 'f')"
         }
         Driver::MySql | Driver::MariaDb => {
-            "SELECT GROUP_CONCAT(TABLE_NAME ORDER BY TABLE_NAME SEPARATOR ', ') \
+            "SELECT GROUP_CONCAT(CONCAT('`', TABLE_NAME, '`') ORDER BY TABLE_NAME SEPARATOR ', ') \
              FROM information_schema.TABLES \
              WHERE TABLE_SCHEMA = DATABASE() AND LOWER(TABLE_NAME) = LOWER(?)"
         }
         Driver::Sqlite => {
-            "SELECT group_concat(name, ', ') FROM (SELECT name FROM sqlite_master \
+            "SELECT group_concat('\"' || name || '\"', ', ') FROM (SELECT name FROM sqlite_master \
              WHERE type IN ('table', 'view') AND lower(name) = lower(?) ORDER BY name)"
         }
     };

@@ -242,7 +242,8 @@ pub(crate) fn database_of(connection: &str) -> Option<String> {
                 .strip_prefix("sqlite://")
                 .or_else(|| url.strip_prefix("sqlite:"))?;
             let file = rest.split_once('?').map_or(rest, |(file, _)| file);
-            sqlite_stem(std::path::Path::new(file))
+            // `SQLx` percent-decodes the file name, so read it the same way.
+            sqlite_stem(std::path::Path::new(&percent_decode(file)?))
         }
         Source::Url(url) => {
             let url = url::Url::parse(&url).ok()?;
@@ -260,6 +261,25 @@ pub(crate) fn database_of(connection: &str) -> Option<String> {
         )]
         _ => None,
     }
+}
+
+/// `text` with `%XX` escapes decoded, as `SQLx` decodes an SQLite URL's file name; `None` when
+/// the result isn't UTF-8 or an escape is malformed.
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = text.get(index + 1..index + 3)?;
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
 }
 
 /// An SQLite file's name without its extension; `None` for an in-memory database.
@@ -578,6 +598,14 @@ mod tests {
         ] {
             assert!(with_database(url, "tenant_acme").is_err(), "{url}");
         }
+    }
+
+    #[test]
+    fn sqlite_file_names_are_decoded_as_sqlx_decodes_them() {
+        assert_eq!(percent_decode("a%5Fb").as_deref(), Some("a_b"));
+        assert_eq!(percent_decode("plain").as_deref(), Some("plain"));
+        assert_eq!(percent_decode("bad%5"), None);
+        assert_eq!(percent_decode("bad%zz"), None);
     }
 
     #[test]

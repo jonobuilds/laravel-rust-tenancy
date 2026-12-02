@@ -328,12 +328,14 @@ async fn verify_file(connection: &mut SqliteConnection, expected: &Path) -> lara
 }
 
 /// The connection options for an existing tenant file at `path`: never created on open, so a
-/// pool reopened after the file is deleted fails rather than make a new empty database.
+/// pool reopened after the file is deleted fails rather than make a new empty database. Tenants
+/// use write-ahead logging, so readers don't wait for a writer.
 pub(crate) fn tenant_source(path: &Path) -> Source {
     Source::Sqlite(
         SqliteConnectOptions::new()
             .filename(path)
-            .create_if_missing(false),
+            .create_if_missing(false)
+            .journal_mode(laravel::db::sqlx::sqlite::SqliteJournalMode::Wal),
     )
 }
 
