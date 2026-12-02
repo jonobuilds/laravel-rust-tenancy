@@ -1,15 +1,15 @@
 [package]
 name = "laravel-rust-tenancy"
-version = "0.1.0-beta.2"
+version = "0.1.0-beta.3"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
 repository = "https://github.com/jonobuilds/laravel-rust-tenancy"
 documentation = "https://docs.rs/laravel-rust-tenancy"
 homepage = "https://jonobuilds.github.io/laravel-rust-tenancy/"
-description = "An unofficial multi-tenancy package for Laravel Rust: a PostgreSQL database per tenant, checked on every query, failing closed."
+description = "An unofficial multi-tenancy package for Laravel Rust: a database per tenant on PostgreSQL, MySQL or SQLite, checked on every query, failing closed."
 readme = "README.md"
-keywords = ["laravel", "tenancy", "multi-tenant", "saas", "postgres"]
+keywords = ["laravel", "multi-tenant", "postgres", "mysql", "sqlite"]
 categories = ["web-programming", "database"]
 # Only the library and the documents users need. The example app, tests, reviews and working
 # notes stay in the repository.

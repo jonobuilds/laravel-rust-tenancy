@@ -4,8 +4,32 @@
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.1.0-beta.3 | `=0.1.4` |
 | 0.1.0-beta.2 | `=0.1.4` |
 | 0.1.0-beta.1 | `=0.1.4` |
+
+## Upgrading to 0.1.0-beta.3
+
+It still pins `laravel-rust` `=0.1.4`. Change the version in your `Cargo.toml`:
+
+```toml
+laravel-rust-tenancy = "0.1.0-beta.3"
+```
+
+PostgreSQL applications need nothing else to keep building. MySQL and SQLite are new: see the driver pages in the documentation.
+
+### Likely
+
+- **Tenants need to be provisioned before requests reach them.** Each tenant database now carries a `tenant_provisioning` marker, written by `Tenants::provision`, `tenants:create-database --migrate` and `tenants:migrate`. A request for a tenant whose database isn't marked ready gets `TenantNotReady` (`503`). Tenant databases from earlier versions that have a `tenant_migrations` table count as ready. A tenant database with no tenant migrations table (an application without tenant migrations, or a database created by hand) doesn't: run `tenants:create-database --migrate` once after upgrading, or call `provisioning::mark_ready` on it.
+- **`tenants:create-database` without `--migrate` leaves tenants not ready.** Add `--migrate`, or run `tenants:migrate` afterwards.
+
+### Possible
+
+- **`MigrationStatus` has a new field, `partially_applied`.** Code that builds one with a struct literal needs it (`false` outside MySQL).
+- **`TenancyError::DatabaseNameTooLong` has a new field, `limit`.** Match it with `{ .. }`.
+- **The `testing` feature no longer enables `postgres`.** `postgres` is still a default feature; if you turn default features off, enable your driver's feature next to `testing`.
+- **Single-database mode: the write guard refuses more.** Inside a tenant scope, on tenant tables, it now refuses a call holding several statements, a `WHERE` with a top-level `OR` however it's spaced, `XOR` or `BETWEEN`, and any write (model writes included) that holds a dollar-quoted or `E'…'` string. On MySQL and SQLite it also refuses multi-table writes, update modifiers and conflict clauses. Rewrite such statements to start from `for_tenant()`, or run them centrally.
+- **A database whose central and template connections use different drivers refuses to boot** (`MixedDrivers`), as does a connection on MariaDB (`UnsupportedDriver`) or on a driver whose feature isn't enabled (`DriverNotEnabled`).
 
 ## Upgrading to 0.1.0-beta.2
 
