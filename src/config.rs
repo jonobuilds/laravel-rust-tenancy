@@ -123,6 +123,14 @@ pub struct TenancyConfig {
     /// [`HostSource::Host`]: the `Host` header, whatever proxy is trusted. See
     /// [`resolvers::request_host`](crate::resolvers::request_host).
     pub host_source: HostSource,
+    /// The directory every tenant's files go under on a disk, as
+    /// `{storage_prefix}/{tenant key}/`: see [`storage`](crate::storage). The default is
+    /// `tenants`; an empty value puts each tenant's directory at the disk's root.
+    pub storage_prefix: String,
+    /// Disks whose tenant directory [`Tenants::deprovision`](crate::Tenants::deprovision) (and
+    /// `tenants:drop-database`) deletes after dropping the database. Empty by default: files are
+    /// kept.
+    pub delete_storage_on_deprovision: Vec<String>,
 }
 
 impl Default for TenancyConfig {
@@ -162,6 +170,8 @@ impl Default for TenancyConfig {
             .map(String::from)
             .to_vec(),
             host_source: HostSource::Host,
+            storage_prefix: "tenants".into(),
+            delete_storage_on_deprovision: Vec::new(),
         }
     }
 }

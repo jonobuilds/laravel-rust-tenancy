@@ -352,15 +352,26 @@ pub struct DeprovisionReport {
     pub database: String,
     /// Whether this call dropped it. `false` when it didn't exist.
     pub dropped: bool,
+    /// The disks whose tenant directory this call deleted:
+    /// [`TenancyConfig::delete_storage_on_deprovision`](crate::TenancyConfig::delete_storage_on_deprovision).
+    pub deleted_storage: Vec<String>,
 }
 
 impl std::fmt::Display for DeprovisionReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.dropped {
-            write!(f, "dropped database {}", self.database)
+            write!(f, "dropped database {}", self.database)?;
         } else {
-            write!(f, "database {} doesn't exist", self.database)
+            write!(f, "database {} doesn't exist", self.database)?;
         }
+        if !self.deleted_storage.is_empty() {
+            write!(
+                f,
+                "; deleted its files on {}",
+                self.deleted_storage.join(", ")
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -815,7 +826,12 @@ pub(crate) async fn deprovision(
         false
     };
     connections.forget(connection);
-    Ok(DeprovisionReport { database, dropped })
+    let deleted_storage = crate::storage::delete_for_deprovision(key).await?;
+    Ok(DeprovisionReport {
+        database,
+        dropped,
+        deleted_storage,
+    })
 }
 
 /// A queued job that provisions a tenant, for applications that provision after signup.

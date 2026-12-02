@@ -97,6 +97,7 @@ pub fn configure() -> ApplicationBuilder {
                         route.get("/projects", handlers::projects);
                         route.post("/projects", handlers::create_project);
                         route.get("/visits", handlers::visits);
+                        route.get("/export", handlers::export);
                         route.get("/share", handlers::share);
                         // Only a URL signed for this team opens it.
                         route.middleware(ValidateTenantSignature).group(|route| {

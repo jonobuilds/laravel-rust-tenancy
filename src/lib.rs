@@ -69,6 +69,7 @@ pub mod resolvers;
 pub mod signed;
 mod single_guard;
 mod sql;
+pub mod storage;
 pub mod tenancy;
 mod tenant;
 mod tenant_guard;
@@ -99,4 +100,7 @@ mod doc_pages {
 
     #[doc = include_str!("../docs/features/impersonation.md")]
     struct Impersonation;
+
+    #[doc = include_str!("../docs/features/storage.md")]
+    struct Storage;
 }

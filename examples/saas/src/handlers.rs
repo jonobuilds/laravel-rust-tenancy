@@ -141,3 +141,20 @@ pub async fn shared() -> laravel::Result<String> {
     let team = tenancy::current::<Team>()?;
     Ok(format!("shared by {}\n", team.name))
 }
+
+/// `GET http://{team}.localhost:8000/export`: write this team's projects to a CSV file in its
+/// own directory of the `local` disk (`storage/app/private/tenants/{team}/exports/…`), and say
+/// where. Another team's export never lands there: paths are built from the validated key.
+pub async fn export() -> laravel::Result<String> {
+    let projects = Project::for_tenant()?.order_by("id").get().await?;
+    let mut csv = String::from("id,name\n");
+    for project in projects {
+        csv.push_str(&format!("{},{}\n", project.id, project.name));
+    }
+    let disk = laravel_rust_tenancy::storage::disk("local")?;
+    disk.put("exports/projects.csv", csv).await?;
+    Ok(format!(
+        "wrote {}\n",
+        laravel_rust_tenancy::storage::path("exports/projects.csv")?
+    ))
+}

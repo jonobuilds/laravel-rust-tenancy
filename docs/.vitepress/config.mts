@@ -69,6 +69,7 @@ export default defineConfig({
           { text: 'Cache, locks and rate limits', link: '/features/cache' },
           { text: 'Signed URLs', link: '/features/signed-urls' },
           { text: 'Impersonation', link: '/features/impersonation' },
+          { text: 'Tenant storage', link: '/features/storage' },
           { text: 'Custom domains', link: '/features/custom-domains' },
           { text: 'Testing', link: '/features/testing' },
         ],

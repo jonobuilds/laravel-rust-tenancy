@@ -41,7 +41,8 @@
 //! // Tenant: `route.get("/impersonate/{token}", consume)` among the tenant routes.
 //! async fn consume(Params(token): Params<String>, request: Request) -> laravel::Result<Redirect> {
 //!     impersonation::consume::<User, _, _>(request, &token, |id| async move {
-//!         find_user(id.parse().map_err(laravel::Error::msg)?).await
+//!         let Ok(id) = id.parse() else { return Ok(None) };
+//!         find_user(id).await
 //!     })
 //!     .await
 //! }
@@ -328,7 +329,8 @@ where
         TenancyError::ImpersonationRefused { reason }.into_error()
     };
 
-    if with_config(|config| config.is_central_domain(&request.host()))? {
+    let host = crate::resolvers::request_host(&request)?;
+    if with_config(|config| config.is_central_domain(&host))? {
         return Err(refused("consumed on a central domain"));
     }
     let Some((tenant, identity)) = tenancy::current_key_and_identity()? else {

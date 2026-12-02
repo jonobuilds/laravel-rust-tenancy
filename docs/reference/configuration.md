@@ -38,6 +38,8 @@ The package reads no environment variables. Tenancy settings (mode, central conn
 | `central_table_rule` | `CentralTableRule::WhileInTenantScope` | In database-per-tenant mode, when a query on the central connection that names a tenant table is refused. See [the central-connection rule](/database/tenant-tables#the-central-connection-rule) |
 | `tenant_column` | `"tenant_id"` | In single-database mode, the column that holds the tenant key |
 | `connection_cache_size` | 100 | The most idle tenant connections kept registered at once. See [Connections](/database/connections#connection-cache-size-bounds-idle-connections-not-open-connections) |
+| `storage_prefix` | `"tenants"` | The directory each tenant's files go under on a disk: `{storage_prefix}/{key}/`. See [Tenant storage](/features/storage) |
+| `delete_storage_on_deprovision` | empty | Disks whose tenant directory `Tenants::deprovision` deletes after dropping the database. See [Tenant storage](/features/storage#deleting-a-tenant-s-files-on-deprovision) |
 | `unresolved` | `Unresolved::NotFound` | What a request for an unknown tenant gets: `Unresolved::NotFound` responds `404`, `Unresolved::Central` continues as the central application, with no tenant |
 | `not_ready_status` | `503` | The status a request gets for a tenant whose row exists but whose database isn't provisioned yet (`TenantNotReady`). See [Not-ready tenants](/database/creating-and-removing-tenants#not-ready-tenants) |
 | `tenant_cache_drivers` | empty | Cache drivers the application registered that keep tenants' keys apart, such as its own driver that returns a `TenantStore`. The package's own `tenancy-memory` and `tenancy-redis` drivers always count. Read by the default-cache boot check in database-per-tenant mode |

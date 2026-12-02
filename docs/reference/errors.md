@@ -66,6 +66,8 @@ assert!(error.is::<TenancyError>());
 | `NotPostgres` | 500 | A PostgreSQL-only operation was given a connection to another database. |
 | `DatabaseExists` | 409 | `Tenants::provision` found the new tenant's database already there (an earlier tenant's, or a concurrent call's). It's left alone: a new tenant never adopts an existing database. |
 | `AlreadyProvisioned` | 409 | `Tenants::resume_provisioning` found the database already marked ready, and wasn't given `IfReady::Migrate`. |
+| `OutsideTenantStorage` | 500 | A tenant storage path would leave the tenant's directory. See [Tenant storage](/features/storage#what-s-refused). |
+| `TenantStorageMismatch` | 500 | A `TenantDisk` was used in another tenant's scope, or outside the scope it was made in. |
 | `ImpersonationRefused` | 403 | An impersonation token was refused: unknown, tampered with, expired, already used, for another tenant, guard or database, consumed on a central domain, or its user isn't the tenant's. The reason is logged, not shown. See [Impersonation](/features/impersonation#what-consume-refuses). |
 | `InvalidRedirectPath` | 422 | An impersonation's redirect path isn't a relative path on the tenant's host. |
 | `DatabaseIdentityMismatch` | 500 | The tenant's database exists but doesn't carry the identity stored for the tenant, or none is stored and the database is already provisioned: it belongs to someone else, typically an earlier tenant with the key. Refused by requests, provisioning and the console. See [Database identity](/database/database-identity). |

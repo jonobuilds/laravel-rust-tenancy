@@ -443,6 +443,24 @@ pub enum TenancyError {
         database: String,
     },
 
+    /// A tenant storage path would leave the tenant's directory: empty, absolute, with an empty,
+    /// `.` or `..` segment, a backslash or a control character.
+    #[error("`{path}` isn't a path inside the tenant's storage")]
+    OutsideTenantStorage {
+        /// The path, truncated to 200 characters.
+        path: String,
+    },
+
+    /// A [`TenantDisk`](crate::storage::TenantDisk) was used in another tenant's scope, or one
+    /// made from the current scope was used outside it.
+    #[error("tenant `{disk}`'s storage was used {}", match current { Some(key) => format!("in tenant `{key}`'s scope"), None => "outside its scope".to_owned() })]
+    TenantStorageMismatch {
+        /// The tenant the disk is for.
+        disk: String,
+        /// The tenant in scope, if any.
+        current: Option<String>,
+    },
+
     /// An impersonation token was refused: unknown, tampered with, expired, already used, for
     /// another tenant or guard, consumed on a central domain, or its user isn't the tenant's.
     /// The response says no more than that; the reason is logged. Renders as `403`.
@@ -617,6 +635,8 @@ impl TenancyError {
             | Self::OutsideDirectory { .. }
             | Self::PartiallyApplied { .. }
             | Self::DatabaseIdentityMismatch { .. }
+            | Self::OutsideTenantStorage { .. }
+            | Self::TenantStorageMismatch { .. }
             | Self::ProtectedDatabase { .. } => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
