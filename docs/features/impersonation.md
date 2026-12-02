@@ -8,6 +8,10 @@ Support staff sometimes need to see what a customer sees. Impersonation lets cen
 
 It works in both modes and on every driver.
 
+::: warning The application decides who may impersonate whom
+**The package performs no authorisation.** `Impersonation::create` makes a token for whatever tenant and user it's given. Before calling it, the application must check that the operator is allowed to impersonate, and allowed to impersonate that user of that tenant. The package's only guard is where it runs: `create` is refused inside any tenant scope (`ImpersonationInTenantScope`), so tenant code can't mint a link into another tenant; central code that takes the tenant or user from input must check them itself. An impersonated session can do anything the user can, including changing their password or email: check `impersonation::is_impersonating` before sensitive actions you want to keep from it. The consume URL carries the token, so it appears in access logs until it's spent.
+:::
+
 ## Setting up
 
 Register the central table's migration, and run `migrate`:

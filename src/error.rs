@@ -526,6 +526,17 @@ pub enum TenancyError {
         reason: &'static str,
     },
 
+    /// [`Impersonation::create`](crate::impersonation::Impersonation::create) was called inside
+    /// a tenant scope. Tokens are created by central code only, so one tenant's code can't mint a
+    /// link into another tenant. Renders as `500`: it's a mistake in the application.
+    #[error(
+        "impersonation tokens are created by central code only; this call ran inside tenant `{scope}`'s scope"
+    )]
+    ImpersonationInTenantScope {
+        /// The tenant whose scope the call ran in.
+        scope: String,
+    },
+
     /// An impersonation's redirect path isn't a path on the tenant's own host: it must start
     /// with one `/`, and carry no scheme, host, backslash or control character.
     #[error("`{path}` isn't a relative path on the tenant's host")]
@@ -685,6 +696,7 @@ impl TenancyError {
             | Self::DatabaseMismatch { .. }
             | Self::ChunkOutOfOrder { .. }
             | Self::FinderReturnedOtherTenant { .. }
+            | Self::ImpersonationInTenantScope { .. }
             | Self::NotPostgres { .. }
             | Self::WrongDriver { .. }
             | Self::MixedDrivers { .. }

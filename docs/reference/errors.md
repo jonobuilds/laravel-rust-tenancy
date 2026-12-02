@@ -72,6 +72,8 @@ assert!(error.is::<TenancyError>());
 | `OutsideTenantStorage` | 500 | A tenant storage path would leave the tenant's directory. See [Tenant storage](/features/storage#what-s-refused). |
 | `TenantStorageMismatch` | 500 | A `TenantDisk` was used in another tenant's scope, or outside the scope it was made in. |
 | `ImpersonationRefused` | 403 | An impersonation token was refused: unknown, tampered with, expired, already used, for another tenant, guard or database, consumed on a central domain, or its user isn't the tenant's. The reason is logged, not shown. See [Impersonation](/features/impersonation#what-consume-refuses). |
+| `ImpersonationInTenantScope` | 500 | `Impersonation::create` was called inside a tenant scope. Tokens are created by central code only. See [Impersonation](/features/impersonation). |
+| `FinderReturnedOtherTenant` | 500 | A tenant finder asked for one key returned a tenant with another, such as a lookup that matched by a case- or accent-insensitive collation. Refused, so a key never runs as another tenant. |
 | `InvalidRedirectPath` | 422 | An impersonation's redirect path isn't a relative path on the tenant's host. |
 | `DatabaseIdentityMismatch` | 500 | The tenant's database exists but doesn't carry the identity stored for the tenant, or none is stored and a database exists under the tenant's name: it belongs to someone else, typically an earlier tenant with the key. Refused by requests, provisioning and the console. With none stored (`recorded: false`, as after upgrading to beta.4), the message says so and names `tenants:record-identity --tenant=KEY`. See [Database identity](/database/database-identity). |
 | `DomainNotAllowed` | 422 | `TenantDomain::attach` was given an empty host or a central domain. |

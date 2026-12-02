@@ -1250,7 +1250,6 @@ async fn token_for(team: &Team) -> String {
 /// tenant. Code running as tenant A (a handler, a job, a seeder) that reaches it with a tenant
 /// and a user ID of its choosing gets a link that signs in as tenant B's user.
 #[laravel::test(app = mint_app)]
-#[ignore = "R5-6: fails on PostgreSQL, MySQL and SQLite"]
 async fn r5_6_code_in_one_tenants_scope_mints_a_token_for_another_tenant(app: Application) {
     let Some(url) = database_url("r5_6") else {
         return;

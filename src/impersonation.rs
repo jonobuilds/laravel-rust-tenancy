@@ -180,13 +180,20 @@ impl Impersonation {
         self
     }
 
-    /// Store the token's hash centrally and return the token. Call it from central code.
+    /// Store the token's hash centrally and return the token. Call it from central code: it's
+    /// refused inside any tenant scope, so code running as one tenant (a handler, a job, a
+    /// seeder) can't mint a link into another. The package performs no authorisation: deciding
+    /// who may impersonate whom is the application's job, before it calls this.
     ///
     /// # Errors
     ///
+    /// [`TenancyError::ImpersonationInTenantScope`] inside a tenant scope,
     /// [`TenancyError::InvalidKey`] for a tenant with an invalid key, a missing
     /// [`started_by`](Self::started_by), or the insert's error, such as a missing table.
     pub async fn create(self) -> laravel::Result<ImpersonationToken> {
+        if let Some(scope) = tenancy::current_key() {
+            return Err(TenancyError::ImpersonationInTenantScope { scope }.into_error());
+        }
         if self.tenant.as_str() == INVALID {
             return Err(TenancyError::InvalidKey { key: String::new() }.into_error());
         }
