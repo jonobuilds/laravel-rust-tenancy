@@ -43,6 +43,10 @@ Both are the framework's URLs for the prefixed path. A public URL is public: any
 - **A path that would leave the tenant's prefix** fails with `OutsideTenantStorage` before it reaches the disk: an empty or absolute path, `..` or `.` segments, empty segments (`a//b`), a backslash, or a control character. The framework refuses some of these too; the package doesn't rely on it.
 - **A disk used in the wrong scope** fails with `TenantStorageMismatch`: a `TenantDisk` made in tenant A's scope and used in tenant B's (a value kept in a static, or passed to a task), or used after the scope ended.
 
+::: warning Symbolic links on a local disk
+On a local disk, a symbolic link **inside** a tenant's prefix is followed, including one that points at another tenant's directory on the same disk. (One that leads outside the disk's root isn't: the framework opens paths relative to the root.) The package never creates links and the disk API can't, so making one takes write access to the disk's directory by some other means: a shell, an archive extracted onto the disk, another program. **Use object storage** (S3 and compatible buckets have no links), **or a local disk that only the application can write to**, and never extract uploaded archives onto it.
+:::
+
 ## Central code
 
 A console command, a central job or an admin panel names the tenant:

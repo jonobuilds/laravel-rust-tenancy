@@ -14,6 +14,7 @@ What the package can't check or prevent in v0.1, collected in one place. Each li
 - **Impersonation signs in through the one session guard** the framework registers per application; the token is bound to that user type. See [Impersonation](/features/impersonation).
 - **Tenant-signed URLs can't be built from a job or command for a tenant on a custom domain**: the framework signs only for the host it builds a URL on. See [Tenant URLs](/features/tenant-urls#signed).
 - **Tenant storage URLs from `url()` are public**, as the disk's are. See [Tenant storage](/features/storage#urls).
+- **On a local disk, a symbolic link inside a tenant's storage prefix is followed**, even to another tenant's directory. The package can't create one; something with write access to the disk's directory can. Use object storage, or a disk only the application writes to. See [Tenant storage](/features/storage#what-s-refused).
 
 ## Database per tenant
 
