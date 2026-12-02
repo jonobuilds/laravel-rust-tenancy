@@ -59,6 +59,8 @@ mod single_guard;
 mod sql;
 pub mod tenancy;
 mod tenant;
+#[cfg(feature = "testing")]
+pub mod testing;
 
 pub use config::{CentralTableRule, Mode, TenancyConfig, Unresolved};
 pub use directory::{TenantEntry, TenantWalk, Tenants};

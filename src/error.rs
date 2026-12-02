@@ -83,6 +83,16 @@ pub enum TenancyError {
         connection: String,
     },
 
+    /// `testing::with_tenant_database` found the test tenant's database already there, such as one
+    /// left by an interrupted run. It refuses to reuse it.
+    #[error(
+        "the test tenant database `{database}` already exists; drop it with `tenants:drop-database --orphan`, or use another key"
+    )]
+    TestDatabaseExists {
+        /// The database name.
+        database: String,
+    },
+
     /// A per-tenant database command ran outside database-per-tenant mode.
     #[error(
         "`{command}` only runs in database-per-tenant mode (`Mode::Database`); this application is in {mode:?} mode"
@@ -350,6 +360,7 @@ impl TenancyError {
             | Self::SharedDefaultCacheStore { .. }
             | Self::SignedUrlParameterReserved
             | Self::RequiresDatabaseMode { .. }
+            | Self::TestDatabaseExists { .. }
             | Self::TenantConnectionOutsideScope { .. }
             | Self::SignedUrlTenantIgnored
             | Self::EmptyCachePrefix { .. }

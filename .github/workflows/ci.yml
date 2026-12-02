@@ -113,6 +113,10 @@ jobs:
           cp .env.example .env
           ./smoke.sh
 
+      - name: Run the example's tests (they use the package's `testing` feature)
+        working-directory: examples/saas
+        run: cargo test
+
   msrv:
     name: Minimum Rust version (1.99)
     runs-on: ubuntu-latest

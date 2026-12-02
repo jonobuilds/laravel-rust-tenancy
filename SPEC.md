@@ -196,7 +196,7 @@ The commands read tenants from the `Tenants` service, which wraps the applicatio
 
 ### Testing support
 
-Behind a `testing` feature:
+Behind a `testing` feature (built before publishing, as `laravel_tenancy::testing`):
 
 - `tenancy::testing::as_tenant(&tenant, async { .. })`
 - a helper that creates and tears down a tenant database for each test

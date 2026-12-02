@@ -79,6 +79,14 @@ Acme sees only its own projects, and each team counts its own visits under the s
 
 Other commands to try: `cargo run -- tenants:list`, `cargo run -- tenants:migrate:status`, `cargo run -- tenants:doctor`, and `cargo run -- tenants:drop-database --tenant=acme --force`.
 
+## Its tests
+
+[`tests/tenants.rs`](tests/tenants.rs) uses the package's `testing` feature: each test creates the tenant databases it needs with `with_tenant_database`, works in them with `as_tenant`, and drops them afterwards. They need the `.env` and the central migrations from steps 3 and 4:
+
+```bash
+cargo test
+```
+
 ## Check it automatically
 
 [`smoke.sh`](smoke.sh) runs steps 4 to 6, checks every response above, and drops the tenant databases afterwards. CI runs it against a fresh PostgreSQL. With a `.env` and an empty central database in place:

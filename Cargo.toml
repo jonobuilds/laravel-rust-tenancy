@@ -16,6 +16,9 @@ default = ["postgres"]
 postgres = ["laravel/database-postgres"]
 ## The `tenancy-redis` cache driver: a tenant-segmented Redis store.
 redis = ["laravel/redis"]
+## Test helpers for applications: `testing::as_tenant` and `testing::with_tenant_database`.
+## Enable it in dev-dependencies only.
+testing = ["postgres", "dep:futures-util"]
 
 [dependencies]
 laravel = { version = "=0.1.4", package = "laravel-rust", default-features = false, features = ["database"] }
@@ -23,6 +26,7 @@ url = "2"
 inventory = "0.3"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
+futures-util = { version = "0.3", optional = true }
 # Same range as laravel-rust 0.1.4 (`tokio = "1"`), so both resolve to one tokio. Only the
 # task-local scope is used directly.
 tokio = { version = "1", features = ["rt"] }

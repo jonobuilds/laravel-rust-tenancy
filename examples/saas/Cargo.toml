@@ -20,4 +20,8 @@ laravel = { package = "laravel-rust", version = "=0.1.4", default-features = fal
 laravel-tenancy = { path = "../.." }
 serde = { version = "1", features = ["derive"] }
 
+[dev-dependencies]
+# The package's test helpers: `as_tenant`, and a database per test tenant.
+laravel-tenancy = { path = "../..", features = ["testing"] }
+
 [workspace]

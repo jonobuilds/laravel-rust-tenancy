@@ -494,7 +494,37 @@ CREATE UNIQUE INDEX posts_tenant_slug ON posts (tenant_id, slug);
 - When updating, add `.ignore(post.id)`, or `.ignore_route::<Post>("post")`, as usual.
 - `exists` rules need the same `filter`, or a request could reference another tenant's row by ID.
 
-## Testing
+## Testing your application
+
+Enable the `testing` feature in your dev-dependencies for two helpers:
+
+```toml
+[dev-dependencies]
+laravel-tenancy = { version = "0.1.0-beta.1", features = ["testing"] }
+```
+
+- **`testing::as_tenant(&tenant, future)`** runs anything awaitable as a tenant, like `tenancy::run`, and boxes it so large framework futures don't overflow a test's stack.
+- **`testing::with_tenant_database(&tenant, body)`** creates the tenant's database, runs your registered `TenantMigrations`, runs `body`, and drops the database afterwards, even if `body` panics. Database-per-tenant mode only. It touches only names with your `database_prefix`, and refuses a database that already exists rather than reuse leftover data.
+
+```rust
+#[laravel::test(app = create)]
+async fn each_team_keeps_its_projects_apart(_app: Application) {
+    let team = TestTeam(format!("test_one_{}", std::process::id()));   // unique per test run
+
+    with_tenant_database(&team, async {
+        as_tenant(&team, Project::create().name("Rocket skates")).await.unwrap().unwrap();
+        let projects = as_tenant(&team, async { Project::for_tenant()?.get().await }).await.unwrap().unwrap();
+        assert_eq!(projects.len(), 1);
+    })
+    .await
+    .unwrap();
+}
+```
+
+Any type that implements `Tenant` works as a test tenant, so you don't need to build model instances. The example app's [`tests/tenants.rs`](examples/saas/tests/tenants.rs) uses both helpers, including through HTTP.
+
+## Testing this package
+
 
 ```bash
 cargo test --all-features
@@ -549,7 +579,7 @@ Enable the pre-commit hook once per clone. It runs `cargo fmt --check`, `cargo c
 git config core.hooksPath .githooks
 ```
 
-The tests that need PostgreSQL are described under [Testing](#testing).
+The tests that need PostgreSQL are described under [Testing this package](#testing-this-package).
 
 ## Licence
 
