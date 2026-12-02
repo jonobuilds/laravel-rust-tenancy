@@ -1,16 +1,20 @@
 //! Helpers for testing a tenant-aware application, behind the `testing` feature.
 //!
-//! Enable the feature in your application's dev-dependencies only:
+//! Enable the feature in your application's dev-dependencies only, with the same version and
+//! driver feature as its main dependency on the package (the version below is the one these docs
+//! describe):
 //!
-//! ```toml
-//! [dev-dependencies]
-//! laravel-rust-tenancy = { version = "0.1.0-beta.1", features = ["testing"] }
-//! ```
+#![doc = concat!(
+    "```toml\n[dev-dependencies]\nlaravel-rust-tenancy = { version = \"=",
+    env!("CARGO_PKG_VERSION"),
+    "\", features = [\"testing\"] }\n```"
+)]
 //!
 //! - [`as_tenant`] runs a future as a tenant, like [`tenancy::run`], with the future boxed, as
 //!   test bodies holding the framework's large query futures need.
-//! - [`with_tenant_database`] creates a tenant's database, runs the registered tenant migrations,
-//!   runs the test body, and drops the database afterwards, even when the body panics.
+//! - [`with_tenant_database`] provisions a tenant (creates its database, runs the registered
+//!   tenant migrations, marks it ready), runs the test body, and deprovisions it afterwards, even
+//!   when the body panics.
 //!
 //! ```no_run
 //! use laravel_rust_tenancy::testing::{as_tenant, with_tenant_database};
