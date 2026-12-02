@@ -33,6 +33,7 @@ Each release of `laravel-rust-tenancy` supports exactly one `laravel-rust` versi
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.1.0-beta.2 | 0.1.4 |
 | 0.1.0-beta.1 | 0.1.4 |
 
 **Upgrade the two together.** See [Version pairing](https://jonobuilds.github.io/laravel-rust-tenancy/reference/version-pairing) and the [upgrade guide](UPGRADE.md).
@@ -42,7 +43,7 @@ Each release of `laravel-rust-tenancy` supports exactly one `laravel-rust` versi
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.1.4", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.1.0-beta.1"
+laravel-rust-tenancy = "0.1.0-beta.2"
 ```
 
 Add the provider, and say what a tenant is:

@@ -4,6 +4,7 @@ Each release of `laravel-rust-tenancy` supports exactly one `laravel-rust` versi
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.1.0-beta.2 | 0.1.4 |
 | 0.1.0-beta.1 | 0.1.4 |
 
 **A new `laravel-rust` release needs a new `laravel-rust-tenancy` release**, made by working through the [re-pin checklist](/project/upgrade-guide#re-pinning-laravel-rust-for-maintainers). Upgrade the two together. A daily workflow tests the package against the newest framework release and opens a "Framework re-pin needed" issue when it breaks.

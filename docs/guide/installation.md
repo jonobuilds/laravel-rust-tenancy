@@ -11,7 +11,7 @@
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.1.4", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.1.0-beta.1"
+laravel-rust-tenancy = "0.1.0-beta.2"
 ```
 
 ```rust
@@ -33,7 +33,7 @@ Each release of `laravel-rust-tenancy` supports exactly one `laravel-rust` versi
 
 ```toml
 [dev-dependencies]
-laravel-rust-tenancy = { version = "0.1.0-beta.1", features = ["testing"] }
+laravel-rust-tenancy = { version = "0.1.0-beta.2", features = ["testing"] }
 ```
 
 Next: the [Quick start](./quick-start).

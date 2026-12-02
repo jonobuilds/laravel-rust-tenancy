@@ -7,7 +7,7 @@ The [example app](https://github.com/jonobuilds/laravel-rust-tenancy/tree/main/e
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.1.4", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.1.0-beta.1"
+laravel-rust-tenancy = "0.1.0-beta.2"
 ```
 
 ```rust

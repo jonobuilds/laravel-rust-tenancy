@@ -2,6 +2,24 @@
 
 All notable changes to `laravel-rust-tenancy` are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/). Until 1.0, a minor version may change the public API. [UPGRADE.md](UPGRADE.md) says what to change when you upgrade.
 
+## [0.1.0-beta.2] - 2026-12-02
+
+A documentation and packaging release. **No code changes:** nothing under `src/` changed, and the library is the same as 0.1.0-beta.1. It still requires `laravel-rust` `=0.1.4` and Rust 1.99.
+
+### Added
+
+- **A documentation site** at <https://jonobuilds.github.io/laravel-rust-tenancy/>, built with VitePress from the README, the upgrade guide, the example's README and the working notes. New pages explain how isolation works, summarise the three security reviews, and list the configuration, errors and console commands. Every Rust example on it is compile-checked against the crate. `Cargo.toml`'s `homepage` points to it.
+- **A logo**, in the README and on the documentation site.
+
+### Changed
+
+- **A new README:** a short overview with the modes, requirements, version pairing and a minimal quick start, linking to the documentation site for everything else.
+
+### Fixed
+
+- **Install instructions.** They showed `laravel-rust-tenancy = "0.1"`, which Cargo doesn't resolve to a pre-release, so it now names the version in full. The queued-mail example now returns `Ok(())` after `send(..).await?`, which returns the sent message.
+- **Packaging.** The `include` patterns in `Cargo.toml` are anchored to the package root. Unanchored, `"README.md"` also matched files elsewhere in the repository, such as the documentation site's dependencies. The package holds only the library, `README.md`, `CHANGELOG.md`, `UPGRADE.md` and `LICENSE`.
+
 ## [0.1.0-beta.1] - 2026-12-02
 
 The first release. Requires `laravel-rust` `=0.1.4` and Rust 1.99. Database-per-tenant mode is the supported mode; single-database mode is experimental until row-level security in 0.2.

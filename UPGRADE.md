@@ -4,7 +4,18 @@
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.1.0-beta.2 | `=0.1.4` |
 | 0.1.0-beta.1 | `=0.1.4` |
+
+## Upgrading to 0.1.0-beta.2
+
+A documentation and packaging release with **no code changes**: the library is the same as 0.1.0-beta.1, and it still pins `laravel-rust` `=0.1.4`. Change the version in your `Cargo.toml`:
+
+```toml
+laravel-rust-tenancy = "0.1.0-beta.2"
+```
+
+Name the pre-release version in full. A requirement of `"0.1"`, which earlier instructions showed, doesn't match a pre-release, so Cargo won't resolve it to any `0.1.0-beta` version.
 
 ## Upgrading to 0.1.0-beta.1
 

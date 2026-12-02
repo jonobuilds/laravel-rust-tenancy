@@ -1,0 +1,52 @@
+/*
+ * Brand colours from the logo. Contrast (WCAG 2) for link text, computed against the default
+ * theme's backgrounds:
+ *
+ * Light: #0E7C7B on #fff 5.01, on bg-alt #f6f6f7 4.64; hover #0B6766 6.67; on the 8% soft tint
+ *        4.52. Inline-code links use #0B6766 (5.86 on the code background; #0E7C7B is 4.40).
+ *        White button text on #0E7C7B 5.01, on #0B6766 6.67.
+ * Dark:  #22B3AE on #1b1b1f 6.64; hover #3FD0CB 9.07; on the 16% soft tint 5.16. Button text
+ *        is #0F1720 (6.98 on #22B3AE), because white on #22B3AE is only 2.58.
+ *
+ * Code links inside custom blocks use the main text colour (see the end of this file).
+ *
+ * Amber (#F2A33A) is used once: the glow behind the home page logo.
+ */
+:root {
+  --vp-c-brand-1: #0e7c7b;
+  --vp-c-brand-2: #0b6766;
+  --vp-c-brand-3: #0e7c7b;
+  --vp-c-brand-soft: rgba(14, 124, 123, 0.08);
+
+  --vp-code-link-color: var(--vp-c-brand-2);
+
+  --vp-home-hero-image-background-image: radial-gradient(
+    circle,
+    rgba(242, 163, 58, 0.28) 0%,
+    rgba(242, 163, 58, 0) 65%
+  );
+  --vp-home-hero-image-filter: blur(48px);
+}
+
+.dark {
+  --vp-c-brand-1: #22b3ae;
+  --vp-c-brand-2: #3fd0cb;
+  --vp-c-brand-3: #22b3ae;
+  --vp-c-brand-soft: rgba(34, 179, 174, 0.16);
+
+  --vp-code-link-color: var(--vp-c-brand-1);
+
+  --vp-button-brand-text: #0f1720;
+  --vp-button-brand-hover-text: #0f1720;
+  --vp-button-brand-active-text: #0f1720;
+}
+
+/*
+ * Inside tip, warning and danger blocks, code in a link sits on the block's tint plus the code
+ * tint, where the block's link colour falls to 4.26 (danger, dark). Use the main text colour
+ * there instead; the link keeps its underline.
+ */
+.vp-doc .custom-block a > code,
+.vp-doc .custom-block a:hover > code {
+  color: var(--vp-c-text-1);
+}
