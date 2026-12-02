@@ -348,6 +348,51 @@ Not Postgres-specific, found while reading the guard for this inventory: `single
 | `tests/tenant_ref.rs` | 49, 108, 111, 135 | `TEXT` DDL, `$N` |
 | `tests/central_rule.rs` | 150, 152, 161 | `TEXT` DDL |
 
+## 0.1.0-beta.3: what replaced them
+
+Each assumption from the inventory above, and what replaced it on each driver.
+
+| # | PostgreSQL | MySQL | SQLite |
+|---|---|---|---|
+| S1 | `commands`, `migrations` and `testing` compile with any driver feature (`postgres`, `mysql`, `sqlite`); `default-tenant` adds the built-in model | same | same |
+| S2 | `PostgresDatabaseManager`, unchanged; `AnyDatabaseManager::from_config` picks it | `MySqlDatabaseManager`: `` CREATE/DROP DATABASE `x` ``, `information_schema.SCHEMATA` | `SqliteDatabaseManager`: `{name}.sqlite` in `sqlite_directory`, created with `O_CREAT|O_EXCL`, checked with `PRAGMA database_list`, dropped with its sidecars |
+| S3 | 63 bytes (`driver::max_database_name_len`, `TenancyConfig::database_name_for`) | 64 characters | 128 characters (a file name with room for suffixes) |
+| S4 | `PgConnectOptions` from the URL or typed source, defaulting to the user name | `MySqlConnectOptions` from the URL (percent-decoded) or typed source; no database means none | the file's stem, percent-decoded as `SQLx` decodes it |
+| S5 | `SELECT current_database()` | `SELECT DATABASE()` | `SELECT file FROM pragma_database_list WHERE name = 'main'` against the canonical path |
+| S6 | database swapped in the URL or `PgConnectOptions` | in the URL or `MySqlConnectOptions` | typed `SqliteConnectOptions` on the checked path, WAL, never create-on-open; the template must be a file URL (no memory, `ro`, `immutable`, `vfs`) |
+| S7 | unchanged SQL; `pg_advisory_lock` on a detached connection | `AUTO_INCREMENT` DDL with a `status` column; `GET_LOCK('tenancy_migrate:' + hash of DATABASE(), -1)`; a failed migration is recorded as partially applied (`PartiallyApplied`) | `AUTOINCREMENT` DDL; `BEGIN IMMEDIATE` on a lock table in `{name}.sqlite-lock` |
+| S8 | `AnyDatabaseManager` | same | same |
+| S9 | unchanged | `information_schema.TABLES`, names in backticks | `sqlite_master`, names in double quotes |
+| S10 | `AnyDatabaseManager`, through `provisioning::provision` and `deprovision`; the dependency line is generated from `CARGO_PKG_VERSION` | same | same |
+| S11 | nested `/* */` | unnested; `/*! */` and `/*M! */` read as SQL and flagged | unnested |
+| S12 | `--` | `--` before whitespace only; `#` | `--` |
+| S13 | `$1`, `$$ … $$` | `$` is an identifier character | `$name`, `:name`, `@name` are parameters |
+| S14 | identifier | read as an identifier for table detection and flagged opaque (string unless `ANSI_QUOTES`) | identifier |
+| S15 | only in `E'…'` | read both ways; tables collected under both readings, and flagged opaque | none |
+| S16 | — | backticks; digit-leading identifiers | backticks and `[…]` |
+| S17 | — | `INSERT`/`REPLACE` name tables; modifiers skipped for detection and refused for writes | `OR <conflict>` skipped for detection and refused for writes |
+| S18 | `'` and `"` | plus backticks | plus backticks and brackets |
+| S19 | a comma after the target is a multi-table write, refused | plus `UPDATE a JOIN b` writing elsewhere | same as PostgreSQL |
+| S20 | unchanged | unchanged; collation caveat documented (PAD SPACE) | unchanged |
+| S21 | names, as before | names, as before | stems, plus the path check, hard links refused, and the canonical-path verification |
+| S22 | `NotPostgres` kept | `WrongDriver`, `MixedDrivers`, `DriverNotEnabled`, `UnsupportedDriver` | plus `SqliteDirectory`, `OutsideDirectory` |
+
+The guard gaps found while reading (several statements in one call; `OR(`; `BETWEEN`; `XOR` and MySQL's `||`) are closed on every driver, from tokens rather than spaced text.
+
+### SQLite URL options in `laravel-rust` 0.1.4
+
+Read in `laravel-rust-database-0.1.4/src/db/backend.rs` (`impl Backend for sqlx::Sqlite`, `options`) and `sqlx-sqlite-0.9.1/src/options/parse.rs` (`from_db_and_params`). The framework parses an `sqlite:` URL with `SQLx`'s `FromStr`, then joins a relative file to the application's base path (not public). `SQLx` accepts exactly `mode` (`ro`, `rw`, `rwc`, `memory`), `cache` (`private`, `shared`), `immutable` and `vfs`, and errors on anything else; `:memory:` or an empty file is in memory. The package relies on none of them for tenants: tenant connections are typed options it builds, and the template is checked for `memory`, `ro`, `immutable` and `vfs`. Typed `SqliteConnectOptions` templates are refused because `SQLx` has no getters for `in_memory` or `vfs`.
+
+### Not-ready tenants: the design
+
+A one-row `tenant_provisioning` marker in each tenant database, written `provisioning` straight after creation and `ready` last, under the tenant's migration lock. Requests read it only when registering the tenant's connection (once per tenant per process, until eviction), alongside an existence check and the identity check that registration already ran. Alternatives considered:
+
+- **A column on the central tenant row.** Free to read (the finder loads the row on every request), but the package doesn't own the application's model, so it can't write the column for custom models.
+- **"Ready unless the marker says otherwise."** Keeps hand-made databases working, but leaves a window between `CREATE DATABASE` and the marker in which a request would register an empty database.
+- **Comparing `tenant_migrations` with the registered migrations.** A deploy with a new migration would make every tenant unready at once.
+
+Within one process, a connection registered by provisioning is flagged not ready in the registry until provisioning finishes, so a concurrent request can't reuse it. A database with `tenant_migrations` but no marker counts as ready, for tenants from before the marker.
+
 ## Other notes for later milestones
 
 - `context::*` and job payload context were listed as verified in the spec. I didn't re-check them here. I'll confirm them, along with how job middleware is registered, at the start of milestone 4.
