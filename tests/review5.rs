@@ -1895,7 +1895,6 @@ static HEARD: LazyLock<Mutex<Vec<String>>> = LazyLock::new(Mutex::default);
 /// that logs its SQL writes every tenant's database password to its logs in the clear, at
 /// provisioning and at each rotation.
 #[laravel::test(app = listener_app)]
-#[ignore = "R5-8: fails on MySQL; nothing to test on PostgreSQL and SQLite"]
 async fn r5_8_mysql_a_tenants_database_password_reaches_query_listeners(app: Application) {
     if driver() != TestDriver::MySql {
         return;

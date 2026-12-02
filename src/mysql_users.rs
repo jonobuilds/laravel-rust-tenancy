@@ -34,8 +34,6 @@ use crate::{TenancyConfig, TenancyError, TenantKey};
 
 /// Characters of randomness after the user name prefix.
 const USER_SUFFIX: usize = 12;
-/// Characters in a password.
-const PASSWORD_LENGTH: usize = 40;
 /// The longest user name MySQL accepts.
 const MAX_USER: usize = 32;
 
@@ -164,6 +162,37 @@ fn grant_target(database: &str) -> String {
     format!("`{escaped}`.*")
 }
 
+/// The shortest generated password accepted: MySQL's default
+/// `generated_random_password_length`. A server set lower is refused.
+const MIN_GENERATED_PASSWORD: usize = 20;
+
+/// Run `sql`, a `CREATE USER` or `ALTER USER` with `IDENTIFIED BY RANDOM PASSWORD`, and return
+/// the password the server generated. The statement's text holds no secret, so query listeners,
+/// hooks and logs never see the password: it comes back only in the result row, which they
+/// aren't given.
+async fn generated_password(admin: &AnyConnection, sql: String) -> laravel::Result<String> {
+    let rows = admin.query(AssertSqlSafe(sql)).select().await?;
+    let password = rows
+        .first()
+        .and_then(|row| row.try_get::<String>("generated password").ok())
+        .ok_or_else(|| {
+            TenancyError::MySqlTenantUsers {
+                reason: "the server didn't return the generated password".to_owned(),
+            }
+            .into_error()
+        })?;
+    if password.chars().count() < MIN_GENERATED_PASSWORD {
+        return Err(TenancyError::MySqlTenantUsers {
+            reason: format!(
+                "the server generates passwords shorter than {MIN_GENERATED_PASSWORD} characters; \
+                 raise `generated_random_password_length`"
+            ),
+        }
+        .into_error());
+    }
+    Ok(password)
+}
+
 /// Create a user for `key`'s `database`, grant it that database only, and store the
 /// credentials. Does nothing when `key` already has one.
 pub(crate) async fn create(key: &TenantKey, database: &str) -> laravel::Result<bool> {
@@ -178,16 +207,25 @@ pub(crate) async fn create(key: &TenantKey, database: &str) -> laravel::Result<b
         config.mysql_tenant_user_prefix,
         laravel::str::random(USER_SUFFIX).to_ascii_lowercase()
     );
-    let password = laravel::str::random(PASSWORD_LENGTH);
     let account = account(&username, &config.mysql_tenant_user_host);
     let admin = central()?;
-    // Letters, digits and the validated host only: no quote can be closed.
-    admin
-        .query(AssertSqlSafe(format!(
-            "CREATE USER {account} IDENTIFIED BY '{password}'"
-        )))
-        .unprepared()
-        .await?;
+    // Letters, digits and the validated host only: no quote can be closed. The server makes the
+    // password, so the statement carries none (R5-8).
+    let created = generated_password(
+        &admin,
+        format!("CREATE USER {account} IDENTIFIED BY RANDOM PASSWORD"),
+    )
+    .await;
+    let password = match created {
+        Ok(password) => password,
+        Err(error) => {
+            let _ = admin
+                .query(AssertSqlSafe(format!("DROP USER IF EXISTS {account}")))
+                .unprepared()
+                .await;
+            return Err(error);
+        }
+    };
     let granted = async {
         admin
             .query(AssertSqlSafe(format!(
@@ -248,15 +286,15 @@ pub(crate) async fn drop(key: &TenantKey) -> laravel::Result<bool> {
 pub(crate) async fn rotate(key: &TenantKey) -> laravel::Result<()> {
     let config = with_config(Clone::clone)?;
     let credentials = require(key).await?;
-    let password = laravel::str::random(PASSWORD_LENGTH);
     let admin = central()?;
-    admin
-        .query(AssertSqlSafe(format!(
-            "ALTER USER {} IDENTIFIED BY '{password}' RETAIN CURRENT PASSWORD",
+    let password = generated_password(
+        &admin,
+        format!(
+            "ALTER USER {} IDENTIFIED BY RANDOM PASSWORD RETAIN CURRENT PASSWORD",
             account(&credentials.username, &config.mysql_tenant_user_host)
-        )))
-        .unprepared()
-        .await?;
+        ),
+    )
+    .await?;
     let encrypted = laravel::crypt::encrypt_string(&password)?;
     admin
         .query(

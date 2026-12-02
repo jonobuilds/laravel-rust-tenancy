@@ -288,8 +288,22 @@ async fn r4_7_a_tenant_user_reaches_no_other_database(app: Application) {
     .await;
 }
 
+/// Every statement a query listener is given, as an application's query log would see it.
+static HEARD: std::sync::LazyLock<std::sync::Mutex<Vec<String>>> =
+    std::sync::LazyLock::new(std::sync::Mutex::default);
+
+fn heard_containing(secret: &str) -> usize {
+    HEARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|sql| sql.contains(secret))
+        .count()
+}
+
 /// The user's lifecycle: made by provisioning, rotated with the old password kept until
 /// discarded, dropped by deprovisioning; and made later for a tenant that predates the setting.
+/// A query listener registered throughout never sees a password (R5-8).
 fn lifecycle_app() -> Application {
     users_app("life")
 }
@@ -306,6 +320,12 @@ async fn tenant_users_are_created_rotated_and_dropped(app: Application) {
     let (key, older) = (process_key("myurot"), process_key("myuold"));
     with_database(&url, &central(), async {
         let _ = app.command("migrate").await;
+        laravel::db::listen(|query| {
+            HEARD
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(query.sql.clone());
+        });
         support::with_cleanup(&url, &[key.clone(), older.clone()], async {
             let team = Team(key.clone());
             let database = format!("{PREFIX}{key}");
@@ -349,6 +369,18 @@ async fn tenant_users_are_created_rotated_and_dropped(app: Application) {
                 .assert_successful();
             assert!(!logs_in(&url, &user, &first, &database).await);
             assert!(logs_in(&url, &user, &second, &database).await);
+            assert!(
+                !HEARD
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_empty(),
+                "the listener heard nothing"
+            );
+            assert_eq!(
+                (heard_containing(&first), heard_containing(&second)),
+                (0, 0),
+                "a query listener was given a tenant's database password"
+            );
 
             // Deprovisioning drops the user and its credentials.
             tenants().await.deprovision(&team).await.unwrap();

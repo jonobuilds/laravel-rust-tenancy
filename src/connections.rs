@@ -1025,8 +1025,8 @@ fn tenant_config(
     Ok(template)
 }
 
-/// `url` with its user and password replaced by `credentials`' (letters, digits and `_`, so
-/// nothing needs escaping).
+/// `url` with its user and password replaced by `credentials`'. The user name is letters, digits
+/// and `_`; the password is the server's, generated with punctuation, so it's percent-encoded.
 fn with_credentials(
     url: &str,
     credentials: &crate::mysql_users::Credentials,
@@ -1034,9 +1034,24 @@ fn with_credentials(
     let mut url = url::Url::parse(url).map_err(|_| "its URL can't be parsed")?;
     url.set_username(&credentials.username)
         .map_err(|()| "its URL can't carry a user")?;
-    url.set_password(Some(&credentials.password))
+    // Every byte but letters and digits percent-encoded: `set_password` leaves `%` as it is,
+    // and the driver decodes the URL, so a generated password holding `%4f` would change.
+    url.set_password(Some(&percent_encoded(&credentials.password)))
         .map_err(|()| "its URL can't carry a password")?;
     Ok(url.into())
+}
+
+/// `text` with every byte but ASCII letters and digits percent-encoded.
+fn percent_encoded(text: &str) -> String {
+    use std::fmt::Write as _;
+    text.bytes().fold(String::new(), |mut encoded, byte| {
+        if byte.is_ascii_alphanumeric() {
+            encoded.push(char::from(byte));
+        } else {
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+        encoded
+    })
 }
 
 /// `url` with its path replaced by `/database`.
@@ -1071,6 +1086,24 @@ fn unsupported(config: &TenancyConfig, reason: &str) -> laravel::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_passwords_survive_the_url() {
+        assert_eq!(percent_encoded("aZ9"), "aZ9");
+        assert_eq!(percent_encoded("%4f@:/ x"), "%254f%40%3A%2F%20x");
+        let url = with_credentials(
+            "mysql://template@127.0.0.1:3306/tenant_a",
+            &crate::mysql_users::Credentials {
+                username: "tnt_abc".into(),
+                password: "p%4f@d/s".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            url,
+            "mysql://tnt_abc:p%254f%40d%2Fs@127.0.0.1:3306/tenant_a"
+        );
+    }
 
     fn state(entries: &[(&str, usize, u64)]) -> State {
         State {

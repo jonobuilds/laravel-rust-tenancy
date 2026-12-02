@@ -32,7 +32,8 @@ let app = Application::configure()
     .create();
 ```
 
-- **Provisioning** creates the user before anything connects as the tenant: `mysql_tenant_user_prefix` (`tnt_` by default) plus 12 random letters and digits, with a random 40-character password, and `GRANT ALL PRIVILEGES ON` the tenant's database only (its `_` escaped, so the grant isn't a pattern). A run that's refused (an orphaned database, say) drops the user it made.
+- **Provisioning** creates the user before anything connects as the tenant: `mysql_tenant_user_prefix` (`tnt_` by default) plus 12 random letters and digits, with a password the server generates (`IDENTIFIED BY RANDOM PASSWORD`, `generated_random_password_length` characters, 20 by default; a server set below 20 is refused), and `GRANT ALL PRIVILEGES ON` the tenant's database only (its `_` escaped, so the grant isn't a pattern). A run that's refused (an orphaned database, say) drops the user it made.
+- **The password never appears in a statement.** The server generates it, on creation and on rotation, and returns it in a result row, so query listeners (`laravel::db::listen`), hooks and SQL logs never see it. It's stored encrypted with the application key, and hidden from `Debug`.
 - **Tenant connections** are the template connection with the database, user and password swapped. A tenant with no user is refused with `MySqlTenantUsers` rather than connect as the template's user.
 - **Deprovisioning** drops the database, then the user and its stored credentials.
 - **`tenants:db-users`** creates users for tenants provisioned before the setting was on. `--rotate` gives each user a new password; the previous one keeps working (`RETAIN CURRENT PASSWORD`), so connections other processes open meanwhile still log in. Once every process has registered the tenant again (after `readiness_revalidate_interval`, or a restart), `--discard-old` stops the previous one.
