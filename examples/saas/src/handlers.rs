@@ -58,8 +58,17 @@ pub async fn signup(
     tenants: Inject<Tenants>,
     Json(input): Json<NewTeam>,
 ) -> laravel::Result<String> {
-    // Validate the slug as a tenant key before it's stored.
-    let slug = TenantKey::parse(&input.slug)?;
+    // Validate the slug as a tenant key before it's stored. A reserved name (`www`, `admin`, …,
+    // `TenancyConfig::reserved_keys`) is a validation error, not a missing tenant.
+    let slug = TenantKey::parse(&input.slug).map_err(|error| {
+        match error.downcast_ref::<TenancyError>() {
+            Some(TenancyError::ReservedKey { key }) => laravel::abort_with(
+                422,
+                format!("the slug `{key}` is reserved; choose another"),
+            ),
+            _ => error,
+        }
+    })?;
     let team = Team::create()
         .slug(slug.to_string())
         .name(input.name)

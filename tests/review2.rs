@@ -209,6 +209,12 @@ fn scope_app() -> Application {
             );
             config.cache.default = "tenant".into();
             config.queue.default = "sync".into();
+            // A tenant called `central` attacks the cache segments below; the key is reserved
+            // by default, which an application can undo.
+            config
+                .section_mut::<laravel_rust_tenancy::TenancyConfig>()
+                .reserved_keys
+                .clear();
         })
         .create()
 }

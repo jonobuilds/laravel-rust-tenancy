@@ -514,3 +514,43 @@ mod domains {
         .await;
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Reserved tenant keys.
+// ---------------------------------------------------------------------------------------------
+
+fn reserved_app() -> Application {
+    support::database_builder(&url_or_unreachable(), |config| {
+        config.reserved_keys.push("billing".into());
+    })
+    .with_services(|app| {
+        app.instance(tenants());
+    })
+    .create()
+}
+
+/// A reserved key never resolves, can't be entered, and can't be provisioned; the defaults
+/// include `www`, and the application can add its own.
+#[laravel::test(app = reserved_app)]
+async fn reserved_keys_are_never_tenants(_app: Application) {
+    let reserved = |result: &laravel::Result<()>| {
+        result.as_ref().is_err_and(|error| {
+            is(error, |error| {
+                matches!(error, TenancyError::ReservedKey { .. })
+            })
+        })
+    };
+    for key in ["www", "admin", "central", "billing"] {
+        assert!(
+            TenantKey::parse(key).is_err_and(|error| error.status().as_u16() == 404),
+            "{key}"
+        );
+        assert!(
+            reserved(&tenancy::run(&Team(key.into()), async {}).await),
+            "{key}"
+        );
+        let provisioned = tenants().provision(&Team(key.into())).await.map(drop);
+        assert!(reserved(&provisioned), "{key}: {provisioned:?}");
+    }
+    assert!(TenantKey::parse("wwww").is_ok());
+}

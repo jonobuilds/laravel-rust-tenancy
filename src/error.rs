@@ -32,6 +32,15 @@ pub enum TenancyError {
         key: String,
     },
 
+    /// The key is one the application reserves
+    /// ([`TenancyConfig::reserved_keys`](crate::TenancyConfig::reserved_keys)), such as `www`: it
+    /// never names a tenant. Renders as `404`, like an unknown tenant.
+    #[error("`{key}` is a reserved name and can't be a tenant key")]
+    ReservedKey {
+        /// The key.
+        key: String,
+    },
+
     /// No tenant matches the request, and the application responds `404` to unknown tenants.
     #[error("no tenant matches this request")]
     TenantNotFound,
@@ -501,6 +510,7 @@ impl TenancyError {
             Self::DatabaseExists { .. } | Self::AlreadyProvisioned { .. } => StatusCode::CONFLICT,
             Self::DomainNotAllowed { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             Self::InvalidKey { .. }
+            | Self::ReservedKey { .. }
             | Self::TenantNotFound
             | Self::WrongDomain
             | Self::WrongTenant

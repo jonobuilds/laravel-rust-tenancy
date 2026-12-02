@@ -102,6 +102,13 @@ pub struct TenancyConfig {
     /// database and SQLite's lock file sits beside the tenant's file, so they wait as long as
     /// another migration of the same tenant runs.
     pub migration_lock_timeout: std::time::Duration,
+    /// Keys that never name a tenant: names a subdomain or a database shouldn't take, such as
+    /// `www` or `admin`. [`TenantKey::parse`](crate::TenantKey::parse) refuses them with
+    /// [`TenancyError::ReservedKey`] inside the application, so they never resolve as tenants,
+    /// can't be entered, and can't be provisioned. The default is `www`, `api`, `admin`, `app`,
+    /// `mail`, `ftp`, `static`, `assets`, `cdn`, `status`, `docs` and `central`. Each entry is
+    /// compared with the key exactly; keys are lower case.
+    pub reserved_keys: Vec<String>,
 }
 
 impl Default for TenancyConfig {
@@ -133,6 +140,12 @@ impl Default for TenancyConfig {
             allow_shared_default_cache: false,
             readiness_revalidate_interval: std::time::Duration::from_secs(30),
             migration_lock_timeout: std::time::Duration::from_secs(30),
+            reserved_keys: [
+                "www", "api", "admin", "app", "mail", "ftp", "static", "assets", "cdn", "status",
+                "docs", "central",
+            ]
+            .map(String::from)
+            .to_vec(),
         }
     }
 }

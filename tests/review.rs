@@ -585,6 +585,8 @@ fn central_dbname_url() -> String {
 fn central_dbname_app() -> Application {
     database_builder_on(&unreachable_url(), &central_dbname_url(), |config| {
         config.database_prefix = "tenancy_".into();
+        // `app` is a reserved key by default; this test is about the central protection.
+        config.reserved_keys.clear();
     })
     .create()
 }

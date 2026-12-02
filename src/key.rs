@@ -36,6 +36,11 @@ impl TenantKey {
     /// [`MAX_LEN`](Self::MAX_LEN), or contains anything but lowercase ASCII letters, digits, `_`
     /// or `-`. An uppercase letter is rejected, not folded to lowercase.
     ///
+    /// Inside a Laravel application, returns [`TenancyError::ReservedKey`] for a key in
+    /// [`TenancyConfig::reserved_keys`](crate::TenancyConfig::reserved_keys) (`www`, `api`,
+    /// `admin` and others by default). Every key the package uses passes through here, so a
+    /// reserved key never resolves to a tenant, can't be entered and can't be provisioned.
+    ///
     /// ```
     /// use laravel_rust_tenancy::TenantKey;
     ///
@@ -46,6 +51,12 @@ impl TenantKey {
     pub fn parse(key: impl AsRef<str>) -> laravel::Result<Self> {
         let key = key.as_ref();
         if Self::is_valid(key) {
+            if is_reserved(key) {
+                return Err(TenancyError::ReservedKey {
+                    key: key.to_owned(),
+                }
+                .into_error());
+            }
             Ok(Self(key.to_owned()))
         } else {
             Err(TenancyError::InvalidKey {
@@ -83,6 +94,16 @@ impl TenantKey {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// Whether the application reserves `key`. Outside an application, or without the package's
+/// configuration, nothing is reserved.
+fn is_reserved(key: &str) -> bool {
+    laravel::context::Context::current().is_some()
+        && crate::config::with_config(|config| {
+            config.reserved_keys.iter().any(|reserved| reserved == key)
+        })
+        .unwrap_or(false)
 }
 
 impl fmt::Display for TenantKey {
