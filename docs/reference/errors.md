@@ -39,6 +39,7 @@ assert!(error.is::<TenancyError>());
 | `ConnectionNameTaken` | 500 | A tenant's connection name is already a configured connection, such as the central one. |
 | `NotEnumerable` | 500 | The application's finder doesn't implement `TenantFinder::chunk`, so tenants can't be enumerated. |
 | `ChunkOutOfOrder` | 500 | A finder's chunk wasn't in ascending key order after its cursor. |
+| `AmbiguousHost` | 400 | The request's host can't be read unambiguously: it has two `Host` headers, or, with `HostSource::ForwardedHost`, more than one `X-Forwarded-Host` value. See [Behind a proxy](/features/custom-domains#behind-a-proxy). |
 | `WrongTenant` | 404 | A model row belongs to another tenant, or a write would move it to another tenant. Renders as `404`, so a request can't learn that another tenant's row exists. |
 | `TenantRowNotFound` | 404 | The current tenant has no row with the key a `TenantRef` holds. |
 | `SessionTenantMismatch` | 403 | The session belongs to another tenant, or to the central application. The session was invalidated. See `BindSessionToTenant`. |
