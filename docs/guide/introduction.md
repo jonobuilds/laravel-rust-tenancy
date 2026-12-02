@@ -6,10 +6,10 @@
 
 | | PostgreSQL | MySQL | SQLite |
 |---|---|---|---|
-| **Database per tenant** | **Supported** | **Supported** | **Supported** |
+| **Database per tenant** | **Supported**. The database enforces the boundary: a tenant connection can't name another database | Experimental: application-level isolation. A tenant connection can name any database its user can reach, and the package's refusal of such statements is a backstop, not a boundary. Per-tenant MySQL users are planned for 0.2 | Experimental: application-level isolation. Any connection can open any file it can reach, so the boundary is the package's own checks (the path check, and refusing `ATTACH`) |
 | **Single database** | Experimental. Database-enforced isolation through row-level security is planned for 0.2 | Experimental. Application-level scoping only; no database-enforced isolation is planned | Experimental. Application-level scoping only; no database-enforced isolation is planned |
 
-**Application-level scoping** means the package protects code that goes through it: `for_tenant()`, the model hooks, `TenantBound` and the write guard. It **cannot stop a raw or unscoped query from crossing tenants**. Only a boundary the database enforces can do that: a database per tenant on any driver, or row-level security on PostgreSQL once it lands.
+**Application-level isolation** means the package protects code that goes through it, and refuses the raw SQL it recognises as reaching another tenant, but **cannot prove a raw query stays inside its tenant**. Only a boundary the database enforces can: today that is a database per tenant on PostgreSQL. On MySQL and SQLite, database per tenant still keeps every query the package makes, and every model and builder query, in the tenant's own database; what it can't stop is raw SQL written to leave it, such as one SQL injection in a tenant's request. See [MySQL](/database/mysql#isolation-between-tenants) and [SQLite](/database/sqlite#isolation-between-tenants).
 
 | Mode | How tenants are kept apart |
 |---|---|

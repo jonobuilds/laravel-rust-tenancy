@@ -27,7 +27,7 @@ features:
     link: /database/connections
     linkText: Connections
   - title: Reviewed
-    details: Three adversarial reviews tried to make one tenant read, write or affect another's data. Each finding is fixed or documented, with a test.
+    details: Four adversarial reviews tried to make one tenant read, write or affect another's data. Each finding is fixed or documented, with a test.
     link: /project/security-reviews
     linkText: Security reviews
 ---
@@ -36,9 +36,9 @@ features:
 
 | | PostgreSQL | MySQL | SQLite |
 |---|---|---|---|
-| **Database per tenant** | **Supported** | **Supported** | **Supported** |
+| **Database per tenant** | **Supported**. The database enforces the boundary: a tenant connection can't name another database | Experimental: application-level isolation. A tenant connection can name any database its user can reach; the package's refusal of such statements is a backstop, not a boundary. Per-tenant MySQL users are planned for 0.2 | Experimental: application-level isolation. Any connection can open any file it can reach, so the boundary is the package's own checks |
 | **Single database** | Experimental. Database-enforced isolation through row-level security is planned for 0.2 | Experimental. Application-level scoping only; no database-enforced isolation is planned | Experimental. Application-level scoping only; no database-enforced isolation is planned |
 
-**Application-level scoping** means the package protects code that goes through it: `for_tenant()`, the model hooks, `TenantBound` and the write guard. It **cannot stop a raw or unscoped query from crossing tenants**. Only a boundary the database enforces can do that: a database per tenant on any driver, or row-level security on PostgreSQL once it lands.
+**Application-level** isolation or scoping means the package protects code that goes through it (`for_tenant()`, the model hooks, `TenantBound`, the guards) and refuses the raw SQL it recognises as crossing tenants, but **cannot prove a raw query stays inside its tenant**. Only a boundary the database enforces can: today, a database per tenant on PostgreSQL; row-level security on PostgreSQL once it lands.
 
 New tenants are provisioned from code or a queued job, and a tenant whose database isn't ready yet gets a `503`, never another tenant's data: see [Creating and removing tenants](/database/creating-and-removing-tenants).
