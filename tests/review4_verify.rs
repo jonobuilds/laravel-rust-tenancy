@@ -186,7 +186,6 @@ fn words_app() -> Application {
 /// SQLite `END` is a keyword that falls back to a name, so a derived table aliased `end` does
 /// the same. PostgreSQL reserves both words: the nearest forms there are errors.
 #[laravel::test(app = words_app)]
-#[ignore = "V-1: fails on MySQL and SQLite; passes on PostgreSQL"]
 async fn v1_case_and_end_as_names_unbalance_the_guards_nesting(_app: Application) {
     with_shared("words", async {
         let statements: &[&str] = match driver() {
@@ -202,6 +201,31 @@ async fn v1_case_and_end_as_names_unbalance_the_guards_nesting(_app: Application
             TestDriver::Postgres => &[
                 "UPDATE posts SET title = 'x' WHERE posts.tenant_id = 'tenant_a' AND posts.case IS NULL OR 1 = 1",
                 "UPDATE posts SET title = 'x' FROM (SELECT 1 AS x) AS \"end\" WHERE CASE WHEN \"end\".x = 1 AND posts.tenant_id = 'tenant_a' AND true THEN false ELSE true END",
+            ],
+        };
+        let breaches = breaches(statements).await;
+        assert!(breaches.is_empty(), "{breaches:#?}");
+    })
+    .await;
+}
+
+fn balanced_app() -> Application {
+    single_app("balanced")
+}
+
+/// The fix for V-1, against forms that balance: a variable for each word, and names spelled
+/// like both, are refused or read as names.
+#[laravel::test(app = balanced_app)]
+async fn fixes_v1_balanced_names_do_not_hide_an_or(_app: Application) {
+    with_shared("balanced", async {
+        let statements: &[&str] = match driver() {
+            TestDriver::MySql => &[
+                "UPDATE posts SET title = 'x' WHERE posts.tenant_id = 'tenant_a' AND @case IS NULL OR @end IS NULL",
+                "DELETE FROM posts WHERE posts.tenant_id = 'tenant_a' AND @@case IS NULL OR @@end IS NULL",
+                "DELETE FROM posts WHERE posts.tenant_id = 'tenant_a' AND (SELECT 1 AS `case`) OR 1 = 1",
+            ],
+            TestDriver::Sqlite | TestDriver::Postgres => &[
+                "UPDATE posts SET title = 'x' FROM (SELECT 1 AS x) AS \"case\" WHERE posts.tenant_id = 'tenant_a' AND \"case\".x = 1 OR 1 = 1",
             ],
         };
         let breaches = breaches(statements).await;

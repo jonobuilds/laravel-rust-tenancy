@@ -679,6 +679,22 @@ impl<'a> Lexer<'a> {
                 self.dollar();
                 Span::Token(Token::Literal)
             }
+            b'@' if dialect == Dialect::MySql
+                && self
+                    .peek(1)
+                    .is_some_and(|byte| byte == b'@' || Self::is_word_byte(byte)) =>
+            {
+                // A user or system variable, `@name` or `@@name`: one literal, so a variable
+                // named like a keyword (`@case`, `@end`) is never read as the keyword (V-1).
+                self.at += 1;
+                if self.peek(0) == Some(b'@') {
+                    self.at += 1;
+                }
+                while self.peek(0).is_some_and(Self::is_word_byte) {
+                    self.at += 1;
+                }
+                Span::Token(Token::Literal)
+            }
             b'$' | b':' | b'@'
                 if dialect == Dialect::Sqlite && self.peek(1).is_some_and(Self::is_word_byte) =>
             {

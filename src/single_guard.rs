@@ -137,6 +137,12 @@ fn check_reading(
     if verb == "select" {
         return Ok(());
     }
+    if ambiguous_nesting(tokens) {
+        return refuse(
+            first,
+            "`CASE` or `END` is used as a name, or doesn't balance, so the guard can't read the nesting",
+        );
+    }
     let depths = depths(tokens);
     let target = target_of(tokens, dialect);
     if target.as_ref().is_some_and(|target| target.multi) {
@@ -274,6 +280,38 @@ fn check_write(
             "the guard can't recognise this write as tenant-checked",
         ),
     }
+}
+
+/// Whether the words `case` and `end` might be names rather than the keywords [`depths`] counts
+/// (V-1): next to a `.` (`posts.end`, `end.x`), after `AS` (an alias), or after `@` or `:` (a
+/// variable or parameter the lexer didn't take whole), or whether parentheses and `CASE … END`
+/// don't nest properly (an `end` that closes no `case`, a `)` that closes a `case`, or something
+/// left open at the end). A name spelled like either word can then hide a top-level `OR` or lift
+/// a `CASE` branch's `AND`s to the top level, so such a write is refused.
+fn ambiguous_nesting(tokens: &[Token]) -> bool {
+    let is_keyword =
+        |token: &Token| matches!(token, Token::Word(word) if word == "case" || word == "end");
+    let mut open = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        if is_keyword(token) {
+            let before = index.checked_sub(1).and_then(|index| tokens.get(index));
+            let after = tokens.get(index + 1);
+            let named = matches!(before, Some(Token::Punct('.' | '@' | ':' | '$')))
+                || matches!(before, Some(Token::Word(word)) if word == "as")
+                || matches!(after, Some(Token::Punct('.')));
+            if named {
+                return true;
+            }
+        }
+        match token {
+            Token::Punct('(') => open.push('('),
+            Token::Word(word) if word == "case" => open.push('c'),
+            Token::Punct(')') if open.pop() != Some('(') => return true,
+            Token::Word(word) if word == "end" && open.pop() != Some('c') => return true,
+            _ => {}
+        }
+    }
+    !open.is_empty()
 }
 
 /// Each token's nesting depth. Parentheses nest, and so does `CASE … END`, whose `AND`s and `OR`s
@@ -1014,6 +1052,64 @@ mod tests {
                 let _ = lexings(&sql[offset..], dialect);
                 let _ = crate::sql::has_opaque_string(&sql[offset..], dialect);
             }
+        }
+    }
+
+    fn ambiguous(sql: &str, dialect: Dialect) -> bool {
+        lexings(sql, dialect)
+            .iter()
+            .any(|tokens| ambiguous_nesting(tokens))
+    }
+
+    #[test]
+    fn case_and_end_as_names_are_ambiguous() {
+        for (sql, dialect) in [
+            (
+                "UPDATE posts SET a = 1 FROM (SELECT 1 AS x) AS end WHERE end.x = 1",
+                LITE,
+            ),
+            (
+                "UPDATE posts SET a = 1 FROM (SELECT 1 AS x) end WHERE 1",
+                LITE,
+            ),
+            (
+                "UPDATE posts SET a = 1 WHERE posts.case IS NULL OR 1 = 1",
+                PG,
+            ),
+            ("DELETE FROM posts WHERE posts.end = 1", MY),
+            ("DELETE FROM posts WHERE end = 1", MY),
+            ("DELETE FROM posts WHERE CASE WHEN a THEN b", PG),
+            ("DELETE FROM posts WHERE (CASE WHEN a THEN b) END", PG),
+            ("DELETE FROM posts WHERE a = 1)", PG),
+        ] {
+            assert!(ambiguous(sql, dialect), "{dialect:?}: {sql}");
+        }
+        for (sql, dialect) in [
+            (
+                "DELETE FROM posts WHERE posts.tenant_id = 'a' AND CASE WHEN b THEN 1 ELSE 0 END = 1",
+                PG,
+            ),
+            (
+                "DELETE FROM posts WHERE posts.tenant_id = 'a' AND (CASE WHEN (b) THEN 1 END) = 1",
+                MY,
+            ),
+            (
+                "DELETE FROM posts WHERE posts.tenant_id = 'a' AND @case IS NULL",
+                MY,
+            ),
+            (
+                "DELETE FROM posts WHERE posts.tenant_id = 'a' AND \"end\" = 1",
+                PG,
+            ),
+        ] {
+            assert!(!ambiguous(sql, dialect), "{dialect:?}: {sql}");
+        }
+    }
+
+    #[test]
+    fn mysql_variables_are_one_literal() {
+        for sql in ["@case", "@@case", "@end", "@@session"] {
+            assert_eq!(crate::sql::tokens(sql, MY), vec![Token::Literal], "{sql}");
         }
     }
 }
