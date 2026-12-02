@@ -194,6 +194,7 @@ async fn r4_7_a_tenant_user_reaches_no_other_database(app: Application) {
             tenants().await.provision(&team_a).await.unwrap();
             tenants().await.provision(&team_b).await.unwrap();
             let user_a = stored_user(&a).await.expect("a user for A");
+            let user_a_name = user_a.clone();
             assert!(user_a.starts_with(&format!("{PREFIX}u")), "{user_a}");
             assert_ne!(stored_user(&b).await, Some(user_a.clone()));
 
@@ -268,6 +269,19 @@ async fn r4_7_a_tenant_user_reaches_no_other_database(app: Application) {
             .await
             .unwrap();
             assert_eq!(b_rows, "b secret");
+
+            // Deprovisioning drops the users with the databases; `with_cleanup` alone would
+            // drop only the databases.
+            tenants().await.deprovision(&team_a).await.unwrap();
+            tenants().await.deprovision(&team_b).await.unwrap();
+            let admin = laravel::db::connection(support::CENTRAL).unwrap();
+            let left: Vec<String> = support::leftover_mysql_users(&admin)
+                .await
+                .into_iter()
+                .map(|(user, _)| user)
+                .filter(|user| *user == user_a_name)
+                .collect();
+            assert!(left.is_empty(), "{left:?}");
         })
         .await;
     })

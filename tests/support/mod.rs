@@ -390,6 +390,9 @@ pub async fn sweep(url: &str) {
                 for name in &leftovers {
                     drop_listed_users(admin, name).await;
                 }
+                // And any other `tenancy_test_u…` account a run left behind, as the server
+                // lists them. A test binary's tests start only after this sweep.
+                drop_leftover_mysql_users(admin).await;
             }
             for name in &leftovers {
                 manager
@@ -410,6 +413,58 @@ pub async fn sweep(url: &str) {
             }
         })
         .await;
+}
+
+/// The MySQL accounts named like the per-tenant users the tests make (`tenancy_test_u…`), as
+/// `information_schema.USER_ATTRIBUTES` lists them to a user with `CREATE USER`. Empty when the
+/// test user can't see other accounts (no `CREATE USER`), where the tests can't make any either.
+pub async fn leftover_mysql_users(admin: &laravel::db::AnyConnection) -> Vec<(String, String)> {
+    let listed = admin
+        .query(
+            "SELECT USER AS name, HOST AS host FROM information_schema.USER_ATTRIBUTES \
+             WHERE USER LIKE 'tenancy\\_test\\_u%'",
+        )
+        .select()
+        .await;
+    let Ok(rows) = listed else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter_map(|row| {
+            let user = row.try_get::<String>("name").ok()?;
+            let host = row.try_get::<String>("host").ok()?;
+            let safe = |text: &str| {
+                text.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'%' | b'.' | b'-'))
+            };
+            (user.starts_with(PREFIX) && safe(&user) && safe(&host)).then_some((user, host))
+        })
+        .collect()
+}
+
+/// Drop every account [`leftover_mysql_users`] lists, and say which.
+async fn drop_leftover_mysql_users(admin: &laravel::db::AnyConnection) {
+    let leftovers = leftover_mysql_users(admin).await;
+    for (user, host) in &leftovers {
+        let _ = admin
+            .query(AssertSqlSafe(format!(
+                "DROP USER IF EXISTS '{user}'@'{host}'"
+            )))
+            .unprepared()
+            .await;
+    }
+    if !leftovers.is_empty() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "swept {} leftover test MySQL users: {}",
+            leftovers.len(),
+            leftovers
+                .iter()
+                .map(|(user, _)| user.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
 }
 
 /// Drop the MySQL users listed in `database`'s `tenant_database_users` table, if it has one.
