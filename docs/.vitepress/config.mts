@@ -55,6 +55,7 @@ export default defineConfig({
           { text: 'Pinning central drivers', link: '/database/pinning-central-drivers' },
           { text: 'Tenant tables and the central rule', link: '/database/tenant-tables' },
           { text: 'Migrations and console commands', link: '/database/migrations' },
+          { text: 'Seeding and starting over', link: '/database/seeding-and-fresh' },
           { text: 'PostgreSQL', link: '/database/postgresql' },
           { text: 'MySQL', link: '/database/mysql' },
           { text: 'SQLite', link: '/database/sqlite' },

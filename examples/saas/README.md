@@ -91,7 +91,7 @@ curl http://initech.localhost:8000/projects
 
 A team whose row exists but whose database isn't provisioned yet gets `503`, never another team's data. Busy applications dispatch the package's `ProvisionTenant` job from the signup route instead, and answer straight away.
 
-Other commands to try: `cargo run -- tenants:down --tenant=acme` (then `/projects` on acme answers `503` while globex carries on, until `tenants:up --tenant=acme`), `cargo run -- tenants:list`, `cargo run -- tenants:migrate:status`, `cargo run -- tenants:doctor`, and `cargo run -- tenants:drop-database --tenant=acme --force`.
+Other commands to try: `cargo run -- tenants:seed` (adds a welcome project to every team), `cargo run -- tenants:migrate-fresh --tenant=acme --force --seed` (local only: drops and rebuilds acme's database), `cargo run -- tenants:down --tenant=acme` (then `/projects` on acme answers `503` while globex carries on, until `tenants:up --tenant=acme`), `cargo run -- tenants:list`, `cargo run -- tenants:migrate:status`, `cargo run -- tenants:doctor`, and `cargo run -- tenants:drop-database --tenant=acme --force`.
 
 ## Behind Laravel Herd
 

@@ -16,6 +16,8 @@
 //! | `tenants:drop-database --tenant=KEY --force` | Drop one tenant's database |
 //! | `tenants:down [--tenant=KEY] [--message=TEXT] [--retry=SECONDS]` | Put tenants into maintenance |
 //! | `tenants:up [--tenant=KEY]` | Bring tenants out of maintenance |
+//! | `tenants:seed [--tenant=KEY] [--seeder=NAME] [--force]` | Run the registered tenant seeders |
+//! | `tenants:migrate-fresh [--tenant=KEY] --force [--production] [--seed]` | Drop, recreate and migrate tenant databases |
 //! | `tenants:doctor` | List tenant tables that also exist in the central database, and orphaned tenant databases |
 //!
 //! `tenants:create-database --migrate` is safe to run again after a partial failure: databases
@@ -362,6 +364,190 @@ impl TenantsUp {
         }
         Ok(summary.finish(console, "Brought up"))
     }
+}
+
+/// Run the registered tenant seeders ([`TenantSeeders`](crate::seeders::TenantSeeders)) in each
+/// selected tenant, inside its scope. In production it needs `--force`.
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:seed")]
+pub struct SeedTenants {
+    #[command(flatten)]
+    selection: Selection,
+    /// Only this seeder, by the name it was registered with.
+    #[arg(long, value_name = "NAME")]
+    seeder: Option<String>,
+    /// Run in production.
+    #[arg(long)]
+    force: bool,
+}
+
+#[command]
+impl SeedTenants {
+    async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
+        if laravel::config().app.env.is_production() && !self.force {
+            console.error("Refusing to seed tenants in production without --force.");
+            return Ok(1);
+        }
+        let seeders = laravel::resolve::<crate::seeders::TenantSeeders>()
+            .await
+            .map_err(|error| {
+                laravel::Error::msg(format!(
+                    "no TenantSeeders service is registered ({error}); register one with `app.instance(TenantSeeders::new().add(..))`"
+                ))
+            })?;
+        // Fail before touching any tenant when the named seeder doesn't exist.
+        seeders.select(self.seeder.as_deref())?;
+        let mut targets = Targets::new(&tenants, &self.selection)?;
+        let mut summary = Summary::default();
+        while let Some(chunk) = targets.next_chunk().await? {
+            for tenant in chunk {
+                let result = seed(&tenant, &seeders, self.seeder.as_deref()).await;
+                summary.record(console, tenant.key(), result);
+            }
+        }
+        Ok(summary.finish(console, "Seeded"))
+    }
+}
+
+/// Run `seeders` (or the one named `only`) as `tenant`, and say which ran.
+async fn seed(
+    tenant: &TenantEntry,
+    seeders: &crate::seeders::TenantSeeders,
+    only: Option<&str>,
+) -> laravel::Result<String> {
+    let selected = seeders.select(only)?;
+    let names: Vec<&str> = selected.iter().map(|(name, _)| *name).collect();
+    tenant
+        .run(async move {
+            for (_, seeder) in selected {
+                seeder().await?;
+            }
+            Ok(())
+        })
+        .await?;
+    Ok(if names.is_empty() {
+        "no seeders registered".to_owned()
+    } else {
+        format!("seeded {}", names.join(", "))
+    })
+}
+
+/// Drop each selected tenant's database, create it again, run every tenant migration and mark
+/// it ready, then optionally seed it. **Everything in the tenant's database is lost.**
+///
+/// It needs `--force`, runs only when `APP_ENV` is `local` or `testing` unless `--production` is
+/// given, refuses the central and template connections' databases, and refuses a database whose
+/// identity isn't the one stored for its tenant. Files on disks are kept. Database-per-tenant
+/// mode only.
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:migrate-fresh")]
+pub struct MigrateFreshTenants {
+    #[command(flatten)]
+    selection: Selection,
+    /// Confirm dropping every selected tenant's data. Nothing happens without it.
+    #[arg(long)]
+    force: bool,
+    /// Allow it outside the `local` and `testing` environments.
+    #[arg(long)]
+    production: bool,
+    /// Run the registered tenant seeders afterwards.
+    #[arg(long)]
+    seed: bool,
+}
+
+#[command]
+impl MigrateFreshTenants {
+    async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
+        require_database_mode("tenants:migrate-fresh")?;
+        if !self.force {
+            console.error("Refusing to drop and recreate tenant databases without --force.");
+            return Ok(1);
+        }
+        let environment = laravel::config().app.env.clone();
+        let safe = matches!(
+            environment,
+            laravel::config::app::Environment::Local | laravel::config::app::Environment::Testing
+        );
+        if !safe && !self.production {
+            console.error(format!(
+                "Refusing to run in the `{environment}` environment without --production."
+            ));
+            return Ok(1);
+        }
+        let seeders = if self.seed {
+            Some(laravel::resolve::<crate::seeders::TenantSeeders>().await?)
+        } else {
+            None
+        };
+        let mut targets = Targets::new(&tenants, &self.selection)?;
+        let mut summary = Summary::default();
+        while let Some(chunk) = targets.next_chunk().await? {
+            for tenant in chunk {
+                let mut result = Box::pin(fresh(&tenant, &tenants)).await;
+                if let (Ok(done), Some(seeders)) = (&mut result, &seeders) {
+                    // The tenant's stored identity changed: seed it as it's now stored.
+                    let reloaded = tenants.find(tenant.key()).await;
+                    match reloaded.and_then(|found| {
+                        found.ok_or_else(|| TenancyError::TenantNotFound.into_error())
+                    }) {
+                        Ok(fresh_tenant) => match seed(&fresh_tenant, seeders, None).await {
+                            Ok(seeded) => {
+                                done.push_str("; ");
+                                done.push_str(&seeded);
+                            }
+                            Err(error) => result = Err(error),
+                        },
+                        Err(error) => result = Err(error),
+                    }
+                }
+                summary.record(console, tenant.key(), result);
+            }
+        }
+        Ok(summary.finish(console, "Refreshed"))
+    }
+}
+
+/// Drop and recreate `tenant`'s database, then provision it.
+async fn fresh(tenant: &TenantEntry, tenants: &Tenants) -> laravel::Result<String> {
+    let config = with_config(Clone::clone)?;
+    let database = database_name(tenant.key())?;
+    // By name, then as the server sees it.
+    crate::protected::refuse(&config, &database).await?;
+    if AnyDatabaseManager::from_config()?.exists(&database).await? {
+        // Only the tenant's own database: an orphan isn't wiped in its name.
+        crate::provisioning::with_tenant_database(tenant, "tenants:migrate-fresh", |_| {
+            Box::pin(async { Ok(()) })
+        })
+        .await?;
+        crate::provisioning::drop_database(
+            tenant.key(),
+            tenant.connection_name(),
+            "tenants:migrate-fresh",
+            Some(tenants),
+            false,
+        )
+        .await?;
+    }
+    let report = crate::provisioning::provision(
+        tenant,
+        crate::provisioning::Steps {
+            create: true,
+            existing: crate::provisioning::Existing::Refuse,
+            migrate: true,
+        },
+        "tenants:migrate-fresh",
+        Some(tenants),
+    )
+    .await?;
+    Ok(if report.migrated.is_empty() {
+        format!("recreated {}; nothing to migrate", report.database)
+    } else {
+        format!(
+            "recreated {}; migrated {}",
+            report.database,
+            report.migrated.join(", ")
+        )
+    })
 }
 
 /// Show which tenant migrations have run, for each tenant.

@@ -10,7 +10,7 @@ use laravel_rust_tenancy::signed::ValidateTenantSignature;
 use laravel_rust_tenancy::{Mode, TenancyConfig, TenancyServiceProvider, Tenants};
 
 use crate::handlers;
-use crate::tenants::{Teams, tenant_migrations};
+use crate::tenants::{Teams, tenant_migrations, tenant_seeders};
 
 /// The proxies whose `X-Forwarded-*` headers the app trusts, from `TRUSTED_PROXIES`.
 #[derive(Debug, Clone, Default)]
@@ -81,6 +81,7 @@ pub fn configure() -> ApplicationBuilder {
         .with_services(|app| {
             app.instance(Tenants::new(Teams));
             app.instance(tenant_migrations());
+            app.instance(tenant_seeders());
         })
         .with_routing(|routing, _config| {
             routing.routes(|route: &mut Router| {

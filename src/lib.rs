@@ -67,6 +67,7 @@ mod provider;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
 pub mod provisioning;
 pub mod resolvers;
+pub mod seeders;
 pub mod signed;
 mod single_guard;
 mod sql;
@@ -107,4 +108,7 @@ mod doc_pages {
 
     #[doc = include_str!("../docs/features/maintenance.md")]
     struct Maintenance;
+
+    #[doc = include_str!("../docs/database/seeding-and-fresh.md")]
+    struct SeedingAndFresh;
 }

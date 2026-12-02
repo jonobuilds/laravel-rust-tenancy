@@ -890,6 +890,18 @@ pub(crate) async fn deprovision(
     operation: &'static str,
     tenants: Option<&Tenants>,
 ) -> laravel::Result<DeprovisionReport> {
+    drop_database(key, connection, operation, tenants, true).await
+}
+
+/// [`deprovision`], deleting the tenant's files on the configured disks only when
+/// `purge_files`: `tenants:migrate-fresh` recreates the database and keeps the files.
+pub(crate) async fn drop_database(
+    key: &TenantKey,
+    connection: &str,
+    operation: &'static str,
+    tenants: Option<&Tenants>,
+    purge_files: bool,
+) -> laravel::Result<DeprovisionReport> {
     require_database_mode(operation)?;
     let config = with_config(Clone::clone)?;
     let database = crate::driver::database_name(&config, key)?;
@@ -915,7 +927,11 @@ pub(crate) async fn deprovision(
         false
     };
     connections.forget(connection);
-    let deleted_storage = crate::storage::delete_for_deprovision(key).await?;
+    let deleted_storage = if purge_files {
+        crate::storage::delete_for_deprovision(key).await?
+    } else {
+        Vec::new()
+    };
     Ok(DeprovisionReport {
         database,
         dropped,

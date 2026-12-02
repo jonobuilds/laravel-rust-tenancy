@@ -1,6 +1,7 @@
 //! How the application finds its tenants, and the migrations every tenant database gets.
 
 use laravel_rust_tenancy::migrations::TenantMigrations;
+use laravel_rust_tenancy::seeders::TenantSeeders;
 use laravel_rust_tenancy::{tenant_finder, tenant_migration};
 
 use crate::models::Team;
@@ -21,6 +22,20 @@ pub fn tenant_migrations() -> TenantMigrations {
         "2026_12_02_000001_create_projects_table",
         tenant_migration!(create_projects_table::migrate),
     )
+}
+
+/// The seeders `tenants:seed` runs in every team's database.
+#[must_use]
+pub fn tenant_seeders() -> TenantSeeders {
+    TenantSeeders::new().add("welcome_project", welcome_project)
+}
+
+/// A first project for every team.
+async fn welcome_project() -> laravel::Result<()> {
+    crate::models::Project::create()
+        .name("Welcome to your team")
+        .await?;
+    Ok(())
 }
 
 #[path = "../database/tenant_migrations/2026_12_02_000001_create_projects_table.rs"]
