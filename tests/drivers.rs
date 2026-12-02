@@ -849,3 +849,172 @@ async fn the_write_guard_reads_each_dialects_quoting_comments_and_multi_table_wr
     })
     .await;
 }
+
+// ---------------------------------------------------------------------------------------------
+// The SQLite migration lock file: checked like the database file, removed by deprovision, and
+// never blocking forever after its holder crashes.
+// ---------------------------------------------------------------------------------------------
+
+fn lock_directory(label: &str) -> PathBuf {
+    support::sqlite_dir().join(format!("lock_{label}_{}", std::process::id()))
+}
+
+fn lock_app(label: &str) -> Application {
+    let directory = lock_directory(label);
+    std::fs::create_dir_all(&directory).unwrap();
+    sqlite_app_in(&std::fs::canonicalize(directory).unwrap())
+}
+
+fn lock_check_app() -> Application {
+    lock_app("check")
+}
+
+fn lock_remove_app() -> Application {
+    lock_app("remove")
+}
+
+fn lock_crash_app() -> Application {
+    lock_app("crash")
+}
+
+fn lock_tenants() -> laravel_rust_tenancy::Tenants {
+    laravel_rust_tenancy::Tenants::new(laravel_rust_tenancy::resolvers::find_with(
+        |key: laravel_rust_tenancy::TenantKey| async move { Ok(Some(Team(key.into()))) },
+    ))
+}
+
+/// The lock file goes through the same path check as the database file: a symlink or a hard
+/// link in its place is refused, and what it points at is left alone.
+#[cfg(unix)]
+#[laravel::test(app = lock_check_app)]
+async fn the_sqlite_lock_file_is_checked_like_the_database_file(_app: Application) {
+    let directory = std::fs::canonicalize(lock_directory("check")).unwrap();
+    let elsewhere = fresh_directory("lock_target");
+    let victim = elsewhere.join("victim");
+    std::fs::write(&victim, b"not yours").unwrap();
+
+    std::os::unix::fs::symlink(&victim, directory.join("tenancy_test_sym.sqlite-lock")).unwrap();
+    let error = lock_tenants()
+        .provision(&Team("sym".into()))
+        .await
+        .unwrap_err();
+    assert!(outside(&error), "{error}");
+
+    std::fs::hard_link(&victim, directory.join("tenancy_test_hard.sqlite-lock")).unwrap();
+    let error = lock_tenants()
+        .provision(&Team("hard".into()))
+        .await
+        .unwrap_err();
+    assert!(outside(&error), "{error}");
+
+    assert_eq!(std::fs::read(&victim).unwrap(), b"not yours");
+}
+
+/// Deprovisioning removes the lock file with the database and its other sidecars.
+#[laravel::test(app = lock_remove_app)]
+async fn deprovision_removes_the_sqlite_lock_file(_app: Application) {
+    let directory = std::fs::canonicalize(lock_directory("remove")).unwrap();
+    let team = Team("gone".into());
+    lock_tenants().provision(&team).await.unwrap();
+    assert!(
+        directory.join("tenancy_test_gone.sqlite-lock").exists(),
+        "provisioning took the lock"
+    );
+
+    assert!(lock_tenants().deprovision(&team).await.unwrap().dropped);
+    let left: Vec<_> = std::fs::read_dir(&directory)
+        .unwrap()
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name.starts_with("tenancy_test_gone"))
+        .collect();
+    assert_eq!(left, Vec::<String>::new());
+}
+
+/// The variable that turns [`sqlite_lock_holder`] into a lock holder.
+const LOCK_HOLDER_VAR: &str = "TENANCY_TEST_LOCK_HOLDER";
+
+/// Not a test of its own: the child process of
+/// `a_crashed_lock_holder_does_not_block_migrations_forever`. With `TENANCY_TEST_LOCK_HOLDER`
+/// set to a lock file, it takes the lock as the migrator does, says so, and waits to be killed.
+/// Without it, it does nothing.
+#[tokio::test]
+async fn sqlite_lock_holder() {
+    use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+    use laravel::db::sqlx::{self, Connection as _};
+
+    let Ok(path) = std::env::var(LOCK_HOLDER_VAR) else {
+        return;
+    };
+    let options = SqliteConnectOptions::new()
+        .filename(&path)
+        .create_if_missing(true);
+    let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE IF NOT EXISTS tenant_migration_lock (id INTEGER PRIMARY KEY CHECK (id = 1), acquired_at TEXT NOT NULL)")
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    sqlx::query("INSERT OR REPLACE INTO tenant_migration_lock (id, acquired_at) VALUES (1, CURRENT_TIMESTAMP)")
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    println!("LOCKED");
+    std::io::Write::flush(&mut std::io::stdout()).unwrap();
+    tokio::time::sleep(Duration::from_secs(300)).await;
+}
+
+/// A process that holds a tenant's lock and dies without releasing it (here, killed with
+/// SIGKILL) leaves its lock file, its row and a hot journal behind. Provisioning waits while it
+/// lives, and finishes once it's gone: the operating system drops a dead process's file locks.
+#[cfg(unix)]
+#[laravel::test(app = lock_crash_app)]
+async fn a_crashed_lock_holder_does_not_block_migrations_forever(_app: Application) {
+    use std::io::BufRead as _;
+
+    let directory = std::fs::canonicalize(lock_directory("crash")).unwrap();
+    let lock_file = directory.join("tenancy_test_crash.sqlite-lock");
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "sqlite_lock_holder",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(LOCK_HOLDER_VAR, &lock_file)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    while !line.contains("LOCKED") {
+        line.clear();
+        assert!(
+            stdout.read_line(&mut line).unwrap() > 0,
+            "the holder exited without taking the lock"
+        );
+    }
+
+    let tenants = lock_tenants();
+    let team = Team("crash".into());
+    let provision = tenants.provision(&team);
+    tokio::pin!(provision);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1500), &mut provision)
+            .await
+            .is_err(),
+        "provisioning didn't wait for the live holder"
+    );
+
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let report = tokio::time::timeout(Duration::from_secs(15), provision)
+        .await
+        .expect("provisioning was still blocked after the holder died")
+        .unwrap();
+    assert!(report.ready);
+    lock_tenants().deprovision(&team).await.unwrap();
+}
