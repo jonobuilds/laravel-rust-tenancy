@@ -2,7 +2,7 @@
 
 All notable changes to `laravel-rust-tenancy` are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/). Until 1.0, a minor version may change the public API. [UPGRADE.md](UPGRADE.md) says what to change when you upgrade.
 
-## [0.1.0-beta.1] - Unreleased
+## [0.1.0-beta.1] - 2026-12-02
 
 The first release. Requires `laravel-rust` `=0.1.4` and Rust 1.99. Database-per-tenant mode is the supported mode; single-database mode is experimental until row-level security in 0.2.
 
