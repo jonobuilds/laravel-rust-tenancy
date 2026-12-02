@@ -746,6 +746,28 @@ impl TenantResolver for PathResolver {
     }
 }
 
+/// `finder.find(key)`, refusing a tenant whose key isn't exactly `key`. Every lookup by key in the
+/// package goes through it, so a finder that matches by a collation (case, accents, trailing
+/// spaces) or by mistake returns another tenant can't make one key run as another.
+pub(crate) async fn find_exact<F: TenantFinder>(
+    finder: &F,
+    key: &TenantKey,
+) -> laravel::Result<Option<F::Tenant>> {
+    let Some(tenant) = finder.find(key).await? else {
+        return Ok(None);
+    };
+    let returned = tenant.tenant_key();
+    if returned == key.as_str() {
+        Ok(Some(tenant))
+    } else {
+        Err(crate::TenancyError::FinderReturnedOtherTenant {
+            requested: key.to_string(),
+            returned: returned.chars().take(64).collect(),
+        }
+        .into_error())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use laravel::http::{HeaderMap, HeaderValue};

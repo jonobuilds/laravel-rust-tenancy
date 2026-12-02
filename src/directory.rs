@@ -157,7 +157,7 @@ impl<F: TenantFinder> Directory for F {
         key: &'a TenantKey,
     ) -> BoxFuture<'a, laravel::Result<Option<TenantEntry>>> {
         Box::pin(async move {
-            TenantFinder::find(self, key)
+            crate::resolvers::find_exact(self, key)
                 .await?
                 .map(TenantEntry::new)
                 .transpose()

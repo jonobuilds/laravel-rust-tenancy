@@ -526,6 +526,61 @@ async fn a_tenant_from_before_markers_is_adopted_only_by_record_identity(app: Ap
     rows().remove(&key);
 }
 
+fn lax_app() -> Application {
+    // A finder that matches keys loosely and returns another tenant: `acme` for `acme-x`.
+    let lax = || {
+        laravel_rust_tenancy::resolvers::find_with(|key: TenantKey| async move {
+            Ok(Some(Team(key.as_str().trim_end_matches("-x").to_owned())))
+        })
+    };
+    support::database_builder(&url_or_unreachable(), |_| {})
+        .with_services(move |app| {
+            app.instance(Tenants::new(lax()));
+        })
+        .with_routing(move |routing, _config| {
+            routing.routes(move |route: &mut laravel::routing::Router| {
+                route
+                    .middleware(laravel_rust_tenancy::middleware::InitializeTenancy::new(
+                        laravel_rust_tenancy::resolvers::HeaderResolver::new(),
+                        lax(),
+                    ))
+                    .group(|route| {
+                        route.get("/key", || async { tenancy::require_key() });
+                    });
+            });
+        })
+        .create()
+}
+
+/// A finder asked for one key that returns a tenant with another is refused, by requests and by
+/// `Tenants::find`: a key never runs as another tenant, whatever the finder's lookup matched.
+#[laravel::test(app = lax_app)]
+async fn a_finder_that_returns_another_tenant_is_refused(app: Application) {
+    use laravel::testing::MakesHttpRequests as _;
+    let other = |error: &laravel::Error| {
+        is(error, |error| {
+            matches!(error, TenancyError::FinderReturnedOtherTenant { .. })
+        })
+    };
+    let error = tenants()
+        .await
+        .find(&TenantKey::parse("acme-x").unwrap())
+        .await
+        .unwrap_err();
+    assert!(other(&error), "{error:?}");
+    let response = app.get("/key").header("x-tenant", "acme-x").await;
+    assert_eq!(response.status().as_u16(), 500, "{}", response.text());
+    // Exact matches still work (the database isn't needed to refuse; this one isn't provisioned).
+    assert!(
+        tenants()
+            .await
+            .find(&TenantKey::parse("acme").unwrap())
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
 /// A tenant that doesn't track identities behaves as in 0.1.0-beta.3, finder or not.
 #[laravel::test(app = app)]
 async fn untracked_tenants_are_unchanged(_app: Application) {

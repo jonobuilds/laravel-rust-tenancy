@@ -108,7 +108,8 @@ pub struct TenantDomain {
     /// The row's id.
     pub id: i64,
     /// The host, as [`normalize_host`](crate::resolvers::normalize_host) gives it: lower case,
-    /// without a port or trailing dot.
+    /// without a port or trailing dot, and only ASCII letters, digits, `.` and `-` (an
+    /// internationalised domain in its punycode form).
     pub domain: String,
     /// The key of the tenant it belongs to.
     pub tenant_key: String,
@@ -126,8 +127,10 @@ impl TenantDomain {
     ///
     /// [`TenancyError::InvalidKey`](crate::TenancyError::InvalidKey) for an invalid key,
     /// [`TenancyError::DomainNotAllowed`](crate::TenancyError::DomainNotAllowed) for an empty
-    /// host or one of the [central domains](crate::TenancyConfig::central_domains) (compared
-    /// after normalising), or the insert's error, such as a domain that's taken.
+    /// host, one with anything but ASCII letters, digits, `.` and `-` (attach an
+    /// internationalised domain in its punycode form, `xn--…`), or one of the
+    /// [central domains](crate::TenancyConfig::central_domains) (compared after normalising),
+    /// or the insert's error, such as a domain that's taken.
     pub async fn attach(domain: &str, key: &str) -> laravel::Result<Self> {
         let key = TenantKey::parse(key)?;
         let domain = crate::resolvers::normalize_host(domain);
@@ -150,28 +153,46 @@ impl TenantDomain {
 ///
 /// # Errors
 ///
-/// Returns the query's error. An empty host and the
+/// Returns the query's error. An empty host, a host that [`TenantDomain::attach`] would refuse
+/// (such as one that isn't ASCII) and the
 /// [central domains](crate::TenancyConfig::central_domains) never resolve to a tenant, whatever
-/// the table holds.
+/// the table holds. The row the database returns must hold exactly the host, byte for byte,
+/// whatever the column's collation.
 pub async fn find_domain(host: String) -> laravel::Result<Option<String>> {
     let host = crate::resolvers::normalize_host(&host);
     if refused(&host)?.is_some() {
         return Ok(None);
     }
-    let row = Box::pin(tenancy::central(async move {
+    let wanted = host.clone();
+    let rows = Box::pin(tenancy::central(async move {
         TenantDomain::query()
-            .filter(TenantDomain::domain.eq(host))
-            .first()
+            .filter(TenantDomain::domain.eq(wanted))
+            .get()
             .await
     }))
     .await?;
-    Ok(row.map(|row| row.tenant_key))
+    Ok(rows
+        .into_iter()
+        .find(|row| row.domain == host)
+        .map(|row| row.tenant_key))
 }
 
 /// Why a normalised host can't be a tenant's domain, if it can't.
 fn refused(host: &str) -> laravel::Result<Option<&'static str>> {
     if host.is_empty() {
         return Ok(Some("the host is empty"));
+    }
+    if !host.is_ascii() {
+        return Ok(Some(
+            "it isn't ASCII; attach an internationalised domain in its punycode form (xn--…)",
+        ));
+    }
+    if !host.bytes().all(|byte| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'-')
+    }) {
+        return Ok(Some(
+            "it isn't a host name: only ASCII letters, digits, '.' and '-' are allowed",
+        ));
     }
     if crate::config::with_config(|config| config.is_central_domain(host))? {
         return Ok(Some("it's a central domain"));

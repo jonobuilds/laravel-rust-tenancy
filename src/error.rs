@@ -218,6 +218,16 @@ pub enum TenancyError {
     #[error("the tenant finder can't enumerate tenants; implement `TenantFinder::chunk`")]
     NotEnumerable,
 
+    /// A finder asked for one key returned a tenant with another, such as a lookup that matched
+    /// by a case- or accent-insensitive collation. Refused: a key never runs as another tenant.
+    #[error("the tenant finder returned tenant `{returned}` when asked for `{requested}`")]
+    FinderReturnedOtherTenant {
+        /// The key asked for.
+        requested: String,
+        /// The key of the tenant it returned.
+        returned: String,
+    },
+
     /// A finder's chunk wasn't in ascending key order after its cursor.
     #[error("tenant finder chunk out of order: `{key}` doesn't sort after `{after}`")]
     ChunkOutOfOrder {
@@ -674,6 +684,7 @@ impl TenancyError {
             | Self::TenantIsCentral { .. }
             | Self::DatabaseMismatch { .. }
             | Self::ChunkOutOfOrder { .. }
+            | Self::FinderReturnedOtherTenant { .. }
             | Self::NotPostgres { .. }
             | Self::WrongDriver { .. }
             | Self::MixedDrivers { .. }

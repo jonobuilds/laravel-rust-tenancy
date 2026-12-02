@@ -108,13 +108,22 @@ fn central() -> laravel::Result<AnyConnection> {
 /// `key`'s stored credentials, decrypted, or `None` when it has no user.
 pub(crate) async fn credentials(key: &TenantKey) -> laravel::Result<Option<Credentials>> {
     let row = central()?
-        .query("SELECT username, password FROM tenant_database_users WHERE tenant_key = ?")
+        .query(
+            "SELECT tenant_key, username, password FROM tenant_database_users WHERE tenant_key = ?",
+        )
         .bind(key.as_str())
         .select_one()
         .await?;
     let Some(row) = row else {
         return Ok(None);
     };
+    // Exactly this key's row, whatever the column's collation.
+    if row.try_get::<String>("tenant_key")? != key.as_str() {
+        return Err(TenancyError::MySqlTenantUsers {
+            reason: format!("the credentials row found for tenant `{key}` has another key"),
+        }
+        .into_error());
+    }
     let username: String = row.try_get("username")?;
     let encrypted: String = row.try_get("password")?;
     let password = laravel::crypt::decrypt_string(&encrypted).map_err(|error| {

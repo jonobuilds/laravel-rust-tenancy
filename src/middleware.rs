@@ -96,7 +96,7 @@ impl<R: TenantResolver, F: TenantFinder> InitializeTenancy<R, F> {
             return Ok(None);
         };
 
-        self.finder.find(&key).await
+        crate::resolvers::find_exact(&self.finder, &key).await
     }
 }
 

@@ -1387,7 +1387,6 @@ async fn sound_a_token_works_once_on_its_own_tenants_host_and_nowhere_else(app: 
 /// `acme-….test` resolves to, and the owner of `acme-….test` can't attach it: the unique index
 /// says it's taken. The key column got a binary collation after R4-14; this one didn't.
 #[laravel::test(app = domain_app)]
-#[ignore = "R5-7: fails on MySQL; passes on PostgreSQL and SQLite"]
 async fn r5_7_a_lookalike_domain_resolves_another_tenants_host(app: Application) {
     let Some(url) = database_url("r5_7") else {
         return;
@@ -1400,7 +1399,25 @@ async fn r5_7_a_lookalike_domain_resolves_another_tenants_host(app: Application)
         let pid = std::process::id();
         let (lookalike, real) = (format!("àcmé-{pid}.test"), format!("acme-{pid}.test"));
 
-        TenantDomain::attach(&lookalike, &attacker).await.unwrap();
+        // Fixed: `attach` takes ASCII host names only, and says to use punycode.
+        let refused = TenantDomain::attach(&lookalike, &attacker).await;
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("punycode")),
+            "{refused:?}"
+        );
+        // A row written around `attach` (raw SQL, an older release) still can't capture the host:
+        // the column compares bytes, and `find_domain` checks the row it gets.
+        let (planted, owner) = (lookalike.clone(), attacker.clone());
+        Box::pin(tenancy::central(async move {
+            TenantDomain::create()
+                .domain(planted)
+                .tenant_key(owner)
+                .await
+        }))
+        .await
+        .unwrap();
         let resolved = default_tenant::find_domain(real.clone()).await.unwrap();
         let claim = TenantDomain::attach(&real, &victim).await;
         assert!(
