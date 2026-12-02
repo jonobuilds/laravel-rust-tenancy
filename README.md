@@ -26,8 +26,18 @@ Unreleased, in development (working title). The design is in [SPEC.md](SPEC.md),
 ## Requirements
 
 - Rust 1.99 or newer
-- `laravel-rust` pinned to `=0.1.4`
+- `laravel-rust` `=0.1.4` (see [Versions](#versions))
 - PostgreSQL
+
+## Versions
+
+Each release of `laravel-tenancy` supports exactly one `laravel-rust` version, and pins it with `=`. The package relies on a few hidden framework APIs and on framework behaviour that can change in a patch release while Laravel Rust is in beta, so a version it hasn't been checked against isn't allowed to build.
+
+| `laravel-tenancy` | `laravel-rust` |
+|---|---|
+| 0.1.0-beta.1 | 0.1.4 |
+
+**A new `laravel-rust` release needs a new `laravel-tenancy` release**, made by working through the [re-pin checklist](UPGRADE.md#re-pinning-laravel-rust-for-maintainers). Upgrade the two together.
 
 ## Quick start: database per tenant
 
