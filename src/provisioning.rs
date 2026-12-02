@@ -70,6 +70,8 @@ pub(crate) struct Marker {
     pub(crate) readiness: Readiness,
     /// `None` for a database marked before identities existed, or with no marker.
     pub(crate) identity: Option<String>,
+    /// The tenant's maintenance, when it's down: see [`maintenance`](crate::maintenance).
+    pub(crate) maintenance: Option<crate::maintenance::Maintenance>,
 }
 
 /// The current database's marker.
@@ -92,6 +94,7 @@ pub(crate) async fn marker(connection: &AnyConnection) -> laravel::Result<Marker
             Err(_) if !has_column(connection, "identity").await? => None,
             Err(error) => return Err(error),
         };
+        let maintenance = crate::maintenance::read(connection).await?;
         return Ok(Marker {
             readiness: if status.as_deref() == Some("ready") {
                 Readiness::Ready
@@ -99,6 +102,7 @@ pub(crate) async fn marker(connection: &AnyConnection) -> laravel::Result<Marker
                 Readiness::Provisioning
             },
             identity,
+            maintenance,
         });
     }
     // No marker. A PostgreSQL tenant provisioned before 0.1.0-beta.3 has none; it counts as
@@ -114,6 +118,7 @@ pub(crate) async fn marker(connection: &AnyConnection) -> laravel::Result<Marker
             Readiness::Unprovisioned
         },
         identity: None,
+        maintenance: None,
     })
 }
 
@@ -580,11 +585,8 @@ pub(crate) async fn provision(
     Box::pin(crate::protected::refuse(&config, &database)).await?;
     let created = prepare_database(&database, steps).await?;
     // Its own MySQL user before anything connects to it as the tenant.
-    let made_user = if uses_mysql_users(&config)? {
-        Box::pin(crate::mysql_users::create(tenant.key(), &database)).await?
-    } else {
-        false
-    };
+    let made_user = uses_mysql_users(&config)?
+        && Box::pin(crate::mysql_users::create(tenant.key(), &database)).await?;
 
     let migrations = if steps.migrate {
         laravel::resolve::<TenantMigrations>()
@@ -606,8 +608,8 @@ pub(crate) async fn provision(
         created,
         tenants: tenants.cloned(),
     };
-    // The registration this run used, and the marker's identity once ready.
-    let registration = Arc::new(Mutex::new((None::<u64>, None::<String>)));
+    // The registration this run used, and the marker once it carries its identity.
+    let registration = Arc::new(Mutex::new((None::<u64>, None::<Marker>)));
     let noted = Arc::clone(&registration);
     let result = tenant
         .run_provisioning(Box::pin(async move {
@@ -630,9 +632,9 @@ pub(crate) async fn provision(
                 }
                 // Stored before migrating: a run that fails part-way is resumed under this
                 // identity, and requests see a tenant that isn't ready rather than a mismatch.
-                let identity = marker(&connection).await?.identity;
-                owner.store(identity.as_deref()).await?;
-                noted.lock().unwrap_or_else(PoisonError::into_inner).1 = identity;
+                let now = marker(&connection).await?;
+                owner.store(now.identity.as_deref()).await?;
+                noted.lock().unwrap_or_else(PoisonError::into_inner).1 = Some(now);
                 if let Some(migrations) = &migrations {
                     let applied = migrations.run_pending(&connection, &mut |_| {}).await?;
                     recorded
@@ -653,12 +655,14 @@ pub(crate) async fn provision(
         .await;
 
     let connections: Arc<TenantConnections> = laravel::resolve::<TenantConnections>().await?.into();
-    let (generation, identity) =
+    let (generation, now) =
         std::mem::take(&mut *registration.lock().unwrap_or_else(PoisonError::into_inner));
+    let (identity, maintenance) = now.map_or((None, None), |now| (now.identity, now.maintenance));
     match result {
         Ok(()) => {
             if migrate && let Some(generation) = generation {
-                connections.mark_ready(tenant.connection_name(), generation, identity.clone());
+                let name = tenant.connection_name();
+                connections.mark_ready(name, generation, identity.clone(), maintenance);
             }
             let migrated = std::mem::take(&mut *ran.lock().unwrap_or_else(PoisonError::into_inner));
             Ok(ProvisionReport {
@@ -708,7 +712,7 @@ pub(crate) async fn mark_existing_ready(
         .await
         .ok()
         .map(Arc::<TenantMigrations>::from);
-    let registration = Arc::new(Mutex::new((None::<u64>, None::<String>)));
+    let registration = Arc::new(Mutex::new((None::<u64>, None::<Marker>)));
     let noted = Arc::clone(&registration);
     let owner = Owner {
         key: tenant.key().clone(),
@@ -741,9 +745,9 @@ pub(crate) async fn mark_existing_ready(
                     }
                 }
                 mark_ready(&connection).await?;
-                let identity = marker(&connection).await?.identity;
-                owner.store(identity.as_deref()).await?;
-                noted.lock().unwrap_or_else(PoisonError::into_inner).1 = identity;
+                let now = marker(&connection).await?;
+                owner.store(now.identity.as_deref()).await?;
+                noted.lock().unwrap_or_else(PoisonError::into_inner).1 = Some(now);
                 Ok::<_, laravel::Error>(())
             }
             .await;
@@ -753,11 +757,13 @@ pub(crate) async fn mark_existing_ready(
         }))
         .await;
     let connections: Arc<TenantConnections> = laravel::resolve::<TenantConnections>().await?.into();
-    let (generation, identity) =
+    let (generation, now) =
         std::mem::take(&mut *registration.lock().unwrap_or_else(PoisonError::into_inner));
     match (result, generation) {
         (Ok(()), Some(generation)) => {
-            connections.mark_ready(tenant.connection_name(), generation, identity);
+            let (identity, maintenance) =
+                now.map_or((None, None), |now| (now.identity, now.maintenance));
+            connections.mark_ready(tenant.connection_name(), generation, identity, maintenance);
             Ok(format!("marked {database} ready"))
         }
         (Ok(()), None) => Ok(format!("marked {database} ready")),

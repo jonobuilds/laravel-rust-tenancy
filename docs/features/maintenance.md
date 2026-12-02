@@ -21,7 +21,14 @@ Without `--tenant`, both commands walk every tenant the `Tenants` finder knows.
 
 ## Where the state lives
 
-In the tenant's provisioning marker (`tenant_provisioning`), in the tenant's own database, as `maintenance_since`, `maintenance_message` and `maintenance_retry_after`. Every process reads it when it enters the tenant for a request or a job, so taking a tenant down takes effect on every web server and worker at their next request for it, with no cache to clear. That costs one small query per request, on the tenant's connection. It's read with the readiness marker, so `check_tenant_readiness = false` (for tests that never connect) turns it off too.
+In the tenant's provisioning marker (`tenant_provisioning`), in the tenant's own database, as `maintenance_since`, `maintenance_message` and `maintenance_retry_after`. Each process reads it **with the rest of the marker**: when it registers the tenant's connection, and at each [revalidation](/database/creating-and-removing-tenants#readiness-is-per-process), every `readiness_revalidate_interval` (30 seconds by default). So:
+
+- `tenants:down` and `tenants:up` take effect **at once in the process that runs them**;
+- in **other processes** (your web servers and queue workers), they take effect **within the revalidation interval**, at no cost per request.
+
+If that's too slow, set `check_tenant_maintenance_per_request = true`: every request and job then reads the state with one small query on the tenant's connection, and another process's change is seen on its next request. Shortening `readiness_revalidate_interval` is the middle ground.
+
+The state is read with the readiness marker, so `check_tenant_readiness = false` (for tests that never connect) turns it off too.
 
 Markers made by 0.1.0-beta.4 have the columns from the start. An older marker gets them the first time the tenant goes down, or when `tenants:migrate` next marks it; until then it simply isn't down.
 

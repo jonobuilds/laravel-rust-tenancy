@@ -35,7 +35,7 @@ Nothing changes until you opt in. The package logs a warning once per process th
 
 ### Likely
 
-- **`InitializeTenancy` runs one more query per request** in database-per-tenant mode, to read the tenant's maintenance state.
+- **`tenants:down` reaches other processes within `readiness_revalidate_interval`** (30 seconds by default). Set `check_tenant_maintenance_per_request = true` to read the state on every request instead, at one query each.
 - **`check_tenant_readiness = false`** now also turns off the maintenance check.
 - **Code that builds `TenancyConfig`, `ProvisionReport` or `DeprovisionReport` field by field** keeps compiling (they're `#[non_exhaustive]`); new fields default as before.
 

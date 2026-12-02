@@ -157,6 +157,12 @@ pub struct TenancyConfig {
     /// [`mysql_tenant_users`](Self::mysql_tenant_users) on MySQL, where the server refuses
     /// other databases itself; the application refuses to boot otherwise.
     pub sql_backstop: bool,
+    /// Read a tenant's [maintenance](crate::maintenance) state on every request and job, with
+    /// one query on its connection. Off by default: each process reads it with the rest of the
+    /// marker, at registration and every
+    /// [`readiness_revalidate_interval`](Self::readiness_revalidate_interval), so `tenants:down`
+    /// reaches other processes within that interval.
+    pub check_tenant_maintenance_per_request: bool,
 }
 
 impl Default for TenancyConfig {
@@ -204,6 +210,7 @@ impl Default for TenancyConfig {
             mysql_tenant_user_host: "%".into(),
             mysql_tenant_user_prefix: "tnt_".into(),
             sql_backstop: true,
+            check_tenant_maintenance_per_request: false,
         }
     }
 }

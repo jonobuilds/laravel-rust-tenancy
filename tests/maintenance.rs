@@ -111,41 +111,55 @@ fn queue_key() -> String {
     process_key("q_maintenance")
 }
 
+/// How long a registered tenant connection is trusted before it's checked again, here.
+const INTERVAL: std::time::Duration = std::time::Duration::from_millis(1500);
+
 fn app() -> Application {
+    app_with(false)
+}
+
+fn per_request_app() -> Application {
+    app_with(true)
+}
+
+fn app_with(per_request: bool) -> Application {
     let url = url_or_unreachable();
     let queue_url = support::with_database_name(&url, &format!("{PREFIX}{}", queue_key()));
-    database_builder(&url, |_| {})
-        .with_config(move |config, _env| {
-            let mut connection = ConnectionConfig::new(queue_url).acquire_timeout(5.seconds());
-            connection.max_connections = 4;
-            config.database.add_connection(QUEUE_DB, connection);
-            config.queue.default = "database".into();
-            for connection in config.queue.connections.values_mut() {
-                if let queue::ConnectionConfig::Database(connection) = connection {
-                    connection.connection = Some(QUEUE_DB.into());
-                }
+    database_builder(&url, move |config| {
+        config.readiness_revalidate_interval = INTERVAL;
+        config.check_tenant_maintenance_per_request = per_request;
+    })
+    .with_config(move |config, _env| {
+        let mut connection = ConnectionConfig::new(queue_url).acquire_timeout(5.seconds());
+        connection.max_connections = 4;
+        config.database.add_connection(QUEUE_DB, connection);
+        config.queue.default = "database".into();
+        for connection in config.queue.connections.values_mut() {
+            if let queue::ConnectionConfig::Database(connection) = connection {
+                connection.connection = Some(QUEUE_DB.into());
             }
-            if let queue::FailedJobs::Database(failed) = &mut config.queue.failed {
-                failed.connection = Some(QUEUE_DB.into());
-            }
-            config.queue.batches.connection = Some(QUEUE_DB.into());
-        })
-        .with_services(|app| {
-            app.instance(Tenants::new(Listed));
-        })
-        .with_routing(|routing, _config| {
-            routing.routes(|route: &mut Router| {
-                route
-                    .middleware(InitializeTenancy::new(HeaderResolver::new(), teams()))
-                    .group(|route| {
-                        route.get("/hello", || async {
-                            HANDLED.fetch_add(1, Ordering::SeqCst);
-                            tenancy::require_key()
-                        });
+        }
+        if let queue::FailedJobs::Database(failed) = &mut config.queue.failed {
+            failed.connection = Some(QUEUE_DB.into());
+        }
+        config.queue.batches.connection = Some(QUEUE_DB.into());
+    })
+    .with_services(|app| {
+        app.instance(Tenants::new(Listed));
+    })
+    .with_routing(|routing, _config| {
+        routing.routes(|route: &mut Router| {
+            route
+                .middleware(InitializeTenancy::new(HeaderResolver::new(), teams()))
+                .group(|route| {
+                    route.get("/hello", || async {
+                        HANDLED.fetch_add(1, Ordering::SeqCst);
+                        tenancy::require_key()
                     });
-            });
-        })
-        .create()
+                });
+        });
+    })
+    .create()
 }
 
 fn single_app() -> Application {
@@ -251,7 +265,7 @@ async fn a_tenant_in_maintenance_is_refused_and_its_jobs_wait(app: Application) 
         assert_eq!(count("SELECT COUNT(*) FROM failed_jobs").await, 0);
 
         // The state is in the tenant's database, so it follows the tenant across processes:
-        // another process writing the marker takes effect on this one's next request.
+        // another process writing the marker takes effect here at the next revalidation.
         let database = support::database_name(
             laravel::config().section::<laravel_rust_tenancy::TenancyConfig>(),
             &b,
@@ -266,6 +280,9 @@ async fn a_tenant_in_maintenance_is_refused_and_its_jobs_wait(app: Application) 
             .statement()
             .await
             .unwrap();
+        // Within the interval this process still has it down; after it, up.
+        hello(&app, &b).await.assert_status(503);
+        tokio::time::sleep(INTERVAL + std::time::Duration::from_millis(200)).await;
         hello(&app, &b).await.assert_status(200);
         direct
             .query(support::q(
@@ -274,6 +291,8 @@ async fn a_tenant_in_maintenance_is_refused_and_its_jobs_wait(app: Application) 
             .statement()
             .await
             .unwrap();
+        hello(&app, &b).await.assert_status(200);
+        tokio::time::sleep(INTERVAL + std::time::Duration::from_millis(200)).await;
         hello(&app, &b).await.assert_status(503);
 
         // A marker from before 0.1.0-beta.4 has no maintenance columns: the tenant isn't down,
@@ -317,4 +336,39 @@ async fn single_database_mode_refuses_maintenance(app: Application) {
     app.command("tenants:up --tenant=acme")
         .await
         .assert_exit_code(1);
+}
+
+/// With `check_tenant_maintenance_per_request`, another process's change is seen on the next
+/// request, without waiting for the revalidation interval.
+#[laravel::test(app = per_request_app)]
+async fn per_request_checking_sees_another_process_at_once(app: Application) {
+    let Some(url) = database_url("per_request_checking_sees_another_process_at_once") else {
+        return;
+    };
+    let direct_url = url.clone();
+    support::with_keys(&url, vec![process_key("mnt_now")], |teams| async move {
+        let key = teams[0].0.clone();
+        hello(&app, &key).await.assert_status(200);
+        let database = support::database_name(
+            laravel::config().section::<laravel_rust_tenancy::TenancyConfig>(),
+            &key,
+        );
+        let direct = support::direct_connection(&direct_url, &database);
+        direct
+            .query(support::q(
+                "UPDATE tenant_provisioning SET maintenance_since = '2026-12-03T00:00:00Z' WHERE id = 1",
+            ))
+            .statement()
+            .await
+            .unwrap();
+        hello(&app, &key).await.assert_status(503);
+        direct
+            .query("UPDATE tenant_provisioning SET maintenance_since = NULL WHERE id = 1")
+            .statement()
+            .await
+            .unwrap();
+        hello(&app, &key).await.assert_status(200);
+        direct.close().await;
+    })
+    .await;
 }

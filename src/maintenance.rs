@@ -5,9 +5,14 @@
 //! jobs are released back onto the queue instead of running or failing. Other tenants carry on.
 //!
 //! The state lives in the tenant's own database, in its provisioning marker
-//! (`tenant_provisioning`), so it follows the tenant across processes: every web server and
-//! worker reads it when it enters the tenant. That's one small query per request and per job,
-//! on the tenant's connection.
+//! (`tenant_provisioning`), so it follows the tenant across processes. Each process reads it with
+//! the rest of the marker: when it registers the tenant's connection, and at each revalidation
+//! ([`readiness_revalidate_interval`](crate::TenancyConfig::readiness_revalidate_interval), 30
+//! seconds by default). So `tenants:down` takes effect at once in the process that ran it, and
+//! in other processes **within the revalidation interval**, at no cost per request. Set
+//! [`check_tenant_maintenance_per_request`](crate::TenancyConfig::check_tenant_maintenance_per_request)
+//! to read it on every request and job instead: one small query each, on the tenant's
+//! connection.
 //!
 //! Put tenants down and up with the `tenants:down` and `tenants:up` commands, or with [`down`]
 //! and [`up`]:
@@ -77,22 +82,43 @@ impl Maintenance {
     }
 }
 
-/// In database-per-tenant mode inside a tenant scope, the current tenant's maintenance, read from
-/// its marker on its connection; `None` when it isn't down, outside a tenant scope, in
-/// single-database mode, and with
+/// In database-per-tenant mode inside a tenant scope, the current tenant's maintenance: as its
+/// connection's registration last read it from the marker (at registration or revalidation),
+/// or read now with
+/// [`check_tenant_maintenance_per_request`](crate::TenancyConfig::check_tenant_maintenance_per_request).
+/// `None` when it isn't down, outside a tenant scope, in single-database mode, and with
 /// [`check_tenant_readiness`](crate::TenancyConfig::check_tenant_readiness) off.
 pub(crate) async fn current() -> laravel::Result<Option<Maintenance>> {
     // The state is in the marker the readiness check reads; with that check off (tests that
     // never connect), there's nothing to read it from.
-    let checked =
-        with_config(|config| config.mode == Mode::Database && config.check_tenant_readiness)?;
+    let (checked, per_request) = with_config(|config| {
+        (
+            config.mode == Mode::Database && config.check_tenant_readiness,
+            config.check_tenant_maintenance_per_request,
+        )
+    })?;
     if !checked {
         return Ok(None);
     }
-    if tenancy::current_connection()?.is_none() {
+    let Some(name) = tenancy::current_connection()? else {
         return Ok(None);
+    };
+    if per_request {
+        return read(&laravel::db::default_connection()?).await;
     }
-    read(&laravel::db::default_connection()?).await
+    let connections = laravel::resolve::<crate::connections::TenantConnections>().await?;
+    Ok(connections.maintenance_of(&name, tenancy::current_registration()))
+}
+
+/// This process's registration of `tenant` learns `maintenance` at once.
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
+async fn note_locally(
+    tenant: &crate::TenantEntry,
+    maintenance: Option<Maintenance>,
+) -> laravel::Result<()> {
+    let connections = laravel::resolve::<crate::connections::TenantConnections>().await?;
+    connections.set_maintenance(tenant.connection_name(), maintenance);
+    Ok(())
 }
 
 /// Fail with [`TenancyError::TenantInMaintenance`] when the current tenant is down.
@@ -186,6 +212,8 @@ async fn has_columns(connection: &AnyConnection) -> laravel::Result<bool> {
 pub async fn down(tenant: &crate::TenantEntry, maintenance: Maintenance) -> laravel::Result<()> {
     crate::provisioning::require_database_mode("tenants:down")?;
     let since = laravel::now().timestamp().to_string();
+    let mut noted = maintenance.clone();
+    noted.since = Some(since.clone());
     crate::provisioning::with_tenant_database(tenant, "tenants:down", move |connection| {
         Box::pin(async move {
             add_columns(&connection).await?;
@@ -209,7 +237,8 @@ pub async fn down(tenant: &crate::TenantEntry, maintenance: Maintenance) -> lara
             Ok(())
         })
     })
-    .await
+    .await?;
+    note_locally(tenant, Some(noted)).await
 }
 
 /// Bring `tenant` out of maintenance. Returns whether it was down.
@@ -235,6 +264,7 @@ pub async fn up(tenant: &crate::TenantEntry) -> laravel::Result<bool> {
         })
     })
     .await?;
+    note_locally(tenant, None).await?;
     Ok(was.load(std::sync::atomic::Ordering::SeqCst))
 }
 

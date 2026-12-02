@@ -78,6 +78,9 @@ struct Check {
     /// Queries started on the connection that haven't reported success: failed, or still
     /// running. Read when no scope holds the connection.
     pending: u64,
+    /// The tenant's maintenance, read from its marker at registration and at each revalidation:
+    /// see [`maintenance`](crate::maintenance).
+    maintenance: Option<crate::maintenance::Maintenance>,
     /// On SQLite, the tenant file's path and identity at registration, checked on every entry.
     #[cfg(feature = "sqlite")]
     file: Option<(
@@ -187,7 +190,10 @@ impl TenantConnections {
             None
         };
         let tenant = tenant_config(template, &target, config, credentials.as_ref())?;
-        let identity = Box::pin(check_new(&target, &tenant, key, config, purpose, stored)).await?;
+        let Checked {
+            identity,
+            maintenance,
+        } = Box::pin(check_new(&target, &tenant, key, config, purpose, stored)).await?;
 
         let mut state = self.lock();
         // Another request may have registered the connection while this one verified it.
@@ -224,6 +230,7 @@ impl TenantConnections {
             verify_name: config.verify_tenant_database,
             checked: std::time::Instant::now(),
             pending: 0,
+            maintenance,
             #[cfg(feature = "sqlite")]
             file: target.path.clone().map(|path| {
                 let identity = crate::database::sqlite::identity(&path);
@@ -278,8 +285,8 @@ impl TenantConnections {
                     break;
                 }
                 Some(Ok(Looked::Due { generation, check })) => {
-                    if Box::pin(still_the_same(&check)).await {
-                        self.checked(name, generation);
+                    if let Some(maintenance) = Box::pin(still_the_same(&check)).await {
+                        self.checked(name, generation, maintenance);
                     } else {
                         self.forget_generation(name, generation);
                         break;
@@ -356,12 +363,46 @@ impl TenantConnections {
     }
 
     /// Record that the registration `generation` of `name` was checked just now.
-    fn checked(&self, name: &str, generation: u64) {
+    fn checked(
+        &self,
+        name: &str,
+        generation: u64,
+        maintenance: Option<crate::maintenance::Maintenance>,
+    ) {
         if let Some(entry) = self.lock().entries.get_mut(name)
             && entry.generation == generation
         {
             entry.check.checked = std::time::Instant::now();
             entry.check.pending = 0;
+            entry.check.maintenance = maintenance;
+        }
+    }
+
+    /// The maintenance recorded for the registration `generation` of `name`, as its marker said
+    /// at registration or at the last revalidation; `None` when it isn't down or isn't
+    /// registered.
+    pub(crate) fn maintenance_of(
+        &self,
+        name: &str,
+        generation: Option<u64>,
+    ) -> Option<crate::maintenance::Maintenance> {
+        let state = self.lock();
+        let entry = state.entries.get(name)?;
+        if generation.is_some_and(|generation| generation != entry.generation) {
+            return None;
+        }
+        entry.check.maintenance.clone()
+    }
+
+    /// Record that `name`'s tenant was taken down or brought up by this process, so its own
+    /// requests see it at once.
+    pub(crate) fn set_maintenance(
+        &self,
+        name: &str,
+        maintenance: Option<crate::maintenance::Maintenance>,
+    ) {
+        if let Some(entry) = self.lock().entries.get_mut(name) {
+            entry.check.maintenance = maintenance;
         }
     }
 
@@ -573,9 +614,16 @@ impl Target {
     }
 }
 
+/// What a new registration learnt from the tenant's marker.
+#[derive(Default)]
+struct Checked {
+    identity: Option<String>,
+    maintenance: Option<crate::maintenance::Maintenance>,
+}
+
 /// Before registering a new connection: check that it reaches `target` and, for a request,
 /// that the database exists, is ready and carries an identity `stored` accepts. Returns the
-/// marker's identity, or `None` when the marker wasn't read.
+/// marker's identity and maintenance, or nothing when the marker wasn't read.
 async fn check_new(
     target: &Target,
     tenant: &ConnectionConfig,
@@ -583,12 +631,12 @@ async fn check_new(
     config: &TenancyConfig,
     purpose: Purpose,
     stored: &StoredIdentity,
-) -> laravel::Result<Option<String>> {
+) -> laravel::Result<Checked> {
     let check_readiness = config.check_tenant_readiness && purpose == Purpose::Request;
     // A tracked identity is compared whatever the checks say, so the marker is read.
     let read_marker = check_readiness || stored.is_tracked();
     if !config.verify_tenant_database && !read_marker {
-        return Ok(None);
+        return Ok(Checked::default());
     }
     if purpose == Purpose::Request && !Box::pin(target.exists()).await? {
         return Err(not_ready(key, config));
@@ -603,7 +651,7 @@ async fn check_new(
         Some(marker?)
     };
     let Some(marker) = marker else {
-        return Ok(None);
+        return Ok(Checked::default());
     };
     // Not ready first: a tenant whose provisioning is running has stored nothing yet, or stored
     // the identity of the database being provisioned.
@@ -613,7 +661,10 @@ async fn check_new(
     if !stored.accepts(marker.identity.as_deref()) {
         return Err(identity_mismatch(key, &target.database));
     }
-    Ok(marker.identity)
+    Ok(Checked {
+        identity: marker.identity,
+        maintenance: marker.maintenance,
+    })
 }
 
 /// The identity-mismatch error.
@@ -696,10 +747,15 @@ async fn verify_database(
 
 /// Whether the database `check` describes is still the one registered: the server reports the
 /// same database, its marker says ready, and the marker's identity is the one registered. Any
-/// error counts as no.
-async fn still_the_same(check: &Check) -> bool {
+/// error counts as no. When it is, returns the marker's maintenance, which revalidation
+/// refreshes.
+#[allow(
+    clippy::option_option,
+    reason = "outer: still the same; inner: the maintenance it records"
+)]
+async fn still_the_same(check: &Check) -> Option<Option<crate::maintenance::Maintenance>> {
     let Ok(connection) = laravel::db::manager().connect(check.config.clone()) else {
-        return false;
+        return None;
     };
     let marker = if check.verify_name {
         verify_database(&connection, &check.expected, true).await
@@ -709,11 +765,13 @@ async fn still_the_same(check: &Check) -> bool {
         marker.map(Some)
     };
     match marker {
-        Ok(Some(marker)) => {
-            marker.readiness == crate::provisioning::Readiness::Ready
-                && marker.identity == check.identity
+        Ok(Some(marker))
+            if marker.readiness == crate::provisioning::Readiness::Ready
+                && marker.identity == check.identity =>
+        {
+            Some(marker.maintenance)
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -783,12 +841,19 @@ impl TenantConnections {
     /// requests in this process may use it, and record the marker's identity. A later
     /// registration of the same name (after a deprovision and a new provision started) is left
     /// alone: it isn't the one this provisioning run prepared.
-    pub(crate) fn mark_ready(&self, name: &str, generation: u64, identity: Option<String>) {
+    pub(crate) fn mark_ready(
+        &self,
+        name: &str,
+        generation: u64,
+        identity: Option<String>,
+        maintenance: Option<crate::maintenance::Maintenance>,
+    ) {
         if let Some(entry) = self.lock().entries.get_mut(name)
             && entry.generation == generation
         {
             entry.ready = true;
             entry.check.identity = identity;
+            entry.check.maintenance = maintenance;
             entry.check.checked = std::time::Instant::now();
             entry.check.pending = 0;
         }
@@ -1027,6 +1092,7 @@ mod tests {
             verify_name: true,
             checked: std::time::Instant::now(),
             pending: 0,
+            maintenance: None,
             #[cfg(feature = "sqlite")]
             file: None,
         }
@@ -1048,7 +1114,7 @@ mod tests {
         connections.lock().entries.insert("acme".into(), second);
 
         // The first run finishes.
-        connections.mark_ready("acme", 1, Some("first".into()));
+        connections.mark_ready("acme", 1, Some("first".into()), None);
         let entry = &connections.lock().entries["acme"];
         assert!(
             !entry.ready,
