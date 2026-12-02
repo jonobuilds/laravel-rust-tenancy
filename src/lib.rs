@@ -53,6 +53,8 @@ pub mod default_tenant;
 mod directory;
 mod driver;
 mod error;
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
+pub mod impersonation;
 pub mod jobs;
 mod key;
 pub mod middleware;
@@ -94,4 +96,7 @@ pub mod __private {
 mod doc_pages {
     #[doc = include_str!("../docs/database/database-identity.md")]
     struct DatabaseIdentity;
+
+    #[doc = include_str!("../docs/features/impersonation.md")]
+    struct Impersonation;
 }

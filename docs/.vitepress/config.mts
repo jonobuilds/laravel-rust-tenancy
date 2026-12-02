@@ -68,6 +68,7 @@ export default defineConfig({
           { text: 'Queued jobs', link: '/features/queued-jobs' },
           { text: 'Cache, locks and rate limits', link: '/features/cache' },
           { text: 'Signed URLs', link: '/features/signed-urls' },
+          { text: 'Impersonation', link: '/features/impersonation' },
           { text: 'Custom domains', link: '/features/custom-domains' },
           { text: 'Testing', link: '/features/testing' },
         ],

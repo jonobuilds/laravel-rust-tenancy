@@ -443,6 +443,23 @@ pub enum TenancyError {
         database: String,
     },
 
+    /// An impersonation token was refused: unknown, tampered with, expired, already used, for
+    /// another tenant or guard, consumed on a central domain, or its user isn't the tenant's.
+    /// The response says no more than that; the reason is logged. Renders as `403`.
+    #[error("this impersonation link isn't valid")]
+    ImpersonationRefused {
+        /// Why, for logs.
+        reason: &'static str,
+    },
+
+    /// An impersonation's redirect path isn't a path on the tenant's own host: it must start
+    /// with one `/`, and carry no scheme, host, backslash or control character.
+    #[error("`{path}` isn't a relative path on the tenant's host")]
+    InvalidRedirectPath {
+        /// The path, truncated to 200 characters.
+        path: String,
+    },
+
     /// A tenant operation would have dropped or provisioned the central or template
     /// connection's database.
     #[error("refusing to touch `{database}`: it's the central or template connection's database")]
@@ -544,10 +561,13 @@ impl TenancyError {
             Self::SessionTenantMismatch
             | Self::UserTenantMismatch
             | Self::SignedUrlTenantMismatch
+            | Self::ImpersonationRefused { .. }
             | Self::InvalidSignature => StatusCode::FORBIDDEN,
             Self::TenantNotReady { .. } => StatusCode::SERVICE_UNAVAILABLE,
             Self::DatabaseExists { .. } | Self::AlreadyProvisioned { .. } => StatusCode::CONFLICT,
-            Self::DomainNotAllowed { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::DomainNotAllowed { .. } | Self::InvalidRedirectPath { .. } => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
             Self::AmbiguousHost { .. } => StatusCode::BAD_REQUEST,
             Self::InvalidKey { .. }
             | Self::ReservedKey { .. }

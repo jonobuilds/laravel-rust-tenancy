@@ -29,7 +29,7 @@ use tokio::task::JoinHandle;
 use crate::config::with_config;
 use crate::connections::{Lease, Purpose, TenantConnections};
 use crate::single_guard::WriteKind;
-use crate::{Mode, TenancyError, Tenant, TenantKey};
+use crate::{Mode, StoredIdentity, TenancyError, Tenant, TenantKey};
 
 /// The context key that mirrors the current tenant.
 const CONTEXT_KEY: &str = "tenant";
@@ -50,6 +50,8 @@ enum Scope {
 struct Current {
     key: TenantKey,
     tenant: Arc<dyn Any + Send + Sync>,
+    /// The database identity the tenant value carried when the scope was entered.
+    identity: StoredIdentity,
     /// In database-per-tenant mode, the tenant's connection, which must be the default
     /// connection whenever tenant-scoped code runs. `None` in single-database mode, or outside a
     /// Laravel application.
@@ -222,6 +224,7 @@ pub(crate) async fn run_as<T: Tenant, F: Future>(
     let scope = Scope::Tenant(Arc::new(Current {
         key,
         tenant: Arc::new(tenant.clone()),
+        identity: tenant.database_identity(),
         connection: name.clone(),
         mode,
         lease,
@@ -331,6 +334,12 @@ where
         Ok(scope) => laravel::task::spawn(SCOPE.scope(scope, future)),
         Err(_) => laravel::task::spawn(future),
     }
+}
+
+/// The current tenant's key and stored database identity, checked as [`checked_key`] checks
+/// them, for the crate's own use.
+pub(crate) fn current_key_and_identity() -> laravel::Result<Option<(TenantKey, StoredIdentity)>> {
+    Ok(checked_scope()?.map(|current| (current.key.clone(), current.identity.clone())))
 }
 
 /// The current tenant's validated key, for the crate's own use.
