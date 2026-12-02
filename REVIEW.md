@@ -1,4 +1,4 @@
-# Adversarial review: laravel-tenancy
+# Adversarial review: laravel-rust-tenancy
 
 Reviewed on 1st December 2026 at commit `cd2af12` (milestone 6), against `laravel-rust` 0.1.2.
 

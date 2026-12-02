@@ -27,15 +27,15 @@ use laravel::model::{self, model};
 use laravel::routing::Router;
 use laravel::stream::{StreamExt as _, stream};
 use laravel::testing::MakesHttpRequests;
-use laravel_tenancy::auth::{TenantUser, TenantUsers};
-use laravel_tenancy::jobs::JobTenant;
-use laravel_tenancy::middleware::InitializeTenancy;
-use laravel_tenancy::models::TenantModel;
-use laravel_tenancy::resolvers::{
+use laravel_rust_tenancy::auth::{TenantUser, TenantUsers};
+use laravel_rust_tenancy::jobs::JobTenant;
+use laravel_rust_tenancy::middleware::InitializeTenancy;
+use laravel_rust_tenancy::models::TenantModel;
+use laravel_rust_tenancy::resolvers::{
     FindWith, HeaderResolver, PathResolver, SubdomainResolver, find_with, normalize_host,
 };
-use laravel_tenancy::signed::ValidateTenantSignature;
-use laravel_tenancy::{
+use laravel_rust_tenancy::signed::ValidateTenantSignature;
+use laravel_rust_tenancy::{
     Mode, TenancyConfig, TenancyError, Tenant, TenantKey, belongs_to_tenant, tenancy, tenant_model,
 };
 use support::{
@@ -1026,17 +1026,20 @@ fn signed_app() -> Application {
                 .middleware(InitializeTenancy::new(HeaderResolver::new(), teams()))
                 .group(|route| {
                     route.get("/link", || async {
-                        laravel_tenancy::signed::signed_route(download, [("page", "2")])
+                        laravel_rust_tenancy::signed::signed_route(download, [("page", "2")])
                     });
                     route.get("/expired-link", || async {
-                        laravel_tenancy::signed::temporary_signed_route(
+                        laravel_rust_tenancy::signed::temporary_signed_route(
                             download,
                             laravel::time::Timestamp::UNIX_EPOCH,
                             Vec::<(&str, &str)>::new(),
                         )
                     });
                     route.get("/reserved-link", || async {
-                        laravel_tenancy::signed::signed_route(download, [("_tenant", "globex")])
+                        laravel_rust_tenancy::signed::signed_route(
+                            download,
+                            [("_tenant", "globex")],
+                        )
                     });
                     route.middleware(ValidateTenantSignature).group(|route| {
                         route.get("/download", download);

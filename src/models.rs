@@ -15,8 +15,8 @@
 //!
 //! ```no_run
 //! use laravel::model::model;
-//! use laravel_tenancy::belongs_to_tenant;
-//! use laravel_tenancy::models::TenantModel;
+//! use laravel_rust_tenancy::belongs_to_tenant;
+//! use laravel_rust_tenancy::models::TenantModel;
 //!
 //! #[model(hooks)]
 //! pub struct Post {
@@ -195,7 +195,7 @@ pub trait BelongsToTenant: TenantModel {
 /// #[model]
 /// pub struct Project { pub id: i64, pub name: String }
 ///
-/// laravel_tenancy::tenant_model!(Project);
+/// laravel_rust_tenancy::tenant_model!(Project);
 /// ```
 #[macro_export]
 macro_rules! tenant_model {
@@ -228,7 +228,7 @@ macro_rules! tenant_model {
 /// #[model(hooks)]
 /// pub struct Post { pub id: i64, pub tenant_id: String, pub title: String }
 ///
-/// laravel_tenancy::belongs_to_tenant!(Post, tenant_id);
+/// laravel_rust_tenancy::belongs_to_tenant!(Post, tenant_id);
 /// ```
 #[macro_export]
 macro_rules! belongs_to_tenant {
@@ -385,12 +385,12 @@ macro_rules! belongs_to_tenant {
 ///
 /// ```no_run
 /// use laravel::model::model;
-/// use laravel_tenancy::models::TenantBound;
+/// use laravel_rust_tenancy::models::TenantBound;
 ///
 /// #[model(hooks)]
 /// pub struct Post { pub id: i64, pub tenant_id: String, pub title: String }
 ///
-/// laravel_tenancy::belongs_to_tenant!(Post, tenant_id);
+/// laravel_rust_tenancy::belongs_to_tenant!(Post, tenant_id);
 ///
 /// // GET /posts/{post}
 /// async fn show(TenantBound(post): TenantBound<Post>) -> String {
@@ -434,13 +434,13 @@ impl<M> std::ops::Deref for TenantBound<M> {
 ///
 /// ```no_run
 /// use laravel::model::model;
-/// use laravel_tenancy::jobs::JobTenant;
-/// use laravel_tenancy::models::TenantRef;
+/// use laravel_rust_tenancy::jobs::JobTenant;
+/// use laravel_rust_tenancy::models::TenantRef;
 ///
 /// #[model]
 /// pub struct Invoice { pub id: i64, pub total: i64 }
 ///
-/// laravel_tenancy::tenant_model!(Invoice);
+/// laravel_rust_tenancy::tenant_model!(Invoice);
 ///
 /// #[derive(laravel::queue::Queueable)]
 /// pub struct SendInvoice {

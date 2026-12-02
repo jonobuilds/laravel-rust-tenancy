@@ -4,9 +4,9 @@
 //!
 //! ```no_run
 //! use laravel::routing::Router;
-//! use laravel_tenancy::middleware::{EnsureCentral, InitializeTenancy};
-//! use laravel_tenancy::resolvers::{SubdomainResolver, find_with};
-//! use laravel_tenancy::{Tenant, TenantKey, tenancy};
+//! use laravel_rust_tenancy::middleware::{EnsureCentral, InitializeTenancy};
+//! use laravel_rust_tenancy::resolvers::{SubdomainResolver, find_with};
+//! use laravel_rust_tenancy::{Tenant, TenantKey, tenancy};
 //!
 //! #[derive(Clone)]
 //! struct Team(String);
@@ -42,9 +42,9 @@ use crate::{TenancyError, TenantKey, Unresolved, tenancy};
 /// [`unresolved`](Self::unresolved).
 ///
 /// ```
-/// use laravel_tenancy::middleware::InitializeTenancy;
-/// use laravel_tenancy::resolvers::{HeaderResolver, find_with};
-/// use laravel_tenancy::{Tenant, TenantKey, Unresolved};
+/// use laravel_rust_tenancy::middleware::InitializeTenancy;
+/// use laravel_rust_tenancy::resolvers::{HeaderResolver, find_with};
+/// use laravel_rust_tenancy::{Tenant, TenantKey, Unresolved};
 ///
 /// #[derive(Clone)]
 /// struct Team(String);
@@ -121,7 +121,7 @@ impl<R: TenantResolver, F: TenantFinder> Middleware for InitializeTenancy<R, F> 
 ///
 /// ```
 /// use laravel::routing::Router;
-/// use laravel_tenancy::middleware::PreventAccessFromCentralDomains;
+/// use laravel_rust_tenancy::middleware::PreventAccessFromCentralDomains;
 ///
 /// fn routes(route: &mut Router) {
 ///     route.middleware(PreventAccessFromCentralDomains).group(|route| {
@@ -151,7 +151,7 @@ impl Middleware for PreventAccessFromCentralDomains {
 ///
 /// ```
 /// use laravel::routing::Router;
-/// use laravel_tenancy::middleware::EnsureCentral;
+/// use laravel_rust_tenancy::middleware::EnsureCentral;
 ///
 /// fn routes(route: &mut Router) {
 ///     route.middleware(EnsureCentral).group(|route| {
@@ -212,9 +212,9 @@ impl Middleware for EnsureCentral {
 ///
 /// ```no_run
 /// use laravel::routing::Router;
-/// use laravel_tenancy::middleware::{BindSessionToTenant, InitializeTenancy};
-/// use laravel_tenancy::resolvers::{SubdomainResolver, find_with};
-/// use laravel_tenancy::{Tenant, TenantKey};
+/// use laravel_rust_tenancy::middleware::{BindSessionToTenant, InitializeTenancy};
+/// use laravel_rust_tenancy::resolvers::{SubdomainResolver, find_with};
+/// use laravel_rust_tenancy::{Tenant, TenantKey};
 ///
 /// #[derive(Clone)]
 /// struct Team(String);

@@ -69,7 +69,7 @@ struct Current {
 /// The current tenant's key, or `None` when no tenant is set.
 ///
 /// ```
-/// use laravel_tenancy::tenancy;
+/// use laravel_rust_tenancy::tenancy;
 ///
 /// assert_eq!(tenancy::current_key(), None);
 /// ```
@@ -99,7 +99,7 @@ pub fn current_key() -> Option<String> {
 /// As above.
 ///
 /// ```
-/// use laravel_tenancy::tenancy;
+/// use laravel_rust_tenancy::tenancy;
 ///
 /// assert_eq!(tenancy::checked_key()?, None);
 /// # Ok::<_, laravel::Error>(())
@@ -116,7 +116,7 @@ pub fn checked_key() -> laravel::Result<Option<String>> {
 /// the errors of [`checked_key`] when the scope and the active connection disagree.
 ///
 /// ```
-/// use laravel_tenancy::{TenancyError, tenancy};
+/// use laravel_rust_tenancy::{TenancyError, tenancy};
 ///
 /// let error = tenancy::require_key().unwrap_err();
 /// assert!(matches!(error.downcast_ref(), Some(TenancyError::NoTenant)));
@@ -135,7 +135,7 @@ pub fn require_key() -> laravel::Result<String> {
 /// [`checked_key`] when the scope and the active connection disagree.
 ///
 /// ```
-/// use laravel_tenancy::{Tenant, tenancy};
+/// use laravel_rust_tenancy::{Tenant, tenancy};
 ///
 /// #[derive(Clone, Debug, PartialEq)]
 /// struct Team(String);
@@ -184,7 +184,7 @@ pub fn current<T: Tenant>() -> laravel::Result<T> {
 /// `future` with it as the default connection.
 ///
 /// ```
-/// use laravel_tenancy::{Tenant, tenancy};
+/// use laravel_rust_tenancy::{Tenant, tenancy};
 ///
 /// #[derive(Clone)]
 /// struct Team(&'static str);
@@ -266,7 +266,7 @@ fn central_connection() -> Option<String> {
 /// tenant applies again when `future` finishes, panics or is dropped.
 ///
 /// ```
-/// use laravel_tenancy::{Tenant, tenancy};
+/// use laravel_rust_tenancy::{Tenant, tenancy};
 ///
 /// #[derive(Clone)]
 /// struct Team(&'static str);
@@ -304,7 +304,7 @@ pub async fn central<F: Future>(future: F) -> F::Output {
 /// Panics outside a Laravel application context, as `laravel::task::spawn` does.
 ///
 /// ```no_run
-/// use laravel_tenancy::tenancy;
+/// use laravel_rust_tenancy::tenancy;
 ///
 /// # async fn example() -> laravel::Result<()> {
 /// let key = tenancy::spawn(async { tenancy::require_key() }).await??;
@@ -493,7 +493,7 @@ fn checked_scope() -> laravel::Result<Option<Arc<Current>>> {
 /// ```no_run
 /// use laravel::http::Streamed;
 /// use laravel::stream::stream;
-/// use laravel_tenancy::tenancy;
+/// use laravel_rust_tenancy::tenancy;
 ///
 /// async fn export() -> Streamed {
 ///     Streamed::new(tenancy::stream(stream! {

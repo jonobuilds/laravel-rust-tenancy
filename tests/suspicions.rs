@@ -21,12 +21,12 @@ use laravel::event::{Event, listener};
 use laravel::routing::Router;
 use laravel::testing::{MakesConsoleRequests, MakesHttpRequests};
 use laravel::time::ToSpan as _;
-use laravel_tenancy::jobs::{JobTenant, TenantAware};
-use laravel_tenancy::middleware::InitializeTenancy;
-use laravel_tenancy::migrations::TenantMigrations;
-use laravel_tenancy::resolvers::{FindWith, HeaderResolver, find_with};
-use laravel_tenancy::signed::ValidateTenantSignature;
-use laravel_tenancy::{
+use laravel_rust_tenancy::jobs::{JobTenant, TenantAware};
+use laravel_rust_tenancy::middleware::InitializeTenancy;
+use laravel_rust_tenancy::migrations::TenantMigrations;
+use laravel_rust_tenancy::resolvers::{FindWith, HeaderResolver, find_with};
+use laravel_rust_tenancy::signed::ValidateTenantSignature;
+use laravel_rust_tenancy::{
     Mode, TenancyConfig, TenancyError, TenancyServiceProvider, TenantKey, Tenants, tenancy,
 };
 use support::{
@@ -214,7 +214,7 @@ fn signed_app() -> Application {
                     .middleware(InitializeTenancy::new(HeaderResolver::new(), teams()))
                     .group(|route| {
                         route.get("/link", || async {
-                            laravel_tenancy::signed::signed_route(
+                            laravel_rust_tenancy::signed::signed_route(
                                 download,
                                 Vec::<(&str, &str)>::new(),
                             )

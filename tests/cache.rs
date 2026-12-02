@@ -8,8 +8,8 @@ mod support;
 use laravel::Application;
 use laravel::rate_limit::Limit;
 use laravel::time::ToSpan as _;
-use laravel_tenancy::cache::TenantCache;
-use laravel_tenancy::{Mode, TenancyError, tenancy};
+use laravel_rust_tenancy::cache::TenantCache;
+use laravel_rust_tenancy::{Mode, TenancyError, tenancy};
 use support::{Team, UNREACHABLE_URL, database_builder};
 
 fn app() -> Application {

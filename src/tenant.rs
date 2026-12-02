@@ -1,7 +1,7 @@
 /// A tenant, implemented by the application on its own model.
 ///
 /// ```
-/// use laravel_tenancy::Tenant;
+/// use laravel_rust_tenancy::Tenant;
 ///
 /// #[derive(Clone)]
 /// struct Team { id: u64 }

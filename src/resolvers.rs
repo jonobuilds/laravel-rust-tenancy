@@ -18,7 +18,7 @@ use crate::{TenancyError, Tenant, TenantKey};
 /// `example.com`).
 ///
 /// ```
-/// use laravel_tenancy::resolvers::normalize_host;
+/// use laravel_rust_tenancy::resolvers::normalize_host;
 ///
 /// assert_eq!(normalize_host("Acme.Example.COM."), "acme.example.com");
 /// assert_eq!(normalize_host("example.com:8080"), "example.com");
@@ -50,7 +50,7 @@ pub fn normalize_host(host: &str) -> String {
 ///
 /// ```
 /// use laravel::http::Request;
-/// use laravel_tenancy::resolvers::TenantResolver;
+/// use laravel_rust_tenancy::resolvers::TenantResolver;
 ///
 /// /// Reads the tenant from a `?tenant=` query parameter.
 /// struct QueryResolver;
@@ -80,8 +80,8 @@ pub trait TenantResolver: Send + Sync + 'static {
 /// Implement it on a type, or wrap an async closure with [`find_with`].
 ///
 /// ```
-/// use laravel_tenancy::resolvers::TenantFinder;
-/// use laravel_tenancy::{Tenant, TenantKey};
+/// use laravel_rust_tenancy::resolvers::TenantFinder;
+/// use laravel_rust_tenancy::{Tenant, TenantKey};
 ///
 /// #[derive(Clone)]
 /// struct Team { slug: String }
@@ -152,8 +152,8 @@ pub struct NotEnumerable;
 /// Make a [`TenantFinder`] from an async closure that takes the key.
 ///
 /// ```
-/// use laravel_tenancy::resolvers::find_with;
-/// use laravel_tenancy::{Tenant, TenantKey};
+/// use laravel_rust_tenancy::resolvers::find_with;
+/// use laravel_rust_tenancy::{Tenant, TenantKey};
 ///
 /// #[derive(Clone)]
 /// struct Team(String);
@@ -183,8 +183,8 @@ impl<T, F> FindWith<T, F, NotEnumerable> {
     /// Enumerate tenants with an async closure that implements [`TenantFinder::chunk`].
     ///
     /// ```
-    /// use laravel_tenancy::resolvers::find_with;
-    /// use laravel_tenancy::{Tenant, TenantKey};
+    /// use laravel_rust_tenancy::resolvers::find_with;
+    /// use laravel_rust_tenancy::{Tenant, TenantKey};
     /// use std::num::NonZeroUsize;
     ///
     /// #[derive(Clone)]
@@ -262,7 +262,7 @@ where
 /// `a.b.example.com` resolve no tenant.
 ///
 /// ```
-/// use laravel_tenancy::resolvers::SubdomainResolver;
+/// use laravel_rust_tenancy::resolvers::SubdomainResolver;
 ///
 /// // Uses `TenancyConfig::central_domains`.
 /// let resolver = SubdomainResolver::new();
@@ -302,7 +302,7 @@ impl SubdomainResolver {
     /// `config_domains`.
     ///
     /// ```
-    /// use laravel_tenancy::resolvers::SubdomainResolver;
+    /// use laravel_rust_tenancy::resolvers::SubdomainResolver;
     ///
     /// let resolver = SubdomainResolver::new();
     /// let central = ["example.com".to_owned()];
@@ -349,7 +349,7 @@ impl TenantResolver for SubdomainResolver {
 /// Add tenant domains with `MiddlewareConfig::trust_hosts`.
 ///
 /// ```
-/// use laravel_tenancy::resolvers::DomainResolver;
+/// use laravel_rust_tenancy::resolvers::DomainResolver;
 ///
 /// let resolver = DomainResolver::new(|host: String| async move {
 ///     Ok(match host.as_str() {
@@ -390,7 +390,7 @@ where
 /// tenant separately: the header is whatever the client sends.
 ///
 /// ```
-/// use laravel_tenancy::resolvers::HeaderResolver;
+/// use laravel_rust_tenancy::resolvers::HeaderResolver;
 ///
 /// let resolver = HeaderResolver::new();
 /// let custom = HeaderResolver::named("X-Workspace");
@@ -442,7 +442,7 @@ impl TenantResolver for HeaderResolver {
 /// The segment stays in the path, so declare tenant routes under a `{tenant}` prefix.
 ///
 /// ```
-/// use laravel_tenancy::resolvers::PathResolver;
+/// use laravel_rust_tenancy::resolvers::PathResolver;
 ///
 /// assert_eq!(PathResolver::key_for_path("/acme/projects"), Some("acme".into()));
 /// assert_eq!(PathResolver::key_for_path("/"), None);

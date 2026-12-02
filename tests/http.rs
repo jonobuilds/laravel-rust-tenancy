@@ -7,14 +7,14 @@ use laravel::Application;
 use laravel::config::Env;
 use laravel::routing::Router;
 use laravel::testing::MakesHttpRequests;
-use laravel_tenancy::middleware::{
+use laravel_rust_tenancy::middleware::{
     EnsureCentral, InitializeTenancy, PreventAccessFromCentralDomains,
 };
-use laravel_tenancy::resolvers::{
+use laravel_rust_tenancy::resolvers::{
     DomainResolver, FindWith, HeaderResolver, PathResolver, SubdomainResolver, TenantResolver,
     find_with,
 };
-use laravel_tenancy::{
+use laravel_rust_tenancy::{
     Mode, TenancyConfig, TenancyServiceProvider, Tenant, TenantKey, Unresolved, tenancy,
 };
 

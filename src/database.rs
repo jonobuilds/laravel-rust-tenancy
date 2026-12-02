@@ -89,7 +89,7 @@ mod postgres {
     /// prefix to [`TenancyConfig::database_prefix`].
     ///
     /// ```no_run
-    /// use laravel_tenancy::database::{PostgresDatabaseManager, TenantDatabaseManager};
+    /// use laravel_rust_tenancy::database::{PostgresDatabaseManager, TenantDatabaseManager};
     ///
     /// # async fn example() -> laravel::Result<()> {
     /// let manager = PostgresDatabaseManager::from_config()?;

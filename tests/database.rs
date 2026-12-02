@@ -13,11 +13,11 @@ use laravel::Application;
 use laravel::db::AnyTransaction;
 use laravel::routing::Router;
 use laravel::testing::MakesHttpRequests;
-use laravel_tenancy::database::{PostgresDatabaseManager, TenantDatabaseManager};
-use laravel_tenancy::middleware::InitializeTenancy;
-use laravel_tenancy::migrations::{MigrationStatus, TenantMigrations};
-use laravel_tenancy::resolvers::{HeaderResolver, find_with};
-use laravel_tenancy::{TenantKey, tenancy, tenant_migration};
+use laravel_rust_tenancy::database::{PostgresDatabaseManager, TenantDatabaseManager};
+use laravel_rust_tenancy::middleware::InitializeTenancy;
+use laravel_rust_tenancy::migrations::{MigrationStatus, TenantMigrations};
+use laravel_rust_tenancy::resolvers::{HeaderResolver, find_with};
+use laravel_rust_tenancy::{TenantKey, tenancy, tenant_migration};
 use support::{
     PREFIX, Team, database_app, database_builder, database_url, execute, scalar,
     url_or_unreachable, with_tenants,

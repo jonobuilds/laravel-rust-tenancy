@@ -3,8 +3,8 @@
 
 use laravel::http::Json;
 use laravel::time::ToSpan as _;
-use laravel_tenancy::models::TenantModel;
-use laravel_tenancy::tenancy;
+use laravel_rust_tenancy::models::TenantModel;
+use laravel_rust_tenancy::tenancy;
 use serde::Deserialize;
 
 use crate::models::{Project, Team};

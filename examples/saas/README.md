@@ -1,6 +1,6 @@
 # Example: one database per team
 
-A small Laravel Rust application that uses `laravel-tenancy` in **database-per-tenant mode**, the supported mode. Each team (`acme`, `globex`) gets its own PostgreSQL database, and a request to `acme.localhost` runs inside the `acme` tenant.
+A small Laravel Rust application that uses `laravel-rust-tenancy` in **database-per-tenant mode**, the supported mode. Each team (`acme`, `globex`) gets its own PostgreSQL database, and a request to `acme.localhost` runs inside the `acme` tenant.
 
 | Where | What it shows |
 |---|---|

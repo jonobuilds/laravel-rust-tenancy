@@ -5,7 +5,7 @@ use laravel::http::StatusCode;
 /// Find one in a returned error with [`laravel::Error::downcast_ref`]:
 ///
 /// ```
-/// use laravel_tenancy::{TenancyError, TenantKey};
+/// use laravel_rust_tenancy::{TenancyError, TenantKey};
 ///
 /// let error = TenantKey::parse("../etc").unwrap_err();
 ///
@@ -336,7 +336,7 @@ impl TenancyError {
     /// The HTTP status the error renders with.
     ///
     /// ```
-    /// use laravel_tenancy::TenancyError;
+    /// use laravel_rust_tenancy::TenancyError;
     ///
     /// assert_eq!(TenancyError::NoTenant.status(), 500);
     /// ```
@@ -389,7 +389,7 @@ impl TenancyError {
     /// Wrap the error in a [`laravel::Error`] with its [`status`](Self::status).
     ///
     /// ```
-    /// use laravel_tenancy::TenancyError;
+    /// use laravel_rust_tenancy::TenancyError;
     ///
     /// let error = TenancyError::NoTenant.into_error();
     ///

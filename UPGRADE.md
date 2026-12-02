@@ -1,8 +1,8 @@
 # Upgrade guide
 
-`laravel-tenancy` pins an exact `laravel-rust` version, because it relies on a few hidden framework APIs and on framework behaviour that can change in a patch release while Laravel Rust is in beta (see NOTES.md, "Hidden and undocumented framework APIs relied on"). Each release of this package names the one `laravel-rust` version it supports. **Upgrade the two together**: when you move your application to a new `laravel-rust`, move to the `laravel-tenancy` release that pins it.
+`laravel-rust-tenancy` pins an exact `laravel-rust` version, because it relies on a few hidden framework APIs and on framework behaviour that can change in a patch release while Laravel Rust is in beta (see NOTES.md, "Hidden and undocumented framework APIs relied on"). Each release of this package names the one `laravel-rust` version it supports. **Upgrade the two together**: when you move your application to a new `laravel-rust`, move to the `laravel-rust-tenancy` release that pins it.
 
-| `laravel-tenancy` | `laravel-rust` |
+| `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
 | 0.1.0-beta.1 | `=0.1.4` |
 
@@ -27,7 +27,7 @@
 
 ## Re-pinning `laravel-rust` (for maintainers)
 
-Do this for every new `laravel-rust` version, before releasing a `laravel-tenancy` that pins it.
+Do this for every new `laravel-rust` version, before releasing a `laravel-rust-tenancy` that pins it.
 
 1. **Diff the framework source.** Compare every crate's `src/` between the old and new version in `~/.cargo/registry/src/*/`. The 0.1.2 → 0.1.3 diff was empty (0.1.3 only ships the guides); 0.1.3 → 0.1.4 changed seven files (NOTES.md). Don't assume the next one is small.
 2. **Check the behaviour the safety model rests on.** These would fail unsafely and silently if they changed, so check them first:

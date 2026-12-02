@@ -12,7 +12,7 @@
 //! ```no_run
 //! # mod invoices { pub async fn download() {} }
 //! use laravel::routing::Router;
-//! use laravel_tenancy::signed::{self, ValidateTenantSignature};
+//! use laravel_rust_tenancy::signed::{self, ValidateTenantSignature};
 //!
 //! # fn routes(route: &mut Router) {
 //! // After InitializeTenancy:

@@ -17,8 +17,8 @@ type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 ///
 /// ```no_run
 /// use laravel::Application;
-/// use laravel_tenancy::resolvers::find_with;
-/// use laravel_tenancy::{Tenant, TenantKey, Tenants};
+/// use laravel_rust_tenancy::resolvers::find_with;
+/// use laravel_rust_tenancy::{Tenant, TenantKey, Tenants};
 ///
 /// #[derive(Clone)]
 /// struct Team(String);
@@ -207,7 +207,7 @@ impl Tenants {
     /// A cursor over every tenant in key order, reading `chunk_size` at a time.
     ///
     /// ```no_run
-    /// # async fn example(tenants: &laravel_tenancy::Tenants) -> laravel::Result<()> {
+    /// # async fn example(tenants: &laravel_rust_tenancy::Tenants) -> laravel::Result<()> {
     /// let mut walk = tenants.walk(std::num::NonZeroUsize::new(100).unwrap());
     /// while let Some(chunk) = walk.next_chunk().await? {
     ///     for tenant in chunk {

@@ -14,10 +14,10 @@ use std::sync::Arc;
 use laravel::Application;
 use laravel::db::AnyTransaction;
 use laravel::testing::MakesConsoleRequests;
-use laravel_tenancy::database::{PostgresDatabaseManager, TenantDatabaseManager as _};
-use laravel_tenancy::migrations::TenantMigrations;
-use laravel_tenancy::resolvers::find_with;
-use laravel_tenancy::{TenancyError, TenantKey, Tenants, tenancy, tenant_migration};
+use laravel_rust_tenancy::database::{PostgresDatabaseManager, TenantDatabaseManager as _};
+use laravel_rust_tenancy::migrations::TenantMigrations;
+use laravel_rust_tenancy::resolvers::find_with;
+use laravel_rust_tenancy::{TenancyError, TenantKey, Tenants, tenancy, tenant_migration};
 use support::{
     PREFIX, Team, UNREACHABLE_URL, database_builder, database_builder_on, database_url,
     process_key, url_or_unreachable, with_cleanup, with_database, with_database_name, with_keys,

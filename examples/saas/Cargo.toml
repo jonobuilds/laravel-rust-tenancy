@@ -1,7 +1,7 @@
-# An example Laravel Rust application that uses laravel-tenancy in database-per-tenant mode.
+# An example Laravel Rust application that uses laravel-rust-tenancy in database-per-tenant mode.
 # It's its own workspace, so it builds apart from the package. See README.md.
 [package]
-name = "laravel-tenancy-example"
+name = "laravel-rust-tenancy-example"
 version = "0.0.0"
 edition = "2024"
 rust-version = "1.99"
@@ -17,11 +17,11 @@ path = "src/main.rs"
 
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.1.4", default-features = false, features = ["database-postgres"] }
-laravel-tenancy = { path = "../.." }
+laravel-rust-tenancy = { path = "../.." }
 serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 # The package's test helpers: `as_tenant`, and a database per test tenant.
-laravel-tenancy = { path = "../..", features = ["testing"] }
+laravel-rust-tenancy = { path = "../..", features = ["testing"] }
 
 [workspace]

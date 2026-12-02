@@ -11,7 +11,7 @@ use crate::TenancyError;
 /// is rejected, never folded.
 ///
 /// ```
-/// use laravel_tenancy::TenantKey;
+/// use laravel_rust_tenancy::TenantKey;
 ///
 /// let key = TenantKey::parse("acme-01")?;
 /// assert_eq!(key.as_str(), "acme-01");
@@ -37,7 +37,7 @@ impl TenantKey {
     /// or `-`. An uppercase letter is rejected, not folded to lowercase.
     ///
     /// ```
-    /// use laravel_tenancy::TenantKey;
+    /// use laravel_rust_tenancy::TenantKey;
     ///
     /// assert!(TenantKey::parse("tenant_42").is_ok());
     /// assert!(TenantKey::parse("ténant").is_err());
@@ -58,7 +58,7 @@ impl TenantKey {
     /// Whether `key` would pass [`parse`](Self::parse).
     ///
     /// ```
-    /// use laravel_tenancy::TenantKey;
+    /// use laravel_rust_tenancy::TenantKey;
     ///
     /// assert!(TenantKey::is_valid("acme"));
     /// assert!(!TenantKey::is_valid("a".repeat(65).as_str()));
@@ -74,7 +74,7 @@ impl TenantKey {
     /// The key as a string slice.
     ///
     /// ```
-    /// use laravel_tenancy::TenantKey;
+    /// use laravel_rust_tenancy::TenantKey;
     ///
     /// assert_eq!(TenantKey::parse("acme")?.as_str(), "acme");
     /// # Ok::<_, laravel::Error>(())

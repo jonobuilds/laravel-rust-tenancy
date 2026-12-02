@@ -37,7 +37,7 @@ pub const REDIS_DRIVER: &str = "tenancy-redis";
 ///
 /// ```no_run
 /// use laravel::time::ToSpan;
-/// use laravel_tenancy::cache::TenantCache;
+/// use laravel_rust_tenancy::cache::TenantCache;
 ///
 /// # async fn example() -> laravel::Result<()> {
 /// // Inside a tenant scope:
@@ -282,8 +282,8 @@ impl TenantCache {
 /// use laravel::Application;
 /// use laravel::cache::MemoryStore;
 /// use laravel::config::cache::StoreConfig;
-/// use laravel_tenancy::TenancyServiceProvider;
-/// use laravel_tenancy::cache::TenantStore;
+/// use laravel_rust_tenancy::TenancyServiceProvider;
+/// use laravel_rust_tenancy::cache::TenantStore;
 ///
 /// Application::configure()
 ///     .with_providers(|providers| {
@@ -302,7 +302,7 @@ impl TenantCache {
 ///
 /// ```no_run
 /// # use laravel::cache::MemoryStore as MyRedisStore;
-/// use laravel_tenancy::cache::TenantStore;
+/// use laravel_rust_tenancy::cache::TenantStore;
 ///
 /// laravel::Application::configure().with_services(|app| {
 ///     app.cache().extend("tenant-redis", |_app, _definition| async {

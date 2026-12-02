@@ -1,5 +1,5 @@
 #!/bin/sh
-# Pre-commit checks for laravel-tenancy: formatting, clippy and rustdoc, as CI runs them.
+# Pre-commit checks for laravel-rust-tenancy: formatting, clippy and rustdoc, as CI runs them.
 # Enable once per clone with:  git config core.hooksPath .githooks
 set -e
 

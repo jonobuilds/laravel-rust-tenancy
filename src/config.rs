@@ -9,7 +9,7 @@ use crate::{TenancyError, TenantKey};
 ///
 /// ```no_run
 /// use laravel::Application;
-/// use laravel_tenancy::{Mode, TenancyConfig, TenancyServiceProvider};
+/// use laravel_rust_tenancy::{Mode, TenancyConfig, TenancyServiceProvider};
 ///
 /// let app = Application::configure()
 ///     .with_providers(|providers| {
@@ -81,7 +81,7 @@ pub struct TenancyConfig {
 
 impl Default for TenancyConfig {
     /// ```
-    /// use laravel_tenancy::{Mode, TenancyConfig};
+    /// use laravel_rust_tenancy::{Mode, TenancyConfig};
     ///
     /// let config = TenancyConfig::default();
     /// assert_eq!(config.mode, Mode::Database);
@@ -114,7 +114,7 @@ impl TenancyConfig {
     /// a trailing dot don't matter.
     ///
     /// ```
-    /// use laravel_tenancy::TenancyConfig;
+    /// use laravel_rust_tenancy::TenancyConfig;
     ///
     /// let mut config = TenancyConfig::default();
     /// config.central_domains = vec!["example.com".into()];
@@ -146,7 +146,7 @@ impl TenancyConfig {
     /// [`MAX_DATABASE_NAME_LEN`](Self::MAX_DATABASE_NAME_LEN).
     ///
     /// ```
-    /// use laravel_tenancy::{TenancyConfig, TenantKey};
+    /// use laravel_rust_tenancy::{TenancyConfig, TenantKey};
     ///
     /// let config = TenancyConfig::default();
     /// assert_eq!(config.database_name(&TenantKey::parse("acme")?)?, "tenant_acme");
@@ -197,7 +197,7 @@ pub(crate) fn with_config<R>(read: impl FnOnce(&TenancyConfig) -> R) -> laravel:
 /// those helpers.
 ///
 /// ```
-/// use laravel_tenancy::CentralTableRule;
+/// use laravel_rust_tenancy::CentralTableRule;
 ///
 /// assert_eq!(CentralTableRule::default(), CentralTableRule::WhileInTenantScope);
 /// ```
@@ -221,7 +221,7 @@ pub enum CentralTableRule {
 /// How tenants are isolated.
 ///
 /// ```
-/// use laravel_tenancy::Mode;
+/// use laravel_rust_tenancy::Mode;
 ///
 /// assert_eq!(Mode::default(), Mode::Database);
 /// ```
@@ -238,7 +238,7 @@ pub enum Mode {
 /// What a request gets when its tenant can't be resolved.
 ///
 /// ```
-/// use laravel_tenancy::Unresolved;
+/// use laravel_rust_tenancy::Unresolved;
 ///
 /// assert_eq!(Unresolved::default(), Unresolved::NotFound);
 /// ```

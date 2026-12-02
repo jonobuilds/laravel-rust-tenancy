@@ -18,8 +18,8 @@ use laravel::config::cache::StoreConfig;
 use laravel::config::redis::ConnectionConfig;
 use laravel::redis::Commands as _;
 use laravel::time::ToSpan as _;
-use laravel_tenancy::cache::{REDIS_DRIVER, RedisStoreSettings};
-use laravel_tenancy::{TenancyError, tenancy};
+use laravel_rust_tenancy::cache::{REDIS_DRIVER, RedisStoreSettings};
+use laravel_rust_tenancy::{TenancyError, tenancy};
 use support::{Team, UNREACHABLE_URL, database_builder};
 
 const URL_VAR: &str = "TENANCY_TEST_REDIS_URL";

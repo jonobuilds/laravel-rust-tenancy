@@ -3,9 +3,9 @@
 use std::num::NonZeroUsize;
 
 use laravel::db::col;
-use laravel_tenancy::migrations::TenantMigrations;
-use laravel_tenancy::resolvers::TenantFinder;
-use laravel_tenancy::{TenantKey, tenant_migration};
+use laravel_rust_tenancy::migrations::TenantMigrations;
+use laravel_rust_tenancy::resolvers::TenantFinder;
+use laravel_rust_tenancy::{TenantKey, tenant_migration};
 
 use crate::models::Team;
 

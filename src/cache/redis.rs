@@ -29,7 +29,7 @@ use crate::TenancyError;
 ///
 /// ```
 /// use laravel::config::cache::{Cache, StoreConfig};
-/// use laravel_tenancy::cache::{REDIS_DRIVER, RedisStoreSettings};
+/// use laravel_rust_tenancy::cache::{REDIS_DRIVER, RedisStoreSettings};
 ///
 /// let mut cache = Cache::default();
 /// cache.add_store(

@@ -37,14 +37,14 @@ use laravel::session::Session;
 use laravel::stream::{StreamExt as _, stream};
 use laravel::testing::MakesHttpRequests;
 use laravel::time::ToSpan as _;
-use laravel_tenancy::cache::TenantStore;
-use laravel_tenancy::jobs::{JobTenant, TenantAware};
-use laravel_tenancy::middleware::{
+use laravel_rust_tenancy::cache::TenantStore;
+use laravel_rust_tenancy::jobs::{JobTenant, TenantAware};
+use laravel_rust_tenancy::middleware::{
     BindSessionToTenant, EnsureCentral, InitializeTenancy, PreventAccessFromCentralDomains,
 };
-use laravel_tenancy::models::{TenantModel, TenantRef};
-use laravel_tenancy::resolvers::{FindWith, SubdomainResolver, find_with};
-use laravel_tenancy::{
+use laravel_rust_tenancy::models::{TenantModel, TenantRef};
+use laravel_rust_tenancy::resolvers::{FindWith, SubdomainResolver, find_with};
+use laravel_rust_tenancy::{
     Mode, TenancyConfig, TenancyError, TenancyServiceProvider, TenantKey, belongs_to_tenant,
     tenancy, tenant_model,
 };
@@ -583,7 +583,7 @@ fn cache_boot_app(
         .with_services(|app| {
             app.cache()
                 .extend("my-tenant-store", |_app, _definition| async {
-                    Ok(laravel_tenancy::cache::TenantStore::new(
+                    Ok(laravel_rust_tenancy::cache::TenantStore::new(
                         laravel::cache::MemoryStore::default(),
                     ))
                 });

@@ -13,8 +13,10 @@ use std::num::NonZeroUsize;
 
 use laravel::Application;
 use laravel::config::Env;
-use laravel_tenancy::database::{PostgresDatabaseManager, TenantDatabaseManager};
-use laravel_tenancy::{Mode, TenancyConfig, TenancyError, TenancyServiceProvider, Tenant, tenancy};
+use laravel_rust_tenancy::database::{PostgresDatabaseManager, TenantDatabaseManager};
+use laravel_rust_tenancy::{
+    Mode, TenancyConfig, TenancyError, TenancyServiceProvider, Tenant, tenancy,
+};
 use support::{CENTRAL, PREFIX, Team, UNREACHABLE_URL, database_app};
 
 fn registered_tenants() -> Vec<String> {

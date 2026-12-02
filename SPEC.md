@@ -1,4 +1,4 @@
-# laravel-tenancy: multi-tenancy for Laravel Rust
+# laravel-rust-tenancy: multi-tenancy for Laravel Rust
 
 Working title. Spec written 1st December 2026 against `laravel-rust` 0.1.2 (first beta). It was revised the same day after milestone 0. Findings with source references are in `NOTES.md`.
 
@@ -60,7 +60,7 @@ There are two isolation modes, selectable per application:
 ## Public API
 
 ```rust
-use laravel_tenancy::{Tenant, tenancy};
+use laravel_rust_tenancy::{Tenant, tenancy};
 
 // The application implements this on its own model.
 pub trait Tenant: Send + Sync + Clone + 'static {
@@ -196,7 +196,7 @@ The commands read tenants from the `Tenants` service, which wraps the applicatio
 
 ### Testing support
 
-Behind a `testing` feature (built before publishing, as `laravel_tenancy::testing`):
+Behind a `testing` feature (built before publishing, as `laravel_rust_tenancy::testing`):
 
 - `tenancy::testing::as_tenant(&tenant, async { .. })`
 - a helper that creates and tears down a tenant database for each test

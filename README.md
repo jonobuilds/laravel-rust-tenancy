@@ -1,6 +1,6 @@
-# laravel-tenancy
+# laravel-rust-tenancy: an unofficial multi-tenancy package for Laravel Rust
 
-Multi-tenancy for [Laravel Rust](https://laravel.com/rust/docs) (`laravel-rust` 0.1.4, beta). Each tenant gets its own PostgreSQL database, and everything a request, job or command does for a tenant runs against that database. The package **fails closed**: when no tenant is set, or the tenant and the connection disagree, tenant work errors instead of running unscoped or against the central database.
+An **unofficial** package for [Laravel Rust](https://laravel.com/rust/docs) (`laravel-rust` 0.1.4, beta), not affiliated with or endorsed by Laravel. Each tenant gets its own PostgreSQL database, and everything a request, job or command does for a tenant runs against that database. The package **fails closed**: when no tenant is set, or the tenant and the connection disagree, tenant work errors instead of running unscoped or against the central database.
 
 Unreleased, in development (working title). The design is in [SPEC.md](SPEC.md), findings from the framework source in [NOTES.md](NOTES.md), and three independent reviews in [REVIEW.md](REVIEW.md), [REVIEW-2.md](REVIEW-2.md) and [REVIEW-3.md](REVIEW-3.md). Upgrading: [UPGRADE.md](UPGRADE.md).
 
@@ -31,13 +31,13 @@ Unreleased, in development (working title). The design is in [SPEC.md](SPEC.md),
 
 ## Versions
 
-Each release of `laravel-tenancy` supports exactly one `laravel-rust` version, and pins it with `=`. The package relies on a few hidden framework APIs and on framework behaviour that can change in a patch release while Laravel Rust is in beta, so a version it hasn't been checked against isn't allowed to build.
+Each release of `laravel-rust-tenancy` supports exactly one `laravel-rust` version, and pins it with `=`. The package relies on a few hidden framework APIs and on framework behaviour that can change in a patch release while Laravel Rust is in beta, so a version it hasn't been checked against isn't allowed to build.
 
-| `laravel-tenancy` | `laravel-rust` |
+| `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
 | 0.1.0-beta.1 | 0.1.4 |
 
-**A new `laravel-rust` release needs a new `laravel-tenancy` release**, made by working through the [re-pin checklist](UPGRADE.md#re-pinning-laravel-rust-for-maintainers). Upgrade the two together.
+**A new `laravel-rust` release needs a new `laravel-rust-tenancy` release**, made by working through the [re-pin checklist](UPGRADE.md#re-pinning-laravel-rust-for-maintainers). Upgrade the two together.
 
 ## Quick start: database per tenant
 
@@ -48,7 +48,7 @@ The [example app](examples/saas) is a complete, runnable version of these steps,
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.1.4", default-features = false, features = ["database-postgres"] }
-laravel-tenancy = "0.1"
+laravel-rust-tenancy = "0.1"
 ```
 
 ```rust
@@ -88,7 +88,7 @@ impl TenantFinder for Teams {
     config.database.add_connection("tenant_template", template);  // tenant connections copy it
 
     config.queue.batches.connection = Some(central.clone());    // the rest via .env, below
-    config.cache.add_store("tenant", StoreConfig::custom(laravel_tenancy::cache::MEMORY_DRIVER));
+    config.cache.add_store("tenant", StoreConfig::custom(laravel_rust_tenancy::cache::MEMORY_DRIVER));
     config.cache.default = "tenant".into();
 
     let tenancy = config.section_mut::<TenancyConfig>();
@@ -172,7 +172,7 @@ Other resolvers: `DomainResolver` (a lookup from the full host, for tenant-owned
 > Rule B of the central-connection rule (below) refuses such queries on declared tenant tables as a backstop.
 
 ```rust
-use laravel_tenancy::{Tenant, tenancy};
+use laravel_rust_tenancy::{Tenant, tenancy};
 
 #[derive(Clone)]
 struct Team { slug: String }
@@ -510,7 +510,7 @@ Enable the `testing` feature in your dev-dependencies for two helpers:
 
 ```toml
 [dev-dependencies]
-laravel-tenancy = { version = "0.1.0-beta.1", features = ["testing"] }
+laravel-rust-tenancy = { version = "0.1.0-beta.1", features = ["testing"] }
 ```
 
 - **`testing::as_tenant(&tenant, future)`** runs anything awaitable as a tenant, like `tenancy::run`, and boxes it so large framework futures don't overflow a test's stack.

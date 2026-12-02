@@ -11,7 +11,9 @@ use std::time::Duration;
 
 use futures_util::FutureExt as _;
 use laravel::Application;
-use laravel_tenancy::{Mode, TenancyConfig, TenancyError, TenancyServiceProvider, Tenant, tenancy};
+use laravel_rust_tenancy::{
+    Mode, TenancyConfig, TenancyError, TenancyServiceProvider, Tenant, tenancy,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 struct Team(&'static str);

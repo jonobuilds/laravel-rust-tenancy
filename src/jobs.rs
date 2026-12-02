@@ -8,9 +8,9 @@
 //!
 //! ```no_run
 //! use laravel::queue::{Attempt, job};
-//! use laravel_tenancy::jobs::{JobTenant, TenantAware};
-//! use laravel_tenancy::resolvers::find_with;
-//! use laravel_tenancy::{Tenant, TenantKey, tenancy};
+//! use laravel_rust_tenancy::jobs::{JobTenant, TenantAware};
+//! use laravel_rust_tenancy::resolvers::find_with;
+//! use laravel_rust_tenancy::{Tenant, TenantKey, tenancy};
 //!
 //! #[derive(Clone)]
 //! struct Team(String);
@@ -27,7 +27,7 @@
 //!
 //! #[job(name = "invoices.send", tries = 3)]
 //! impl SendInvoice {
-//!     fn middleware(&self) -> TenantAware<impl laravel_tenancy::resolvers::TenantFinder> {
+//!     fn middleware(&self) -> TenantAware<impl laravel_rust_tenancy::resolvers::TenantFinder> {
 //!         TenantAware::new(&self.tenant, find_with(|key: TenantKey| async move { Ok(Some(Team(key.into()))) }))
 //!     }
 //!
@@ -73,7 +73,7 @@ use crate::{TenancyError, TenantKey, tenancy};
 /// that fails [`TenantKey`] validation also fails.
 ///
 /// ```
-/// use laravel_tenancy::jobs::JobTenant;
+/// use laravel_rust_tenancy::jobs::JobTenant;
 ///
 /// let central = JobTenant::current()?;
 /// assert_eq!(central.key(), None);
@@ -149,11 +149,11 @@ impl JobTenant {
     ///
     /// ```no_run
     /// use laravel::queue::{Batch, callback};
-    /// use laravel_tenancy::jobs::JobTenant;
-    /// # use laravel_tenancy::resolvers::TenantFinder;
-    /// # fn teams() -> impl TenantFinder { laravel_tenancy::resolvers::find_with(|_key| async { Ok(None::<Team>) }) }
+    /// use laravel_rust_tenancy::jobs::JobTenant;
+    /// # use laravel_rust_tenancy::resolvers::TenantFinder;
+    /// # fn teams() -> impl TenantFinder { laravel_rust_tenancy::resolvers::find_with(|_key| async { Ok(None::<Team>) }) }
     /// # #[derive(Clone)] struct Team;
-    /// # impl laravel_tenancy::Tenant for Team { fn tenant_key(&self) -> String { String::new() } }
+    /// # impl laravel_rust_tenancy::Tenant for Team { fn tenant_key(&self) -> String { String::new() } }
     ///
     /// #[derive(laravel::queue::Queueable)]
     /// pub struct ImportFinished { tenant: JobTenant }

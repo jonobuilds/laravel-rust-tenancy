@@ -2126,6 +2126,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "laravel-rust-tenancy"
+version = "0.1.0-beta.1"
+dependencies = [
+ "futures-util",
+ "inventory",
+ "laravel-rust",
+ "serde",
+ "thiserror",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "laravel-rust-tenancy-example"
+version = "0.0.0"
+dependencies = [
+ "laravel-rust",
+ "laravel-rust-tenancy",
+ "serde",
+]
+
+[[package]]
 name = "laravel-rust-validation-macros"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2166,28 +2188,6 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
-]
-
-[[package]]
-name = "laravel-tenancy"
-version = "0.1.0-beta.1"
-dependencies = [
- "futures-util",
- "inventory",
- "laravel-rust",
- "serde",
- "thiserror",
- "tokio",
- "url",
-]
-
-[[package]]
-name = "laravel-tenancy-example"
-version = "0.0.0"
-dependencies = [
- "laravel-rust",
- "laravel-tenancy",
- "serde",
 ]
 
 [[package]]

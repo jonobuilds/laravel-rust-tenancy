@@ -28,13 +28,13 @@ use laravel::routing::Router;
 use laravel::session::Session;
 use laravel::testing::{MakesConsoleRequests, MakesHttpRequests};
 use laravel::time::ToSpan as _;
-use laravel_tenancy::cache::TenantStore;
-use laravel_tenancy::database::{PostgresDatabaseManager, TenantDatabaseManager};
-use laravel_tenancy::jobs::{JobTenant, TenantAware};
-use laravel_tenancy::middleware::{BindSessionToTenant, InitializeTenancy};
-use laravel_tenancy::models::TenantModel;
-use laravel_tenancy::resolvers::{FindWith, SubdomainResolver, find_with};
-use laravel_tenancy::{
+use laravel_rust_tenancy::cache::TenantStore;
+use laravel_rust_tenancy::database::{PostgresDatabaseManager, TenantDatabaseManager};
+use laravel_rust_tenancy::jobs::{JobTenant, TenantAware};
+use laravel_rust_tenancy::middleware::{BindSessionToTenant, InitializeTenancy};
+use laravel_rust_tenancy::models::TenantModel;
+use laravel_rust_tenancy::resolvers::{FindWith, SubdomainResolver, find_with};
+use laravel_rust_tenancy::{
     Mode, TenancyConfig, TenancyError, TenancyServiceProvider, Tenant, TenantKey, Tenants,
     belongs_to_tenant, tenancy,
 };
@@ -704,7 +704,7 @@ fn cache_app() -> Application {
             routing.routes(|route: &mut Router| {
                 route
                     .middleware(InitializeTenancy::new(
-                        laravel_tenancy::resolvers::HeaderResolver::new(),
+                        laravel_rust_tenancy::resolvers::HeaderResolver::new(),
                         teams(),
                     ))
                     .group(|route| {

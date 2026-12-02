@@ -1,7 +1,7 @@
 //! The central `Team` model, which is the tenant, and the tenant `Project` model.
 
 use laravel::model::model;
-use laravel_tenancy::{Tenant, tenant_model};
+use laravel_rust_tenancy::{Tenant, tenant_model};
 
 /// A team, in the central database. Its slug is its tenant key and its subdomain.
 #[model]

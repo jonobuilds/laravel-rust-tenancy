@@ -20,9 +20,9 @@ use laravel::queue::job;
 use laravel::routing::Router;
 use laravel::stream::stream;
 use laravel::testing::{MakesConsoleRequests, MakesHttpRequests};
-use laravel_tenancy::middleware::InitializeTenancy;
-use laravel_tenancy::resolvers::{FindWith, SubdomainResolver, find_with};
-use laravel_tenancy::{
+use laravel_rust_tenancy::middleware::InitializeTenancy;
+use laravel_rust_tenancy::resolvers::{FindWith, SubdomainResolver, find_with};
+use laravel_rust_tenancy::{
     CentralTableRule, TenancyConfig, TenancyError, TenantKey, tenancy, tenant_model,
 };
 use support::{

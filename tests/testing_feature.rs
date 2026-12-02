@@ -9,10 +9,10 @@ mod support;
 
 use laravel::Application;
 use laravel::db::AnyTransaction;
-use laravel_tenancy::database::{PostgresDatabaseManager, TenantDatabaseManager as _};
-use laravel_tenancy::migrations::TenantMigrations;
-use laravel_tenancy::testing::{as_tenant, with_tenant_database};
-use laravel_tenancy::{Mode, TenancyError, tenant_migration};
+use laravel_rust_tenancy::database::{PostgresDatabaseManager, TenantDatabaseManager as _};
+use laravel_rust_tenancy::migrations::TenantMigrations;
+use laravel_rust_tenancy::testing::{as_tenant, with_tenant_database};
+use laravel_rust_tenancy::{Mode, TenancyError, tenant_migration};
 use support::{
     PREFIX, Team, UNREACHABLE_URL, database_builder, database_url, process_key, scalar,
     url_or_unreachable,

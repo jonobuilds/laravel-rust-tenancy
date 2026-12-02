@@ -22,7 +22,7 @@ use crate::{Mode, TenancyConfig, TenancyError};
 ///
 /// ```no_run
 /// use laravel::Application;
-/// use laravel_tenancy::TenancyServiceProvider;
+/// use laravel_rust_tenancy::TenancyServiceProvider;
 ///
 /// let app = Application::configure()
 ///     .with_providers(|providers| {

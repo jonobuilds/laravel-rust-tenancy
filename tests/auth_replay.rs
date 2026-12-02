@@ -21,10 +21,10 @@ use laravel::http::Request;
 use laravel::model::{self, model};
 use laravel::routing::{Params, Router};
 use laravel::testing::MakesHttpRequests;
-use laravel_tenancy::auth::{EnsureUserBelongsToTenant, TenantUser, TenantUsers};
-use laravel_tenancy::middleware::{BindSessionToTenant, InitializeTenancy};
-use laravel_tenancy::resolvers::{HeaderResolver, find_with};
-use laravel_tenancy::{Mode, TenantKey, belongs_to_tenant, tenancy};
+use laravel_rust_tenancy::auth::{EnsureUserBelongsToTenant, TenantUser, TenantUsers};
+use laravel_rust_tenancy::middleware::{BindSessionToTenant, InitializeTenancy};
+use laravel_rust_tenancy::resolvers::{HeaderResolver, find_with};
+use laravel_rust_tenancy::{Mode, TenantKey, belongs_to_tenant, tenancy};
 use support::{
     PREFIX, Team, database_builder_on, database_url, execute, process_key, url_or_unreachable,
     with_database, with_database_name, with_keys,

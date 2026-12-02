@@ -40,7 +40,7 @@ use crate::{Mode, TenancyError, tenancy};
 /// A user that belongs to a tenant. Implement it on the application's user model.
 ///
 /// ```
-/// use laravel_tenancy::auth::TenantUser;
+/// use laravel_rust_tenancy::auth::TenantUser;
 ///
 /// struct User { tenant_id: Option<String> }
 ///
@@ -78,7 +78,7 @@ pub trait TenantUser {
 ///
 /// ```no_run
 /// use laravel::model;
-/// use laravel_tenancy::auth::TenantUsers;
+/// use laravel_rust_tenancy::auth::TenantUsers;
 /// # #[laravel::model::model(hooks)]
 /// # #[derive(laravel::auth::Authenticatable)]
 /// # pub struct User {
@@ -86,8 +86,8 @@ pub trait TenantUser {
 /// #     #[serde(skip)] pub password: laravel::hash::PasswordHash,
 /// #     #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken>,
 /// # }
-/// # laravel_tenancy::belongs_to_tenant!(User, tenant_id);
-/// # impl laravel_tenancy::auth::TenantUser for User {
+/// # laravel_rust_tenancy::belongs_to_tenant!(User, tenant_id);
+/// # impl laravel_rust_tenancy::auth::TenantUser for User {
 /// #     fn user_tenant_key(&self) -> Option<&str> { Some(&self.tenant_id) }
 /// # }
 ///
@@ -236,8 +236,8 @@ fn vouch_for_write<U: TenantUser + TenantModel>(
 ///
 /// ```no_run
 /// use laravel::routing::Router;
-/// use laravel_tenancy::auth::EnsureUserBelongsToTenant;
-/// use laravel_tenancy::middleware::{BindSessionToTenant, InitializeTenancy};
+/// use laravel_rust_tenancy::auth::EnsureUserBelongsToTenant;
+/// use laravel_rust_tenancy::middleware::{BindSessionToTenant, InitializeTenancy};
 /// # #[derive(Clone)] struct User { tenant_id: String }
 /// # impl laravel::auth::Authenticatable for User {
 /// #     type Id = i64;
@@ -245,7 +245,7 @@ fn vouch_for_write<U: TenantUser + TenantModel>(
 /// #     fn auth_password(&self) -> Option<&laravel::hash::PasswordHash> { None }
 /// #     fn remember_token(&self) -> Option<&str> { None }
 /// # }
-/// # impl laravel_tenancy::auth::TenantUser for User {
+/// # impl laravel_rust_tenancy::auth::TenantUser for User {
 /// #     fn user_tenant_key(&self) -> Option<&str> { Some(&self.tenant_id) }
 /// # }
 ///

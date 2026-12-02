@@ -14,8 +14,8 @@
 //!
 //! ```
 //! use laravel::db::AnyTransaction;
-//! use laravel_tenancy::migrations::TenantMigrations;
-//! use laravel_tenancy::tenant_migration;
+//! use laravel_rust_tenancy::migrations::TenantMigrations;
+//! use laravel_rust_tenancy::tenant_migration;
 //!
 //! mod create_projects {
 //!     use laravel::db::AnyTransaction;
@@ -55,8 +55,8 @@ pub type __Transaction<'b> = AnyTransaction<'b>;
 ///
 /// ```
 /// use laravel::db::AnyTransaction;
-/// use laravel_tenancy::migrations::MigrationFn;
-/// use laravel_tenancy::tenant_migration;
+/// use laravel_rust_tenancy::migrations::MigrationFn;
+/// use laravel_rust_tenancy::tenant_migration;
 ///
 /// async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 ///     Ok(())
@@ -111,7 +111,7 @@ impl MigrationStatus {
     /// Whether the migration hasn't run yet.
     ///
     /// ```
-    /// use laravel_tenancy::migrations::MigrationStatus;
+    /// use laravel_rust_tenancy::migrations::MigrationStatus;
     ///
     /// assert!(MigrationStatus { name: "a", batch: None }.is_pending());
     /// ```

@@ -20,8 +20,8 @@ use laravel::config::database::ConnectionConfig;
 use laravel::config::{Config, Env, cache, queue, workflow};
 use laravel::foundation::ApplicationBuilder;
 use laravel::time::ToSpan as _;
-use laravel_tenancy::database::{PostgresDatabaseManager, TenantDatabaseManager};
-use laravel_tenancy::{Mode, TenancyConfig, TenancyServiceProvider, Tenant, TenantKey};
+use laravel_rust_tenancy::database::{PostgresDatabaseManager, TenantDatabaseManager};
+use laravel_rust_tenancy::{Mode, TenancyConfig, TenancyServiceProvider, Tenant, TenantKey};
 
 /// The variable that names the test server.
 pub const URL_VAR: &str = "TENANCY_TEST_DATABASE_URL";
@@ -151,7 +151,7 @@ pub fn database_builder_on(
             // The boot check refuses a default cache store that doesn't keep tenants apart.
             config.cache.add_store(
                 "tenant",
-                cache::StoreConfig::custom(laravel_tenancy::cache::MEMORY_DRIVER),
+                cache::StoreConfig::custom(laravel_rust_tenancy::cache::MEMORY_DRIVER),
             );
             config.cache.default = "tenant".into();
 

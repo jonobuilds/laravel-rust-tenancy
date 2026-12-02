@@ -1,4 +1,4 @@
-# Third review: laravel-tenancy
+# Third review: laravel-rust-tenancy
 
 Reviewed on 1st December 2026 at commit `74cf7e9`, against `laravel-rust` 0.1.2, by a reviewer who did not write the package. Nothing under `src/` was changed and nothing was committed. The evidence is in [`tests/review3.rs`](tests/review3.rs).
 

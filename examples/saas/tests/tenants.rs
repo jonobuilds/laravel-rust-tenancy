@@ -1,13 +1,13 @@
-//! The example's own tests, using `laravel-tenancy`'s `testing` feature.
+//! The example's own tests, using `laravel-rust-tenancy`'s `testing` feature.
 //!
 //! They need the example's `.env` and a migrated central database (`cargo run -- migrate`), as in
 //! the README. Each test creates the tenant databases it uses and drops them afterwards.
 
 use laravel::Application;
 use laravel::testing::MakesHttpRequests as _;
-use laravel_tenancy::Tenant;
-use laravel_tenancy::models::TenantModel as _;
-use laravel_tenancy::testing::{as_tenant, with_tenant_database};
+use laravel_rust_tenancy::Tenant;
+use laravel_rust_tenancy::models::TenantModel as _;
+use laravel_rust_tenancy::testing::{as_tenant, with_tenant_database};
 
 use app::models::Project;
 

@@ -292,7 +292,7 @@ Everything else in the guide (default features off, provider method order, `Clon
 - **`.env` values with spaces must be quoted** (`APP_NAME="Tenancy example"`); otherwise the application refuses to start with "line 1 (`APP_NAME`) is invalid".
 - **Console success and info messages go to standard error**, so a script that checks `tenants:doctor` output must capture `2>&1`.
 - `*.localhost` resolves to the loopback address in curl and browsers, so the example needs no `/etc/hosts` entries for `acme.localhost`.
-- **The spec's `testing` feature** wasn't built in milestone 7; it was added before publishing as `laravel_tenancy::testing` (`as_tenant`, `with_tenant_database`), exercised by `tests/testing_feature.rs` and the example's `tests/tenants.rs`. The path is `laravel_tenancy::testing::as_tenant`, not the spec's `tenancy::testing::as_tenant`, because `tenancy` is a module of the crate, and `as_tenant` takes anything awaitable so a model's create builder can be passed directly.
+- **The spec's `testing` feature** wasn't built in milestone 7; it was added before publishing as `laravel_rust_tenancy::testing` (`as_tenant`, `with_tenant_database`), exercised by `tests/testing_feature.rs` and the example's `tests/tenants.rs`. The path is `laravel_rust_tenancy::testing::as_tenant`, not the spec's `tenancy::testing::as_tenant`, because `tenancy` is a module of the crate, and `as_tenant` takes anything awaitable so a model's create builder can be passed directly.
 
 ## Other notes for later milestones
 

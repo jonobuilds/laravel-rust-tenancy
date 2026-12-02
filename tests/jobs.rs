@@ -18,9 +18,9 @@ use laravel::queue::{Attempt, job};
 use laravel::routing::Router;
 use laravel::testing::{MakesConsoleRequests, MakesHttpRequests};
 use laravel::time::ToSpan as _;
-use laravel_tenancy::jobs::{JobTenant, TenantAware};
-use laravel_tenancy::resolvers::{FindWith, find_with};
-use laravel_tenancy::{TenantKey, tenancy};
+use laravel_rust_tenancy::jobs::{JobTenant, TenantAware};
+use laravel_rust_tenancy::resolvers::{FindWith, find_with};
+use laravel_rust_tenancy::{TenantKey, tenancy};
 use support::{
     PREFIX, Team, database_builder, database_url, process_key, url_or_unreachable, with_keys,
 };
@@ -407,7 +407,7 @@ async fn require_refuses_to_capture_outside_a_tenant() {
     let error = JobTenant::require().unwrap_err();
     assert!(matches!(
         error.downcast_ref(),
-        Some(laravel_tenancy::TenancyError::NoTenant)
+        Some(laravel_rust_tenancy::TenancyError::NoTenant)
     ));
     assert_eq!(JobTenant::current().unwrap(), JobTenant::central());
 }

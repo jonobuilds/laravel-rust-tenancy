@@ -4,7 +4,7 @@
 //!
 //! ```toml
 //! [dev-dependencies]
-//! laravel-tenancy = { version = "0.1.0-beta.1", features = ["testing"] }
+//! laravel-rust-tenancy = { version = "0.1.0-beta.1", features = ["testing"] }
 //! ```
 //!
 //! - [`as_tenant`] runs a future as a tenant, like [`tenancy::run`], with the future boxed, as
@@ -13,8 +13,8 @@
 //!   runs the test body, and drops the database afterwards, even when the body panics.
 //!
 //! ```no_run
-//! use laravel_tenancy::testing::{as_tenant, with_tenant_database};
-//! # use laravel_tenancy::Tenant;
+//! use laravel_rust_tenancy::testing::{as_tenant, with_tenant_database};
+//! # use laravel_rust_tenancy::Tenant;
 //! # #[derive(Clone)] struct Team(String);
 //! # impl Tenant for Team { fn tenant_key(&self) -> String { self.0.clone() } }
 //!

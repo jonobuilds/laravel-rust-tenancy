@@ -14,10 +14,10 @@ use laravel::Application;
 use laravel::model::model;
 use laravel::queue::job;
 use laravel::testing::MakesConsoleRequests;
-use laravel_tenancy::jobs::{JobTenant, TenantAware};
-use laravel_tenancy::models::{TenantModel, TenantRef};
-use laravel_tenancy::resolvers::{FindWith, find_with};
-use laravel_tenancy::{TenancyError, TenantKey, tenancy, tenant_model};
+use laravel_rust_tenancy::jobs::{JobTenant, TenantAware};
+use laravel_rust_tenancy::models::{TenantModel, TenantRef};
+use laravel_rust_tenancy::resolvers::{FindWith, find_with};
+use laravel_rust_tenancy::{TenancyError, TenantKey, tenancy, tenant_model};
 use support::{
     CENTRAL, PREFIX, Team, database_builder_on, database_url, execute, process_key,
     url_or_unreachable, with_database, with_database_name, with_keys,

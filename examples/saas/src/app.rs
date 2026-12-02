@@ -4,9 +4,9 @@ use laravel::Application;
 use laravel::config::cache::StoreConfig;
 use laravel::foundation::ApplicationBuilder;
 use laravel::routing::Router;
-use laravel_tenancy::middleware::{EnsureCentral, InitializeTenancy};
-use laravel_tenancy::resolvers::SubdomainResolver;
-use laravel_tenancy::{Mode, TenancyConfig, TenancyServiceProvider, Tenants};
+use laravel_rust_tenancy::middleware::{EnsureCentral, InitializeTenancy};
+use laravel_rust_tenancy::resolvers::SubdomainResolver;
+use laravel_rust_tenancy::{Mode, TenancyConfig, TenancyServiceProvider, Tenants};
 
 use crate::handlers;
 use crate::tenants::{Teams, tenant_migrations};
@@ -31,7 +31,7 @@ pub fn configure() -> ApplicationBuilder {
             // The default cache store must keep tenants apart in database-per-tenant mode.
             config.cache.add_store(
                 "tenant",
-                StoreConfig::custom(laravel_tenancy::cache::MEMORY_DRIVER),
+                StoreConfig::custom(laravel_rust_tenancy::cache::MEMORY_DRIVER),
             );
             config.cache.default = "tenant".into();
 

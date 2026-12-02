@@ -14,10 +14,10 @@ use laravel::Application;
 use laravel::model::model;
 use laravel::routing::Router;
 use laravel::testing::MakesHttpRequests;
-use laravel_tenancy::middleware::InitializeTenancy;
-use laravel_tenancy::models::{BelongsToTenant, TenantBound, TenantModel};
-use laravel_tenancy::resolvers::find_with;
-use laravel_tenancy::{Mode, TenancyError, TenantKey, belongs_to_tenant, tenancy};
+use laravel_rust_tenancy::middleware::InitializeTenancy;
+use laravel_rust_tenancy::models::{BelongsToTenant, TenantBound, TenantModel};
+use laravel_rust_tenancy::resolvers::find_with;
+use laravel_rust_tenancy::{Mode, TenancyError, TenantKey, belongs_to_tenant, tenancy};
 use support::{
     PREFIX, Team, database_builder_on, database_url, execute, process_key, url_or_unreachable,
     with_database, with_database_name,
@@ -275,7 +275,7 @@ fn binding_app() -> Application {
         let teams = find_with(|key: TenantKey| async move { Ok(Some(Team(key.into()))) });
         route
             .middleware(InitializeTenancy::new(
-                laravel_tenancy::resolvers::HeaderResolver::new(),
+                laravel_rust_tenancy::resolvers::HeaderResolver::new(),
                 teams,
             ))
             .group(|route| {

@@ -35,10 +35,10 @@ use laravel::queue::job;
 use laravel::routing::Router;
 use laravel::testing::{MakesConsoleRequests, MakesHttpRequests};
 use laravel::time::ToSpan as _;
-use laravel_tenancy::middleware::InitializeTenancy;
-use laravel_tenancy::resolvers::{FindWith, HeaderResolver, find_with};
-use laravel_tenancy::signed::ValidateTenantSignature;
-use laravel_tenancy::{
+use laravel_rust_tenancy::middleware::InitializeTenancy;
+use laravel_rust_tenancy::resolvers::{FindWith, HeaderResolver, find_with};
+use laravel_rust_tenancy::signed::ValidateTenantSignature;
+use laravel_rust_tenancy::{
     Mode, TenancyError, TenancyServiceProvider, TenantKey, Tenants, belongs_to_tenant, tenancy,
 };
 use support::{
@@ -386,7 +386,9 @@ fn signed_app() -> Application {
             providers.add(TenancyServiceProvider);
         })
         .with_config(|config, _env| {
-            config.section_mut::<laravel_tenancy::TenancyConfig>().mode = Mode::SingleDatabase;
+            config
+                .section_mut::<laravel_rust_tenancy::TenancyConfig>()
+                .mode = Mode::SingleDatabase;
         })
         .with_routing(|routing, _config| {
             routing.routes(|route: &mut Router| {
@@ -394,7 +396,7 @@ fn signed_app() -> Application {
                     .middleware(InitializeTenancy::new(HeaderResolver::new(), teams()))
                     .group(|route| {
                         route.get("/link", || async {
-                            laravel_tenancy::signed::temporary_signed_route(
+                            laravel_rust_tenancy::signed::temporary_signed_route(
                                 download,
                                 (-60).seconds(),
                                 Vec::<(&str, &str)>::new(),
