@@ -357,15 +357,16 @@ impl DropTenantDatabase {
             console.error(format!("Refusing to drop {database} without --force."));
             return Ok(1);
         }
-        let protected = with_config(|config| {
-            let template = crate::connections::database_of(&config.template_connection);
-            [crate::connections::central_database(config), template]
-        })?;
-        if protected.iter().flatten().any(|name| *name == database) {
+        let config = with_config(Clone::clone)?;
+        let refuse_protected = |console: &mut Console| {
             console.error(format!(
                 "Refusing to drop {database}: it's the central or template connection's database."
             ));
-            return Ok(1);
+            1
+        };
+        // By name first, before anything reaches a server.
+        if Box::pin(crate::protected::is_protected(&config, &database, false)).await? {
+            return Ok(refuse_protected(console));
         }
 
         let tenant = tenants.find(&key).await?;
@@ -385,6 +386,10 @@ impl DropTenantDatabase {
                 return Ok(1);
             }
         };
+        // Then as the server or the file system sees it.
+        if Box::pin(crate::protected::is_protected(&config, &database, true)).await? {
+            return Ok(refuse_protected(console));
+        }
 
         let report =
             crate::provisioning::deprovision(&key, &connection, "tenants:drop-database").await?;

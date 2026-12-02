@@ -303,6 +303,37 @@ pub(crate) fn checked_file(directory: &Path, file_name: &str) -> laravel::Result
     }
 }
 
+/// What makes a file the same file however it's reached: its device and inode on Unix, its
+/// canonical path elsewhere.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FileIdentity {
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+    #[cfg(not(unix))]
+    path: PathBuf,
+}
+
+/// The identity of the file at `path`, following symlinks; `None` when there's no file.
+pub(crate) fn identity(path: &Path) -> Option<FileIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let metadata = std::fs::metadata(path).ok()?;
+        Some(FileIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(FileIdentity {
+            path: std::fs::canonicalize(path).ok()?,
+        })
+    }
+}
+
 /// Whether the checked `path` exists.
 fn exists(path: &Path) -> laravel::Result<bool> {
     match std::fs::symlink_metadata(path) {

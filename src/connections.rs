@@ -100,7 +100,14 @@ impl TenantConnections {
             .map_err(|_| unsupported(config, "it isn't defined"))?;
         let driver = crate::driver::tenant_driver(config)?;
         let database = config.database_name_for(key, driver)?;
-        if central_database(config).as_deref() == Some(database.as_str()) {
+        // Boxed: on MySQL this asks the server.
+        if Box::pin(crate::protected::is_protected(
+            config,
+            &database,
+            config.verify_tenant_database,
+        ))
+        .await?
+        {
             return Err(TenancyError::TenantIsCentral { database }.into_error());
         }
         let target = Target::new(driver, &database, config)?;
@@ -241,8 +248,10 @@ pub(crate) fn tenant_connection_in_use() -> Option<String> {
     }
     let name = laravel::db::manager().default_connection_name();
     let database = database_of(&name)?;
+    let driver = laravel::db::manager().connection(&name).ok()?.driver();
     let is_tenant = database.starts_with(&config.database_prefix)
-        && Some(&database) != central_database(&config).as_ref();
+        && !central_database(&config)
+            .is_some_and(|central| crate::protected::same_name(driver, &central, &database));
     is_tenant.then_some(name)
 }
 
@@ -267,14 +276,7 @@ pub(crate) fn database_of(connection: &str) -> Option<String> {
             .ok()?
             .get_database()
             .map(str::to_owned),
-        Source::Url(url) if url.starts_with("sqlite:") => {
-            let rest = url
-                .strip_prefix("sqlite://")
-                .or_else(|| url.strip_prefix("sqlite:"))?;
-            let file = rest.split_once('?').map_or(rest, |(file, _)| file);
-            // `SQLx` percent-decodes the file name, so read it the same way.
-            sqlite_stem(std::path::Path::new(&percent_decode(file)?))
-        }
+        Source::Url(url) if url.starts_with("sqlite:") => sqlite_stem(&sqlite_url_path(&url)?),
         Source::Url(url) => {
             let url = url::Url::parse(&url).ok()?;
             Some(url.path().trim_start_matches('/').to_owned()).filter(|name| !name.is_empty())
@@ -291,6 +293,33 @@ pub(crate) fn database_of(connection: &str) -> Option<String> {
         )]
         _ => None,
     }
+}
+
+/// The file an SQLite connection opens, as its configuration gives it (relative paths are
+/// relative to the working directory, as SQLite reads them); `None` for an in-memory database or
+/// another driver.
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+pub(crate) fn sqlite_path_of(connection: &str) -> Option<std::path::PathBuf> {
+    let source = laravel::db::manager()
+        .configuration(connection)
+        .ok()?
+        .source;
+    let path = match source {
+        Source::Url(url) if url.starts_with("sqlite:") => sqlite_url_path(&url)?,
+        #[cfg(feature = "sqlite")]
+        Source::Sqlite(options) => options.get_filename().to_path_buf(),
+        _ => return None,
+    };
+    sqlite_stem(&path).map(|_| path)
+}
+
+/// The file an `sqlite:` URL names, percent-decoded as `SQLx` decodes it.
+fn sqlite_url_path(url: &str) -> Option<std::path::PathBuf> {
+    let rest = url
+        .strip_prefix("sqlite://")
+        .or_else(|| url.strip_prefix("sqlite:"))?;
+    let file = rest.split_once('?').map_or(rest, |(file, _)| file);
+    Some(std::path::PathBuf::from(percent_decode(file)?))
 }
 
 /// `text` with `%XX` escapes decoded, as `SQLx` decodes an SQLite URL's file name; `None` when

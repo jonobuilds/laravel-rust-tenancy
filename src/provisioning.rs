@@ -33,7 +33,7 @@ use crate::connections::TenantConnections;
 use crate::database::{AnyDatabaseManager, TenantDatabaseManager as _};
 use crate::migrations::TenantMigrations;
 use crate::migrations::lock::Lock;
-use crate::{Mode, TenancyConfig, TenancyError, TenantEntry, TenantKey, Tenants, tenancy};
+use crate::{Mode, TenancyError, TenantEntry, TenantKey, Tenants, tenancy};
 
 /// The marker table in each tenant database.
 pub const TABLE: &str = "tenant_provisioning";
@@ -260,23 +260,6 @@ pub(crate) fn require_database_mode(operation: &'static str) -> laravel::Result<
     }
 }
 
-/// Fail when `database` is the central or the template connection's database.
-fn refuse_protected(config: &TenancyConfig, database: &str) -> laravel::Result<()> {
-    let template = crate::connections::database_of(&config.template_connection);
-    let central = crate::connections::central_database(config);
-    if [central, template]
-        .iter()
-        .flatten()
-        .any(|name| name == database)
-    {
-        return Err(TenancyError::ProtectedDatabase {
-            database: database.to_owned(),
-        }
-        .into_error());
-    }
-    Ok(())
-}
-
 /// Create `database` unless it exists. A concurrent creation by someone else counts as existing.
 async fn ensure_database(manager: &AnyDatabaseManager, database: &str) -> laravel::Result<bool> {
     if manager.exists(database).await? {
@@ -303,7 +286,7 @@ pub(crate) async fn provision(
     require_database_mode(operation)?;
     let config = with_config(Clone::clone)?;
     let database = crate::driver::database_name(&config, tenant.key())?;
-    refuse_protected(&config, &database)?;
+    Box::pin(crate::protected::refuse(&config, &database)).await?;
     let manager = AnyDatabaseManager::from_config()?;
     let created = if steps.create {
         ensure_database(&manager, &database).await?
@@ -383,7 +366,7 @@ pub(crate) async fn deprovision(
     require_database_mode(operation)?;
     let config = with_config(Clone::clone)?;
     let database = crate::driver::database_name(&config, key)?;
-    refuse_protected(&config, &database)?;
+    Box::pin(crate::protected::refuse(&config, &database)).await?;
     let manager = AnyDatabaseManager::from_config()?;
 
     // Close this process's pools for the tenant first. A request that registers the connection

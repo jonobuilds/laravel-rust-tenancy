@@ -738,7 +738,6 @@ fn case_central_app() -> Application {
 ///
 /// PostgreSQL keeps the case of a quoted name, so the two are different databases there.
 #[laravel::test(app = case_central_app)]
-#[ignore = "R4-9: fails on MySQL (lower_case_table_names=2 here); see REVIEW-4.md for SQLite"]
 async fn r4_9_a_central_database_that_differs_only_in_case_is_not_protected(_app: Application) {
     let Some(url) =
         database_url("r4_9_a_central_database_that_differs_only_in_case_is_not_protected")
