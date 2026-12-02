@@ -957,7 +957,8 @@ async fn report_orphans(console: &mut Console) -> laravel::Result<bool> {
         }
     }
 
-    let failed = report_unrecorded(console, unrecorded);
+    let mut failed = report_unrecorded(console, unrecorded);
+    failed |= Box::pin(report_leftover_mysql_users(console, &manager)).await?;
     if orphans.is_empty() {
         console.success(format!("No orphaned database under the prefix `{prefix}`."));
         return Ok(failed);
@@ -966,6 +967,43 @@ async fn report_orphans(console: &mut Console) -> laravel::Result<bool> {
     console.table(["Orphaned database", "Key", "Advice"], orphans);
     console.error(format!(
         "{count} database(s) under the prefix `{prefix}` belong to no tenant."
+    ));
+    Ok(true)
+}
+
+/// With per-tenant MySQL users: list credentials rows whose tenant database is gone, the
+/// accounts a deprovisioning couldn't drop. Returns whether any was found.
+async fn report_leftover_mysql_users(
+    console: &mut Console,
+    manager: &AnyDatabaseManager,
+) -> laravel::Result<bool> {
+    let config = with_config(Clone::clone)?;
+    if !crate::provisioning::uses_mysql_users(&config)? {
+        return Ok(false);
+    }
+    let mut left = Vec::new();
+    for (key, username) in crate::mysql_users::listed().await? {
+        let gone = match TenantKey::parse(&key) {
+            Ok(parsed) => !manager.exists(&database_name(&parsed)?).await?,
+            Err(_) => true,
+        };
+        if gone {
+            left.push([
+                username,
+                key.clone(),
+                format!(
+                    "its database is gone: drop the account with `tenants:drop-database --tenant={key} --force` (add `--orphan` if no tenant has the key)"
+                ),
+            ]);
+        }
+    }
+    if left.is_empty() {
+        return Ok(false);
+    }
+    let count = left.len();
+    console.table(["Leftover MySQL account", "Tenant", "Advice"], left);
+    console.error(format!(
+        "{count} MySQL account(s) outlived their tenant database."
     ));
     Ok(true)
 }

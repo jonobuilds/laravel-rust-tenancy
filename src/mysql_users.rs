@@ -122,7 +122,7 @@ pub(crate) async fn credentials(key: &TenantKey) -> laravel::Result<Option<Crede
         }
         .into_error());
     }
-    let username: String = row.try_get("username")?;
+    let username = checked_username(row.try_get("username")?)?;
     let encrypted: String = row.try_get("password")?;
     let password = laravel::crypt::decrypt_string(&encrypted).map_err(|error| {
         TenancyError::MySqlTenantUsers {
@@ -131,6 +131,54 @@ pub(crate) async fn credentials(key: &TenantKey) -> laravel::Result<Option<Crede
         .into_error()
     })?;
     Ok(Some(Credentials { username, password }))
+}
+
+/// `key`'s stored user name, without its password: dropping an account needs only the name, and
+/// must work when the password can't be decrypted. `None` when it has no row.
+async fn username(key: &TenantKey) -> laravel::Result<Option<String>> {
+    let row = central()?
+        .query("SELECT tenant_key, username FROM tenant_database_users WHERE tenant_key = ?")
+        .bind(key.as_str())
+        .select_one()
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    if row.try_get::<String>("tenant_key")? != key.as_str() {
+        return Err(TenancyError::MySqlTenantUsers {
+            reason: format!("the credentials row found for tenant `{key}` has another key"),
+        }
+        .into_error());
+    }
+    Ok(Some(checked_username(row.try_get("username")?)?))
+}
+
+/// A user name read from the credentials table, before it's put in a statement: only ASCII
+/// letters, digits and `_`, as the package makes them, and at most 32 characters.
+fn checked_username(username: String) -> laravel::Result<String> {
+    if (1..=MAX_USER).contains(&username.len())
+        && username
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        Ok(username)
+    } else {
+        Err(TenancyError::MySqlTenantUsers {
+            reason: "a stored MySQL user name isn't one the package makes".to_owned(),
+        }
+        .into_error())
+    }
+}
+
+/// Every credentials row's tenant key and user name, for `tenants:doctor`.
+pub(crate) async fn listed() -> laravel::Result<Vec<(String, String)>> {
+    let rows = central()?
+        .query("SELECT tenant_key, username FROM tenant_database_users ORDER BY tenant_key")
+        .select()
+        .await?;
+    rows.iter()
+        .map(|row| Ok((row.try_get("tenant_key")?, row.try_get("username")?)))
+        .collect()
 }
 
 /// `key`'s credentials, failing closed when it has none.
@@ -259,17 +307,19 @@ pub(crate) async fn create(key: &TenantKey, database: &str) -> laravel::Result<b
     Ok(true)
 }
 
-/// Drop `key`'s user, if it has one, and forget its credentials.
+/// Drop `key`'s user, if it has one, with its grants, and forget its credentials. Reads only
+/// the user name, so a password that can't be decrypted doesn't keep the account.
 pub(crate) async fn drop(key: &TenantKey) -> laravel::Result<bool> {
     let config = with_config(Clone::clone)?;
-    let Some(credentials) = credentials(key).await? else {
+    let Some(username) = username(key).await? else {
         return Ok(false);
     };
     let admin = central()?;
+    // `DROP USER` removes the account's privileges with it.
     admin
         .query(AssertSqlSafe(format!(
             "DROP USER IF EXISTS {}",
-            account(&credentials.username, &config.mysql_tenant_user_host)
+            account(&username, &config.mysql_tenant_user_host)
         )))
         .unprepared()
         .await?;

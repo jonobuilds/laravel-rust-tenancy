@@ -1951,7 +1951,6 @@ fn undroppable_app() -> Application {
 /// the server with its grant on that database's name. MySQL keeps a grant when its database is
 /// dropped, so the account can open whatever database is next created under the name.
 #[laravel::test(app = undroppable_app)]
-#[ignore = "R5-9: fails on MySQL; nothing to test on PostgreSQL and SQLite"]
 async fn r5_9_mysql_a_tenant_whose_password_cannot_be_decrypted_keeps_its_account(
     app: Application,
 ) {

@@ -415,6 +415,11 @@ pub struct DeprovisionReport {
     /// The disks whose tenant directory this call deleted:
     /// [`TenancyConfig::delete_storage_on_deprovision`](crate::TenancyConfig::delete_storage_on_deprovision).
     pub deleted_storage: Vec<String>,
+    /// With [per-tenant MySQL users](crate::mysql_users): why the tenant's account couldn't be
+    /// dropped, when the database was. The account and its credentials row are left, and
+    /// `tenants:doctor` lists them; deprovisioning again drops them. `None` when there was
+    /// nothing to drop or it was dropped.
+    pub mysql_user_left: Option<String>,
 }
 
 impl std::fmt::Display for DeprovisionReport {
@@ -429,6 +434,13 @@ impl std::fmt::Display for DeprovisionReport {
                 f,
                 "; deleted its files on {}",
                 self.deleted_storage.join(", ")
+            )?;
+        }
+        if let Some(reason) = &self.mysql_user_left {
+            write!(
+                f,
+                "; its MySQL account was NOT dropped ({reason}): `tenants:doctor` lists it, and \
+                 deprovisioning again drops it"
             )?;
         }
         Ok(())
@@ -1012,9 +1024,23 @@ pub(crate) async fn drop_database(
         false
     };
     connections.forget(connection);
-    if uses_mysql_users(&config)? {
-        Box::pin(crate::mysql_users::drop(key)).await?;
-    }
+    // The account and its grants go whether or not its password still decrypts. A failure here
+    // is reported, not returned: the database is gone, and the rest still has to happen.
+    let mysql_user_left = if uses_mysql_users(&config)? {
+        match Box::pin(crate::mysql_users::drop(key)).await {
+            Ok(_) => None,
+            Err(error) => {
+                tracing::error!(
+                    target: "laravel_rust_tenancy",
+                    tenant = %key,
+                    "the tenant's MySQL account wasn't dropped: {error}"
+                );
+                Some(error.to_string())
+            }
+        }
+    } else {
+        None
+    };
     let deleted_storage = if purge_files {
         crate::storage::delete_for_deprovision(key).await?
     } else {
@@ -1024,6 +1050,7 @@ pub(crate) async fn drop_database(
         database,
         dropped,
         deleted_storage,
+        mysql_user_left,
     })
 }
 

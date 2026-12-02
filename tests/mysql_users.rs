@@ -414,3 +414,90 @@ async fn tenant_users_are_created_rotated_and_dropped(app: Application) {
     })
     .await;
 }
+
+fn leftover_app() -> Application {
+    users_app("left")
+}
+
+/// R5-9: deprovisioning drops the account whether or not its password decrypts; and when the
+/// account can't be dropped after the database was, it says so, `tenants:doctor` lists the
+/// account, and deprovisioning again drops it.
+#[laravel::test(app = leftover_app)]
+async fn an_account_that_cannot_be_dropped_is_reported_and_listed(app: Application) {
+    if driver() != TestDriver::MySql {
+        return;
+    }
+    let Some(url) = database_url("an_account_that_cannot_be_dropped_is_reported_and_listed") else {
+        return;
+    };
+    let central = central_for("left");
+    let key = process_key("myuleft");
+    with_database(&url, &central, async {
+        let _ = app.command("migrate").await;
+        support::with_cleanup(&url, std::slice::from_ref(&key), async {
+            let team = Team(key.clone());
+            let set = |column: &'static str, value: String| {
+                let key = key.clone();
+                async move {
+                    laravel::db::connection(support::CENTRAL)
+                        .unwrap()
+                        .query(AssertSqlSafe(format!(
+                            "UPDATE tenant_database_users SET {column} = ? WHERE tenant_key = ?"
+                        )))
+                        .bind(value)
+                        .bind(key)
+                        .statement()
+                        .await
+                        .unwrap();
+                }
+            };
+
+            // A password that doesn't decrypt: the account is dropped all the same.
+            tenants().await.provision(&team).await.unwrap();
+            let user = stored_user(&key).await.unwrap();
+            set("password", "lost with the old key".into()).await;
+            let report = tenants().await.deprovision(&team).await.unwrap();
+            assert_eq!(report.mysql_user_left, None);
+            assert_eq!(stored_user(&key).await, None);
+            let admin = laravel::db::connection(support::CENTRAL).unwrap();
+            assert!(
+                !support::leftover_mysql_users(&admin)
+                    .await
+                    .iter()
+                    .any(|(name, _)| *name == user)
+            );
+
+            // A user name the package wouldn't make (here, one that would break out of the
+            // statement): not put in SQL, the drop is reported, and the doctor lists it.
+            tenants().await.provision(&team).await.unwrap();
+            let user = stored_user(&key).await.unwrap();
+            set("username", format!("{user}'x")).await;
+            let report = tenants().await.deprovision(&team).await.unwrap();
+            assert!(report.dropped);
+            assert!(report.mysql_user_left.is_some(), "{report}");
+            assert!(report.to_string().contains("NOT dropped"), "{report}");
+            app.command("tenants:doctor")
+                .await
+                .assert_exit_code(1)
+                .assert_output_contains("Leftover MySQL account")
+                .assert_output_contains(&key);
+
+            // Repaired, deprovisioning again drops it, and the doctor is quiet about it.
+            set("username", user.clone()).await;
+            let report = tenants().await.deprovision(&team).await.unwrap();
+            assert_eq!(report.mysql_user_left, None);
+            assert_eq!(stored_user(&key).await, None);
+            app.command("tenants:doctor")
+                .await
+                .assert_output_missing("Leftover MySQL account");
+            assert!(
+                !support::leftover_mysql_users(&admin)
+                    .await
+                    .iter()
+                    .any(|(name, _)| *name == user)
+            );
+        })
+        .await;
+    })
+    .await;
+}
