@@ -287,8 +287,14 @@ pub(crate) fn checked_file(directory: &Path, file_name: &str) -> laravel::Result
                     return Err(refuse());
                 }
             }
-            let canonical =
-                std::fs::canonicalize(&candidate).map_err(|error| io_error(&candidate, &error))?;
+            let canonical = match std::fs::canonicalize(&candidate) {
+                Ok(canonical) => canonical,
+                // Gone since it was looked at, such as a `-shm` file SQLite removed as the last
+                // connection closed: as if it were missing, and its name is already inside the
+                // directory.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
+                Err(error) => return Err(io_error(&candidate, &error)),
+            };
             if canonical != candidate {
                 return Err(refuse());
             }
