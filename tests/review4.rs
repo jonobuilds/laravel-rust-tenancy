@@ -630,7 +630,6 @@ fn rule_app() -> Application {
 /// R3-4's direction was to match declared table names as words anywhere in the statement; the
 /// single-database guard now does (`sql::mentions`), the central rule doesn't.
 #[laravel::test(app = rule_app)]
-#[ignore = "R4-8: fails on PostgreSQL, MySQL and SQLite"]
 async fn r4_8_the_central_rule_misses_table_references_the_lexer_cannot_read(_app: Application) {
     let Some(url) =
         database_url("r4_8_the_central_rule_misses_table_references_the_lexer_cannot_read")

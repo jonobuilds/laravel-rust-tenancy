@@ -259,6 +259,12 @@ pub(crate) fn with_config<R>(read: impl FnOnce(&TenancyConfig) -> R) -> laravel:
 /// tenant-scoped helper makes: it catches plain model queries and raw SQL, which don't go through
 /// those helpers.
 ///
+/// A query "names" a tenant table when the table's name appears anywhere in it as a word or
+/// quoted identifier, in every reading of the dialect: a column or alias of the same name counts
+/// too, which errs on the side of refusing. A statement the reader can't classify (a control
+/// character, a byte outside ASCII outside quotes, PostgreSQL's `U&` forms, braces, SQLite's
+/// string-as-identifier) is refused whenever the rule applies.
+///
 /// ```
 /// use laravel_rust_tenancy::CentralTableRule;
 ///

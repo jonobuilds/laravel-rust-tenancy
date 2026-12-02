@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use crate::models::registered_tenant_tables;
-use crate::sql::{Dialect, referenced_tables};
+use crate::sql::{Dialect, has_unreadable, mentions};
 use crate::{CentralTableRule, TenancyConfig, TenancyError, tenancy};
 
 /// What the rule needs, fixed when the application boots.
@@ -54,12 +54,25 @@ impl CentralGuard {
             return Ok(());
         }
 
-        for table in referenced_tables(sql, Dialect::of(driver)) {
+        // A declared table's name as a word or quoted identifier anywhere in the statement, in
+        // every reading of the dialect: a column or alias of the same name counts too, which is
+        // the safe side. A statement the lexer can't classify can't be checked, so it's refused.
+        let dialect = Dialect::of(driver);
+        if has_unreadable(sql, dialect) {
+            return Err(TenancyError::TenantTableOnCentral {
+                table: "(a statement the package can't read)".to_owned(),
+                connection: connection.to_owned(),
+            }
+            .into_error());
+        }
+        let mut tables: Vec<&String> = self.tenant_tables.iter().collect();
+        tables.sort();
+        for table in tables {
             let exempt =
-                self.rule == CentralTableRule::Always && self.shared_tables.contains(&table);
-            if self.tenant_tables.contains(&table) && !exempt {
+                self.rule == CentralTableRule::Always && self.shared_tables.contains(table);
+            if !exempt && mentions(sql, dialect, table) {
                 return Err(TenancyError::TenantTableOnCentral {
-                    table,
+                    table: table.clone(),
                     connection: connection.to_owned(),
                 }
                 .into_error());
