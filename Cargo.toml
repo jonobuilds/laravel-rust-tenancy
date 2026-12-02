@@ -48,6 +48,8 @@ url = "2"
 inventory = "0.3"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
+# Logging, as the framework does: Laravel Rust's log channels are `tracing` subscribers.
+tracing = "0.1"
 futures-util = { version = "0.3", optional = true }
 # Same range as laravel-rust 0.1.4 (`tokio = "1"`), so both resolve to one tokio. Only the
 # task-local scope is used directly.

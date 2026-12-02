@@ -1,7 +1,7 @@
 //! The central `Team` model, which is the tenant, and the tenant `Project` model.
 
 use laravel::model::model;
-use laravel_rust_tenancy::{Tenant, tenant_model};
+use laravel_rust_tenancy::{StoredIdentity, Tenant, tenant_model};
 
 /// A team, in the central database. Its slug is its tenant key and its subdomain.
 #[model]
@@ -9,11 +9,18 @@ pub struct Team {
     pub id: i64,
     pub slug: String,
     pub name: String,
+    /// The identity of the team's database, stored when it's provisioned. A request is served
+    /// only a database whose marker carries this identity.
+    pub database_identity: Option<String>,
 }
 
 impl Tenant for Team {
     fn tenant_key(&self) -> String {
         self.slug.clone()
+    }
+
+    fn database_identity(&self) -> StoredIdentity {
+        StoredIdentity::from_column(self.database_identity.clone())
     }
 }
 

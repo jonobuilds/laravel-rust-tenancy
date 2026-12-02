@@ -1,18 +1,21 @@
 //! Verification of the fixes to REVIEW-4's findings.
 //!
 //! Run on each driver with `TENANCY_TEST_DRIVER` (see `tests/support/mod.rs`). The `v_*` tests
-//! are new findings. V-1 to V-5 and V-8 are fixed and un-ignored, each with a `fixes_*` test
-//! where the fix needed more than the finding's own test. V-6 and V-7 stay `#[ignore]`d until
-//! 0.1.0-beta.4 and fail on the drivers their doc comments name
-//! (`cargo test --all-features --test review4_verify -- --ignored`); on a driver where an attack
-//! doesn't exist the test runs the nearest form and passes. The `holds_*` tests are attacks on
+//! are new findings. V-1 to V-5 and V-8 were fixed in 0.1.0-beta.3, and V-6 and V-7 in
+//! 0.1.0-beta.4 (database identity on the tenant row); all are un-ignored, each with a `fixes_*`
+//! test where the fix needed more than the finding's own test. The `holds_*` tests are attacks on
 //! the fixes that didn't get through, and `documents_*` tests record behaviour the report
 //! describes. All of those pass.
 //!
 //! See REVIEW-4-VERIFY.md.
 
 // Tests stay async so `#[laravel::test]` runs them inside the application's context.
-#![allow(clippy::unused_async, clippy::large_futures, missing_docs)]
+#![allow(
+    clippy::unused_async,
+    clippy::unused_async_trait_impl,
+    clippy::large_futures,
+    missing_docs
+)]
 
 mod support;
 
@@ -794,26 +797,105 @@ fn lifecycle_app() -> Application {
         .create()
 }
 
-/// **V-6. PostgreSQL and MySQL; database-per-tenant mode. R4-11, partly closed.** Inside
-/// `readiness_revalidate_interval` (30 seconds by default) a process that has the tenant
-/// registered is told nothing when another process drops the database and starts provisioning a
-/// new one under the same key. `r4_11` in `tests/review4.rs` now passes because its recreated
-/// database is empty, so the first query fails and the failure triggers the check. Here the new
-/// database has got as far as its first table (provisioning is half-way; no marker says ready),
-/// the query succeeds, and the half-provisioned database is served. SQLite checks the file on
-/// every entry and refuses.
-#[laravel::test(app = lifecycle_app)]
-#[ignore = "V-6: open until 0.1.0-beta.4 (database identity on the tenant row); documented in known limits. Fails on PostgreSQL and MySQL"]
+// The fix for V-6 and V-7 (0.1.0-beta.4): the tenant's row stores its database's identity, and
+// the package refuses a database whose marker carries another. These tests use a tenant that
+// tracks it, with a finder that stores it, as `default_tenant` and the example app do.
+
+/// The `database_identity` column of a tenants table: key → stored identity. A key that isn't
+/// here has no row.
+static ROWS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, Option<String>>>,
+> = std::sync::LazyLock::new(std::sync::Mutex::default);
+
+fn rows() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, Option<String>>> {
+    ROWS.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A tenant loaded from [`ROWS`], as a request loads its tenant.
+#[derive(Clone, Debug)]
+struct Owned {
+    key: String,
+    identity: Option<String>,
+}
+
+impl laravel_rust_tenancy::Tenant for Owned {
+    fn tenant_key(&self) -> String {
+        self.key.clone()
+    }
+
+    fn database_identity(&self) -> laravel_rust_tenancy::StoredIdentity {
+        laravel_rust_tenancy::StoredIdentity::from_column(self.identity.clone())
+    }
+}
+
+/// Load `key`'s row, as a request would.
+fn load(key: &str) -> Owned {
+    Owned {
+        key: key.to_owned(),
+        identity: rows().get(key).cloned().flatten(),
+    }
+}
+
+struct OwnedFinder;
+
+impl laravel_rust_tenancy::resolvers::TenantFinder for OwnedFinder {
+    type Tenant = Owned;
+
+    async fn find(&self, key: &TenantKey) -> laravel::Result<Option<Owned>> {
+        let identity = rows().get(key.as_str()).cloned();
+        Ok(identity.map(|identity| Owned {
+            key: key.to_string(),
+            identity,
+        }))
+    }
+
+    async fn store_database_identity(
+        &self,
+        key: &TenantKey,
+        identity: Option<String>,
+    ) -> laravel::Result<()> {
+        if let Some(row) = rows().get_mut(key.as_str()) {
+            *row = identity;
+        }
+        Ok(())
+    }
+}
+
+fn identity_app() -> Application {
+    support::database_builder(&url_or_unreachable(), |_| {})
+        .with_services(|app| {
+            app.instance(Tenants::new(OwnedFinder));
+        })
+        .create()
+}
+
+/// **V-6. PostgreSQL and MySQL; database-per-tenant mode. R4-11, partly closed; fixed in
+/// 0.1.0-beta.4.** Inside `readiness_revalidate_interval` (30 seconds by default) a process
+/// that has the tenant registered was told nothing when another process dropped the database
+/// and started provisioning a new one under the same key, and served the half-provisioned
+/// database once it had the table a query asked for.
+///
+/// Now the tenant's row carries its database's identity and is loaded per request. The other
+/// process does what `Tenants::deprovision` and `Tenants::provision` do: it clears the row's
+/// identity before dropping the database, and stores the new database's identity as soon as its
+/// marker is written. This process's next request finds the row's identity isn't the one it
+/// registered, checks the database afresh, and refuses it as not ready, at once.
+#[laravel::test(app = identity_app)]
 async fn v6_inside_the_interval_a_database_being_provisioned_again_is_served(_app: Application) {
     let Some(url) =
         database_url("v6_inside_the_interval_a_database_being_provisioned_again_is_served")
     else {
         return;
     };
-    let admin_url = url.clone();
-    with_tenants(&url, &["r4vwin"], |teams| async move {
-        let team = teams[0].clone();
-        Box::pin(tenancy::run(&team, async {
+    let key = support::unique_key("r4vwin");
+    rows().insert(key.clone(), None);
+    support::with_cleanup(&url, std::slice::from_ref(&key), async {
+        let tenants = laravel::resolve::<Tenants>().await.unwrap();
+        let report = tenants.provision(&load(&key)).await.unwrap();
+        assert!(report.identity.is_some());
+        assert_eq!(rows()[&key], report.identity, "provisioning stores the identity");
+        Box::pin(tenancy::run(&load(&key), async {
             execute("CREATE TABLE notes (id BIGINT PRIMARY KEY, body TEXT NOT NULL)").await;
             execute("INSERT INTO notes VALUES (1, 'the previous owner''s')").await;
         }))
@@ -825,22 +907,28 @@ async fn v6_inside_the_interval_a_database_being_provisioned_again_is_served(_ap
         // with the tenant registered and no connection open (they close when idle) has no such
         // signal: close this one's.
         if driver() == TestDriver::Postgres {
-            laravel::db::manager().disconnect(&format!("tenant_{}", team.0));
+            laravel::db::manager().disconnect(&format!("tenant_{key}"));
         }
-        // Another process: deprovision, then a new provision that has created the database and
-        // run its first migration, and hasn't finished.
-        let database = tenant_database(&team.0);
+        // Another process: deprovision, then a new provision that has created the database,
+        // written its marker and run its first migration, and hasn't finished.
+        let database = tenant_database(&key);
         {
-            let (other, admin) = support::admin_manager(&admin_url);
+            rows().insert(key.clone(), None);
+            let (other, admin) = support::admin_manager(&url);
             other.drop(&database).await.unwrap();
             other.create(&database).await.unwrap();
             if let Some(admin) = admin {
                 admin.close().await;
             }
-            let direct = support::direct_connection(&admin_url, &database);
+            let direct = support::direct_connection(&url, &database);
             for sql in [
                 "CREATE TABLE tenant_provisioning (id INTEGER PRIMARY KEY, status VARCHAR(16) NOT NULL, identity VARCHAR(64))",
                 "INSERT INTO tenant_provisioning (id, status, identity) VALUES (1, 'provisioning', 'another')",
+            ] {
+                direct.query(support::q(sql)).statement().await.unwrap();
+            }
+            rows().insert(key.clone(), Some("another".to_owned()));
+            for sql in [
                 "CREATE TABLE notes (id BIGINT PRIMARY KEY, body TEXT NOT NULL)",
                 "INSERT INTO notes VALUES (1, 'half provisioned')",
             ] {
@@ -850,37 +938,45 @@ async fn v6_inside_the_interval_a_database_being_provisioned_again_is_served(_ap
         }
 
         let mut served = Vec::new();
+        let mut errors = Vec::new();
         for _ in 0..3 {
-            let entered = Box::pin(tenancy::run(&team, async {
+            let entered = Box::pin(tenancy::run(&load(&key), async {
                 read("SELECT body FROM notes WHERE id = 1".to_owned()).await
             }))
             .await;
-            if let Ok(Ok(Some(body))) = &entered {
-                served.push(body.clone());
+            match entered {
+                Ok(Ok(Some(body))) => served.push(body),
+                Err(error) => errors.push(error),
+                Ok(other) => panic!("entered, then {other:?}"),
             }
         }
         assert!(
             served.is_empty(),
             "a database whose marker says `provisioning` was entered and read: {served:?}"
         );
+        assert!(
+            errors
+                .iter()
+                .all(|error| is(error, |error| matches!(error, TenancyError::TenantNotReady { .. }))),
+            "{errors:?}"
+        );
     })
     .await;
+    rows().remove(&key);
 }
 
-/// **V-7. Every driver; database-per-tenant mode. R4-13, partly closed.** `Tenants::provision`
-/// now refuses a database that exists, and that is all that changed. A new tenant whose key's
-/// previous owner left a ready database behind still gets it, two ways:
+/// **V-7. Every driver; database-per-tenant mode. R4-13, partly closed; fixed in
+/// 0.1.0-beta.4.** `Tenants::provision` refused a database that exists, and a new tenant whose
+/// key's previous owner left a ready database behind still got it, two ways:
 ///
-/// - by being entered. Readiness is a property of the database, so once the new tenant's row
-///   exists, any request for the key is served the previous owner's database, whether `provision`
-///   was refused or never called;
-/// - from the console. `tenants:create-database --migrate` (and `tenants:migrate`) resume with
+/// - by being entered: readiness was a property of the database, so once the new tenant's row
+///   existed, any request for the key was served the previous owner's database;
+/// - from the console: `tenants:create-database --migrate` (and `tenants:migrate`) resumed with
 ///   `IfReady::Migrate` for every tenant the finder knows: "database exists", exit 0.
 ///
-/// The example's `signup` deletes the new row when `provision` is refused, which is what keeps
-/// it safe there; the package doesn't.
-#[laravel::test(app = lifecycle_app)]
-#[ignore = "V-7: open until 0.1.0-beta.4 (database identity on the tenant row); documented, and tenants:doctor finds orphans. Fails on every driver"]
+/// Now the new tenant's row has no identity stored, and the orphan's marker carries its
+/// previous owner's: both paths refuse it with `DatabaseIdentityMismatch`.
+#[laravel::test(app = identity_app)]
 async fn v7_an_orphaned_database_still_reaches_the_next_tenant_with_its_key(app: Application) {
     let Some(url) =
         database_url("v7_an_orphaned_database_still_reaches_the_next_tenant_with_its_key")
@@ -889,16 +985,18 @@ async fn v7_an_orphaned_database_still_reaches_the_next_tenant_with_its_key(app:
     };
     let key = support::unique_key("r4vorphan");
     support::with_cleanup(&url, std::slice::from_ref(&key), async {
+        let tenants = laravel::resolve::<Tenants>().await.unwrap();
         // The first owner of the key.
-        tenants().provision(&Team(key.clone())).await.unwrap();
-        Box::pin(tenancy::run(&Team(key.clone()), async {
+        rows().insert(key.clone(), None);
+        tenants.provision(&load(&key)).await.unwrap();
+        Box::pin(tenancy::run(&load(&key), async {
             execute("CREATE TABLE notes (id BIGINT PRIMARY KEY, body TEXT NOT NULL)").await;
             execute("INSERT INTO notes VALUES (1, 'the previous owner''s secret')").await;
         }))
         .await
         .unwrap();
         let secret = || {
-            let team = Team(key.clone());
+            let team = load(&key);
             async move {
                 Box::pin(tenancy::run(&team, async {
                     read("SELECT body FROM notes WHERE id = 1".to_owned()).await
@@ -910,29 +1008,43 @@ async fn v7_an_orphaned_database_still_reaches_the_next_tenant_with_its_key(app:
 
         // Its row is deleted and its database isn't dropped. A new tenant takes the key; its
         // signup's `provision` is refused, and its row is there.
-        let refused = tenants().provision(&Team(key.clone())).await;
+        rows().remove(&key);
+        rows().insert(key.clone(), None);
+        let refused = tenants.provision(&load(&key)).await;
         assert!(refused.is_err(), "{refused:?}");
-        if let Ok(Ok(Some(body))) = secret().await {
-            inherited.push(format!(
+        match secret().await {
+            Ok(Ok(Some(body))) => inherited.push(format!(
                 "after `provision` was refused, a request for the key read {body:?}"
-            ));
+            )),
+            Err(error) => assert!(
+                is(&error, |error| matches!(
+                    error,
+                    TenancyError::DatabaseIdentityMismatch { .. }
+                )),
+                "{error:?}"
+            ),
+            Ok(other) => panic!("entered, then {other:?}"),
         }
 
         // An operator creates the new tenant's database from the console.
-        let exit = app
-            .command(&format!("tenants:create-database --migrate --tenant={key}"))
-            .await
-            .exit_code();
-        if exit == 0 {
-            inherited.push(format!(
-                "`tenants:create-database --migrate` exited 0 for a database that was already \
-                 there and ready, and the tenant reads {:?}",
-                secret().await
-            ));
+        for command in [
+            format!("tenants:create-database --migrate --tenant={key}"),
+            format!("tenants:migrate --tenant={key}"),
+            format!("tenants:mark-ready --tenant={key}"),
+        ] {
+            if app.command(&command).await.exit_code() == 0 {
+                inherited.push(format!(
+                    "`{command}` exited 0 for a database that was already there and ready, and \
+                     the tenant reads {:?}",
+                    secret().await
+                ));
+            }
         }
+        assert_eq!(rows()[&key], None, "the orphan's identity was stored");
         assert!(inherited.is_empty(), "{inherited:#?}");
     })
     .await;
+    rows().remove(&key);
 }
 
 fn doctor_prefix() -> String {

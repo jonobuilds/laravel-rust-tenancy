@@ -9,8 +9,9 @@ tenant_finder!(
     /// Finds teams in the central database by slug, and walks them in slug order (a keyset
     /// query), so the `tenants:*` commands never load every team at once. `tenant_finder!`
     /// writes the `TenantFinder` implementation; `tests/tenants.rs` checks it against the one
-    /// this example used to write by hand.
-    pub Teams, Team, slug
+    /// this example used to write by hand. `identity = database_identity` makes provisioning
+    /// store each team's database identity in that column, and deprovisioning clear it.
+    pub Teams, Team, slug, identity = database_identity
 );
 
 /// The migrations that run in every tenant database, with `tenants:migrate`.

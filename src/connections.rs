@@ -7,7 +7,7 @@ use laravel::config::database::{ConnectionConfig, Source};
 use laravel::db::Driver;
 
 use crate::config::with_config;
-use crate::{TenancyConfig, TenancyError, TenantKey};
+use crate::{StoredIdentity, TenancyConfig, TenancyError, TenantKey};
 
 /// Why a tenant connection is being entered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,8 +92,8 @@ enum Looked {
     Lease(Lease),
     /// Due a check with a fresh connection before it's leased again.
     Due { generation: u64, check: Box<Check> },
-    /// Its SQLite file isn't the one registered: forget it and register again.
-    #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+    /// Its SQLite file isn't the one registered, or the tenant's stored identity isn't the one
+    /// it was registered with: forget it and register again.
     Stale { generation: u64 },
 }
 
@@ -133,14 +133,33 @@ impl TenantConnections {
     /// A new connection is built from the template and, unless
     /// [`TenancyConfig::verify_tenant_database`] is off, connected once to check that the server
     /// reports the expected database, before it's registered.
+    ///
+    /// For a request, `stored` is the identity the application stored for the tenant. When it's
+    /// tracked, registration reads the marker whatever the checks say and refuses a database
+    /// whose identity differs, and an existing registration is used only while its identity is
+    /// the stored one: the tenant's row is loaded per request, so a tenant provisioned again
+    /// under the same key is seen at once, without waiting for the revalidation interval.
     pub(crate) async fn enter(
         self: &Arc<Self>,
         name: &str,
         key: &TenantKey,
         config: &TenancyConfig,
         purpose: Purpose,
+        stored: &StoredIdentity,
     ) -> laravel::Result<Lease> {
-        if let Some(lease) = self.lease_existing(name, key, config, purpose).await? {
+        let stored = if purpose == Purpose::Request {
+            stored
+        } else {
+            // Provisioning compares identities itself, under the tenant's migration lock.
+            &StoredIdentity::Untracked
+        };
+        if !stored.is_tracked() && purpose == Purpose::Request {
+            warn_untracked_once();
+        }
+        if let Some(lease) = self
+            .lease_existing(name, key, config, purpose, stored)
+            .await?
+        {
             return Ok(lease);
         }
 
@@ -162,40 +181,17 @@ impl TenantConnections {
         }
         let target = Target::new(driver, &database, config)?;
         let tenant = tenant_config(template, &target, config)?;
-        let mut identity = None;
-        let check_readiness = config.check_tenant_readiness && purpose == Purpose::Request;
-        if config.verify_tenant_database || check_readiness {
-            if purpose == Purpose::Request && !Box::pin(target.exists()).await? {
-                return Err(not_ready(key, config));
-            }
-            let connection = manager.connect(tenant.clone())?;
-            // Boxed: the query's future is large, and `tenancy::run` holds this one.
-            let marker = if config.verify_tenant_database {
-                Box::pin(verify_database(
-                    &connection,
-                    &target.expected,
-                    check_readiness,
-                ))
-                .await?
-            } else {
-                let marker = Box::pin(crate::provisioning::marker(&connection)).await;
-                connection.close().await;
-                Some(marker?)
-            };
-            if let Some(marker) = marker {
-                if marker.readiness != crate::provisioning::Readiness::Ready {
-                    return Err(not_ready(key, config));
-                }
-                identity = marker.identity;
-            }
-        }
+        let identity = Box::pin(check_new(&target, &tenant, key, config, purpose, stored)).await?;
 
         let mut state = self.lock();
         // Another request may have registered the connection while this one verified it.
-        match self.lease_entry(&mut state, name, key, config, purpose, false) {
+        match self.lease_entry(&mut state, name, key, config, purpose, false, stored) {
             Some(Ok(Looked::Lease(lease))) => return Ok(lease),
             Some(Err(error)) => return Err(error),
-            Some(Ok(_)) => unreachable!("an entry leased without checks is leased"),
+            Some(Ok(Looked::Stale { .. })) => return Err(identity_mismatch(key, &database)),
+            Some(Ok(Looked::Due { .. })) => {
+                unreachable!("an entry leased without checks is never due")
+            }
             None => {}
         }
         if manager
@@ -216,7 +212,9 @@ impl TenantConnections {
             config: tenant.clone(),
             expected: target.expected.clone(),
             identity,
-            revalidate: config.verify_tenant_database || config.check_tenant_readiness,
+            revalidate: config.verify_tenant_database
+                || config.check_tenant_readiness
+                || stored.is_tracked(),
             verify_name: config.verify_tenant_database,
             checked: std::time::Instant::now(),
             pending: 0,
@@ -256,13 +254,14 @@ impl TenantConnections {
         key: &TenantKey,
         config: &TenancyConfig,
         purpose: Purpose,
+        stored: &StoredIdentity,
     ) -> laravel::Result<Option<Lease>> {
         // A registered connection is leased as it is, checked again first when it's due, or
         // forgotten and registered afresh when its database isn't the one it registered.
         for _ in 0..2 {
             let looked = {
                 let mut state = self.lock();
-                self.lease_entry(&mut state, name, key, config, purpose, true)
+                self.lease_entry(&mut state, name, key, config, purpose, true, stored)
             };
             match looked {
                 None => break,
@@ -287,6 +286,10 @@ impl TenantConnections {
 
     /// Lease the registered `name`, or say it's due a check or stale; `None` when it isn't
     /// registered, or an error when it's registered for another tenant or isn't ready.
+    ///
+    /// A request whose tenant's stored identity isn't the one the entry was registered with
+    /// finds it stale, with or without `checks`: the tenant was provisioned again since.
+    #[allow(clippy::too_many_arguments)]
     fn lease_entry(
         self: &Arc<Self>,
         state: &mut State,
@@ -295,6 +298,7 @@ impl TenantConnections {
         config: &TenancyConfig,
         purpose: Purpose,
         checks: bool,
+        stored: &StoredIdentity,
     ) -> Option<laravel::Result<Looked>> {
         state.clock += 1;
         let now = state.clock;
@@ -311,6 +315,11 @@ impl TenantConnections {
                 key: key.to_string(),
             }
             .into_error()));
+        }
+        if purpose == Purpose::Request && !stored.accepts(entry.check.identity.as_deref()) {
+            return Some(Ok(Looked::Stale {
+                generation: entry.generation,
+            }));
         }
         if checks && purpose == Purpose::Request {
             let generation = entry.generation;
@@ -556,6 +565,72 @@ impl Target {
             }
         }
     }
+}
+
+/// Before registering a new connection: check that it reaches `target` and, for a request,
+/// that the database exists, is ready and carries an identity `stored` accepts. Returns the
+/// marker's identity, or `None` when the marker wasn't read.
+async fn check_new(
+    target: &Target,
+    tenant: &ConnectionConfig,
+    key: &TenantKey,
+    config: &TenancyConfig,
+    purpose: Purpose,
+    stored: &StoredIdentity,
+) -> laravel::Result<Option<String>> {
+    let check_readiness = config.check_tenant_readiness && purpose == Purpose::Request;
+    // A tracked identity is compared whatever the checks say, so the marker is read.
+    let read_marker = check_readiness || stored.is_tracked();
+    if !config.verify_tenant_database && !read_marker {
+        return Ok(None);
+    }
+    if purpose == Purpose::Request && !Box::pin(target.exists()).await? {
+        return Err(not_ready(key, config));
+    }
+    let connection = laravel::db::manager().connect(tenant.clone())?;
+    // Boxed: the query's future is large, and `tenancy::run` holds this one.
+    let marker = if config.verify_tenant_database {
+        Box::pin(verify_database(&connection, &target.expected, read_marker)).await?
+    } else {
+        let marker = Box::pin(crate::provisioning::marker(&connection)).await;
+        connection.close().await;
+        Some(marker?)
+    };
+    let Some(marker) = marker else {
+        return Ok(None);
+    };
+    // Not ready first: a tenant whose provisioning is running has stored nothing yet, or stored
+    // the identity of the database being provisioned.
+    if marker.readiness != crate::provisioning::Readiness::Ready {
+        return Err(not_ready(key, config));
+    }
+    if !stored.accepts(marker.identity.as_deref()) {
+        return Err(identity_mismatch(key, &target.database));
+    }
+    Ok(marker.identity)
+}
+
+/// The identity-mismatch error.
+fn identity_mismatch(key: &TenantKey, database: &str) -> laravel::Error {
+    TenancyError::DatabaseIdentityMismatch {
+        key: key.to_string(),
+        database: database.to_owned(),
+    }
+    .into_error()
+}
+
+/// Log, once per process, that a tenant was registered without a stored database identity, so
+/// orphan protection is off.
+fn warn_untracked_once() {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        tracing::warn!(
+            target: "laravel_rust_tenancy",
+            "tenants return no database identity (`Tenant::database_identity`), so orphan \
+             protection is off: a database left behind by an earlier tenant with the same key is \
+             served to the next one. See the documentation's \"Database identity\" page."
+        );
+    });
 }
 
 /// The not-ready error, with the configured status.

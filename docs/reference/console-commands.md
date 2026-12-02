@@ -8,6 +8,7 @@ The commands need a driver feature (`postgres`, on by default, `mysql` or `sqlit
 | `tenants:migrate [--tenant=KEY]` | Run pending tenant migrations, one tenant at a time, and mark each tenant ready when its run finishes. It continues past failures, prints a summary, and exits with 1 if any tenant failed |
 | `tenants:migrate:status [--tenant=KEY]` | Each tenant migration's batch, `Pending`, or on MySQL `Partially applied` |
 | `tenants:mark-ready [--tenant=KEY]` | Give each fully migrated tenant database a `ready` marker, with an identity, after checking every registered tenant migration is recorded as applied; report and skip the rest, for `tenants:migrate`. Run it once after upgrading from 0.1.0-beta.1 or beta.2, and for a database restored from a backup. Exits with 1 if any tenant was skipped |
+| `tenants:record-identity --tenant=KEY` or `--all` | For tenants that [store their database identity](/database/database-identity): store the identity of each selected tenant's existing, ready database on its row, where none is stored. A stored identity that differs is reported and left alone. **It adopts the database for the tenant**: run it once after upgrading to 0.1.0-beta.4, after `tenants:doctor` finds no orphan. One of the two options is required. Exits with 1 if any tenant failed |
 | `tenants:create-database [--tenant=KEY] [--migrate]` | Create missing tenant databases, skipping existing ones. With `--migrate`, provision each tenant: migrate it and mark it ready. Without it, the tenants stay [not ready](/database/creating-and-removing-tenants#not-ready-tenants). Safe to re-run after a partial failure |
 | `tenants:drop-database --tenant=KEY --force [--orphan]` | Drop one tenant's database. The finder must know the key; for a prefixed database whose tenant is gone, pass `--orphan` (refused for a known tenant). The central and template connections' databases are never dropped |
 | `tenants:doctor` | List every declared tenant table that also exists in the central database, and say whether it's in `shared_tables`. In database-per-tenant mode, also list **orphaned databases**: every database under the tenant prefix (on SQLite, every file in the directory) whose key has no tenant the `Tenants` finder knows. Exits with 1 if any table isn't shared or any orphan is found. See [Orphaned databases](/database/creating-and-removing-tenants#orphaned-databases) |
@@ -18,12 +19,13 @@ The commands need a driver feature (`postgres`, on by default, `mysql` or `sqlit
 |---|---|---|
 | `--tenant=KEY` | `tenants:list`, `tenants:migrate`, `tenants:migrate:status`, `tenants:mark-ready`, `tenants:create-database` | Only this tenant, by key |
 | `--chunk=COUNT` | The same five | How many tenants to read at a time. Default 100 |
+| `--tenant=KEY`, `--all` | `tenants:record-identity` | One tenant, or every tenant; one is required. `--chunk` applies too |
 | `--migrate` | `tenants:create-database` | Run tenant migrations after creating each database, or on databases that already exist |
 | `--tenant=KEY` | `tenants:drop-database` | Required. The tenant whose database to drop |
 | `--force` | `tenants:drop-database` | Confirm dropping the database. Nothing is dropped without it |
 | `--orphan` | `tenants:drop-database` | Drop the database of a key that no tenant has any more. Refused for a known tenant |
 
-`tenants:migrate`, `tenants:migrate:status`, `tenants:mark-ready`, `tenants:create-database` and `tenants:drop-database` **only run in database-per-tenant mode**. In single-database mode they fail with `RequiresDatabaseMode`, which names the mode, rather than run tenant migrations on the shared database. Migrate a single-database application with the framework's own `migrate`.
+`tenants:migrate`, `tenants:migrate:status`, `tenants:mark-ready`, `tenants:record-identity`, `tenants:create-database` and `tenants:drop-database` **only run in database-per-tenant mode**. In single-database mode they fail with `RequiresDatabaseMode`, which names the mode, rather than run tenant migrations on the shared database. Migrate a single-database application with the framework's own `migrate`.
 
 Console success and info messages go to standard error, so a script that checks `tenants:doctor` output must capture `2>&1`.
 

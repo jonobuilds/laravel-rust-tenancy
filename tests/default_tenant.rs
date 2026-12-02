@@ -32,6 +32,11 @@ fn app(mode: Mode) -> Application {
     } else {
         "single"
     };
+    app_on(mode, label)
+}
+
+/// [`app`] with its own central database, `label`, for a test that runs beside the others.
+fn app_on(mode: Mode, label: &'static str) -> Application {
     let url = url_or_unreachable();
     database_builder_on(
         &url,
@@ -75,6 +80,10 @@ fn app(mode: Mode) -> Application {
         });
     })
     .create()
+}
+
+fn orphan_app() -> Application {
+    app_on(Mode::Database, "orphan")
 }
 
 fn database_app() -> Application {
@@ -142,7 +151,11 @@ async fn the_default_tenant_model_works_end_to_end_with_a_database_per_tenant(ap
             assert_eq!(request(&app, "nobody.example.test", "/whoami").await.0, 404);
 
             let tenants = Tenants::new(TenantRecords);
-            tenants.provision(&record).await.unwrap();
+            let report = tenants.provision(&record).await.unwrap();
+            // The finder stored the new database's identity on the row.
+            let stored = row(&acme).await.database_identity;
+            assert!(stored.is_some());
+            assert_eq!(stored, report.identity);
             assert_eq!(
                 request(&app, "ACME.example.test:8080", "/whoami").await,
                 (200, format!("{acme}|Acme|{PREFIX}{acme}"))
@@ -159,8 +172,86 @@ async fn the_default_tenant_model_works_end_to_end_with_a_database_per_tenant(ap
                 (200, format!("{globex}|Globex|{PREFIX}{globex}"))
             );
 
+            assert!(row(&globex).await.database_identity.is_some());
+
             tenants.deprovision(&record).await.unwrap();
+            assert_eq!(
+                row(&acme).await.database_identity,
+                None,
+                "deprovision clears it"
+            );
             assert_eq!(request(&app, "acme.example.test", "/whoami").await.0, 503);
+        })
+        .await;
+    })
+    .await;
+}
+
+async fn row(key: &str) -> TenantRecord {
+    TenantRecords
+        .find(&TenantKey::parse(key).unwrap())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// The built-in model tracks database identities: a row deleted without deprovisioning leaves
+/// an orphan, and the next tenant with the key is refused it, by requests and by the console,
+/// until an operator drops it.
+#[laravel::test(app = orphan_app)]
+async fn the_default_tenant_model_never_serves_an_orphan_to_the_next_tenant(app: Application) {
+    let Some(url) =
+        database_url("the_default_tenant_model_never_serves_an_orphan_to_the_next_tenant")
+    else {
+        return;
+    };
+    let key = process_key("dt_reused");
+    with_database(&url, &central("orphan"), async {
+        with_cleanup(&url, std::slice::from_ref(&key), async {
+            app.command("migrate").await.assert_successful();
+            let first = TenantRecord::register(&key, "First").await.unwrap();
+            TenantDomain::attach("orphan.example.test", &key)
+                .await
+                .unwrap();
+            Tenants::new(TenantRecords).provision(&first).await.unwrap();
+            assert_eq!(request(&app, "orphan.example.test", "/whoami").await.0, 200);
+
+            // The row is deleted on its own, and a new tenant takes the key.
+            tenancy::central(
+                TenantRecord::query()
+                    .filter(TenantRecord::key.eq(key.clone()))
+                    .delete(),
+            )
+            .await
+            .unwrap();
+            TenantRecord::register(&key, "Second").await.unwrap();
+            // Its domain went with the old row; the new tenant attaches it again.
+            let _ = TenantDomain::attach("orphan.example.test", &key).await;
+            assert_eq!(request(&app, "orphan.example.test", "/whoami").await.0, 500);
+            for command in [
+                format!("tenants:create-database --migrate --tenant={key}"),
+                format!("tenants:mark-ready --tenant={key}"),
+            ] {
+                app.command(&command)
+                    .await
+                    .assert_exit_code(1)
+                    .assert_error_output_contains("doesn't carry the identity");
+            }
+            assert_eq!(row(&key).await.database_identity, None);
+
+            // `tenants:record-identity` needs a tenant or `--all`; once told, it adopts.
+            app.command("tenants:record-identity")
+                .await
+                .assert_exit_code(1);
+            app.command(&format!("tenants:record-identity --tenant={key}"))
+                .await
+                .assert_successful()
+                .assert_output_contains("recorded");
+            assert_eq!(request(&app, "orphan.example.test", "/whoami").await.0, 200);
+            app.command(&format!("tenants:record-identity --tenant={key}"))
+                .await
+                .assert_successful()
+                .assert_output_contains("already recorded");
         })
         .await;
     })

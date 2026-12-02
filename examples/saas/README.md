@@ -48,6 +48,8 @@ You need Rust 1.99 or newer, and PostgreSQL with a role that may create database
    cargo run -- tenants:create-database --migrate
    ```
 
+   Each team's row records its new database's identity (`teams.database_identity`), and a request is served only a database that carries it. If you ran this example before 0.1.0-beta.4, its databases already exist with no identity recorded and requests for them fail with `500`: run `cargo run -- tenants:record-identity --all` once to record them.
+
 6. **Serve it:**
 
    ```bash

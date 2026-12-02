@@ -426,6 +426,23 @@ pub enum TenancyError {
         key: String,
     },
 
+    /// The tenant's database exists, but its marker's identity isn't the one the application
+    /// stored for the tenant ([`Tenant::database_identity`](crate::Tenant::database_identity)),
+    /// or the application stored none and the database is already provisioned. The database
+    /// belongs to someone else, typically an earlier tenant with the same key whose database
+    /// wasn't dropped. It's refused, never served or migrated. Renders as `500`: an operator
+    /// must check the database and drop it (`tenants:drop-database --orphan`) or, if it's this
+    /// tenant's, record its identity (`tenants:record-identity`).
+    #[error(
+        "tenant `{key}`'s database `{database}` doesn't carry the identity stored for the tenant; refusing to use another tenant's database"
+    )]
+    DatabaseIdentityMismatch {
+        /// The tenant's key.
+        key: String,
+        /// The database.
+        database: String,
+    },
+
     /// A tenant operation would have dropped or provisioned the central or template
     /// connection's database.
     #[error("refusing to touch `{database}`: it's the central or template connection's database")]
@@ -579,6 +596,7 @@ impl TenancyError {
             | Self::SqliteDirectory { .. }
             | Self::OutsideDirectory { .. }
             | Self::PartiallyApplied { .. }
+            | Self::DatabaseIdentityMismatch { .. }
             | Self::ProtectedDatabase { .. } => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }

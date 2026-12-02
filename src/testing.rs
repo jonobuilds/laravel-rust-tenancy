@@ -103,6 +103,9 @@ pub async fn with_tenant_database<T: Tenant, F: Future>(
         return Err(TenancyError::TestDatabaseExists { database }.into_error());
     }
     let entry = TenantEntry::new(tenant.clone())?;
+    // Stores and clears the identity through the application's finder, when it registers one.
+    let tenants = laravel::resolve::<crate::Tenants>().await.ok();
+    let tenants = tenants.as_deref();
 
     let outcome = AssertUnwindSafe(Box::pin(async {
         crate::provisioning::provision(
@@ -113,6 +116,7 @@ pub async fn with_tenant_database<T: Tenant, F: Future>(
                 migrate: true,
             },
             "testing::with_tenant_database",
+            tenants,
         )
         .await?;
         Ok::<_, laravel::Error>(body.await)
@@ -125,6 +129,7 @@ pub async fn with_tenant_database<T: Tenant, F: Future>(
         &key,
         &tenant.connection_name(),
         "testing::with_tenant_database",
+        tenants,
     )
     .await;
 

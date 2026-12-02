@@ -11,6 +11,7 @@
 //! | `tenants:migrate [--tenant=KEY]` | Run the [`TenantMigrations`] service's pending migrations |
 //! | `tenants:migrate:status [--tenant=KEY]` | Each tenant migration's batch, or `Pending` |
 //! | `tenants:mark-ready [--tenant=KEY]` | Mark fully migrated databases ready (for upgrades from beta.1 and beta.2) |
+//! | `tenants:record-identity --tenant=KEY \| --all` | Store existing databases' identities on tenant rows (for upgrades to beta.4) |
 //! | `tenants:create-database [--tenant=KEY] [--migrate]` | Create missing tenant databases, then optionally migrate |
 //! | `tenants:drop-database --tenant=KEY --force` | Drop one tenant's database |
 //! | `tenants:doctor` | List tenant tables that also exist in the central database, and orphaned tenant databases |
@@ -115,7 +116,7 @@ impl Summary {
 
 /// Run `tenant`'s pending migrations through the provisioning code path, which marks it ready
 /// when they finish, and describe what ran.
-async fn migrate(tenant: &TenantEntry) -> laravel::Result<String> {
+async fn migrate(tenant: &TenantEntry, tenants: &Tenants) -> laravel::Result<String> {
     let report = crate::provisioning::provision(
         tenant,
         crate::provisioning::Steps {
@@ -126,6 +127,7 @@ async fn migrate(tenant: &TenantEntry) -> laravel::Result<String> {
             migrate: true,
         },
         "tenants:migrate",
+        Some(tenants),
     )
     .await?;
     Ok(if report.migrated.is_empty() {
@@ -208,7 +210,7 @@ impl MigrateTenants {
         let mut summary = Summary::default();
         while let Some(chunk) = targets.next_chunk().await? {
             for tenant in chunk {
-                let result = migrate(&tenant).await;
+                let result = migrate(&tenant, &tenants).await;
                 summary.record(console, tenant.key(), result);
             }
         }
@@ -238,11 +240,61 @@ impl MarkTenantsReady {
         let mut summary = Summary::default();
         while let Some(chunk) = targets.next_chunk().await? {
             for tenant in chunk {
-                let result = Box::pin(crate::provisioning::mark_existing_ready(&tenant)).await;
+                let result = Box::pin(crate::provisioning::mark_existing_ready(
+                    &tenant,
+                    Some(&tenants),
+                ))
+                .await;
                 summary.record(console, tenant.key(), result);
             }
         }
         Ok(summary.finish(console, "Marked"))
+    }
+}
+
+/// Record the identity of each selected tenant's existing database on its row.
+///
+/// For applications that [track database identities](crate::Tenant::database_identity): after
+/// upgrading to 0.1.0-beta.4, existing tenants have no identity stored, and requests for them are
+/// refused with `DatabaseIdentityMismatch`. This reads each selected tenant's database marker and
+/// stores its identity through the finder, for tenants with none stored and a ready database.
+/// A tenant whose stored identity differs from its database's is reported and left alone.
+///
+/// **This adopts the database for the tenant.** A tenant created after its key's previous owner
+/// left a database behind would adopt that database too, so name the tenants (`--tenant=KEY`) or
+/// pass `--all` deliberately, after checking `tenants:doctor` for orphans.
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:record-identity")]
+pub struct RecordTenantIdentities {
+    #[command(flatten)]
+    selection: Selection,
+    /// Every tenant. Required unless `--tenant` names one.
+    #[arg(long)]
+    all: bool,
+}
+
+#[command]
+impl RecordTenantIdentities {
+    async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
+        require_database_mode("tenants:record-identity")?;
+        if self.selection.tenant.is_none() && !self.all {
+            console.error("Name a tenant with --tenant=KEY, or pass --all.");
+            return Ok(1);
+        }
+        if self.selection.tenant.is_some() && self.all {
+            console.error("Pass --tenant=KEY or --all, not both.");
+            return Ok(1);
+        }
+        let mut targets = Targets::new(&tenants, &self.selection)?;
+        let mut summary = Summary::default();
+        while let Some(chunk) = targets.next_chunk().await? {
+            for tenant in chunk {
+                let result =
+                    Box::pin(crate::provisioning::record_identity(&tenant, &tenants)).await;
+                summary.record(console, tenant.key(), result);
+            }
+        }
+        Ok(summary.finish(console, "Checked"))
     }
 }
 
@@ -343,6 +395,7 @@ impl CreateTenantDatabases {
                         migrate: self.migrate,
                     },
                     "tenants:create-database",
+                    Some(&tenants),
                 )
                 .await
                 .map(|report| {
@@ -430,8 +483,11 @@ impl DropTenantDatabase {
             return Ok(refuse_protected(console));
         }
 
+        // An orphan has no row whose identity to clear.
+        let owner = tenant.is_some().then_some(&*tenants);
         let report =
-            crate::provisioning::deprovision(&key, &connection, "tenants:drop-database").await?;
+            crate::provisioning::deprovision(&key, &connection, "tenants:drop-database", owner)
+                .await?;
         if report.dropped {
             console.success(format!("{key}: {report}"));
         } else {
@@ -451,9 +507,10 @@ impl DropTenantDatabase {
 ///
 /// In database-per-tenant mode it also lists **orphaned databases**: every database under the
 /// tenant prefix (on SQLite, every file in the directory) whose key has no tenant the
-/// [`Tenants`] finder knows. Until 0.1.0-beta.4, a database left behind when its tenant's row was
-/// deleted is served to the next tenant created with that key. Without a [`Tenants`] service the
-/// orphan check is skipped with a warning.
+/// [`Tenants`] finder knows. Unless tenants [store their database
+/// identity](crate::Tenant::database_identity), such a database is served to the next tenant
+/// created with that key; with it, it's refused, but still takes up the key. Without a
+/// [`Tenants`] service the orphan check is skipped with a warning.
 ///
 /// It exits with status 1 if any table isn't in `shared_tables` or any orphan is found.
 #[derive(Debug, clap::Parser)]
@@ -572,7 +629,7 @@ async fn report_orphans(console: &mut Console) -> laravel::Result<bool> {
                 database,
                 key.clone(),
                 format!(
-                    "no tenant has this key, and a new tenant created with it would be served this database: check its data, then `tenants:drop-database --tenant={key} --orphan --force`"
+                    "no tenant has this key; a new tenant created with it is refused this database if tenants store their database identity, and served it otherwise: check its data, then `tenants:drop-database --tenant={key} --orphan --force`"
                 ),
             ]);
         }

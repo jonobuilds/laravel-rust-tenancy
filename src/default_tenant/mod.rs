@@ -2,8 +2,11 @@
 //!
 //! Applications that keep their own tenant model ignore this module. Others get:
 //!
-//! - a central `tenants` table (`id`, a unique `key`, `name`, timestamps), its migration
-//!   ([`migrations`]), the [`TenantRecord`] model and the [`TenantRecords`] finder;
+//! - a central `tenants` table (`id`, a unique `key`, `name`, the tenant's
+//!   `database_identity`, timestamps), its migrations ([`migrations`]), the [`TenantRecord`]
+//!   model and the [`TenantRecords`] finder. The finder stores each tenant's database identity
+//!   when it's provisioned and clears it when it's deprovisioned, so an orphaned database never
+//!   reaches the next tenant with its key (see [`Tenant::database_identity`]);
 //! - optionally, a `tenant_domains` table ([`domain_migrations`]) and [`find_domain`], which
 //!   plugs into [`DomainResolver`](crate::resolvers::DomainResolver).
 //!
@@ -44,7 +47,7 @@
 use laravel::model::model;
 use laravel::time::Timestamp;
 
-use crate::{Tenant, TenantKey, tenancy};
+use crate::{StoredIdentity, Tenant, TenantKey, tenancy};
 
 /// A tenant: a row of the central `tenants` table.
 #[model(table = "tenants")]
@@ -55,6 +58,9 @@ pub struct TenantRecord {
     pub key: String,
     /// A display name.
     pub name: String,
+    /// The identity of the tenant's database: see [`Tenant::database_identity`]. `None` until
+    /// the tenant is provisioned, and again after it's deprovisioned.
+    pub database_identity: Option<String>,
     /// When the row was created.
     pub created_at: Option<Timestamp>,
     /// When the row was last updated.
@@ -64,6 +70,10 @@ pub struct TenantRecord {
 impl Tenant for TenantRecord {
     fn tenant_key(&self) -> String {
         self.key.clone()
+    }
+
+    fn database_identity(&self) -> StoredIdentity {
+        StoredIdentity::from_column(self.database_identity.clone())
     }
 }
 
@@ -88,8 +98,8 @@ impl TenantRecord {
 }
 
 crate::tenant_finder!(
-    /// Finds [`TenantRecord`]s by key, centrally.
-    pub TenantRecords, TenantRecord, key
+    /// Finds [`TenantRecord`]s by key, centrally, and stores their database identities.
+    pub TenantRecords, TenantRecord, key, identity = database_identity
 );
 
 /// A custom domain: a row of the central `tenant_domains` table.
@@ -169,8 +179,9 @@ fn refused(host: &str) -> laravel::Result<Option<&'static str>> {
     Ok(None)
 }
 
-/// The migration that creates the central `tenants` table. Register it with
-/// `Application::configure().with_migrations(..)`; it runs with the application's `migrate`.
+/// The migrations that create the central `tenants` table and, since 0.1.0-beta.4, add its
+/// `database_identity` column. Register them with `Application::configure().with_migrations(..)`;
+/// they run with the application's `migrate`.
 #[must_use]
 pub fn migrations() -> laravel::db::Migrations {
     laravel::db::migrations!("src/default_tenant/migrations/tenants")

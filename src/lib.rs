@@ -81,9 +81,17 @@ pub use directory::{TenantEntry, TenantWalk, Tenants};
 pub use error::TenancyError;
 pub use key::TenantKey;
 pub use provider::TenancyServiceProvider;
-pub use tenant::Tenant;
+pub use tenant::{StoredIdentity, Tenant};
 
 #[doc(hidden)]
 pub mod __private {
     pub use inventory;
+}
+
+/// The documentation site's pages whose Rust examples are compiled and run as doctests, so they
+/// can't drift from the API. Every fenced block on these pages names its language.
+#[cfg(doctest)]
+mod doc_pages {
+    #[doc = include_str!("../docs/database/database-identity.md")]
+    struct DatabaseIdentity;
 }
