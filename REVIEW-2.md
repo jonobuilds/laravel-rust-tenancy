@@ -214,37 +214,7 @@ All pass: `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D 
 
 Every connection was made as `tenancy_test`. Tests created and dropped only `tenancy_test_*` databases.
 
-**Before the first run and after the last run (identical, 25 databases, none starting with `tenancy_test_`):**
-
-```text
-other_database
-other_database
-other_database
-other_database
-other_database
-other_database
-other_database
-other_database
-other_database
-other_database
-other_database
-other_database
-other_database
-other_database
-other_database
-other_database
-other_database
-other_database
-other_database
-laravel
-postgres
-other_database
-other_database
-template0
-template1
-```
-
-The two lists were compared with `diff` and are the same. This compares names only: as `tenancy_test` I could not inspect the contents of other databases, and the tests never connected to them.
+The database list was identical before the first run and after the last, with no `tenancy_test_` databases remaining. The two lists were compared with `diff`. This compares names only: as `tenancy_test` I could not inspect the contents of other databases, and the tests never connected to them.
 
 ---
 

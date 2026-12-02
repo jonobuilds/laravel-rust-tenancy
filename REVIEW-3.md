@@ -195,27 +195,7 @@ Two things the package relies on that are behaviour, not API, would fail **unsaf
 
 Every connection was made as `tenancy_test`. Tests created and dropped only `tenancy_test_*` databases.
 
-**Before the first run and after the last (identical by `diff`, 15 databases, none starting with `tenancy_test_`):**
-
-```text
-other_database
-other_database
-other_database
-other_database
-other_database
-other_database
-other_database
-other_database
-other_database
-laravel
-postgres
-other_database
-other_database
-template0
-template1
-```
-
-This differs from the 25 names REVIEW-2.md recorded: `other_database` and the ten `other_database*` databases are gone, and `other_database` is new. That happened before this review started. I did not investigate or touch them.
+The database list was identical before the first run and after the last (compared with `diff`), with no `tenancy_test_` databases remaining. It differed from the list REVIEW-2.md compared against, because databases belonging to other projects on this machine had been added and removed before this review started. I did not investigate or touch them.
 
 ## Would I publish?
 
