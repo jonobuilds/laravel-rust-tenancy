@@ -137,25 +137,17 @@ async fn all_migrations_applied(connection: &AnyConnection) -> laravel::Result<b
             .all(|status| status.batch.is_some() && !status.partially_applied))
 }
 
-/// A new random identity for a tenant database: 128 bits from the standard library's randomly
-/// seeded hasher, as hex. It isn't a secret; it tells one database from another made later
-/// under the same name.
+/// A new random identity for a tenant database: 32 letters and digits (about 190 bits) from
+/// the framework's `laravel::str::random`, which draws from the operating system's
+/// cryptographically secure generator (`getrandom`), and panics only when the operating system
+/// can't provide random bytes. It isn't a secret; it tells one database from another made later
+/// under the same name, so it must not be predictable.
 fn new_identity() -> String {
-    use std::hash::{BuildHasher as _, Hasher as _};
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let half = || {
-        let mut hasher = std::hash::RandomState::new().build_hasher();
-        hasher.write_u64(COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-        hasher.write_u128(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |elapsed| elapsed.as_nanos()),
-        );
-        hasher.write_u32(std::process::id());
-        hasher.finish()
-    };
-    format!("{:016x}{:016x}", half(), half())
+    laravel::str::random(IDENTITY_LENGTH)
 }
+
+/// Characters in a new identity.
+const IDENTITY_LENGTH: usize = 32;
 
 /// Whether `identity` has the shape of one [`new_identity`] makes (or an earlier release made):
 /// 1 to 64 ASCII letters and digits.
@@ -1143,5 +1135,18 @@ impl ProvisionTenant {
             .map(drop)
         }))
         .await
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    #[test]
+    fn identities_are_well_formed_and_distinct() {
+        let made: std::collections::HashSet<String> =
+            (0..1000).map(|_| super::new_identity()).collect();
+        assert_eq!(made.len(), 1000);
+        assert!(made.iter().all(
+            |identity| identity.len() == super::IDENTITY_LENGTH && super::well_formed(identity)
+        ));
     }
 }

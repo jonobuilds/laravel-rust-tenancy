@@ -1,6 +1,6 @@
 # Database identity
 
-Every tenant database has a random **identity**, written to its `tenant_provisioning` marker when provisioning starts. Since 0.1.0-beta.4 the application can store that identity on the tenant's row, and the package then serves a tenant only the database that carries it.
+Every tenant database has a random **identity**, written to its `tenant_provisioning` marker when provisioning starts: 32 letters and digits from `laravel::str::random`, which draws from the operating system's cryptographically secure generator. (Earlier releases hashed a counter, the time and the process ID with the standard library's randomly keyed hasher; identities they made stay valid.) Since 0.1.0-beta.4 the application can store that identity on the tenant's row, and the package then serves a tenant only the database that carries it.
 
 The row is the authority, not the database. The marker is a row in the tenant's own database, which tenant code with raw SQL can change, so nothing it says (its status, its identity, or that it's missing) is ever a reason to hand a database to a tenant.
 
