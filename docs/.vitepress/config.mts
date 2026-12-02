@@ -88,6 +88,7 @@ export default defineConfig({
         text: 'Project',
         items: [
           { text: 'Known limits', link: '/project/known-limits' },
+          { text: 'Roadmap', link: '/project/roadmap' },
           { text: 'Security reviews', link: '/project/security-reviews' },
           { text: 'Upgrade guide', link: '/project/upgrade-guide' },
           { text: 'Changelog', link: '/project/changelog' },

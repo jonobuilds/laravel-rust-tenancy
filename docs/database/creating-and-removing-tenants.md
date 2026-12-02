@@ -125,7 +125,7 @@ Deleting the row first leaves an **orphaned database**. `provision` refuses it f
 - **Run `tenants:doctor`** in your deploy checks or on a schedule. It lists every database under the tenant prefix whose key has no tenant row, and exits with 1 when it finds one. Check an orphan's data, then drop it with `tenants:drop-database --tenant=KEY --orphan --force`.
 - If your application lets a key be reused (a team slug, say), check that no database exists for it before inserting the new row, and refuse or clean up first, as the example's signup does.
 
-The planned fix, in 0.1.0-beta.4, is a **database identity stored on the tenant row**: `provision` records the identity of the database it made on the row, and entering a tenant refuses a database whose identity differs.
+The planned fix, in 0.1.0-beta.4, is a **database identity stored on the tenant row**: `provision` records the identity of the database it made on the row, and entering a tenant refuses a database whose identity differs. See the [Roadmap](/project/roadmap).
 
 ## The console commands
 

@@ -1,6 +1,6 @@
 # Known limits
 
-What the package can't check or prevent in v0.1, collected in one place. Each links to where it's explained.
+What the package can't check or prevent in v0.1, collected in one place. Each links to where it's explained. The [Roadmap](/project/roadmap) says which release closes which.
 
 ## Both modes
 
