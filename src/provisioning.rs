@@ -160,6 +160,11 @@ async fn mark_provisioning(connection: &AnyConnection) -> laravel::Result<()> {
 /// ```
 pub async fn mark_ready(connection: &AnyConnection) -> laravel::Result<()> {
     create_table(connection).await?;
+    write_ready(connection).await
+}
+
+/// Write `ready` to an existing marker table.
+async fn write_ready(connection: &AnyConnection) -> laravel::Result<()> {
     let sql = match connection.driver() {
         Driver::Postgres => {
             "INSERT INTO tenant_provisioning (id, status) VALUES (1, 'ready') \
@@ -336,7 +341,7 @@ pub(crate) async fn provision(
                         .extend(applied);
                 }
                 if migrate {
-                    mark_ready(&connection).await?;
+                    write_ready(&connection).await?;
                 }
                 Ok::<_, laravel::Error>(())
             }
