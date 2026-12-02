@@ -349,6 +349,10 @@ where
     }))
     .await?
     .ok_or_else(|| refused("unknown token"))?;
+    // Exactly, whatever the column's collation.
+    if record.selector != token_selector(token) {
+        return Err(refused("unknown token"));
+    }
     if !laravel::hash::check(verifier, &record.verifier_hash).await {
         return Err(refused("the token's secret doesn't match"));
     }
@@ -443,6 +447,11 @@ pub async fn end(session: &Session) -> laravel::Result<Option<Impersonated>> {
     };
     Box::pin(tenancy::central(ended.dispatch())).await?;
     Ok(Some(impersonation))
+}
+
+/// The lookup half of a well-formed token.
+fn token_selector(token: &str) -> &str {
+    token.split_once('.').map_or("", |(selector, _)| selector)
 }
 
 /// The token's two halves, if it's well formed.

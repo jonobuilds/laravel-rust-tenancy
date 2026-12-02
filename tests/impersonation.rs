@@ -319,6 +319,18 @@ async fn impersonation_in_database_per_tenant_mode(app: Application) {
                 format!("{}.{verifier}", flip(selector)),
                 format!("{selector}{verifier}"),
                 format!("{selector}.{verifier}x"),
+                // The same selector in another case: MySQL's default collation would match it.
+                format!(
+                    "{}.{verifier}",
+                    selector
+                        .chars()
+                        .map(|c| if c.is_ascii_lowercase() {
+                            c.to_ascii_uppercase()
+                        } else {
+                            c.to_ascii_lowercase()
+                        })
+                        .collect::<String>()
+                ),
             ] {
                 refused(&get(&app, &host(&a), &format!("/impersonate/{tampered}")).await);
             }
