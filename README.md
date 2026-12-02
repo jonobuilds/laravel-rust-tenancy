@@ -583,4 +583,4 @@ The tests that need PostgreSQL are described under [Testing this package](#testi
 
 ## Licence
 
-MIT. The `LICENSE` file will be added once the copyright holder is confirmed.
+MIT. See [LICENSE](LICENSE).

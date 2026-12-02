@@ -256,7 +256,7 @@ Stop after each one, run the checks, and report before continuing.
 2. **Publish under a personal account or an organisation.**
 3. ~~RLS in v0.1 or 0.2.~~ Decided: 0.2, with the transaction-scoped `set_config` design.
 4. ~~Tenant migrator.~~ Decided: build the package migrator in milestone 3.
-5. **Copyright holder for `LICENSE`.** The licence is MIT. The file waits until the holder is confirmed.
+5. ~~**Copyright holder for `LICENSE`.**~~ Decided: MIT, copyright 2026 Jonathan MacGregor.
 
 ## Housekeeping
 
