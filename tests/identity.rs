@@ -19,6 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use laravel::Application;
+use laravel_rust_tenancy::database::TenantDatabaseManager as _;
 use laravel_rust_tenancy::provisioning::{IfReady, ProvisionTenant};
 use laravel_rust_tenancy::resolvers::TenantFinder;
 use laravel_rust_tenancy::{StoredIdentity, TenancyError, Tenant, TenantKey, Tenants, tenancy};
@@ -291,7 +292,9 @@ async fn a_store_that_fails_stops_the_lifecycle(_app: Application) {
         store_fails(&key, false);
         assert!(failed.is_err());
         assert_eq!(rows()[&key], None);
-        // Not ready, so the retry continues it and stores.
+        // The identity is stored before the database is created: nothing was created.
+        assert!(!database_exists(&key).await);
+        // So the retry creates it, and stores.
         tenants()
             .await
             .resume_provisioning(&load(&key), IfReady::Refuse)
@@ -308,6 +311,216 @@ async fn a_store_that_fails_stops_the_lifecycle(_app: Application) {
             key,
             "nothing was dropped"
         );
+    })
+    .await;
+    rows().remove(&key);
+}
+
+fn tenant_database(key: &str) -> String {
+    support::database_name(
+        laravel::config().section::<laravel_rust_tenancy::TenancyConfig>(),
+        key,
+    )
+}
+
+async fn database_exists(key: &str) -> bool {
+    laravel_rust_tenancy::database::AnyDatabaseManager::from_config()
+        .unwrap()
+        .exists(&tenant_database(key))
+        .await
+        .unwrap()
+}
+
+/// Every path that continues an existing database, for a tenant whose row stores `identity`.
+/// Returns what each one did, `Ok` or the error.
+async fn continue_every_way(app: &Application, key: &str) -> Vec<(String, bool)> {
+    use laravel::testing::MakesConsoleRequests as _;
+    let mut outcomes = Vec::new();
+    for if_ready in [IfReady::Refuse, IfReady::Migrate] {
+        let result = tenants()
+            .await
+            .resume_provisioning(&load(key), if_ready)
+            .await;
+        outcomes.push((
+            format!("resume_provisioning({if_ready:?})"),
+            result.is_err_and(|error| mismatch(&error)),
+        ));
+    }
+    let job = ProvisionTenant::new(&TenantKey::parse(key).unwrap())
+        .dispatch_sync()
+        .await;
+    outcomes.push(("ProvisionTenant".to_owned(), job.is_err()));
+    for command in [
+        "tenants:migrate",
+        "tenants:create-database",
+        "tenants:create-database --migrate",
+        "tenants:mark-ready",
+    ] {
+        let refused = app
+            .command(&format!("{command} --tenant={key}"))
+            .await
+            .exit_code()
+            == 1;
+        outcomes.push((command.to_owned(), refused));
+    }
+    outcomes
+}
+
+/// A database that exists under a tracked tenant's name but carries no marker (a run that
+/// stopped between creating it and writing its marker, or one made by hand) is never continued:
+/// not with the identity the run stored, and not with none stored. Nothing is stored, and it can
+/// only be dropped and provisioned again.
+#[laravel::test(app = app)]
+async fn a_database_without_the_stored_identity_is_never_continued(app: Application) {
+    let Some(url) = database_url("a_database_without_the_stored_identity_is_never_continued")
+    else {
+        return;
+    };
+    let key = support::unique_key("idnomark");
+    with_cleanup(&url, std::slice::from_ref(&key), async {
+        laravel_rust_tenancy::database::AnyDatabaseManager::from_config()
+            .unwrap()
+            .create(&tenant_database(&key))
+            .await
+            .unwrap();
+        for stored in [Some("0123456789abcdef0123456789abcdef".to_owned()), None] {
+            rows().insert(key.clone(), stored.clone());
+            for (path, refused) in continue_every_way(&app, &key).await {
+                assert!(
+                    refused,
+                    "{path} continued a database without a marker ({stored:?})"
+                );
+            }
+            assert_eq!(rows()[&key], stored, "something stored an identity");
+        }
+        tenants().await.deprovision(&load(&key)).await.unwrap();
+        tenants().await.provision(&load(&key)).await.unwrap();
+        assert_eq!(enter(&load(&key)).await.unwrap(), key);
+    })
+    .await;
+    rows().remove(&key);
+}
+
+/// What a marker says is untrusted: an identity that isn't 1 to 64 ASCII letters and digits is
+/// no identity. It matches no row, and `tenants:record-identity` won't adopt the database.
+#[laravel::test(app = app)]
+async fn a_malformed_marker_identity_is_no_identity(app: Application) {
+    use laravel::testing::MakesConsoleRequests as _;
+    let Some(url) = database_url("a_malformed_marker_identity_is_no_identity") else {
+        return;
+    };
+    let key = support::unique_key("idbad");
+    rows().insert(key.clone(), None);
+    with_cleanup(&url, std::slice::from_ref(&key), async {
+        tenants().await.provision(&load(&key)).await.unwrap();
+        let stored = rows()[&key].clone().unwrap();
+        // The row stores the identity; the marker gets it with something appended.
+        let tampered = format!("{stored}' OR '1'='1");
+        let direct = support::direct_connection(&url, &tenant_database(&key));
+        direct
+            .query(support::q(&support::sql(
+                "UPDATE tenant_provisioning SET identity = $1 WHERE id = 1",
+            )))
+            .bind(tampered)
+            .statement()
+            .await
+            .unwrap();
+        direct.close().await;
+        // Another identity forgets the registration this process holds; then the real row is
+        // registered afresh, which reads the marker.
+        let other = Shop {
+            key: key.clone(),
+            identity: Some("ffffffffffffffffffffffffffffffff".to_owned()),
+        };
+        assert!(mismatch(&enter(&other).await.unwrap_err()));
+        assert!(mismatch(&enter(&load(&key)).await.unwrap_err()));
+
+        // An operator asked to adopt it is refused too.
+        rows().insert(key.clone(), None);
+        app.command(&format!("tenants:record-identity --tenant={key}"))
+            .await
+            .assert_exit_code(1)
+            .assert_error_output_contains("isn't an identity");
+        assert_eq!(rows()[&key], None);
+    })
+    .await;
+    rows().remove(&key);
+}
+
+async fn create_notes(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+    tx.query(support::q(
+        "CREATE TABLE notes (id BIGINT PRIMARY KEY, body TEXT NOT NULL)",
+    ))
+    .statement()
+    .await?;
+    Ok(())
+}
+
+fn one_migration() -> laravel_rust_tenancy::migrations::TenantMigrations {
+    laravel_rust_tenancy::migrations::TenantMigrations::new().add(
+        "2026_12_05_000001_create_notes",
+        laravel_rust_tenancy::tenant_migration!(create_notes),
+    )
+}
+
+fn upgrade_app() -> Application {
+    support::database_builder(&url_or_unreachable(), |_| {})
+        .with_services(|app| {
+            app.instance(Tenants::new(Shops));
+            app.instance(one_migration());
+        })
+        .create()
+}
+
+/// The upgrade path for a PostgreSQL tenant from before 0.1.0-beta.3 (no marker, migrations all
+/// applied) in an application that now tracks identities: every other path refuses it, and
+/// `tenants:record-identity`, which an operator runs by name, gives it a marker and an identity
+/// and records it. On MySQL and SQLite such a database was never ready, and isn't adopted.
+#[laravel::test(app = upgrade_app)]
+async fn a_tenant_from_before_markers_is_adopted_only_by_record_identity(app: Application) {
+    use laravel::testing::MakesConsoleRequests as _;
+    let Some(url) = database_url("a_tenant_from_before_markers_is_adopted_only_by_record_identity")
+    else {
+        return;
+    };
+    let key = support::unique_key("idlegacy");
+    rows().insert(key.clone(), None);
+    with_cleanup(&url, std::slice::from_ref(&key), async {
+        let database = tenant_database(&key);
+        laravel_rust_tenancy::database::AnyDatabaseManager::from_config()
+            .unwrap()
+            .create(&database)
+            .await
+            .unwrap();
+        let direct = support::direct_connection(&url, &database);
+        one_migration().migrate(&direct).await.unwrap();
+        direct.close().await;
+
+        for (path, refused) in continue_every_way(&app, &key).await {
+            assert!(refused, "{path} adopted a database from before markers");
+        }
+        assert_eq!(rows()[&key], None);
+        assert!(enter(&load(&key)).await.is_err());
+
+        let recorded = app
+            .command(&format!("tenants:record-identity --tenant={key}"))
+            .await;
+        if support::driver() == support::TestDriver::Postgres {
+            recorded.assert_successful();
+            let stored = rows()[&key].clone().expect("recorded");
+            assert_eq!(enter(&load(&key)).await.unwrap(), key);
+            let marker = Box::pin(tenancy::run(&load(&key), async {
+                support::scalar("SELECT identity FROM tenant_provisioning WHERE id = 1").await
+            }))
+            .await
+            .unwrap();
+            assert_eq!(marker, stored);
+        } else {
+            recorded
+                .assert_exit_code(1)
+                .assert_error_output_contains("isn't ready");
+            assert_eq!(rows()[&key], None);
+        }
     })
     .await;
     rows().remove(&key);

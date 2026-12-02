@@ -2,6 +2,8 @@
 
 Every tenant database has a random **identity**, written to its `tenant_provisioning` marker when provisioning starts. Since 0.1.0-beta.4 the application can store that identity on the tenant's row, and the package then serves a tenant only the database that carries it.
 
+The row is the authority, not the database. The marker is a row in the tenant's own database, which tenant code with raw SQL can change, so nothing it says (its status, its identity, or that it's missing) is ever a reason to hand a database to a tenant.
+
 That closes two holes that exist when the database is trusted by its name alone:
 
 - **Orphaned databases.** A tenant's row is deleted without deprovisioning it first, and a new tenant takes the same key. Without the identity, a request for the key is served the old tenant's database, and `tenants:create-database --migrate` continues with it. With it, the new row has no identity (or a different one), and the old database is refused with `DatabaseIdentityMismatch`.
@@ -12,7 +14,7 @@ That closes two holes that exist when the database is trusted by its name alone:
 Two pieces, both optional and both off by default:
 
 1. **`Tenant::database_identity`** returns what the row stores, as a `StoredIdentity`.
-2. **`TenantFinder::store_database_identity`** writes it. The package calls it when provisioning writes a new database's marker (before the migrations run), with `None` before deprovisioning drops a database, and from `tenants:record-identity`.
+2. **`TenantFinder::store_database_identity`** writes it. The package calls it with a new database's identity **before it creates the database** (and again once the marker is written), with `None` before deprovisioning drops a database, and from `tenants:record-identity`. If storing fails, no database is created.
 
 With `tenant_finder!`, pass `identity = column` and the macro writes the second one:
 
@@ -47,7 +49,7 @@ tenant_finder!(
 
 The built-in tenant model (`default-tenant` feature) does all of this: its `tenants` table gains a `database_identity` column in a new migration, and `TenantRecords` stores it.
 
-A finder written by hand implements `store_database_identity` itself. If it doesn't, provisioning can't store the identity: take it from `ProvisionReport::identity` and store it yourself, and note that the `ProvisionTenant` job and the console commands can't.
+A finder written by hand implements `store_database_identity` itself. If it doesn't, provisioning can't store the identity: take it from `ProvisionReport::identity` and store it yourself. Until it's stored, every path but `tenants:record-identity` refuses the database, so the `ProvisionTenant` job and the console commands can't continue a run that stopped part-way.
 
 ## What `StoredIdentity` means
 
@@ -66,7 +68,9 @@ A finder written by hand implements `store_database_identity` itself. If it does
 - **Registering a tenant's connection** for a request reads the marker, whatever `check_tenant_readiness` and `verify_tenant_database` say, and compares its identity with the row's.
 - **Every scope entry** compares the row's identity with the one the cached connection was registered with. That costs no query. A difference forgets the connection and registers it again, which reads the marker.
 - **Every revalidation** (after `readiness_revalidate_interval`, or after a failed query) checks that the marker still carries the registered identity.
-- **Provisioning** (`Tenants::resume_provisioning`, the `ProvisionTenant` job, `tenants:create-database`, `tenants:migrate`, `tenants:mark-ready`) compares the row's identity with an existing database's marker before touching it. A different identity is refused. With none stored, a database that is already ready is refused (it was provisioned for someone else, or its identity was never recorded); one whose provisioning stopped part-way is continued, since it's most likely this tenant's own earlier attempt. A database the call creates is always this tenant's.
+- **Creating a database** (`Tenants::provision`, `resume_provisioning`, the `ProvisionTenant` job, `tenants:create-database`, `tenants:migrate-fresh`, `testing::with_tenant_database`) makes a new identity, stores it on the row, and only then creates the database and writes the same identity to its marker.
+- **Continuing an existing database** (the same paths, plus `tenants:migrate`, `tenants:mark-ready`, `tenants:seed`, `tenants:down` and `tenants:up`) requires its marker to carry the identity stored on the row. With none stored, every existing database is refused, whatever its marker says: ready, `provisioning`, no identity, or no marker at all. A marker's identity is read as untrusted input: anything but 1 to 64 ASCII letters and digits counts as none.
+- **`tenants:record-identity`** is the one exception, because an operator names the tenant: see below.
 - **Deprovisioning** clears the row's identity before the database is dropped, so every process refuses the tenant from its next request. If the row can't be written, nothing is dropped.
 
 ## Upgrading existing tenants
@@ -77,7 +81,7 @@ Tenants that existed before you turned this on have no identity stored, so reque
 cargo run -- tenants:record-identity --all
 ```
 
-It stores the identity of each tenant's existing, ready database on its row. A tenant whose database has no identity yet (a PostgreSQL tenant from before beta.3) needs `tenants:mark-ready` first.
+It **adopts** each tenant's existing database: for a tenant with no identity stored and a ready database, it stores the marker's identity on the row. A ready database whose marker has no identity, including a PostgreSQL tenant from before beta.3 with no marker at all (ready because its tenant migrations are all applied), gets one first. A database that isn't ready is refused: if it's the tenant's own unfinished provisioning, drop it and provision again. A tenant with an identity stored is only checked.
 
 ::: warning `tenants:record-identity` adopts databases
 It trusts that each tenant's existing database is its own. Run `tenants:doctor` first and drop any orphan, and don't run it with `--all` later on: a tenant created after its key's previous owner left a database behind would adopt that database too. To repair one tenant, name it with `--tenant=KEY`.
@@ -91,4 +95,4 @@ Return nothing (the default `Untracked`) and nothing changes from 0.1.0-beta.3: 
 
 - **Changes made outside the package.** A database dropped and recreated by hand, without the row being cleared or updated, is still noticed only at the next revalidation (or on SQLite, at once, by its file). Use `Tenants::deprovision` and `Tenants::provision`.
 - **A tenant object loaded before the change.** The check uses the identity of the tenant value you pass to `tenancy::run`. Code that holds a tenant for a long time (a long-running job, say) keeps its identity; load the tenant again when it matters.
-- **The marker belongs to the tenant.** Tenant code with raw SQL can change its own database's marker. It can make itself unreachable, but it can't make another database pass as its own: the identity a tenant is served under comes from its row, in the central database.
+- **The marker belongs to the tenant.** Tenant code with raw SQL can change its own database's marker. It can make itself unreachable, but it can't make another database pass as its own: the identity a tenant is served under comes from its row, in the central database. Nor can it make its own database pass to the next tenant with its key: a tenant with no identity stored never continues an existing database, and `tenants:record-identity` is run by an operator who has checked `tenants:doctor`.

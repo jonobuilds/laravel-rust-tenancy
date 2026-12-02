@@ -428,7 +428,7 @@ pub enum TenancyError {
 
     /// The tenant's database exists, but its marker's identity isn't the one the application
     /// stored for the tenant ([`Tenant::database_identity`](crate::Tenant::database_identity)),
-    /// or the application stored none and the database is already provisioned. The database
+    /// or the application stored none and a database exists under the tenant's name. The database
     /// belongs to someone else, typically an earlier tenant with the same key whose database
     /// wasn't dropped. It's refused, never served or migrated. Renders as `500`: an operator
     /// must check the database and drop it (`tenants:drop-database --orphan`) or, if it's this
@@ -716,7 +716,7 @@ fn identity_message(key: &str, database: &str, recorded: bool) -> String {
         )
     } else {
         format!(
-            "tenant `{key}` has no database identity recorded, but its database `{database}` is already provisioned, so it's refused. If it's this tenant's own database (from before identities were recorded, as after upgrading to 0.1.0-beta.4), record it with `tenants:record-identity --tenant={key}`. If an earlier tenant with this key left it behind, check its data, then drop it with `tenants:drop-database --tenant={key} --force`"
+            "tenant `{key}` has no database identity recorded, but a database `{database}` already exists under its name, so it's refused: a tenant with no identity recorded never continues an existing database, whatever its marker says. If it's this tenant's own ready database (from before identities were recorded, as after upgrading to 0.1.0-beta.4), record it with `tenants:record-identity --tenant={key}`. Otherwise (an earlier tenant with this key left it behind, or this tenant's provisioning stopped before its identity was recorded), check its data, then drop it with `tenants:drop-database --tenant={key} --force`"
         )
     }
 }

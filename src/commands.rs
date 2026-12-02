@@ -245,11 +245,7 @@ impl MarkTenantsReady {
         let mut summary = Summary::default();
         while let Some(chunk) = targets.next_chunk().await? {
             for tenant in chunk {
-                let result = Box::pin(crate::provisioning::mark_existing_ready(
-                    &tenant,
-                    Some(&tenants),
-                ))
-                .await;
+                let result = Box::pin(crate::provisioning::mark_existing_ready(&tenant)).await;
                 summary.record(console, tenant.key(), result);
             }
         }

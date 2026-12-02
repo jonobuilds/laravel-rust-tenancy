@@ -200,7 +200,6 @@ fn orphan_then_take_the_key(key: &str) {
 /// adopts the orphan, stores its identity on the new row, and the new tenant is served the old
 /// tenant's data. V-7's next member.
 #[laravel::test(app = identity_app)]
-#[ignore = "R5-1: fails on PostgreSQL, MySQL and SQLite"]
 async fn r5_1_an_orphan_whose_marker_says_provisioning_is_adopted_by_the_next_tenant(
     _app: Application,
 ) {
@@ -243,7 +242,6 @@ async fn r5_1_an_orphan_whose_marker_says_provisioning_is_adopted_by_the_next_te
 /// deployments run for every tenant, give the database a new identity, store it on the new
 /// tenant's row, and the new tenant is served the old data.
 #[laravel::test(app = identity_app)]
-#[ignore = "R5-2: fails on PostgreSQL, MySQL and SQLite"]
 async fn r5_2_an_orphan_whose_marker_has_no_identity_is_adopted_by_tenants_migrate(
     app: Application,
 ) {

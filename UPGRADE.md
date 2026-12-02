@@ -27,7 +27,7 @@ cargo run -- tenants:doctor                  # drop any orphaned database first
 cargo run -- tenants:record-identity --all
 ```
 
-Until then, the error names `tenants:record-identity`, and `tenants:doctor` lists the tenants still missing one. `tenants:record-identity` trusts that each tenant's existing database is its own: run `tenants:doctor` first, and don't run `--all` again later (see the "Database identity" page). A PostgreSQL tenant from before 0.1.0-beta.3 with no marker needs `tenants:mark-ready` first.
+Until then, the error names `tenants:record-identity`, and `tenants:doctor` lists the tenants still missing one. `tenants:record-identity` trusts that each tenant's existing database is its own: run `tenants:doctor` first, and don't run `--all` again later (see the "Database identity" page). It also handles a PostgreSQL tenant from before 0.1.0-beta.3 with no marker, whose tenant migrations are all applied: it gives the database a marker and identity, then records it. `tenants:mark-ready` refuses a tenant that tracks identities and has none stored, as every path but `tenants:record-identity` does.
 
 ### If you use your own tenant model
 

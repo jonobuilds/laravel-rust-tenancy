@@ -90,7 +90,9 @@ pub(crate) async fn marker(connection: &AnyConnection) -> laravel::Result<Marker
             .scalar::<Option<String>>()
             .await
         {
-            Ok(identity) => identity.flatten(),
+            // Untrusted: the tenant can write its own marker. Anything that isn't an identity this
+            // package could have made counts as none.
+            Ok(identity) => identity.flatten().filter(|identity| well_formed(identity)),
             Err(_) if !has_column(connection, "identity").await? => None,
             Err(error) => return Err(error),
         };
@@ -153,6 +155,12 @@ fn new_identity() -> String {
         hasher.finish()
     };
     format!("{:016x}{:016x}", half(), half())
+}
+
+/// Whether `identity` has the shape of one [`new_identity`] makes (or an earlier release made):
+/// 1 to 64 ASCII letters and digits.
+pub(crate) fn well_formed(identity: &str) -> bool {
+    (1..=64).contains(&identity.len()) && identity.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
 
 /// Whether the marker table has `column`.
@@ -298,6 +306,19 @@ async fn mark_provisioning(connection: &AnyConnection) -> laravel::Result<()> {
     };
     connection.query(sql).statement().await?;
     ensure_identity(connection).await
+}
+
+/// Write the marker of a database this run created: `provisioning`, with `identity`, the one
+/// already stored for the tenant.
+async fn write_new_marker(connection: &AnyConnection, identity: &str) -> laravel::Result<()> {
+    create_table(connection).await?;
+    let sql = if connection.driver() == Driver::Postgres {
+        "INSERT INTO tenant_provisioning (id, status, identity) VALUES (1, 'provisioning', $1)"
+    } else {
+        "INSERT INTO tenant_provisioning (id, status, identity) VALUES (1, 'provisioning', ?)"
+    };
+    connection.query(sql).bind(identity).statement().await?;
+    Ok(())
 }
 
 /// Mark the database `connection` reaches as provisioned, so requests may use it.
@@ -460,75 +481,33 @@ pub(crate) fn require_database_mode(operation: &'static str) -> laravel::Result<
     }
 }
 
-/// Create `database`, which must not exist. Fails with [`TenancyError::DatabaseExists`] when it
-/// does, including when a concurrent call created it first.
-async fn create_new(manager: &AnyDatabaseManager, database: &str) -> laravel::Result<()> {
-    let exists = || {
-        TenancyError::DatabaseExists {
-            database: database.to_owned(),
-        }
-        .into_error()
-    };
-    if manager.exists(database).await? {
-        return Err(exists());
-    }
-    match manager.create(database).await {
-        Ok(()) => Ok(()),
-        Err(_) if manager.exists(database).await.unwrap_or(false) => Err(exists()),
-        Err(error) => Err(error),
-    }
-}
-
-/// Create `database` unless it exists. A concurrent creation by someone else counts as existing.
-async fn ensure_database(manager: &AnyDatabaseManager, database: &str) -> laravel::Result<bool> {
-    if manager.exists(database).await? {
-        return Ok(false);
-    }
-    match manager.create(database).await {
-        Ok(()) => Ok(true),
-        Err(error) => {
-            if manager.exists(database).await.unwrap_or(false) {
-                Ok(false)
-            } else {
-                Err(error)
-            }
-        }
-    }
-}
-
-/// Whose database a provisioning run may continue: the tenant's stored identity, compared with
-/// the marker of a database that existed before the run.
+/// Whose database a provisioning run may continue, and where the identity of one it creates is
+/// stored. The central side is the authority: a tenant that tracks identities stores a new
+/// database's identity on its row before the database exists, and an existing database is its
+/// own only when its marker carries that identity.
 struct Owner {
     key: TenantKey,
     database: String,
     stored: StoredIdentity,
-    /// Whether this run created the database: then it's the tenant's, whatever it stored.
-    created: bool,
     /// Where to store the identity, if anywhere.
     tenants: Option<Tenants>,
 }
 
 impl Owner {
     /// Fail with [`TenancyError::DatabaseIdentityMismatch`] unless an existing database with
-    /// marker `was` may be continued for this tenant:
+    /// marker `was` may be used for this tenant. The marker is the tenant's own and is never a
+    /// reason to adopt a database:
     ///
-    /// - an untracked tenant, a database this run created, or a marker with no identity (an
-    ///   empty database, or one from before identities) may;
-    /// - a stored identity must be the marker's;
-    /// - with none stored, a database that isn't ready yet may (this tenant's own provisioning,
-    ///   stopped part-way), and a ready one may not: it was provisioned for someone else, or for
-    ///   this tenant by a run whose identity was never stored, which `tenants:record-identity`
-    ///   settles by hand.
+    /// - an untracked tenant may use any database with its name, as before identities existed;
+    /// - a tenant with an identity stored may use only a database whose marker carries it;
+    /// - a tenant with none stored may use no existing database, whatever its marker says (ready,
+    ///   `provisioning`, no identity, or no marker). Only `tenants:record-identity` adopts one.
     fn check(&self, was: &Marker) -> laravel::Result<()> {
-        let Some(identity) = was.identity.as_deref() else {
-            return Ok(());
+        let allowed = match &self.stored {
+            StoredIdentity::Untracked => true,
+            StoredIdentity::NotStored => false,
+            StoredIdentity::Stored(stored) => was.identity.as_deref() == Some(stored.as_str()),
         };
-        let allowed = self.created
-            || match &self.stored {
-                StoredIdentity::Untracked => true,
-                StoredIdentity::NotStored => was.readiness != Readiness::Ready,
-                StoredIdentity::Stored(stored) => stored == identity,
-            };
         if allowed {
             Ok(())
         } else {
@@ -541,35 +520,112 @@ impl Owner {
         }
     }
 
-    /// Store `identity` for a tracked tenant whose stored identity differs, on the central
-    /// connection.
+    /// Store `identity` on a tracked tenant's row, on the central connection.
     async fn store(&self, identity: Option<&str>) -> laravel::Result<()> {
-        let (Some(tenants), Some(identity)) = (&self.tenants, identity) else {
-            return Ok(());
-        };
-        if !self.stored.is_tracked() || self.stored.accepts(Some(identity)) {
-            return Ok(());
+        match &self.tenants {
+            Some(tenants) if self.stored.is_tracked() => {
+                tenants
+                    .store_identity(&self.key, identity.map(str::to_owned))
+                    .await
+            }
+            _ => Ok(()),
         }
-        tenants
-            .store_identity(&self.key, Some(identity.to_owned()))
-            .await
+    }
+
+    /// Put back what the row stored before this run.
+    async fn restore(&self) -> laravel::Result<()> {
+        match &self.stored {
+            StoredIdentity::Untracked => Ok(()),
+            StoredIdentity::NotStored => self.store(None).await,
+            StoredIdentity::Stored(stored) => self.store(Some(stored)).await,
+        }
     }
 }
 
-/// Create `database` as `steps` say, or check it exists. Returns whether this call created it.
-async fn prepare_database(database: &str, steps: Steps) -> laravel::Result<bool> {
+/// Create `database` as `steps` say, or check it exists. When this call creates it, returns the
+/// identity its marker gets, which for a tenant that tracks identities is stored on the tenant's
+/// row **before** the database is created: if storing fails, nothing is created.
+///
+/// A database that already exists is refused with [`TenancyError::DatabaseExists`] when
+/// `steps.existing` is [`Existing::Refuse`], and otherwise left for [`Owner::check`]. One that a
+/// concurrent call creates first is refused too for a tracked tenant (its row now holds the
+/// other call's identity, which this call can't vouch for); an untracked tenant continues it.
+async fn prepare_database(
+    database: &str,
+    steps: Steps,
+    owner: &Owner,
+) -> laravel::Result<Option<String>> {
     let manager = AnyDatabaseManager::from_config()?;
-    if steps.existing == Existing::Refuse {
-        create_new(&manager, database).await?;
-        Ok(true)
-    } else if steps.create {
-        ensure_database(&manager, database).await
-    } else if manager.exists(database).await? {
-        Ok(false)
-    } else {
-        Err(laravel::Error::msg(format!(
+    let exists = || {
+        TenancyError::DatabaseExists {
+            database: database.to_owned(),
+        }
+        .into_error()
+    };
+    if manager.exists(database).await? {
+        return if steps.existing == Existing::Refuse {
+            Err(exists())
+        } else {
+            Ok(None)
+        };
+    }
+    if !steps.create {
+        return Err(laravel::Error::msg(format!(
             "the database {database} doesn't exist; create it with `tenants:create-database`"
-        )))
+        )));
+    }
+    let identity = new_identity();
+    owner.store(Some(&identity)).await?;
+    match manager.create(database).await {
+        Ok(()) => Ok(Some(identity)),
+        Err(error) => {
+            if manager.exists(database).await.unwrap_or(false) {
+                // Created concurrently. The row is left alone: the call that created it stores
+                // its identity again once its marker is written.
+                if steps.existing == Existing::Refuse || owner.stored.is_tracked() {
+                    Err(exists())
+                } else {
+                    Ok(None)
+                }
+            } else {
+                let _ = owner.restore().await;
+                Err(error)
+            }
+        }
+    }
+}
+
+/// The first write of a provisioning run, under the tenant's migration lock: the marker of a
+/// database this run created (`fresh`, its identity), or the check that an existing one is the
+/// tenant's, then its marker as it stands or `provisioning`.
+async fn write_start(
+    connection: &AnyConnection,
+    fresh: Option<&str>,
+    owner: &Owner,
+    refuse_ready: bool,
+    database: &str,
+) -> laravel::Result<()> {
+    if let Some(identity) = fresh {
+        // This run created the database: its marker gets the identity already stored for the
+        // tenant. Stored again, in case a concurrent run that lost the race to create it stored
+        // its own in between.
+        write_new_marker(connection, identity).await?;
+        return owner.store(Some(identity)).await;
+    }
+    let was = marker(connection).await?;
+    owner.check(&was)?;
+    if refuse_ready && was.readiness == Readiness::Ready {
+        return Err(TenancyError::AlreadyProvisioned {
+            database: database.to_owned(),
+        }
+        .into_error());
+    }
+    if was.readiness == Readiness::Ready {
+        // Provisioning never makes a ready tenant unready: a ready tenant without a marker (from
+        // before 0.1.0-beta.3) gets one that says `ready`.
+        mark_ready(connection).await
+    } else {
+        mark_provisioning(connection).await
     }
 }
 
@@ -584,7 +640,14 @@ pub(crate) async fn provision(
     let config = with_config(Clone::clone)?;
     let database = crate::driver::database_name(&config, tenant.key())?;
     Box::pin(crate::protected::refuse(&config, &database)).await?;
-    let created = prepare_database(&database, steps).await?;
+    let owner = Owner {
+        key: tenant.key().clone(),
+        database: database.clone(),
+        stored: tenant.database_identity().clone(),
+        tenants: tenants.cloned(),
+    };
+    let fresh = prepare_database(&database, steps, &owner).await?;
+    let created = fresh.is_some();
     // Its own MySQL user before anything connects to it as the tenant.
     let made_user = uses_mysql_users(&config)?
         && Box::pin(crate::mysql_users::create(tenant.key(), &database)).await?;
@@ -602,13 +665,6 @@ pub(crate) async fn provision(
     let migrate = steps.migrate;
     let refuse_ready = steps.existing == Existing::Continue(IfReady::Refuse) && !created;
     let checked = database.clone();
-    let owner = Owner {
-        key: tenant.key().clone(),
-        database: database.clone(),
-        stored: tenant.database_identity().clone(),
-        created,
-        tenants: tenants.cloned(),
-    };
     // The registration this run used, and the marker once it carries its identity.
     let registration = Arc::new(Mutex::new((None::<u64>, None::<Marker>)));
     let noted = Arc::clone(&registration);
@@ -619,22 +675,15 @@ pub(crate) async fn provision(
             let connection = laravel::db::default_connection()?.outside_transaction();
             let lock = Lock::acquire(&connection).await?;
             let outcome = async {
-                let was = marker(&connection).await?;
-                owner.check(&was)?;
-                if refuse_ready && was.readiness == Readiness::Ready {
-                    return Err(TenancyError::AlreadyProvisioned { database: checked }.into_error());
-                }
-                if was.readiness == Readiness::Ready {
-                    // Provisioning never makes a ready tenant unready: a ready tenant without a
-                    // marker (from before 0.1.0-beta.3) gets one that says `ready`.
-                    mark_ready(&connection).await?;
-                } else {
-                    mark_provisioning(&connection).await?;
-                }
-                // Stored before migrating: a run that fails part-way is resumed under this
-                // identity, and requests see a tenant that isn't ready rather than a mismatch.
+                write_start(
+                    &connection,
+                    fresh.as_deref(),
+                    &owner,
+                    refuse_ready,
+                    &checked,
+                )
+                .await?;
                 let now = marker(&connection).await?;
-                owner.store(now.identity.as_deref()).await?;
                 noted.lock().unwrap_or_else(PoisonError::into_inner).1 = Some(now);
                 if let Some(migrations) = &migrations {
                     let applied = migrations.run_pending(&connection, &mut |_| {}).await?;
@@ -696,10 +745,7 @@ pub(crate) fn uses_mysql_users(config: &crate::TenancyConfig) -> laravel::Result
 /// `tenants:mark-ready` for one tenant: mark its existing database ready, with an identity,
 /// after checking that every registered tenant migration is recorded as applied. Returns what
 /// it did.
-pub(crate) async fn mark_existing_ready(
-    tenant: &TenantEntry,
-    tenants: Option<&Tenants>,
-) -> laravel::Result<String> {
+pub(crate) async fn mark_existing_ready(tenant: &TenantEntry) -> laravel::Result<String> {
     require_database_mode("tenants:mark-ready")?;
     let config = with_config(Clone::clone)?;
     let database = crate::driver::database_name(&config, tenant.key())?;
@@ -719,8 +765,7 @@ pub(crate) async fn mark_existing_ready(
         key: tenant.key().clone(),
         database: database.clone(),
         stored: tenant.database_identity().clone(),
-        created: false,
-        tenants: tenants.cloned(),
+        tenants: None,
     };
     let result = tenant
         .run_provisioning(Box::pin(async move {
@@ -747,7 +792,6 @@ pub(crate) async fn mark_existing_ready(
                 }
                 mark_ready(&connection).await?;
                 let now = marker(&connection).await?;
-                owner.store(now.identity.as_deref()).await?;
                 noted.lock().unwrap_or_else(PoisonError::into_inner).1 = Some(now);
                 Ok::<_, laravel::Error>(())
             }
@@ -806,7 +850,6 @@ where
         key: tenant.key().clone(),
         database,
         stored: tenant.database_identity().clone(),
-        created: false,
         tenants: None,
     };
     let registration = Arc::new(Mutex::new(None::<u64>));
@@ -832,8 +875,11 @@ where
     result
 }
 
-/// `tenants:record-identity` for one tenant: store the identity of its existing, ready database
-/// on its row, when it tracks identities and has none stored. Returns what it did.
+/// `tenants:record-identity` for one tenant: the one path that **adopts** an existing database
+/// for a tenant with no identity stored, because an operator named the tenant. The database must
+/// be ready (its marker says so, or it's a PostgreSQL tenant from before 0.1.0-beta.3 whose
+/// migrations are all applied). A marker without an identity gets one first. A tenant with an
+/// identity stored is only checked. Returns what it did.
 pub(crate) async fn record_identity(
     tenant: &TenantEntry,
     tenants: &Tenants,
@@ -841,11 +887,9 @@ pub(crate) async fn record_identity(
     require_database_mode("tenants:record-identity")?;
     let config = with_config(Clone::clone)?;
     let database = crate::driver::database_name(&config, tenant.key())?;
-    match tenant.database_identity() {
-        StoredIdentity::Untracked => {
-            return Ok("the tenant doesn't track database identities; nothing recorded".to_owned());
-        }
-        StoredIdentity::Stored(_) | StoredIdentity::NotStored => {}
+    let stored = tenant.database_identity().clone();
+    if !stored.is_tracked() {
+        return Ok("the tenant doesn't track database identities; nothing recorded".to_owned());
     }
     Box::pin(crate::protected::refuse(&config, &database)).await?;
     if !AnyDatabaseManager::from_config()?.exists(&database).await? {
@@ -853,53 +897,70 @@ pub(crate) async fn record_identity(
             "the database {database} doesn't exist; nothing to record"
         )));
     }
-    let found = Arc::new(Mutex::new((None::<u64>, None::<Marker>)));
+    let found = Arc::new(Mutex::new((None::<u64>, None::<String>)));
     let noted = Arc::clone(&found);
-    let read = tenant
+    let owner = Owner {
+        key: tenant.key().clone(),
+        database: database.clone(),
+        stored: stored.clone(),
+        tenants: None,
+    };
+    let named = database.clone();
+    let result = tenant
         .run_provisioning(Box::pin(async move {
             noted.lock().unwrap_or_else(PoisonError::into_inner).0 =
                 crate::tenancy::current_registration();
             let connection = laravel::db::default_connection()?.outside_transaction();
-            let marker = marker(&connection).await?;
-            noted.lock().unwrap_or_else(PoisonError::into_inner).1 = Some(marker);
+            let lock = Lock::acquire(&connection).await?;
+            let outcome = async {
+                let was = marker(&connection).await?;
+                if stored != StoredIdentity::NotStored {
+                    return owner.check(&was).map(|()| None);
+                }
+                if was.readiness != Readiness::Ready {
+                    return Err(laravel::Error::msg(format!(
+                        "{named} isn't ready, so it isn't adopted. If it's this tenant's own \
+                         unfinished provisioning, drop it with `tenants:drop-database --tenant=KEY \
+                         --force` and provision the tenant again"
+                    )));
+                }
+                if was.identity.is_none() {
+                    // A ready database from before identities, or whose marker's identity was
+                    // removed: give it one. One that isn't well formed is left as it is.
+                    mark_ready(&connection).await?;
+                }
+                marker(&connection)
+                    .await?
+                    .identity
+                    .map(Some)
+                    .ok_or_else(|| {
+                        laravel::Error::msg(format!(
+                            "{named}'s marker carries something that isn't an identity; \
+                             inspect it before adopting the database"
+                        ))
+                    })
+            }
+            .await;
+            let released = lock.release().await;
+            let adopted = outcome?;
+            released?;
+            noted.lock().unwrap_or_else(PoisonError::into_inner).1 = adopted;
             Ok(())
         }))
         .await;
-    let (generation, marker) =
+    let (generation, adopted) =
         std::mem::take(&mut *found.lock().unwrap_or_else(PoisonError::into_inner));
-    // Reading isn't provisioning: drop the not-ready registration the read made, so requests
-    // register the tenant afresh with its identity.
+    // Not provisioning: drop the not-ready registration the run made, so requests register the
+    // tenant afresh with its identity.
     if let Some(generation) = generation {
         let connections: Arc<TenantConnections> =
             laravel::resolve::<TenantConnections>().await?.into();
         connections.forget_unready(tenant.connection_name(), generation);
     }
-    read?;
-    let marker = marker.ok_or_else(|| laravel::Error::msg("the marker wasn't read"))?;
-    let identity = match (marker.readiness, marker.identity) {
-        (Readiness::Ready, Some(identity)) => identity,
-        (Readiness::Ready, None) => {
-            return Err(laravel::Error::msg(format!(
-                "{database} has no identity yet; run `tenants:mark-ready` first"
-            )));
-        }
-        _ => {
-            return Err(laravel::Error::msg(format!(
-                "{database} isn't ready; finish provisioning it with `tenants:create-database --migrate`"
-            )));
-        }
-    };
-    match tenant.database_identity() {
-        StoredIdentity::Stored(stored) if *stored == identity => {
-            Ok(format!("{database}'s identity is already recorded"))
-        }
-        StoredIdentity::Stored(_) => Err(TenancyError::DatabaseIdentityMismatch {
-            key: tenant.key().to_string(),
-            database,
-            recorded: true,
-        }
-        .into_error()),
-        _ => {
+    result?;
+    match adopted {
+        None => Ok(format!("{database}'s identity is already recorded")),
+        Some(identity) => {
             tenants.store_identity(tenant.key(), Some(identity)).await?;
             Ok(format!("recorded {database}'s identity"))
         }
