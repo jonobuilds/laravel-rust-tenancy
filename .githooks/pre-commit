@@ -16,3 +16,8 @@ cargo clippy --quiet --all-targets --all-features -- -D warnings
 
 echo "pre-commit: cargo doc (warnings are errors)"
 RUSTDOCFLAGS="-D warnings" cargo doc --quiet --no-deps --all-features
+
+# Doctests: the rustdoc examples and the documentation pages compiled through `doc_pages` in
+# src/lib.rs. They need no database.
+echo "pre-commit: cargo test --doc --all-features"
+cargo test --quiet --doc --all-features
