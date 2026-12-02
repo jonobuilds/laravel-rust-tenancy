@@ -1,7 +1,7 @@
 # Single-database mode (experimental)
 
 ::: danger Experimental in v0.1. For strong isolation, use database-per-tenant mode.
-Laravel Rust has no global query scopes, so the package can only check writes it can see, and can't scope reads it doesn't start. **Enforcement arrives with PostgreSQL row-level security in 0.2.** Known limits until then:
+Laravel Rust has no global query scopes, so the package can only check writes it can see, and can't scope reads it doesn't start. On PostgreSQL, **database-enforced isolation arrives with row-level security in 0.2**. On MySQL and SQLite, **none is planned**: scoping stays at the application level, which protects code that goes through the package and **cannot stop a raw or unscoped query from crossing tenants**. Known limits, on every driver until then:
 
 - Reads are scoped only where you use `for_tenant()`. `Post::query()`, `find`, relations and eager loads read every tenant's rows.
 - The write guard is best effort, and **not a boundary against raw SQL** (below).

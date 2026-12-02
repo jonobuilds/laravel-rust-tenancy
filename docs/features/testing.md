@@ -6,7 +6,7 @@ Enable the `testing` feature in your dev-dependencies for two helpers:
 
 ```toml
 [dev-dependencies]
-laravel-rust-tenancy = { version = "0.1.0-beta.2", features = ["testing"] }
+laravel-rust-tenancy = { version = "0.1.0-beta.3", features = ["testing"] }
 ```
 
 - **`testing::as_tenant(&tenant, future)`** runs anything awaitable as a tenant, like `tenancy::run`, and boxes it so large framework futures don't overflow a test's stack.
@@ -35,7 +35,9 @@ Any type that implements `Tenant` works as a test tenant, so you don't need to b
 cargo test --all-features
 ```
 
-Tests that need PostgreSQL read the server from **`TENANCY_TEST_DATABASE_URL` only**, never `DATABASE_URL`. If it's unset, they print `SKIPPED …` and pass locally, and they fail when `CI=true`. The `tenancy-redis` tests work the same way with **`TENANCY_TEST_REDIS_URL`** (use a spare database number, such as `redis://127.0.0.1:6379/15`). They only write keys starting with `tenancy_test_`, and check that the store's `flush` leaves a key outside its prefix alone.
+Every suite runs on each driver. **`TENANCY_TEST_DRIVER`** selects it: `postgres` (the default), `mysql` or `sqlite`. No test is copied per driver; a small helper translates the SQL that differs.
+
+Tests that need a server read it from **`TENANCY_TEST_DATABASE_URL` only**, never `DATABASE_URL`. If it's unset, they print `SKIPPED …` and pass locally, and they fail when `CI=true`. SQLite needs no server: each test process works in a fresh temporary directory and nowhere else. The `tenancy-redis` tests work the same way with **`TENANCY_TEST_REDIS_URL`** (use a spare database number, such as `redis://127.0.0.1:6379/15`). They only write keys starting with `tenancy_test_`, and check that the store's `flush` leaves a key outside its prefix alone.
 
 The tests only create, migrate and drop databases named `tenancy_test_*`. Each run first sweeps leftovers with that prefix, and each test drops its databases even when it fails. The test database manager is restricted to the prefix, so it refuses to touch anything else.
 
@@ -55,6 +57,27 @@ TENANCY_TEST_DATABASE_URL=postgres://tenancy_test@127.0.0.1:5432/postgres cargo 
 
 The example URL assumes local trust authentication. Add a password to the role and the URL if your server needs one.
 
+### MySQL
+
+Use a dedicated user whose grants cover only `tenancy_test_*` databases. In a grant `_` is a wildcard, so escape it:
+
+```sql
+CREATE USER 'tenancy_test'@'127.0.0.1' IDENTIFIED BY '';
+GRANT ALL PRIVILEGES ON `tenancy\_test\_%`.* TO 'tenancy_test'@'127.0.0.1';
+```
+
+The tests connect to `information_schema`, which every user can read, as their central database:
+
+```bash
+TENANCY_TEST_DRIVER=mysql TENANCY_TEST_DATABASE_URL=mysql://tenancy_test@127.0.0.1:3306/information_schema cargo test --all-features
+```
+
+### SQLite
+
+```bash
+TENANCY_TEST_DRIVER=sqlite cargo test --all-features
+```
+
 ### Docker
 
 [compose.yaml](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/compose.yaml) starts PostgreSQL on port 54329:
@@ -67,11 +90,11 @@ docker compose up -d
 TENANCY_TEST_DATABASE_URL=postgres://tenancy:tenancy@127.0.0.1:54329/postgres cargo test --all-features
 ```
 
-CI ([.github/workflows/ci.yml](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/.github/workflows/ci.yml)) runs the full quality bar against a PostgreSQL service container:
+CI ([.github/workflows/ci.yml](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/.github/workflows/ci.yml)) runs the full quality bar, with the tests once per driver against PostgreSQL 18 and MySQL 8.4 service containers and a temporary SQLite directory:
 
 - `fmt --check`
-- clippy with `-D warnings`
-- tests
+- clippy with `-D warnings`, with all features and with each driver feature on its own
+- tests, on PostgreSQL, MySQL and SQLite
 - doc tests
 - rustdoc with `-D warnings`
 - a build check on Rust 1.99

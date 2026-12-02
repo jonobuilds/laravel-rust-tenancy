@@ -13,4 +13,6 @@ let resolver = DomainResolver::new(|host: String| async move {
 });
 ```
 
+With the `default-tenant` feature, the optional `tenant_domains` table holds the domains, `TenantDomain::attach` stores them normalised, and `default_tenant::find_domain` is the lookup: `DomainResolver::new(default_tenant::find_domain)`. See [The built-in tenant model](/database/creating-and-removing-tenants#the-built-in-tenant-model).
+
 See [Resolvers and middleware](./resolvers-and-middleware).

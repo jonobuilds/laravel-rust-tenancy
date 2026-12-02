@@ -4,7 +4,7 @@ const repo = 'https://github.com/jonobuilds/laravel-rust-tenancy'
 
 export default defineConfig({
   title: 'laravel-rust-tenancy',
-  description: 'Unofficial multi-tenancy for Laravel Rust: a PostgreSQL database per tenant, checked on every query, failing closed.',
+  description: 'Unofficial multi-tenancy for Laravel Rust: a database per tenant on PostgreSQL, MySQL or SQLite, checked on every query, failing closed.',
   base: '/laravel-rust-tenancy/',
   lang: 'en-GB',
   cleanUrls: true,
@@ -26,7 +26,7 @@ export default defineConfig({
       { text: 'Reference', link: '/reference/configuration', activeMatch: '/reference/' },
       { text: 'Changelog', link: '/project/changelog' },
       {
-        text: '0.1.0-beta.2',
+        text: '0.1.0-beta.3',
         items: [
           { text: 'Upgrade guide', link: '/project/upgrade-guide' },
           { text: 'crates.io', link: 'https://crates.io/crates/laravel-rust-tenancy' },
@@ -48,10 +48,14 @@ export default defineConfig({
       {
         text: 'Database per tenant',
         items: [
+          { text: 'Creating and removing tenants', link: '/database/creating-and-removing-tenants' },
           { text: 'Connections', link: '/database/connections' },
           { text: 'Pinning central drivers', link: '/database/pinning-central-drivers' },
           { text: 'Tenant tables and the central rule', link: '/database/tenant-tables' },
           { text: 'Migrations and console commands', link: '/database/migrations' },
+          { text: 'PostgreSQL', link: '/database/postgresql' },
+          { text: 'MySQL', link: '/database/mysql' },
+          { text: 'SQLite', link: '/database/sqlite' },
         ],
       },
       {

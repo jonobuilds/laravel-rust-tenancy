@@ -7,8 +7,10 @@ The [example app](https://github.com/jonobuilds/laravel-rust-tenancy/tree/main/e
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.1.4", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.1.0-beta.2"
+laravel-rust-tenancy = "0.1.0-beta.3"
 ```
+
+These steps use PostgreSQL. For MySQL or SQLite, swap the features as [MySQL](/database/mysql) and [SQLite](/database/sqlite) show; SQLite also needs `sqlite_directory`.
 
 ```rust
 Application::configure()
@@ -17,7 +19,7 @@ Application::configure()
     })
 ```
 
-**2. Say what a tenant is, and how to find one.** A tenant's key is `[a-z0-9_-]{1,64}`. Implement `chunk` too, as a keyset query, so the `tenants:*` commands can walk every tenant:
+**2. Say what a tenant is, and how to find one.** A tenant's key is `[a-z0-9_-]{1,64}`. Implement `chunk` too, as a keyset query, so the `tenants:*` commands can walk every tenant. (For a key in one column, [`tenant_finder!`](/database/creating-and-removing-tenants#the-row-and-the-finder) writes this for you.)
 
 ```rust
 impl Tenant for Team {

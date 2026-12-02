@@ -5,7 +5,7 @@
 //! describe):
 //!
 #![doc = concat!(
-    "```toml\n[dev-dependencies]\nlaravel-rust-tenancy = { version = \"=",
+    "```toml\n[dev-dependencies]\nlaravel-rust-tenancy = { version = \"",
     env!("CARGO_PKG_VERSION"),
     "\", features = [\"testing\"] }\n```"
 )]

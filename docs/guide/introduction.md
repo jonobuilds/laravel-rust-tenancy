@@ -1,13 +1,22 @@
 # Introduction
 
-`laravel-rust-tenancy` is an **unofficial** multi-tenancy package for [Laravel Rust](https://laravel.com/rust/docs) (`laravel-rust` 0.1.4, beta), not affiliated with or endorsed by Laravel. Each tenant gets its own PostgreSQL database, and everything a request, job or command does for a tenant runs against that database. The package **fails closed**: when no tenant is set, or the tenant and the connection disagree, tenant work errors instead of running unscoped or against the central database.
+`laravel-rust-tenancy` is an **unofficial** multi-tenancy package for [Laravel Rust](https://laravel.com/rust/docs) (`laravel-rust` 0.1.4, beta), not affiliated with or endorsed by Laravel. Each tenant gets its own database (PostgreSQL, MySQL or SQLite), and everything a request, job or command does for a tenant runs against that database. The package **fails closed**: when no tenant is set, or the tenant and the connection disagree, tenant work errors instead of running unscoped or against the central database.
 
-## Modes
+## Drivers and modes
 
-| Mode | Status in v0.1 | How tenants are kept apart |
-|---|---|---|
-| **Database per tenant** | **Supported.** Use this mode | Each tenant has its own database. Inside a tenant scope the default connection is the tenant's, every tenant helper checks that the scope and the connection agree, and every query on a tenant connection is checked when it executes |
-| Single database | **Experimental** until row-level security in 0.2 | Shared tables with a tenant column. Reads are scoped only where you use `for_tenant()`, and writes are checked by a best-effort guard. See [Single-database mode](/single-database) |
+| | PostgreSQL | MySQL | SQLite |
+|---|---|---|---|
+| **Database per tenant** | **Supported** | **Supported** | **Supported** |
+| **Single database** | Experimental. Database-enforced isolation through row-level security is planned for 0.2 | Experimental. Application-level scoping only; no database-enforced isolation is planned | Experimental. Application-level scoping only; no database-enforced isolation is planned |
+
+**Application-level scoping** means the package protects code that goes through it: `for_tenant()`, the model hooks, `TenantBound` and the write guard. It **cannot stop a raw or unscoped query from crossing tenants**. Only a boundary the database enforces can do that: a database per tenant on any driver, or row-level security on PostgreSQL once it lands.
+
+| Mode | How tenants are kept apart |
+|---|---|
+| **Database per tenant** | Each tenant has its own database. Inside a tenant scope the default connection is the tenant's, every tenant helper checks that the scope and the connection agree, and every query on a tenant connection is checked when it executes. Use this mode |
+| Single database | Shared tables with a tenant column. Reads are scoped only where you use `for_tenant()`, and writes are checked by a best-effort guard. See [Single-database mode](/single-database) |
+
+Each driver's caveats: [PostgreSQL](/database/postgresql), [MySQL](/database/mysql), [SQLite](/database/sqlite).
 
 ## Where to go next
 

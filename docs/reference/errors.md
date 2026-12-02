@@ -2,7 +2,7 @@
 
 Every error the package raises is a `TenancyError`, returned as a `laravel::Error` with the status below through `TenancyError::into_error()`. Check for one with `error.is::<TenancyError>()`.
 
-Most are `500`: they mean the calling code or the configuration is wrong, not that the request was bad. Errors that a client could cause on purpose are `403` or `404`, and `WrongTenant` is a `404` so that a request can't learn that another tenant's row exists.
+Most are `500`: they mean the calling code or the configuration is wrong, not that the request was bad. Errors that a client could cause on purpose are `403` or `404`, and `WrongTenant` is a `404` so that a request can't learn that another tenant's row exists. `TenantNotReady` is a `503`, as the tenant will be available once provisioned.
 
 ```rust
 let error = TenancyError::NoTenant.into_error();
@@ -31,7 +31,7 @@ assert!(error.is::<TenancyError>());
 | `SharedDefaultCacheStore` | 500 | In database-per-tenant mode, the default cache store doesn't keep tenants' keys apart. |
 | `EmptyCachePrefix` | 500 | A `tenancy-redis` cache store was configured without a key prefix, so `flush` couldn't tell its keys from others in the same Redis database. |
 | `InvalidDatabasePrefix` | 500 | The configured database prefix isn't ASCII letters, digits and `_`. |
-| `DatabaseNameTooLong` | 500 | A tenant database name would be longer than PostgreSQL allows. |
+| `DatabaseNameTooLong` | 500 | A tenant database name would be longer than the tenant driver allows: 63 bytes on PostgreSQL, 64 on MySQL, 128 on SQLite. |
 | `OutsidePrefix` | 500 | A database manager refused to touch a database outside its prefix. |
 | `InvalidDatabaseName` | 500 | A database name contains characters outside ASCII letters, digits, `_` and `-`. |
 | `UnsupportedTemplate` | 500 | The template connection can't be copied for a tenant. |
@@ -52,4 +52,13 @@ assert!(error.is::<TenancyError>());
 | `ScopeConnectionMismatch` | 500 | Tenant-scoped code ran inside a tenant scope, but the default connection isn't the tenant's, as when the framework runs a job inline in a fresh context. |
 | `TenantTableOnCentral` | 500 | In database-per-tenant mode, a query on the central connection named a tenant table. See `CentralTableRule`. |
 | `NoTenancyDecision` | 500 | `BindSessionToTenant` ran before any tenant or central decision, so it couldn't tell which tenant the session belongs to. Put `InitializeTenancy` or `EnsureCentral` before it. |
+| `TenantNotReady` | 503 | The tenant's row exists but its database isn't provisioned yet: it doesn't exist, or provisioning hasn't finished. The status is `TenancyConfig::not_ready_status`. See [Not-ready tenants](/database/creating-and-removing-tenants#not-ready-tenants). |
+| `ProtectedDatabase` | 500 | A tenant operation would have dropped or provisioned the central or template connection's database. |
+| `WrongDriver` | 500 | An operation for one driver was given a connection to another. |
+| `MixedDrivers` | 500 | In database-per-tenant mode, the central and template connections use different drivers. The application refuses to boot. |
+| `DriverNotEnabled` | 500 | A connection uses a driver this build of the package wasn't compiled for. Enable its feature. |
+| `UnsupportedDriver` | 500 | A connection uses a driver the package doesn't support, such as MariaDB. |
+| `SqliteDirectory` | 500 | SQLite tenants need `TenancyConfig::sqlite_directory`, and it isn't set, isn't absolute, or isn't a directory. |
+| `OutsideDirectory` | 500 | An SQLite tenant file doesn't resolve to a regular file inside the configured directory, such as a symlink, a hard link, or a path that leaves it. See [SQLite](/database/sqlite#the-path-check). |
+| `PartiallyApplied` | 500 | A tenant migration failed on MySQL after some of its schema changes, so it's partially applied. Later runs refuse to pass it until it's repaired. See [MySQL](/database/mysql#migrations-mysql-can-t-roll-back-schema-changes). |
 | `NotPostgres` | 500 | A PostgreSQL-only operation was given a connection to another database. |

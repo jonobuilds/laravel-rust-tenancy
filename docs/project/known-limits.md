@@ -14,16 +14,20 @@ What the package can't check or prevent in v0.1, collected in one place. Each li
 
 ## Database per tenant
 
-- **PostgreSQL only** for database-per-tenant mode.
+- **The central and template connections must use one driver.** Mixed drivers refuse to boot. MariaDB isn't supported.
+- **MySQL can't roll back schema changes.** A tenant migration that fails part-way is reported as partially applied and must be repaired by hand. See [MySQL](/database/mysql#migrations-mysql-can-t-roll-back-schema-changes).
+- **SQLite allows one writer per tenant file**, and an open connection keeps working on a deleted file until it closes. See [SQLite](/database/sqlite).
+- **Databases made outside `Tenants::provision`** aren't ready until marked with `provisioning::mark_ready`, except databases from before 0.1.0-beta.3 that have tenant migrations. See [Not-ready tenants](/database/creating-and-removing-tenants#not-ready-tenants).
 - **The central-connection rule watches the central connection by name**: a separate connection to the same database, on-demand or under another name, isn't watched. See [Tenant tables and the central rule](/database/tenant-tables#the-central-connection-rule).
 - **`connection_cache_size` bounds idle connections, not open connections.** See [Connections](/database/connections).
 
 ## Single database (experimental)
 
-- **Single-database mode is experimental.** Reads are scoped only through `for_tenant()`; the write guard is best effort and not a boundary against raw SQL; a model whose key is reassigned can update or delete another tenant's row; a task that loses the scope looks central. Row-level security in 0.2 addresses these. See [Single-database mode](/single-database).
-- **Relations and eager loads aren't tenant-scoped.** Deferred to row-level security in 0.2, with composite foreign keys documented meanwhile.
+- **Single-database mode is experimental on every driver.** Reads are scoped only through `for_tenant()`; the write guard is best effort and not a boundary against raw SQL; a model whose key is reassigned can update or delete another tenant's row; a task that loses the scope looks central. On PostgreSQL, row-level security in 0.2 addresses these. **On MySQL and SQLite no database-enforced isolation is planned**: scoping stays at the application level, which protects code that goes through the package and cannot stop a raw or unscoped query from crossing tenants. See [Single-database mode](/single-database).
+- **Relations and eager loads aren't tenant-scoped.** Deferred to row-level security in 0.2 on PostgreSQL, with composite foreign keys documented meanwhile; on MySQL and SQLite, use composite foreign keys.
+- **MySQL collations** that pad with spaces make `'acme'` equal `'acme '`. Give the tenant column a binary collation. See [MySQL](/database/mysql#collation-and-the-tenant-column).
 
-## Row-level security in 0.2
+## Row-level security in 0.2 (PostgreSQL only)
 
 The intended design is a transaction-scoped helper that runs `SELECT set_config('app.tenant_id', $1, true)` with the tenant key as a **bound parameter**, as the first statement of each tenant transaction. The third argument, `is_local = true`, scopes the setting to that transaction, so it can't leak to the next user of the pooled connection. That makes it safe behind a transaction-mode PgBouncer, and it needs no per-tenant pools. Open questions for 0.2: how to make sure every tenant query runs inside such a transaction (with a `before_executing` guard?), and the `FORCE ROW LEVEL SECURITY` migration helper.
 
