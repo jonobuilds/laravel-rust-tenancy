@@ -436,6 +436,20 @@ pub enum TenancyError {
         database: String,
     },
 
+    /// On MySQL, tenant migrations waited
+    /// [`migration_lock_timeout`](crate::TenancyConfig::migration_lock_timeout) for the tenant's
+    /// migration lock and didn't get it: another migration of the tenant is still running, or
+    /// another session holds the lock. Nothing was migrated; run it again.
+    #[error(
+        "timed out after {seconds}s waiting for the tenant migration lock of `{database}`: another migration of this tenant is running, or another session holds the lock; nothing was migrated"
+    )]
+    MigrationLockTimeout {
+        /// The tenant database.
+        database: String,
+        /// How long it waited, in seconds.
+        seconds: u64,
+    },
+
     /// On a MySQL or SQLite tenant connection, a statement that reaches, or may reach, outside
     /// the tenant's own database was refused. This is a backstop, not a boundary: see the
     /// database pages of the documentation.
@@ -501,6 +515,7 @@ impl TenancyError {
             | Self::NoTenancyDecision
             | Self::TenantTableOnCentral { .. }
             | Self::OutsideTenantDatabase { .. }
+            | Self::MigrationLockTimeout { .. }
             | Self::ScopeConnectionMismatch { .. }
             | Self::TenantConnectionWithoutTenant { .. }
             | Self::UncheckedTenantWrite { .. }

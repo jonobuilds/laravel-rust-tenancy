@@ -1195,8 +1195,19 @@ fn held_migrations() -> TenantMigrations {
 ///
 /// PostgreSQL advisory locks belong to a database, and the SQLite lock is a file beside the
 /// tenant's; neither can be taken from another tenant's connection through SQL alone.
-#[laravel::test(app = lifecycle_app)]
-#[ignore = "R4-16: fails on MySQL; passes on PostgreSQL and SQLite"]
+fn lock_app() -> Application {
+    // Changed in the fix: the wait for the lock is finite and configurable
+    // (`migration_lock_timeout`, 30 seconds by default); shorter here than the test's three.
+    support::database_builder(&url_or_unreachable(), |config| {
+        config.migration_lock_timeout = std::time::Duration::from_secs(1);
+    })
+    .with_services(|app| {
+        app.instance(tenants());
+    })
+    .create()
+}
+
+#[laravel::test(app = lock_app)]
 async fn r4_16_one_tenant_can_hold_another_tenants_migration_lock(_app: Application) {
     let Some(url) = database_url("r4_16_one_tenant_can_hold_another_tenants_migration_lock") else {
         return;
@@ -1239,6 +1250,17 @@ async fn r4_16_one_tenant_can_hold_another_tenants_migration_lock(_app: Applicat
             "tenant A took a lock ({taken:?}) and tenant B's migrations were still waiting for \
              it after three seconds"
         );
+        // On MySQL, B's migrations failed with a clear error rather than run without the lock.
+        if driver() == TestDriver::MySql {
+            let migrated = migrated.unwrap();
+            assert!(
+                migrated.as_ref().is_ok_and(|inner| inner.as_ref().is_err_and(|error| is(
+                    error,
+                    |error| matches!(error, TenancyError::MigrationLockTimeout { .. })
+                ))),
+                "{migrated:?}"
+            );
+        }
     })
     .await;
 }

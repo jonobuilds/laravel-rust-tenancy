@@ -564,18 +564,31 @@ pub(crate) mod lock {
         use laravel::db::sqlx::{self, MySql};
         let typed = connection.typed::<MySql>()?;
         let mut connection = typed.acquire().await?.detach();
-        // A negative timeout waits indefinitely, as `pg_advisory_lock` does.
-        let locked: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT GET_LOCK({MYSQL_LOCK_NAME}, -1)"
+        // MySQL's named locks are server-wide: any session can take this one, so the wait is
+        // finite. `GET_LOCK` returns 0 when the timeout passes.
+        let seconds = crate::config::with_config(|config| config.migration_lock_timeout)
+            .unwrap_or(std::time::Duration::from_secs(30))
+            .as_secs()
+            .max(1);
+        let locked: (Option<i64>, Option<String>) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT GET_LOCK({MYSQL_LOCK_NAME}, {seconds}), DATABASE()"
         )))
         .fetch_one(&mut connection)
         .await?;
-        if locked != Some(1) {
-            return Err(laravel::Error::msg(
+        match locked {
+            (Some(1), _) => Ok(Lock::MySql(connection)),
+            (Some(0), database) => {
+                let _ = sqlx::Connection::close(connection).await;
+                Err(TenancyError::MigrationLockTimeout {
+                    database: database.unwrap_or_default(),
+                    seconds,
+                }
+                .into_error())
+            }
+            _ => Err(laravel::Error::msg(
                 "MySQL refused the tenant migration lock (`GET_LOCK` didn't return 1)",
-            ));
+            )),
         }
-        Ok(Lock::MySql(connection))
     }
 
     /// The SQLite lock: a `BEGIN IMMEDIATE` transaction that has written to a lock table, held
