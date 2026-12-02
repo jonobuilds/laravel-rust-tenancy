@@ -76,10 +76,15 @@ pub(crate) fn check(
     database: &str,
     others: &Others,
 ) -> laravel::Result<()> {
-    let refused = match driver {
-        Driver::MySql | Driver::MariaDb => mysql_reason(sql, database, others),
-        Driver::Sqlite => sqlite_reason(sql),
-        Driver::Postgres => None,
+    let refused = if crate::sql::has_nul(sql) {
+        // On every driver, PostgreSQL's included: see `sql::has_nul`.
+        Some("the statement has a NUL byte")
+    } else {
+        match driver {
+            Driver::MySql | Driver::MariaDb => mysql_reason(sql, database, others),
+            Driver::Sqlite => sqlite_reason(sql),
+            Driver::Postgres => None,
+        }
     };
     match refused {
         Some(reason) => Err(TenancyError::OutsideTenantDatabase {

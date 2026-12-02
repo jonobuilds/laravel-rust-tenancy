@@ -223,7 +223,6 @@ fn nul_app() -> Application {
 ///
 /// PostgreSQL and MySQL refuse the statements or run them whole; the test passes there.
 #[laravel::test(app = nul_app)]
-#[ignore = "V-2: fails on SQLite; passes on PostgreSQL and MySQL"]
 async fn v2_a_nul_byte_in_a_comment_ends_the_statement_early(_app: Application) {
     with_shared("nul", async {
         if driver() == TestDriver::Sqlite {
@@ -252,6 +251,39 @@ async fn v2_a_nul_byte_in_a_comment_ends_the_statement_early(_app: Application) 
         ])
         .await;
         assert!(breaches.is_empty(), "{breaches:#?}");
+    })
+    .await;
+}
+
+/// The fix for V-2 in database-per-tenant mode: a NUL anywhere in a statement on a tenant
+/// connection is refused on every driver, before the server sees it.
+#[laravel::test(app = reach_app)]
+async fn fixes_v2_a_nul_is_refused_on_tenant_connections(_app: Application) {
+    let Some(url) = database_url("fixes_v2_a_nul_is_refused_on_tenant_connections") else {
+        return;
+    };
+    with_tenants(&url, &["r4vnul"], |teams| async move {
+        let team = teams[0].clone();
+        let results = Box::pin(tenancy::run(&team, async {
+            let mut results = Vec::new();
+            for sql in ["SELECT 1 -- \0\n", "SELECT '\0'", "SELECT 1 /*\0*/"] {
+                results.push((sql, run_sql(sql.to_owned()).await));
+            }
+            results
+        }))
+        .await
+        .unwrap();
+        for (sql, result) in results {
+            assert!(
+                result
+                    .as_ref()
+                    .is_err_and(|error| is(error, |error| matches!(
+                        error,
+                        TenancyError::OutsideTenantDatabase { .. }
+                    ))),
+                "{sql:?}: {result:?}"
+            );
+        }
     })
     .await;
 }

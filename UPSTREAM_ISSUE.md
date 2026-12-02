@@ -168,3 +168,34 @@ Any one of these would be enough:
 1. `PendingQueue::middleware(impl IntoMiddleware)` for mail and notifications, stored with the job and run around its delivery, as `Job::middleware` is.
 2. A **payload extension** hook: a function the application registers that returns extra serialisable data at dispatch (such as `{"tenant": "acme"}`) and a middleware that receives it on the worker, for every job the framework pushes. That would also cover queued listeners, broadcasts and any future framework job.
 3. Document that queued mail and notifications run in a fresh central context, and recommend sending from an application job.
+
+---
+
+# Draft upstream issue 6: not posted
+
+Target: https://github.com/launchbadge/sqlx
+
+**Title:** SQLite: a NUL byte in a query makes `execute` spin forever
+
+**Version:** `sqlx-sqlite` 0.9.0 and 0.9.1 (`src/statement/virtual.rs`, `prepare`)
+
+### What happens
+
+```rust
+sqlx::raw_sql("DELETE FROM posts -- \0\n WHERE id = 1").execute(&pool).await
+```
+
+runs `DELETE FROM posts --` (SQLite stops reading at the NUL, so the `WHERE` is never seen) and then never returns: the connection's worker thread spins at full CPU until the process exits.
+
+### Why
+
+`prepare` loops `while !query.is_empty()`, calling `sqlite3_prepare_v3` and advancing by `tail - query_ptr`. SQLite treats a NUL as the end of the input, so once only the NUL and what follows it remain, `prepare_v3` returns `SQLITE_OK` with no statement and `tail` pointing at the NUL. The advance is zero, and the loop never ends.
+
+### Proposal
+
+- Return an error when `prepare_v3` succeeds without consuming any input, or
+- refuse a query containing a NUL up front (SQLite can't run the text after it anyway), which also stops the first statement from running when the caller meant the whole text.
+
+### How we found it
+
+A multi-tenancy package's SQL guard read the whole statement, while SQLite ran only the part before the NUL. The package now refuses any statement with a NUL on every driver (finding V-2 of its fourth security review's verification).

@@ -106,8 +106,14 @@ pub(crate) fn has_opaque_string(sql: &str, dialect: Dialect) -> bool {
 /// included, which the databases don't agree on), DEL, a byte outside ASCII outside quotes, a
 /// PostgreSQL `U&` string or identifier, a brace (MySQL's ODBC escapes), a number run into a
 /// word (`0or`, which old PostgreSQL versions split), or on SQLite a `'…'` string where an
-/// identifier belongs (SQLite reads it as one). Implies [`has_opaque_string`].
+/// identifier belongs (SQLite reads it as one), or a NUL byte anywhere, inside comments and
+/// strings too. Implies [`has_opaque_string`].
 pub(crate) fn has_unreadable(sql: &str, dialect: Dialect) -> bool {
+    // A NUL anywhere, comments and strings included: SQLite stops reading at it, so the server
+    // runs less than the guards read (V-2).
+    if has_nul(sql) {
+        return true;
+    }
     let mut lexer = Lexer::new(sql, dialect);
     let mut tokens = Vec::new();
     while let Some(span) = lexer.next_span() {
@@ -116,6 +122,13 @@ pub(crate) fn has_unreadable(sql: &str, dialect: Dialect) -> bool {
         }
     }
     lexer.unreadable || (dialect == Dialect::Sqlite && sqlite_string_as_identifier(&tokens))
+}
+
+/// Whether `sql` holds a NUL byte anywhere. SQLite stops reading a statement at a NUL, and the
+/// `SQLx` driver then never returns (see `UPSTREAM_ISSUE.md`), so every reader refuses one on
+/// every driver.
+pub(crate) fn has_nul(sql: &str) -> bool {
+    sql.as_bytes().contains(&0)
 }
 
 /// On SQLite, whether a `'…'` string stands where an identifier belongs: as a table after a
@@ -1179,5 +1192,20 @@ mod tests {
             "select 'a\\'; delete from posts; '",
             MY
         ));
+    }
+
+    #[test]
+    fn a_nul_anywhere_is_unreadable() {
+        for dialect in [Dialect::Postgres, Dialect::MySql, Dialect::Sqlite] {
+            for sql in [
+                "DELETE FROM posts -- \0\n WHERE posts.tenant_id = 'a'",
+                "DELETE FROM posts /*\0*/ WHERE posts.tenant_id = 'a'",
+                "SELECT '\0' FROM posts",
+                "SELECT 1\0",
+            ] {
+                assert!(has_unreadable(sql, dialect), "{dialect:?}: {sql:?}");
+            }
+            assert!(!has_unreadable("SELECT 1 -- fine\n", dialect));
+        }
     }
 }
