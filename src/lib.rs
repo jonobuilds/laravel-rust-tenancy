@@ -80,6 +80,7 @@ mod tenant_guard;
     any(feature = "postgres", feature = "mysql", feature = "sqlite")
 ))]
 pub mod testing;
+pub mod urls;
 
 pub use config::{CentralTableRule, HostSource, Mode, TenancyConfig, Unresolved};
 pub use directory::{TenantEntry, TenantWalk, Tenants};
@@ -111,4 +112,7 @@ mod doc_pages {
 
     #[doc = include_str!("../docs/database/seeding-and-fresh.md")]
     struct SeedingAndFresh;
+
+    #[doc = include_str!("../docs/features/tenant-urls.md")]
+    struct TenantUrls;
 }

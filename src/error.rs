@@ -443,6 +443,28 @@ pub enum TenancyError {
         database: String,
     },
 
+    /// [`urls`](crate::urls) can't work out the tenant's host: its primary domain is empty, a
+    /// central domain or not a host name, or no domain is configured.
+    #[error("can't build a URL for tenant `{key}`: {reason}")]
+    TenantUrlUnavailable {
+        /// The tenant's key.
+        key: String,
+        /// Why.
+        reason: &'static str,
+    },
+
+    /// [`urls::signed_route`](crate::urls::signed_route) was asked for a URL the framework
+    /// builds on another host: outside a request on the tenant's host, only a route in a domain
+    /// group can be signed for the tenant. The framework signs a URL for the host it builds it on
+    /// and can't sign one for another.
+    #[error(
+        "can't sign a URL on tenant `{key}`'s host here: sign it in a request on that host, or put the route in a domain group"
+    )]
+    TenantUrlNotSignable {
+        /// The tenant's key.
+        key: String,
+    },
+
     /// The tenant is in maintenance (`tenants:down`). Renders as `503`, like
     /// [`TenantNotReady`](Self::TenantNotReady), but is its own error: the tenant is provisioned,
     /// and an operator took it down on purpose.
@@ -649,6 +671,8 @@ impl TenancyError {
             | Self::PartiallyApplied { .. }
             | Self::DatabaseIdentityMismatch { .. }
             | Self::OutsideTenantStorage { .. }
+            | Self::TenantUrlUnavailable { .. }
+            | Self::TenantUrlNotSignable { .. }
             | Self::TenantStorageMismatch { .. }
             | Self::ProtectedDatabase { .. } => StatusCode::INTERNAL_SERVER_ERROR,
         }

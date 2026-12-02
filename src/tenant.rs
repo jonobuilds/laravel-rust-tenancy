@@ -61,6 +61,13 @@ pub trait Tenant: Send + Sync + Clone + 'static {
     fn database_identity(&self) -> StoredIdentity {
         StoredIdentity::Untracked
     }
+
+    /// The host the tenant is reached at when it isn't its subdomain, such as a custom domain
+    /// `app.acme.com`. [`urls`](crate::urls) builds the tenant's URLs on it. The default, `None`,
+    /// uses the tenant's subdomain.
+    fn primary_domain(&self) -> Option<String> {
+        None
+    }
 }
 
 /// What the application stored as a tenant's database identity: see

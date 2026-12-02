@@ -131,6 +131,12 @@ pub struct TenancyConfig {
     /// `tenants:drop-database`) deletes after dropping the database. Empty by default: files are
     /// kept.
     pub delete_storage_on_deprovision: Vec<String>,
+    /// The scheme of tenant URLs built outside a request by [`urls`](crate::urls): `http` or
+    /// `https`. `None` (the default) uses `APP_URL`'s.
+    pub tenant_url_scheme: Option<String>,
+    /// The domain tenants are subdomains of, for [`urls`](crate::urls), such as `example.com`
+    /// (with a port if needed). `None` (the default) uses `APP_URL`'s host and port.
+    pub tenant_url_domain: Option<String>,
 }
 
 impl Default for TenancyConfig {
@@ -172,6 +178,8 @@ impl Default for TenancyConfig {
             host_source: HostSource::Host,
             storage_prefix: "tenants".into(),
             delete_storage_on_deprovision: Vec::new(),
+            tenant_url_scheme: None,
+            tenant_url_domain: None,
         }
     }
 }

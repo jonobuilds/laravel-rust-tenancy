@@ -69,6 +69,7 @@ export default defineConfig({
           { text: 'Queued jobs', link: '/features/queued-jobs' },
           { text: 'Cache, locks and rate limits', link: '/features/cache' },
           { text: 'Signed URLs', link: '/features/signed-urls' },
+          { text: 'Tenant URLs', link: '/features/tenant-urls' },
           { text: 'Impersonation', link: '/features/impersonation' },
           { text: 'Tenant storage', link: '/features/storage' },
           { text: 'Maintenance mode', link: '/features/maintenance' },
