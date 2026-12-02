@@ -39,8 +39,8 @@ use laravel_rust_tenancy::{
     Mode, TenancyConfig, TenancyError, Tenant, TenantKey, belongs_to_tenant, tenancy, tenant_model,
 };
 use support::{
-    CENTRAL, PREFIX, Team, UNREACHABLE_URL, database_builder, database_builder_on, database_url,
-    execute, process_key, url_or_unreachable, with_database, with_database_name, with_keys,
+    CENTRAL, PREFIX, Team, database_builder, database_builder_on, database_url, execute,
+    process_key, unreachable_url, url_or_unreachable, with_database, with_database_name, with_keys,
 };
 
 /// A throwaway key for these tests only.
@@ -163,7 +163,9 @@ async fn with_posts<Fut: Future<Output = ()>>(test: &'static str, body: Fut) {
 async fn posts() -> Vec<String> {
     laravel::db::default_connection()
         .unwrap()
-        .query("SELECT id, tenant_id, slug, title FROM posts ORDER BY id")
+        .query(support::q(
+            "SELECT id, tenant_id, slug, title FROM posts ORDER BY id",
+        ))
         .select()
         .await
         .unwrap()
@@ -186,7 +188,7 @@ const SEEDED: [&str; 2] = ["1:tenant_a:hello:A secret", "2:tenant_b:hello:B publ
 async fn raw_as_b(sql: &'static str) -> laravel::Result<()> {
     Box::pin(tenancy::run(&team(B), async {
         laravel::db::default_connection()?
-            .query(sql)
+            .query(support::q(sql))
             .statement()
             .await
             .map(|_| ())
@@ -200,7 +202,9 @@ async fn raw_as_b(sql: &'static str) -> laravel::Result<()> {
 async fn users() -> Vec<String> {
     laravel::db::default_connection()
         .unwrap()
-        .query("SELECT id, tenant_id, email FROM users ORDER BY id")
+        .query(support::q(
+            "SELECT id, tenant_id, email FROM users ORDER BY id",
+        ))
         .select()
         .await
         .unwrap()
@@ -289,7 +293,9 @@ async fn r3_1_a_password_change_leaves_no_write_token_behind(app: Application) {
         for (id, tenant, email) in [(1_i64, A, "a@a.test"), (2, B, "b@b.test")] {
             laravel::db::default_connection()
                 .unwrap()
-                .query("INSERT INTO users (id, tenant_id, email, password) VALUES ($1, $2, $3, $4)")
+                .query(support::q(
+                    "INSERT INTO users (id, tenant_id, email, password) VALUES ($1, $2, $3, $4)",
+                ))
                 .bind(id)
                 .bind(tenant)
                 .bind(email)
@@ -342,7 +348,7 @@ fn forged_app() -> Application {
 /// tenant's whose `id` is reassigned to another tenant's row is vouched for, and deletes that
 /// row.
 #[laravel::test(app = forged_app)]
-#[ignore = "R3-2: known limit of experimental single-database mode, closed by row-level security in 0.2"]
+#[ignore = "R3-2: known limit of experimental single-database mode; row-level security closes it on PostgreSQL in 0.2, and no database-enforced fix is planned on MySQL or SQLite"]
 async fn r3_2_a_model_with_a_reassigned_key_cannot_delete_another_tenants_row(_app: Application) {
     with_posts("forged", async {
         // Tenant B's own row, pointed at tenant A's id, as `post.id = input.id` would.
@@ -369,7 +375,7 @@ fn forged_update_app() -> Application {
 
 /// R3-2, the update half: the same forged instance overwrites tenant A's row.
 #[laravel::test(app = forged_update_app)]
-#[ignore = "R3-2: known limit of experimental single-database mode, closed by row-level security in 0.2"]
+#[ignore = "R3-2: known limit of experimental single-database mode; row-level security closes it on PostgreSQL in 0.2, and no database-enforced fix is planned on MySQL or SQLite"]
 async fn r3_2_a_model_with_a_reassigned_key_cannot_update_another_tenants_row(_app: Application) {
     with_posts("forgedup", async {
         let mut forged = Post::find(2).await.unwrap().unwrap();
@@ -570,7 +576,7 @@ where
             "CREATE TABLE notes (id BIGINT PRIMARY KEY, body TEXT NOT NULL)",
             "INSERT INTO notes VALUES (1, 'central secret')",
         ] {
-            setup.query(sql).statement().await.unwrap();
+            setup.query(support::q(sql)).statement().await.unwrap();
         }
         setup.close().await;
 
@@ -594,7 +600,7 @@ where
 async fn central_read(team: &Team, sql: &'static str) -> String {
     let result = Box::pin(tenancy::run(team, async {
         laravel::db::connection(CENTRAL)?
-            .query(sql)
+            .query(support::q(sql))
             .scalar::<String>()
             .await
     }))
@@ -682,7 +688,7 @@ async fn r3_5_a_for_tenant_query_never_reads_the_central_database(_app: Applicat
 // Sound: scopes, streams and the registry, on an application that never connects.
 
 fn offline_app() -> Application {
-    database_builder(UNREACHABLE_URL, |config| {
+    database_builder(&unreachable_url(), |config| {
         config.central_domains = vec!["example.test".into()];
     })
     .with_routing(|routing, _config| {
@@ -1013,7 +1019,7 @@ async fn download() -> laravel::Result<String> {
 }
 
 fn signed_app() -> Application {
-    database_builder(UNREACHABLE_URL, |config| {
+    database_builder(&unreachable_url(), |config| {
         config.mode = Mode::SingleDatabase;
     })
     .replace_env(Env::from_iter([

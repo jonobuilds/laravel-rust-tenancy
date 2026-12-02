@@ -151,7 +151,7 @@ where
             "INSERT INTO notes VALUES (1, 'central secret')",
             "CREATE TABLE users (id BIGINT PRIMARY KEY)",
         ] {
-            setup.query(sql).statement().await.unwrap();
+            setup.query(support::q(sql)).statement().await.unwrap();
         }
         setup.close().await;
 
@@ -245,7 +245,7 @@ async fn rule_b_refuses_a_streamed_body_and_a_raw_spawn_that_lost_the_scope(app:
         assert_eq!(read_notes().await, "TenantTableOnCentral");
         let users = laravel::db::default_connection()
             .unwrap()
-            .query("SELECT count(*) FROM users")
+            .query(support::q("SELECT count(*) FROM users"))
             .scalar::<i64>()
             .await;
         assert_eq!(

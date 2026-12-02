@@ -20,7 +20,7 @@ use std::num::NonZeroUsize;
 
 use laravel::Application;
 use laravel::config::Env;
-use laravel::config::database::{ConnectionConfig, Source};
+use laravel::config::database::ConnectionConfig;
 use laravel::config::queue;
 use laravel::model::{HasMany, model};
 use laravel::queue::{Batch, job};
@@ -29,7 +29,7 @@ use laravel::session::Session;
 use laravel::testing::{MakesConsoleRequests, MakesHttpRequests};
 use laravel::time::ToSpan as _;
 use laravel_rust_tenancy::cache::TenantStore;
-use laravel_rust_tenancy::database::{PostgresDatabaseManager, TenantDatabaseManager};
+use laravel_rust_tenancy::database::{AnyDatabaseManager, TenantDatabaseManager};
 use laravel_rust_tenancy::jobs::{JobTenant, TenantAware};
 use laravel_rust_tenancy::middleware::{BindSessionToTenant, InitializeTenancy};
 use laravel_rust_tenancy::models::TenantModel;
@@ -39,8 +39,8 @@ use laravel_rust_tenancy::{
     belongs_to_tenant, tenancy,
 };
 use support::{
-    CENTRAL, PREFIX, Team, UNREACHABLE_URL, database_app, database_builder, database_builder_on,
-    database_url, execute, process_key, scalar, url_or_unreachable, with_database,
+    CENTRAL, PREFIX, Team, database_app, database_builder, database_builder_on, database_url,
+    execute, process_key, scalar, unreachable_url, url_or_unreachable, with_database,
     with_database_name, with_keys,
 };
 
@@ -62,14 +62,7 @@ fn is(error: &laravel::Error, expected: &TenancyError) -> bool {
 }
 
 fn url_of(connection: &str) -> String {
-    match laravel::db::manager()
-        .configuration(connection)
-        .unwrap()
-        .source
-    {
-        Source::Url(url) => url,
-        _ => panic!("expected a URL source"),
-    }
+    support::connection_target(connection)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -151,8 +144,14 @@ fn template_database() -> String {
 fn dbname_app() -> Application {
     let url = url_or_unreachable();
     let template = format!("{url}?dbname={}", template_database());
+    let sqlite = support::driver() == support::TestDriver::Sqlite;
     database_builder(&url, |_| {})
         .with_config(move |config, _env| {
+            if sqlite {
+                // SQLite refuses a hostile template at boot; the test installs one at run time
+                // to reach the same check on a tenant's first use.
+                return;
+            }
             config.database.add_connection(
                 "tenant_template",
                 ConnectionConfig::new(template).acquire_timeout(5.seconds()),
@@ -167,6 +166,17 @@ async fn f2_a_template_url_with_dbname_is_refused(_app: Application) {
         return;
     };
 
+    if support::driver() == support::TestDriver::Sqlite {
+        // The SQLite equivalent: a template whose VFS would put every tenant in one in-memory
+        // database. (The boot check refuses it too; this reaches the check at registration.)
+        laravel::db::manager().add_connection(
+            "tenant_template",
+            ConnectionConfig::new(format!(
+                "sqlite://{}/central.sqlite?vfs=memdb",
+                support::sqlite_dir().display()
+            )),
+        );
+    }
     with_database(&url, &template_database(), async {
         with_keys(&url, vec![process_key("dbn_a")], |teams| async move {
             let error = Box::pin(tenancy::run(
@@ -490,7 +500,7 @@ fn f12_app() -> Application {
 }
 
 #[laravel::test(app = f12_app)]
-#[ignore = "REVIEW F12: relation queries aren't tenant-scoped; deferred to row-level security in 0.2"]
+#[ignore = "REVIEW F12: relation queries aren't tenant-scoped; row-level security closes it on PostgreSQL in 0.2, and no database-enforced fix is planned on MySQL or SQLite"]
 async fn f12_a_relation_only_returns_the_current_tenants_children(_app: Application) {
     with_shared("f12", async {
         // A child row of tenant B that points at A's post, as a bypass such as F3 could write.
@@ -517,7 +527,7 @@ async fn f12_a_relation_only_returns_the_current_tenants_children(_app: Applicat
 
 #[laravel::test]
 async fn f4_an_empty_prefix_refuses_to_boot() {
-    let app = database_app(UNREACHABLE_URL, |config| {
+    let app = database_app(&unreachable_url(), |config| {
         config.database_prefix = String::new();
     });
 
@@ -534,7 +544,7 @@ async fn f4_an_empty_prefix_refuses_to_boot() {
 /// The prefix `tenancy_` makes tenant `unreachable`'s database `tenancy_unreachable`, which is
 /// the central connection's database.
 fn central_collision_app() -> Application {
-    database_app(UNREACHABLE_URL, |config| {
+    database_app(&unreachable_url(), |config| {
         config.database_prefix = "tenancy_".into();
     })
 }
@@ -556,15 +566,26 @@ async fn f4_a_tenant_whose_database_is_the_central_one_is_refused(_app: Applicat
     );
 }
 
-/// The central URL names its database with `dbname`, which overrides its path.
+/// The central URL names its database in a way only the driver's own parser reads: on PostgreSQL
+/// with `dbname`, which overrides its path; on MySQL and SQLite with a percent-encoded name,
+/// which the driver decodes.
+fn central_dbname_url() -> String {
+    match support::driver() {
+        support::TestDriver::Postgres => {
+            "postgres://tenancy@127.0.0.1:1/other?dbname=tenancy_app".into()
+        }
+        support::TestDriver::MySql => "mysql://tenancy@127.0.0.1:1/tenancy%5Fapp".into(),
+        support::TestDriver::Sqlite => format!(
+            "sqlite://{}/tenancy%5Fapp.sqlite",
+            support::sqlite_dir().display()
+        ),
+    }
+}
+
 fn central_dbname_app() -> Application {
-    database_builder_on(
-        UNREACHABLE_URL,
-        "postgres://tenancy@127.0.0.1:1/other?dbname=tenancy_app",
-        |config| {
-            config.database_prefix = "tenancy_".into();
-        },
-    )
+    database_builder_on(&unreachable_url(), &central_dbname_url(), |config| {
+        config.database_prefix = "tenancy_".into();
+    })
     .create()
 }
 
@@ -605,7 +626,7 @@ impl Tenant for HyphenStripped {
 }
 
 fn registry_app() -> Application {
-    database_app(UNREACHABLE_URL, |_| {})
+    database_app(&unreachable_url(), |_| {})
 }
 
 #[laravel::test(app = registry_app)]
@@ -626,8 +647,13 @@ async fn f8_two_tenants_never_share_a_registered_connection(_app: Application) {
         ),
         "{error}"
     );
+    let suffix = if support::driver() == support::TestDriver::Sqlite {
+        ".sqlite"
+    } else {
+        ""
+    };
     assert!(
-        url_of("tenant_acme").ends_with(&format!("/{PREFIX}ac-me")),
+        url_of("tenant_acme").ends_with(&format!("/{PREFIX}ac-me{suffix}")),
         "the registered connection changed"
     );
 }
@@ -656,7 +682,7 @@ async fn f8_a_connection_registered_at_runtime_cannot_be_taken_over(_app: Applic
 // ---------------------------------------------------------------------------------------------
 
 fn one_connection_app() -> Application {
-    database_app(UNREACHABLE_URL, |config| {
+    database_app(&unreachable_url(), |config| {
         config.connection_cache_size = NonZeroUsize::new(1).unwrap();
     })
 }
@@ -690,31 +716,33 @@ async fn f11_a_spawned_task_keeps_its_tenant_connection_after_the_scope_ends(_ap
 
 /// `TenantStore` over the memory store as the default cache store.
 fn cache_app() -> Application {
-    database_builder(UNREACHABLE_URL, |config| config.mode = Mode::SingleDatabase)
-        .with_config(|config, _env| {
-            config.cache.add_store(
-                "tenant",
-                laravel::config::cache::StoreConfig::custom(
-                    TenantStore::<laravel::cache::MemoryStore>::MEMORY_DRIVER,
-                ),
-            );
-            config.cache.default = "tenant".into();
-        })
-        .with_routing(|routing, _config| {
-            routing.routes(|route: &mut Router| {
-                route
-                    .middleware(InitializeTenancy::new(
-                        laravel_rust_tenancy::resolvers::HeaderResolver::new(),
-                        teams(),
-                    ))
-                    .group(|route| {
-                        route.get("/limited", || async { "ok" }).middleware(
-                            laravel::http::middleware::Throttle::per_minute(1).global(),
-                        );
-                    });
-            });
-        })
-        .create()
+    database_builder(&unreachable_url(), |config| {
+        config.mode = Mode::SingleDatabase;
+    })
+    .with_config(|config, _env| {
+        config.cache.add_store(
+            "tenant",
+            laravel::config::cache::StoreConfig::custom(
+                TenantStore::<laravel::cache::MemoryStore>::MEMORY_DRIVER,
+            ),
+        );
+        config.cache.default = "tenant".into();
+    })
+    .with_routing(|routing, _config| {
+        routing.routes(|route: &mut Router| {
+            route
+                .middleware(InitializeTenancy::new(
+                    laravel_rust_tenancy::resolvers::HeaderResolver::new(),
+                    teams(),
+                ))
+                .group(|route| {
+                    route
+                        .get("/limited", || async { "ok" })
+                        .middleware(laravel::http::middleware::Throttle::per_minute(1).global());
+                });
+        });
+    })
+    .create()
 }
 
 #[laravel::test(app = cache_app)]
@@ -861,12 +889,14 @@ mod queue_tables {
 
 async fn record(what: &str) -> laravel::Result<()> {
     let database: String = laravel::db::default_connection()?
-        .query("SELECT current_database()::text")
+        .query(support::q("SELECT current_database()::text"))
         .scalar()
         .await?
         .unwrap_or_default();
     laravel::db::connection(QUEUE_DB)?
-        .query("INSERT INTO seen (what, tenant, database) VALUES ($1, $2, $3)")
+        .query(support::q(
+            "INSERT INTO seen (what, tenant, database) VALUES ($1, $2, $3)",
+        ))
         .bind(what)
         .bind(tenancy::current_key())
         .bind(database)
@@ -967,9 +997,9 @@ async fn f5_failed_hooks_and_batch_callbacks_run_as_the_tenant(app: Application)
                 .await
                 .unwrap();
             connection
-                .query(
+                .query(support::q(
                     "CREATE TABLE seen (what TEXT NOT NULL, tenant TEXT, database TEXT NOT NULL)",
-                )
+                ))
                 .statement()
                 .await
                 .unwrap();
@@ -1002,7 +1032,9 @@ async fn f5_failed_hooks_and_batch_callbacks_run_as_the_tenant(app: Application)
 
             let seen: Vec<(String, Option<String>, String)> = laravel::db::connection(QUEUE_DB)
                 .unwrap()
-                .query("SELECT what, tenant, database FROM seen ORDER BY what")
+                .query(support::q(
+                    "SELECT what, tenant, database FROM seen ORDER BY what",
+                ))
                 .select()
                 .await
                 .unwrap()
@@ -1059,7 +1091,7 @@ async fn f9_drop_database_refuses_a_key_that_is_not_a_tenant(app: Application) {
         let result = app
             .command(&format!("tenants:drop-database --tenant={key} --force"))
             .await;
-        let manager = PostgresDatabaseManager::from_config().unwrap();
+        let manager = AnyDatabaseManager::from_config().unwrap();
         let still_there = manager.exists(&database).await.unwrap();
 
         // Safe behaviour: refused, because no tenant has this key.

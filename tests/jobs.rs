@@ -59,12 +59,14 @@ impl Record {
 
     async fn handle(self, attempt: &Attempt) -> laravel::Result<()> {
         let database: String = laravel::db::default_connection()?
-            .query("SELECT current_database()::text")
+            .query(support::q("SELECT current_database()::text"))
             .scalar()
             .await?
             .unwrap_or_default();
         laravel::db::connection(QUEUE_DB)?
-            .query("INSERT INTO seen (label, attempt, tenant, database) VALUES ($1, $2, $3, $4)")
+            .query(support::q(
+                "INSERT INTO seen (label, attempt, tenant, database) VALUES ($1, $2, $3, $4)",
+            ))
             .bind(self.label.as_str())
             .bind(i64::from(attempt.number()))
             .bind(tenancy::current_key())
@@ -84,16 +86,10 @@ fn queue_key(test: &str) -> String {
     process_key(&format!("q_{test}"))
 }
 
-fn swap_database(url: &str, database: &str) -> String {
-    let mut url = url::Url::parse(url).expect("a URL");
-    url.set_path(&format!("/{database}"));
-    url.into()
-}
-
 /// A database-per-tenant application whose `database` queue lives in `test`'s queue database.
 fn jobs_app(test: &'static str, routes: impl FnOnce(&mut Router) + 'static) -> Application {
     let url = url_or_unreachable();
-    let queue_url = swap_database(&url, &format!("{PREFIX}{}", queue_key(test)));
+    let queue_url = support::with_database_name(&url, &format!("{PREFIX}{}", queue_key(test)));
 
     database_builder(&url, |_| {})
         .with_config(move |config, _env| {
@@ -126,7 +122,7 @@ async fn prepare_queue() {
         .await
         .unwrap();
     connection
-        .query("CREATE TABLE seen (label TEXT NOT NULL, attempt BIGINT NOT NULL, tenant TEXT, database TEXT NOT NULL)")
+        .query(support::q("CREATE TABLE seen (label TEXT NOT NULL, attempt BIGINT NOT NULL, tenant TEXT, database TEXT NOT NULL)"))
         .statement()
         .await
         .unwrap();
@@ -145,7 +141,9 @@ async fn work(app: &Application, queue: &str) {
 async fn seen() -> Vec<(String, i64, Option<String>, String)> {
     laravel::db::connection(QUEUE_DB)
         .unwrap()
-        .query("SELECT label, attempt, tenant, database FROM seen ORDER BY label, attempt")
+        .query(support::q(
+            "SELECT label, attempt, tenant, database FROM seen ORDER BY label, attempt",
+        ))
         .select()
         .await
         .unwrap()
@@ -325,11 +323,7 @@ async fn a_central_job_runs_centrally_even_when_dispatched_inside_a_tenant(app: 
     else {
         return;
     };
-    let central_database = url::Url::parse(&url)
-        .unwrap()
-        .path()
-        .trim_start_matches('/')
-        .to_owned();
+    let central_database = support::url_database(&url);
     let keys = vec![queue_key(CENTRAL_JOBS), process_key("central_a")];
 
     with_keys(&url, keys, |teams| async move {
@@ -391,7 +385,7 @@ async fn a_job_for_a_missing_tenant_fails_without_running(app: Application) {
         assert!(seen().await.is_empty(), "the job ran");
         let failed = laravel::db::connection(QUEUE_DB)
             .unwrap()
-            .query("SELECT count(*) FROM failed_jobs")
+            .query(support::q("SELECT count(*) FROM failed_jobs"))
             .scalar::<i64>()
             .await
             .unwrap();

@@ -13,7 +13,7 @@ use laravel::Application;
 use laravel::db::AnyTransaction;
 use laravel::routing::Router;
 use laravel::testing::MakesHttpRequests;
-use laravel_rust_tenancy::database::{PostgresDatabaseManager, TenantDatabaseManager};
+use laravel_rust_tenancy::database::{AnyDatabaseManager, TenantDatabaseManager};
 use laravel_rust_tenancy::middleware::InitializeTenancy;
 use laravel_rust_tenancy::migrations::{MigrationStatus, TenantMigrations};
 use laravel_rust_tenancy::resolvers::{HeaderResolver, find_with};
@@ -27,21 +27,12 @@ fn app() -> Application {
     database_app(&url_or_unreachable(), |_| {})
 }
 
-/// The database name in `url`.
-fn database_of(url: &str) -> String {
-    url::Url::parse(url)
-        .unwrap()
-        .path()
-        .trim_start_matches('/')
-        .to_owned()
-}
-
 /// Create a `marker` table in the current database naming its owner.
 async fn mark(team: &Team) {
     execute("CREATE TABLE marker (owner TEXT NOT NULL)").await;
     laravel::db::default_connection()
         .unwrap()
-        .query("INSERT INTO marker (owner) VALUES ($1)")
+        .query(support::q("INSERT INTO marker (owner) VALUES ($1)"))
         .bind(team.0.as_str())
         .statement()
         .await
@@ -95,7 +86,7 @@ async fn central_inside_a_tenant_uses_the_central_database(_app: Application) {
         return;
     };
 
-    let central_database = database_of(&url);
+    let central_database = support::url_database(&url);
     with_tenants(&url, &["central"], |teams| async move {
         let team = &teams[0];
         tenancy::run(team, async {
@@ -167,7 +158,7 @@ async fn the_manager_creates_checks_and_drops_databases(_app: Application) {
     };
     support::sweep(&url).await;
 
-    let manager = PostgresDatabaseManager::from_config().unwrap();
+    let manager = AnyDatabaseManager::from_config().unwrap();
     let name = format!("{PREFIX}{}", support::unique_key("manager"));
 
     assert!(!manager.exists(&name).await.unwrap());
@@ -187,36 +178,42 @@ async fn the_manager_creates_checks_and_drops_databases(_app: Application) {
 // The tenant migrator
 
 async fn create_projects(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
-    tx.query("CREATE TABLE projects (id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL)")
-        .statement()
-        .await?;
+    tx.query(support::q(
+        "CREATE TABLE projects (id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL)",
+    ))
+    .statement()
+    .await?;
     Ok(())
 }
 
 async fn add_project_owner(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
-    tx.query("ALTER TABLE projects ADD COLUMN owner TEXT")
+    tx.query(support::q("ALTER TABLE projects ADD COLUMN owner TEXT"))
         .statement()
         .await?;
     Ok(())
 }
 
 async fn create_tasks(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
-    tx.query("CREATE TABLE tasks (id BIGSERIAL PRIMARY KEY)")
+    tx.query(support::q("CREATE TABLE tasks (id BIGSERIAL PRIMARY KEY)"))
         .statement()
         .await?;
     Ok(())
 }
 
 async fn create_half_then_fail(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
-    tx.query("CREATE TABLE half_done (id BIGSERIAL PRIMARY KEY)")
-        .statement()
-        .await?;
+    tx.query(support::q(
+        "CREATE TABLE half_done (id BIGSERIAL PRIMARY KEY)",
+    ))
+    .statement()
+    .await?;
     Err(laravel::Error::msg("the migration failed on purpose"))
 }
 
 async fn create_slowly(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
-    tx.query("SELECT pg_sleep(0.5)").statement().await?;
-    tx.query("CREATE TABLE slow (id BIGSERIAL PRIMARY KEY)")
+    tx.query(support::q("SELECT pg_sleep(0.5)"))
+        .statement()
+        .await?;
+    tx.query(support::q("CREATE TABLE slow (id BIGSERIAL PRIMARY KEY)"))
         .statement()
         .await?;
     Ok(())
@@ -235,31 +232,11 @@ fn base_migrations() -> TenantMigrations {
 }
 
 async fn table_exists(table: &'static str) -> bool {
-    laravel::db::default_connection()
-        .unwrap()
-        .query("SELECT to_regclass($1) IS NOT NULL")
-        .bind(table)
-        .scalar::<bool>()
-        .await
-        .unwrap()
-        .unwrap()
+    support::table_exists(table).await
 }
 
-async fn recorded() -> Vec<(String, i32)> {
-    laravel::db::default_connection()
-        .unwrap()
-        .query("SELECT migration, batch FROM tenant_migrations ORDER BY migration")
-        .select()
-        .await
-        .unwrap()
-        .iter()
-        .map(|row| {
-            (
-                row.try_get("migration").unwrap(),
-                row.try_get("batch").unwrap(),
-            )
-        })
-        .collect()
+async fn recorded() -> Vec<(String, i64)> {
+    support::applied_migrations().await
 }
 
 #[laravel::test(app = app)]
@@ -361,15 +338,25 @@ async fn a_failed_migration_rolls_back_and_stops_the_run(_app: Application) {
                 table_exists("projects").await,
                 "the earlier migration stays applied"
             );
-            assert!(
-                !table_exists("half_done").await,
-                "the failed migration rolled back"
+            let mysql = support::driver() == support::TestDriver::MySql;
+            // MySQL commits schema changes as it goes, so the failed migration's table stays,
+            // and the migration is recorded as partially applied rather than rolled back.
+            assert_eq!(
+                table_exists("half_done").await,
+                mysql,
+                "the failed migration rolled back (except on MySQL)"
             );
             assert!(!table_exists("tasks").await, "later migrations didn't run");
             assert_eq!(
                 recorded().await,
                 [("2026_12_01_000001_create_projects".to_owned(), 1)]
             );
+            let partial = support::partially_applied().await;
+            if mysql {
+                assert_eq!(partial, ["2026_12_01_000002_half_then_fail"]);
+            } else {
+                assert_eq!(partial, [] as [std::string::String; 0]);
+            }
 
             let pending: Vec<_> = migrations
                 .status(&connection)
@@ -379,13 +366,29 @@ async fn a_failed_migration_rolls_back_and_stops_the_run(_app: Application) {
                 .filter(MigrationStatus::is_pending)
                 .map(|status| status.name)
                 .collect();
-            assert_eq!(
-                pending,
-                [
-                    "2026_12_01_000002_half_then_fail",
-                    "2026_12_01_000003_create_tasks"
-                ]
-            );
+            if mysql {
+                assert_eq!(pending, ["2026_12_01_000003_create_tasks"]);
+                let statuses = migrations.status(&connection).await.unwrap();
+                assert!(statuses[1].partially_applied, "{statuses:?}");
+                // A later run refuses to go past it until it's repaired.
+                let error = migrations.migrate(&connection).await.unwrap_err();
+                assert!(
+                    matches!(
+                        error.downcast_ref(),
+                        Some(laravel_rust_tenancy::TenancyError::PartiallyApplied { .. })
+                    ),
+                    "{error}"
+                );
+                support::forget_partial_migrations().await;
+            } else {
+                assert_eq!(
+                    pending,
+                    [
+                        "2026_12_01_000002_half_then_fail",
+                        "2026_12_01_000003_create_tasks"
+                    ]
+                );
+            }
 
             // The lock was released after the failure, so another run can take it.
             assert!(base_migrations().migrate(&connection).await.is_ok());
@@ -470,14 +473,7 @@ fn one_connection_app() -> Application {
 
 /// Sessions open on `database`, counted on the central connection.
 async fn sessions_on(database: &str) -> i64 {
-    laravel::db::connection(support::CENTRAL)
-        .unwrap()
-        .query("SELECT count(*) FROM pg_stat_activity WHERE datname = $1")
-        .bind(database)
-        .scalar::<i64>()
-        .await
-        .unwrap()
-        .unwrap_or_default()
+    support::sessions_on(database).await
 }
 
 /// Wait up to five seconds for `database` to have `expected` sessions, and return the last count.
@@ -542,7 +538,8 @@ async fn a_new_tenant_connection_is_verified_once_before_registration(_app: Appl
         let checks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = std::sync::Arc::clone(&checks);
         laravel::db::listen(move |query| {
-            if query.connection == "on-demand" && query.sql.contains("current_database()") {
+            if query.connection == "on-demand" && query.sql.contains(support::verify_sql_fragment())
+            {
                 counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         });

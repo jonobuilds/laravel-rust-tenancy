@@ -14,13 +14,14 @@ use std::sync::Arc;
 use laravel::Application;
 use laravel::db::AnyTransaction;
 use laravel::testing::MakesConsoleRequests;
-use laravel_rust_tenancy::database::{PostgresDatabaseManager, TenantDatabaseManager as _};
+use laravel_rust_tenancy::database::{AnyDatabaseManager, TenantDatabaseManager as _};
 use laravel_rust_tenancy::migrations::TenantMigrations;
 use laravel_rust_tenancy::resolvers::find_with;
 use laravel_rust_tenancy::{TenancyError, TenantKey, Tenants, tenancy, tenant_migration};
 use support::{
-    PREFIX, Team, UNREACHABLE_URL, database_builder, database_builder_on, database_url,
-    process_key, url_or_unreachable, with_cleanup, with_database, with_database_name, with_keys,
+    PREFIX, Team, database_builder, database_builder_on, database_url, process_key,
+    unreachable_url, url_or_unreachable, with_cleanup, with_database, with_database_name,
+    with_keys,
 };
 
 /// A directory of exactly `keys`, enumerated in key order.
@@ -52,9 +53,11 @@ fn directory(mut keys: Vec<String>) -> Tenants {
 }
 
 async fn create_projects(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
-    tx.query("CREATE TABLE projects (id BIGSERIAL PRIMARY KEY)")
-        .statement()
-        .await?;
+    tx.query(support::q(
+        "CREATE TABLE projects (id BIGSERIAL PRIMARY KEY)",
+    ))
+    .statement()
+    .await?;
     Ok(())
 }
 
@@ -65,7 +68,7 @@ async fn create_tasks(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             "this tenant's migration fails on purpose",
         ));
     }
-    tx.query("CREATE TABLE tasks (id BIGSERIAL PRIMARY KEY)")
+    tx.query(support::q("CREATE TABLE tasks (id BIGSERIAL PRIMARY KEY)"))
         .statement()
         .await?;
     Ok(())
@@ -75,17 +78,20 @@ async fn create_tasks(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 async fn create_reports(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
     if tenancy::current_key().is_some_and(|key| key.starts_with("rerun")) {
         let allowed = tx
-            .query("SELECT to_regclass('allow_finish') IS NOT NULL")
-            .scalar::<bool>()
+            .query(support::q(&support::table_exists_sql("allow_finish")))
+            .scalar::<i64>()
             .await?
-            .unwrap_or(false);
+            .unwrap_or(0)
+            > 0;
         if !allowed {
             return Err(laravel::Error::msg("not allowed to finish yet"));
         }
     }
-    tx.query("CREATE TABLE reports (id BIGSERIAL PRIMARY KEY)")
-        .statement()
-        .await?;
+    tx.query(support::q(
+        "CREATE TABLE reports (id BIGSERIAL PRIMARY KEY)",
+    ))
+    .statement()
+    .await?;
     Ok(())
 }
 
@@ -114,26 +120,18 @@ fn commands_app(url: &str, keys: Vec<String>) -> Application {
         .create()
 }
 
-/// Recorded tenant migrations in `team`'s database.
-async fn recorded(team: &Team) -> Vec<(String, i32)> {
-    tenancy::run(team, async {
-        laravel::db::default_connection()
-            .unwrap()
-            .query("SELECT migration, batch FROM tenant_migrations ORDER BY migration")
-            .select()
-            .await
-            .unwrap()
-            .iter()
-            .map(|row| {
-                (
-                    row.try_get("migration").unwrap(),
-                    row.try_get("batch").unwrap(),
-                )
-            })
-            .collect()
-    })
-    .await
-    .unwrap()
+/// Applied tenant migrations recorded in `team`'s database.
+async fn recorded(team: &Team) -> Vec<(String, i64)> {
+    tenancy::run(team, support::applied_migrations())
+        .await
+        .unwrap()
+}
+
+/// Partially applied tenant migrations in `team`'s database (MySQL only).
+async fn partial(team: &Team) -> Vec<String> {
+    tenancy::run(team, support::partially_applied())
+        .await
+        .unwrap()
 }
 
 // Enumeration, without a server.
@@ -143,7 +141,7 @@ fn keys(count: usize) -> Vec<String> {
 }
 
 fn enumeration_app() -> Application {
-    commands_app(UNREACHABLE_URL, keys(7))
+    commands_app(&unreachable_url(), keys(7))
 }
 
 #[laravel::test(app = enumeration_app)]
@@ -183,7 +181,7 @@ async fn tenant_entries_run_as_the_applications_tenant_type(_app: Application) {
 }
 
 fn unordered_app() -> Application {
-    database_builder(UNREACHABLE_URL, |_| {})
+    database_builder(&unreachable_url(), |_| {})
         .with_services(|app| {
             app.instance(Tenants::new(
                 find_with(|key: TenantKey| async move { Ok(Some(Team(key.into()))) }).chunk_with(
@@ -212,7 +210,7 @@ async fn a_chunk_out_of_order_fails_instead_of_looping(_app: Application) {
 }
 
 fn not_enumerable_app() -> Application {
-    database_builder(UNREACHABLE_URL, |_| {})
+    database_builder(&unreachable_url(), |_| {})
         .with_services(|app| {
             app.instance(Tenants::new(find_with(|key: TenantKey| async move {
                 Ok(Some(Team(key.into())))
@@ -268,7 +266,7 @@ async fn drop_database_never_drops_the_central_database(app: Application) {
         .await
         .assert_exit_code(1)
         .assert_error_output_contains("central or template");
-        let manager = PostgresDatabaseManager::from_config().unwrap();
+        let manager = AnyDatabaseManager::from_config().unwrap();
         assert!(manager.exists(&database).await.unwrap());
     })
     .await;
@@ -319,11 +317,19 @@ async fn tenants_migrate_continues_past_a_failing_tenant_and_exits_non_zero(app:
         assert_eq!(recorded(good_a).await, all);
         assert_eq!(recorded(good_c).await, all);
         assert_eq!(recorded(broken_b).await, all[..1]);
+        let mysql = support::driver() == support::TestDriver::MySql;
+        // On MySQL the failed migration is reported as partially applied, never as pending.
+        let broken_status = if mysql {
+            assert_eq!(partial(broken_b).await, ["2026_12_01_000002_create_tasks"]);
+            format!("{}: 1 pending, 1 partially applied", broken_b.0)
+        } else {
+            format!("{}: 2 pending", broken_b.0)
+        };
 
         let status = app.command("tenants:migrate:status").await;
         status
             .assert_successful()
-            .assert_output_contains(&format!("{}: 2 pending", broken_b.0))
+            .assert_output_contains(&broken_status)
             .assert_output_contains(&format!("{}: 0 pending", good_a.0))
             .assert_output_contains("Pending");
 
@@ -374,11 +380,20 @@ async fn create_then_migrate_can_be_rerun_after_a_partial_failure(app: Applicati
         app.command(&command).await.assert_exit_code(1);
         assert_eq!(recorded(&team).await.len(), 2);
 
-        // Fix the cause, then run again: the database is kept, and only the rest migrates.
-        tenancy::run(
-            &team,
-            support::execute("CREATE TABLE allow_finish (id INT)"),
-        )
+        // Fix the cause, then run again: the database is kept, and only the rest migrates. On
+        // MySQL the failed migration is partially applied: the run refuses to pass it until it's
+        // repaired, which ends with deleting its row.
+        if support::driver() == support::TestDriver::MySql {
+            assert_eq!(partial(&team).await, ["2026_12_01_000003_create_reports"]);
+            app.command(&command)
+                .await
+                .assert_exit_code(1)
+                .assert_error_output_contains("partially applied");
+        }
+        tenancy::run(&team, async {
+            support::execute("CREATE TABLE allow_finish (id INT)").await;
+            support::forget_partial_migrations().await;
+        })
         .await
         .unwrap();
         app.command(&command)

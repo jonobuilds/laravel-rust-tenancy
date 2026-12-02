@@ -42,8 +42,8 @@ use laravel_rust_tenancy::{
     Mode, TenancyError, TenancyServiceProvider, TenantKey, Tenants, belongs_to_tenant, tenancy,
 };
 use support::{
-    PREFIX, Team, UNREACHABLE_URL, database_builder, database_builder_on, database_url, execute,
-    process_key, url_or_unreachable, with_database, with_database_name,
+    PREFIX, Team, database_builder, database_builder_on, database_url, execute, process_key,
+    unreachable_url, url_or_unreachable, with_database, with_database_name,
 };
 
 type Finder = FindWith<Team, fn(TenantKey) -> std::future::Ready<laravel::Result<Option<Team>>>>;
@@ -66,17 +66,24 @@ fn nobody() -> Finder {
 // A central URL that names no database.
 // ---------------------------------------------------------------------------------------------
 
-/// The central connection is `postgres://tenancy_test@127.0.0.1:1`: no database in the URL, so
-/// PostgreSQL would use `tenancy_test`. With the prefix `tenancy_`, the tenant `test` maps to
-/// that same database. Nothing here connects (port 1).
+/// The central connection's URL leaves the database implicit. On PostgreSQL it's
+/// `postgres://tenancy_test@127.0.0.1:1`, so the server would use the user name, `tenancy_test`.
+/// On SQLite it's a relative file, `tenancy_test.sqlite`, resolved against the application's base
+/// path. With the prefix `tenancy_`, the tenant `test` maps to that same database. On MySQL a URL
+/// without a database has none at all: the connection can't use one without naming it, so there
+/// is no central database for a tenant to collide with. Nothing here connects.
+fn nameless_central_url() -> &'static str {
+    match support::driver() {
+        support::TestDriver::Postgres => "postgres://tenancy_test@127.0.0.1:1",
+        support::TestDriver::MySql => "mysql://tenancy_test@127.0.0.1:1",
+        support::TestDriver::Sqlite => "sqlite:tenancy_test.sqlite",
+    }
+}
+
 fn nameless_central_app() -> Application {
-    database_builder_on(
-        UNREACHABLE_URL,
-        "postgres://tenancy_test@127.0.0.1:1",
-        |config| {
-            config.database_prefix = "tenancy_".into();
-        },
-    )
+    database_builder_on(&unreachable_url(), nameless_central_url(), |config| {
+        config.database_prefix = "tenancy_".into();
+    })
     .with_services(|app| {
         app.instance(Tenants::new(nobody()));
     })
@@ -85,6 +92,17 @@ fn nameless_central_app() -> Application {
 
 #[laravel::test(app = nameless_central_app)]
 async fn a_central_url_without_a_database_still_protects_the_central_database(app: Application) {
+    if support::driver() == support::TestDriver::MySql {
+        // No implicit database on MySQL: the central connection has none to protect, and the
+        // tenant's database is a different one. (Verification is off on the unreachable URL.)
+        assert_eq!(
+            laravel_rust_tenancy_central_database(),
+            None,
+            "MySQL reads no database from the URL"
+        );
+        tenancy::run(&Team("test".into()), async {}).await.unwrap();
+        return;
+    }
     let error = tenancy::run(&Team("test".into()), async {})
         .await
         .unwrap_err();
@@ -100,6 +118,20 @@ async fn a_central_url_without_a_database_still_protects_the_central_database(ap
         .await
         .assert_exit_code(1)
         .assert_error_output_contains("central or template");
+}
+
+/// The central connection's database as the driver would read it: here, from its configuration.
+fn laravel_rust_tenancy_central_database() -> Option<String> {
+    let config = laravel::db::manager()
+        .configuration(support::CENTRAL)
+        .unwrap();
+    let laravel::config::database::Source::Url(url) = config.source else {
+        return None;
+    };
+    url.parse::<laravel::db::sqlx::mysql::MySqlConnectOptions>()
+        .ok()?
+        .get_database()
+        .map(str::to_owned)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -133,16 +165,24 @@ async fn doctor_finds_a_quoted_mixed_case_central_table(app: Application) {
             .connect(manager.configuration(support::CENTRAL).unwrap())
             .unwrap();
         setup
-            .query(r#"CREATE TABLE "Notes" (id BIGINT PRIMARY KEY)"#)
+            .query(support::q(
+                r#"CREATE TABLE "Notes" (id BIGINT PRIMARY KEY)"#,
+            ))
             .statement()
             .await
             .unwrap();
         setup.close().await;
 
+        // Each driver quotes identifiers its own way.
+        let expected = if support::driver() == support::TestDriver::MySql {
+            "notes (central: `Notes`)"
+        } else {
+            r#"notes (central: "Notes")"#
+        };
         app.command("tenants:doctor")
             .await
             .assert_exit_code(1)
-            .assert_output_contains(r#"notes (central: "Notes")"#);
+            .assert_output_contains(expected);
     })
     .await;
 }
@@ -192,7 +232,7 @@ async fn with_posts<Fut: Future<Output = ()>>(test: &'static str, body: Fut) {
 async fn tenants_left() -> Vec<String> {
     laravel::db::default_connection()
         .unwrap()
-        .query("SELECT tenant_id FROM posts ORDER BY id")
+        .query(support::q("SELECT tenant_id FROM posts ORDER BY id"))
         .select()
         .await
         .unwrap()
@@ -212,21 +252,28 @@ async fn a_predicate_inside_a_dollar_quoted_string_does_not_scope_a_delete(_app:
     with_posts("dollar", async {
         let result = Box::pin(tenancy::run(&Team("tenant_b".into()), async {
             laravel::db::default_connection()?
-                .query(
+                .query(support::q(
                     "DELETE FROM posts WHERE title <> $$ and posts.tenant_id = 'tenant_b' and $$",
-                )
+                ))
                 .statement()
                 .await
         }))
         .await
         .unwrap();
-        assert!(
-            matches!(
-                result.as_ref().map_err(|error| error.downcast_ref()),
-                Err(Some(TenancyError::UncheckedTenantWrite { .. }))
-            ),
-            "{result:?}"
-        );
+        if support::driver() == support::TestDriver::Postgres {
+            assert!(
+                matches!(
+                    result.as_ref().map_err(|error| error.downcast_ref()),
+                    Err(Some(TenancyError::UncheckedTenantWrite { .. }))
+                ),
+                "{result:?}"
+            );
+        } else {
+            // Only PostgreSQL has dollar quoting. On MySQL `$$` is a column name and on SQLite a
+            // parameter, so the predicate really is a conjunct there, and the guard reads it as
+            // the database does: the statement is scoped, and fails on the unknown name.
+            assert!(result.is_err(), "{result:?}");
+        }
         assert_eq!(tenants_left().await, ["tenant_a", "tenant_b"]);
     })
     .await;
@@ -245,18 +292,29 @@ async fn native_sqlx_queries_bypass_the_guards_by_design(_app: Application) {
     };
     let shared_url = with_database_name(&url, &shared("native"));
     with_posts("native", async {
-        let pool = laravel::db::sqlx::PgPool::connect(&shared_url)
-            .await
-            .unwrap();
+        use laravel::db::sqlx;
+        let delete = "DELETE FROM posts WHERE tenant_id = 'tenant_a'";
         Box::pin(tenancy::run(&Team("tenant_b".into()), async {
-            laravel::db::sqlx::query("DELETE FROM posts WHERE tenant_id = 'tenant_a'")
-                .execute(&pool)
-                .await
-                .unwrap();
+            match support::driver() {
+                support::TestDriver::Postgres => {
+                    let pool = sqlx::PgPool::connect(&shared_url).await.unwrap();
+                    sqlx::query(delete).execute(&pool).await.unwrap();
+                    pool.close().await;
+                }
+                support::TestDriver::MySql => {
+                    let pool = sqlx::MySqlPool::connect(&shared_url).await.unwrap();
+                    sqlx::query(delete).execute(&pool).await.unwrap();
+                    pool.close().await;
+                }
+                support::TestDriver::Sqlite => {
+                    let pool = sqlx::SqlitePool::connect(&shared_url).await.unwrap();
+                    sqlx::query(delete).execute(&pool).await.unwrap();
+                    pool.close().await;
+                }
+            }
         }))
         .await
         .unwrap();
-        pool.close().await;
         assert_eq!(tenants_left().await, ["tenant_b"]);
     })
     .await;
@@ -295,7 +353,7 @@ impl Debounced {
 fn debounce_app() -> Application {
     let url = url_or_unreachable();
     let queue_url = with_database_name(&url, &shared("debounce"));
-    database_builder(UNREACHABLE_URL, |_| {})
+    database_builder(&unreachable_url(), |_| {})
         .with_config(move |config, _env| {
             let mut connection = ConnectionConfig::new(queue_url).acquire_timeout(5.seconds());
             connection.max_connections = 4;

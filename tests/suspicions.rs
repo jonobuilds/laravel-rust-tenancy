@@ -30,7 +30,7 @@ use laravel_rust_tenancy::{
     Mode, TenancyConfig, TenancyError, TenancyServiceProvider, TenantKey, Tenants, tenancy,
 };
 use support::{
-    PREFIX, Team, UNREACHABLE_URL, database_builder, database_url, process_key, url_or_unreachable,
+    PREFIX, Team, database_builder, database_url, process_key, unreachable_url, url_or_unreachable,
     with_database_name, with_keys,
 };
 
@@ -46,7 +46,7 @@ fn teams() -> Finder {
 async fn current_database() -> String {
     laravel::db::default_connection()
         .unwrap()
-        .query("SELECT current_database()::text")
+        .query(support::q("SELECT current_database()::text"))
         .scalar::<String>()
         .await
         .unwrap()
@@ -138,7 +138,7 @@ async fn a_queued_listener_on_a_worker_runs_centrally_unless_it_uses_tenant_awar
     else {
         return;
     };
-    let central = url::Url::parse(&url).unwrap().path()[1..].to_owned();
+    let central = support::url_database(&url);
     with_keys(
         &url,
         vec![process_key("s_queue"), process_key("s_worker")],
@@ -284,7 +284,7 @@ async fn a_signed_url_from_one_tenant_does_not_verify_in_another_with_header_res
 // ---------------------------------------------------------------------------------------------
 
 fn unreachable_app() -> Application {
-    database_builder(UNREACHABLE_URL, |_| {}).create()
+    database_builder(&unreachable_url(), |_| {}).create()
 }
 
 /// `tenant_template` is the template connection's name, so the tenant `template` is refused
@@ -331,12 +331,14 @@ async fn uppercase_keys_are_rejected_not_folded(_app: Application) {
 // ---------------------------------------------------------------------------------------------
 
 fn single_commands_app() -> Application {
-    database_builder(UNREACHABLE_URL, |config| config.mode = Mode::SingleDatabase)
-        .with_services(|app| {
-            app.instance(Tenants::new(teams()));
-            app.instance(TenantMigrations::new());
-        })
-        .create()
+    database_builder(&unreachable_url(), |config| {
+        config.mode = Mode::SingleDatabase;
+    })
+    .with_services(|app| {
+        app.instance(Tenants::new(teams()));
+        app.instance(TenantMigrations::new());
+    })
+    .create()
 }
 
 /// The per-tenant database commands have nothing to do in single-database mode and should say
