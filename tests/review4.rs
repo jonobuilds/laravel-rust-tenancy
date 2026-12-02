@@ -821,7 +821,6 @@ fn lifecycle_app() -> Application {
 /// runs, and after it fails half-way. On MySQL the failed migration has also left its table
 /// behind and is recorded as partially applied, and the tenant is still served.
 #[laravel::test(app = lifecycle_app)]
-#[ignore = "R4-10: fails on PostgreSQL, MySQL and SQLite"]
 async fn r4_10_a_half_migrated_database_without_a_marker_is_served(_app: Application) {
     let Some(url) = database_url("r4_10_a_half_migrated_database_without_a_marker_is_served")
     else {

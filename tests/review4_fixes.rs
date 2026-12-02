@@ -196,3 +196,182 @@ async fn r4_11_a_reprovisioned_database_is_served_afresh(_app: Application) {
     })
     .await;
 }
+
+// ---------------------------------------------------------------------------------------------
+// R4-10 and suspicion 1: tenants from before the marker, and `tenants:mark-ready`.
+// ---------------------------------------------------------------------------------------------
+
+async fn create_notes(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+    tx.query(support::q(
+        "CREATE TABLE notes (id BIGINT PRIMARY KEY, body TEXT NOT NULL)",
+    ))
+    .statement()
+    .await?;
+    Ok(())
+}
+
+async fn create_more(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+    tx.query(support::q("CREATE TABLE more (id BIGINT PRIMARY KEY)"))
+        .statement()
+        .await?;
+    Ok(())
+}
+
+fn one_migration() -> laravel_rust_tenancy::migrations::TenantMigrations {
+    laravel_rust_tenancy::migrations::TenantMigrations::new().add(
+        "2026_12_02_000001_create_notes",
+        laravel_rust_tenancy::tenant_migration!(create_notes),
+    )
+}
+
+fn two_migrations() -> laravel_rust_tenancy::migrations::TenantMigrations {
+    one_migration().add(
+        "2026_12_02_000002_create_more",
+        laravel_rust_tenancy::tenant_migration!(create_more),
+    )
+}
+
+fn upgrade_app() -> Application {
+    support::database_builder(&url_or_unreachable(), |_| {})
+        .with_services(|app| {
+            app.instance(tenants());
+            app.instance(one_migration());
+        })
+        .create()
+}
+
+/// A tenant as beta.1 and beta.2 left it: a database migrated with the public migrator, and no
+/// marker.
+async fn legacy_tenant(url: &str, key: &str) -> String {
+    let database = tenant_database(key);
+    laravel_rust_tenancy::database::AnyDatabaseManager::from_config()
+        .unwrap()
+        .create(&database)
+        .await
+        .unwrap();
+    let direct = support::direct_connection(url, &database);
+    one_migration().migrate(&direct).await.unwrap();
+    direct.close().await;
+    database
+}
+
+fn not_ready(result: &laravel::Result<()>) -> bool {
+    result.as_ref().is_err_and(|error| {
+        is(error, |error| {
+            matches!(error, TenancyError::TenantNotReady { .. })
+        })
+    })
+}
+
+/// R4-10: with no marker, only a PostgreSQL tenant whose every registered migration is applied
+/// is ready; on MySQL and SQLite it never is. `tenants:mark-ready` gives it a marker, after
+/// which it's ready on every driver.
+#[laravel::test(app = upgrade_app)]
+async fn a_tenant_without_a_marker_and_tenants_mark_ready(app: Application) {
+    use laravel::testing::MakesConsoleRequests as _;
+
+    let Some(url) = support::database_url("a_tenant_without_a_marker_and_tenants_mark_ready")
+    else {
+        return;
+    };
+    let key = support::unique_key("r4legacy");
+    support::with_cleanup(&url, std::slice::from_ref(&key), async {
+        legacy_tenant(&url, &key).await;
+        let entered = tenancy::run(&Team(key.clone()), async {}).await;
+        if driver() == TestDriver::Postgres {
+            assert!(entered.is_ok(), "{entered:?}");
+        } else {
+            assert!(not_ready(&entered), "{entered:?}");
+        }
+
+        app.command(&format!("tenants:mark-ready --tenant={key}"))
+            .await
+            .assert_successful();
+        let marker = Box::pin(tenancy::run(&Team(key.clone()), async {
+            support::scalar("SELECT status FROM tenant_provisioning WHERE id = 1").await
+        }))
+        .await;
+        assert_eq!(marker.unwrap(), "ready");
+    })
+    .await;
+}
+
+fn pending_app() -> Application {
+    support::database_builder(&url_or_unreachable(), |_| {})
+        .with_services(|app| {
+            app.instance(tenants());
+            app.instance(two_migrations());
+        })
+        .create()
+}
+
+/// A PostgreSQL tenant without a marker and with a registered migration not yet applied isn't
+/// ready, and `tenants:mark-ready` refuses it; `tenants:migrate` then makes it ready.
+#[laravel::test(app = pending_app)]
+async fn mark_ready_refuses_a_tenant_with_pending_migrations(app: Application) {
+    use laravel::testing::MakesConsoleRequests as _;
+
+    let Some(url) = support::database_url("mark_ready_refuses_a_tenant_with_pending_migrations")
+    else {
+        return;
+    };
+    let key = support::unique_key("r4pending");
+    support::with_cleanup(&url, std::slice::from_ref(&key), async {
+        legacy_tenant(&url, &key).await;
+        assert!(not_ready(&tenancy::run(&Team(key.clone()), async {}).await));
+        app.command(&format!("tenants:mark-ready --tenant={key}"))
+            .await
+            .assert_exit_code(1)
+            .assert_error_output_contains("2026_12_02_000002_create_more");
+        assert!(not_ready(&tenancy::run(&Team(key.clone()), async {}).await));
+        app.command(&format!("tenants:migrate --tenant={key}"))
+            .await
+            .assert_successful();
+        assert!(tenancy::run(&Team(key.clone()), async {}).await.is_ok());
+    })
+    .await;
+}
+
+/// Suspicion 1: a PostgreSQL tenant from before the marker, ready by the fallback, is never
+/// marked `provisioning` by `tenants:migrate`, so other processes never see it become not ready.
+/// Every statement the run sends to the tenant's database is recorded and checked.
+#[laravel::test(app = upgrade_app)]
+async fn a_legacy_tenant_never_becomes_unready_during_tenants_migrate(app: Application) {
+    use laravel::testing::MakesConsoleRequests as _;
+
+    let Some(url) =
+        support::database_url("a_legacy_tenant_never_becomes_unready_during_tenants_migrate")
+    else {
+        return;
+    };
+    if driver() != TestDriver::Postgres {
+        return;
+    }
+    let key = support::unique_key("r4upgrade");
+    support::with_cleanup(&url, std::slice::from_ref(&key), async {
+        legacy_tenant(&url, &key).await;
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let record = std::sync::Arc::clone(&seen);
+        let connection = format!("tenant_{key}");
+        laravel::db::manager().before_executing(move |query| {
+            if query.connection == connection {
+                record.lock().unwrap().push(query.sql.clone());
+            }
+            Ok(())
+        });
+        app.command(&format!("tenants:migrate --tenant={key}"))
+            .await
+            .assert_successful();
+        let seen = seen.lock().unwrap().clone();
+        assert!(
+            !seen.iter().any(|sql| sql.contains("'provisioning'")),
+            "the run marked the tenant provisioning: {seen:#?}"
+        );
+        let marker = Box::pin(tenancy::run(&Team(key.clone()), async {
+            support::scalar("SELECT status FROM tenant_provisioning WHERE id = 1").await
+        }))
+        .await;
+        assert_eq!(marker.unwrap(), "ready");
+    })
+    .await;
+}

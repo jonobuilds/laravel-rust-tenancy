@@ -20,7 +20,13 @@ PostgreSQL applications need nothing else to keep building. MySQL and SQLite are
 
 ### Likely
 
-- **Tenants need to be provisioned before requests reach them.** Each tenant database now carries a `tenant_provisioning` marker, written by `Tenants::provision`, `tenants:create-database --migrate` and `tenants:migrate`. A request for a tenant whose database isn't marked ready gets `TenantNotReady` (`503`). Tenant databases from earlier versions that have a `tenant_migrations` table count as ready. A tenant database with no tenant migrations table (an application without tenant migrations, or a database created by hand) doesn't: run `tenants:create-database --migrate` once after upgrading, or call `provisioning::mark_ready` on it.
+- **Tenants need to be provisioned before requests reach them.** Each tenant database now carries a `tenant_provisioning` marker, written by `Tenants::provision`, `tenants:create-database --migrate` and `tenants:migrate`. A request for a tenant whose database isn't marked ready gets `TenantNotReady` (`503`).
+- **Run `tenants:mark-ready` once, straight after deploying 0.1.0-beta.3, before you add any new tenant migration.** Your existing tenant databases have no marker. Until they get one, a PostgreSQL tenant counts as ready only while every registered tenant migration is recorded as applied in its `tenant_migrations` table, so the first deploy that adds a tenant migration would make every tenant unready until `tenants:migrate` reached it. `tenants:mark-ready` checks each tenant's migrations and writes a `ready` marker, with an identity, to each one that is fully migrated; it reports and skips the rest, for `tenants:migrate`. A tenant database with no `tenant_migrations` table (an application without tenant migrations, or a database created by hand) never counted as ready: run `tenants:mark-ready` for it too, or call `provisioning::mark_ready` on it.
+
+  ```bash
+  cargo run -- tenants:mark-ready
+  ```
+- **`Tenants::provision` is for new tenants only.** It fails with `DatabaseExists` (`409`) when the tenant's database already exists, rather than adopt it. To carry on with a tenant whose provisioning stopped part-way, call `Tenants::resume_provisioning(&tenant, IfReady::Refuse)`; pass `IfReady::Migrate` only when a ready database is known to be this tenant's. `tenants:migrate` and `tenants:create-database` work on known tenants and are unchanged. To remove a tenant, deprovision it first, then delete its row.
 - **`tenants:create-database` without `--migrate` leaves tenants not ready.** Add `--migrate`, or run `tenants:migrate` afterwards.
 
 ### Possible

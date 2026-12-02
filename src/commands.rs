@@ -10,6 +10,7 @@
 //! | `tenants:list` | Each tenant's key, connection, database and whether the database exists |
 //! | `tenants:migrate [--tenant=KEY]` | Run the [`TenantMigrations`] service's pending migrations |
 //! | `tenants:migrate:status [--tenant=KEY]` | Each tenant migration's batch, or `Pending` |
+//! | `tenants:mark-ready [--tenant=KEY]` | Mark fully migrated databases ready (for upgrades from beta.1 and beta.2) |
 //! | `tenants:create-database [--tenant=KEY] [--migrate]` | Create missing tenant databases, then optionally migrate |
 //! | `tenants:drop-database --tenant=KEY --force` | Drop one tenant's database |
 //! | `tenants:doctor` | List tenant tables that also exist in the central database |
@@ -212,6 +213,36 @@ impl MigrateTenants {
             }
         }
         Ok(summary.finish(console, "Migrated"))
+    }
+}
+
+/// Mark existing tenant databases ready, for upgrades.
+///
+/// Gives each selected tenant's database a provisioning marker that says `ready`, with an
+/// identity, after checking that every registered tenant migration is recorded as applied. Run
+/// it once after upgrading from 0.1.0-beta.1 or beta.2, whose PostgreSQL tenants have no marker;
+/// see UPGRADE.md. A tenant with pending or partially applied migrations is reported and left as
+/// it is: run `tenants:migrate`, which marks it ready when it finishes.
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:mark-ready")]
+pub struct MarkTenantsReady {
+    #[command(flatten)]
+    selection: Selection,
+}
+
+#[command]
+impl MarkTenantsReady {
+    async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
+        require_database_mode("tenants:mark-ready")?;
+        let mut targets = Targets::new(&tenants, &self.selection)?;
+        let mut summary = Summary::default();
+        while let Some(chunk) = targets.next_chunk().await? {
+            for tenant in chunk {
+                let result = Box::pin(crate::provisioning::mark_existing_ready(&tenant)).await;
+                summary.record(console, tenant.key(), result);
+            }
+        }
+        Ok(summary.finish(console, "Marked"))
     }
 }
 

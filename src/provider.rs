@@ -68,6 +68,7 @@ impl ServiceProvider for TenancyServiceProvider {
             .add::<crate::commands::ListTenants>()
             .add::<crate::commands::MigrateTenants>()
             .add::<crate::commands::TenantMigrationStatus>()
+            .add::<crate::commands::MarkTenantsReady>()
             .add::<crate::commands::CreateTenantDatabases>()
             .add::<crate::commands::DropTenantDatabase>()
             .add::<crate::commands::Doctor>();

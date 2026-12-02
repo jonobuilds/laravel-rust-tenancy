@@ -28,9 +28,11 @@
 //! the process that is provisioning, a connection provisioning registered stays not ready
 //! until provisioning finishes, so a concurrent request there can't reuse it early.
 //!
-//! A database with no marker but a `tenant_migrations` table counts as ready: that's a tenant
-//! provisioned before 0.1.0-beta.3. A database with neither isn't. [`mark_ready`] marks a
-//! database made some other way, such as restored from a backup.
+//! A database with no marker isn't ready, with one exception for upgrades: on PostgreSQL, a
+//! tenant provisioned before 0.1.0-beta.3 has no marker, and counts as ready while every
+//! registered tenant migration is recorded as applied. Run `tenants:mark-ready` once after
+//! upgrading to give those tenants a marker (see UPGRADE.md). [`mark_ready`] marks a database
+//! made some other way, such as restored from a backup.
 //!
 //! [`Tenants::provision`]: crate::Tenants::provision
 
@@ -70,11 +72,6 @@ pub(crate) struct Marker {
     pub(crate) identity: Option<String>,
 }
 
-/// What the current database's marker says.
-pub(crate) async fn readiness(connection: &AnyConnection) -> laravel::Result<Readiness> {
-    Ok(marker(connection).await?.readiness)
-}
-
 /// The current database's marker.
 pub(crate) async fn marker(connection: &AnyConnection) -> laravel::Result<Marker> {
     let driver = connection.driver();
@@ -100,14 +97,33 @@ pub(crate) async fn marker(connection: &AnyConnection) -> laravel::Result<Marker
             identity,
         });
     }
+    // No marker. A PostgreSQL tenant provisioned before 0.1.0-beta.3 has none; it counts as
+    // ready only when every registered tenant migration is recorded as applied. MySQL and SQLite
+    // tenants are all newer than the marker, so a database without one is never ready there.
+    let legacy = driver == Driver::Postgres
+        && table_exists(connection, driver, crate::migrations::TABLE).await?
+        && all_migrations_applied(connection).await?;
     Ok(Marker {
-        readiness: if table_exists(connection, driver, crate::migrations::TABLE).await? {
+        readiness: if legacy {
             Readiness::Ready
         } else {
             Readiness::Unprovisioned
         },
         identity: None,
     })
+}
+
+/// Whether the application registers tenant migrations and every one is recorded as applied on
+/// `connection`'s database.
+async fn all_migrations_applied(connection: &AnyConnection) -> laravel::Result<bool> {
+    let Ok(migrations) = laravel::resolve::<TenantMigrations>().await else {
+        return Ok(false);
+    };
+    let statuses = migrations.status(connection).await?;
+    Ok(!statuses.is_empty()
+        && statuses
+            .iter()
+            .all(|status| status.batch.is_some() && !status.partially_applied))
 }
 
 /// A new random identity for a tenant database: 128 bits from the standard library's randomly
@@ -472,10 +488,17 @@ pub(crate) async fn provision(
             let connection = laravel::db::default_connection()?.outside_transaction();
             let lock = Lock::acquire(&connection).await?;
             let outcome = async {
-                if refuse_ready && readiness(&connection).await? == Readiness::Ready {
+                let was = marker(&connection).await?;
+                if refuse_ready && was.readiness == Readiness::Ready {
                     return Err(TenancyError::AlreadyProvisioned { database: checked }.into_error());
                 }
-                mark_provisioning(&connection).await?;
+                if was.readiness == Readiness::Ready {
+                    // Provisioning never makes a ready tenant unready: a ready tenant without a
+                    // marker (from before 0.1.0-beta.3) gets one that says `ready`.
+                    mark_ready(&connection).await?;
+                } else {
+                    mark_provisioning(&connection).await?;
+                }
                 if let Some(migrations) = &migrations {
                     let applied = migrations.run_pending(&connection, &mut |_| {}).await?;
                     recorded
@@ -514,6 +537,76 @@ pub(crate) async fn provision(
             })
         }
         Err(error) => {
+            if let Some(generation) = generation {
+                connections.forget_unready(tenant.connection_name(), generation);
+            }
+            Err(error)
+        }
+    }
+}
+
+/// `tenants:mark-ready` for one tenant: mark its existing database ready, with an identity,
+/// after checking that every registered tenant migration is recorded as applied. Returns what
+/// it did.
+pub(crate) async fn mark_existing_ready(tenant: &TenantEntry) -> laravel::Result<String> {
+    require_database_mode("tenants:mark-ready")?;
+    let config = with_config(Clone::clone)?;
+    let database = crate::driver::database_name(&config, tenant.key())?;
+    Box::pin(crate::protected::refuse(&config, &database)).await?;
+    if !AnyDatabaseManager::from_config()?.exists(&database).await? {
+        return Err(laravel::Error::msg(format!(
+            "the database {database} doesn't exist"
+        )));
+    }
+    let migrations = laravel::resolve::<TenantMigrations>()
+        .await
+        .ok()
+        .map(Arc::<TenantMigrations>::from);
+    let registration = Arc::new(Mutex::new((None::<u64>, None::<String>)));
+    let noted = Arc::clone(&registration);
+    let result = tenant
+        .run_provisioning(Box::pin(async move {
+            noted.lock().unwrap_or_else(PoisonError::into_inner).0 =
+                crate::tenancy::current_registration();
+            let connection = laravel::db::default_connection()?.outside_transaction();
+            let lock = Lock::acquire(&connection).await?;
+            let outcome = async {
+                if let Some(migrations) = &migrations {
+                    let pending: Vec<_> = migrations
+                        .status(&connection)
+                        .await?
+                        .into_iter()
+                        .filter(|status| status.batch.is_none() || status.partially_applied)
+                        .map(|status| status.name)
+                        .collect();
+                    if !pending.is_empty() {
+                        return Err(laravel::Error::msg(format!(
+                            "not marked ready: {} not applied; run `tenants:migrate`",
+                            pending.join(", ")
+                        )));
+                    }
+                }
+                mark_ready(&connection).await?;
+                noted.lock().unwrap_or_else(PoisonError::into_inner).1 =
+                    marker(&connection).await?.identity;
+                Ok::<_, laravel::Error>(())
+            }
+            .await;
+            let released = lock.release().await;
+            outcome?;
+            released
+        }))
+        .await;
+    let connections: Arc<TenantConnections> = laravel::resolve::<TenantConnections>().await?.into();
+    let (generation, identity) =
+        std::mem::take(&mut *registration.lock().unwrap_or_else(PoisonError::into_inner));
+    match (result, generation) {
+        (Ok(()), Some(generation)) => {
+            connections.mark_ready(tenant.connection_name(), generation, identity);
+            Ok(format!("marked {database} ready"))
+        }
+        (Ok(()), None) => Ok(format!("marked {database} ready")),
+        (Err(error), generation) => {
             if let Some(generation) = generation {
                 connections.forget_unready(tenant.connection_name(), generation);
             }
