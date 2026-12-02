@@ -1,10 +1,11 @@
 //! Fourth security review: MySQL, SQLite, both modes on every driver, and the tenant lifecycle.
 //!
-//! Run on each driver with `TENANCY_TEST_DRIVER` (see `tests/support/mod.rs`). The findings are
-//! `#[ignore]`d and fail today; run them with `cargo test --all-features --test review4 --
-//! --ignored`. Each finding's doc comment says which drivers and mode it fails on; on a driver
-//! where the attack doesn't exist the test runs the nearest form and passes. The `sound_*` tests
-//! are areas attacked and not broken, and pass.
+//! Run on each driver with `TENANCY_TEST_DRIVER` (see `tests/support/mod.rs`). The findings
+//! were `#[ignore]`d while they failed; each is fixed, un-ignored, and passes on every driver.
+//! Each finding's doc comment says which drivers and mode it failed on; on a driver where the
+//! attack doesn't exist the test runs the nearest form. Where a fix changed what a test expects,
+//! the test says so ("Changed in the fix"). The `sound_*` tests are areas attacked and not
+//! broken. The fixes' own tests are in `tests/review4_fixes.rs`.
 //!
 //! See REVIEW-4.md.
 
