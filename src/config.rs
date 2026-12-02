@@ -25,6 +25,10 @@ use crate::{TenancyError, TenantKey};
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent settings an application turns on or off, not a state machine"
+)]
 pub struct TenancyConfig {
     /// How tenants are isolated. The default is [`Mode::Database`].
     pub mode: Mode,
@@ -137,6 +141,22 @@ pub struct TenancyConfig {
     /// The domain tenants are subdomains of, for [`urls`](crate::urls), such as `example.com`
     /// (with a port if needed). `None` (the default) uses `APP_URL`'s host and port.
     pub tenant_url_domain: Option<String>,
+    /// On MySQL in database-per-tenant mode, give each tenant database its own MySQL user,
+    /// granted that database only, and connect tenants as it: see
+    /// [`mysql_users`](crate::mysql_users). Off by default. Needs the central connection's user
+    /// to have `CREATE USER` and `GRANT OPTION` on the tenant databases.
+    pub mysql_tenant_users: bool,
+    /// The host part of tenants' MySQL accounts, such as `%`, `10.0.%` or `localhost`. The
+    /// default is `%`.
+    pub mysql_tenant_user_host: String,
+    /// The start of tenants' MySQL user names, followed by 12 random letters and digits: 1 to
+    /// 20 lowercase letters, digits or `_`. The default is `tnt_`.
+    pub mysql_tenant_user_prefix: String,
+    /// Whether the SQL backstop runs on MySQL and SQLite tenant connections (refusing statements
+    /// that name another database). On by default. It can be turned off only with
+    /// [`mysql_tenant_users`](Self::mysql_tenant_users) on MySQL, where the server refuses
+    /// other databases itself; the application refuses to boot otherwise.
+    pub sql_backstop: bool,
 }
 
 impl Default for TenancyConfig {
@@ -180,6 +200,10 @@ impl Default for TenancyConfig {
             delete_storage_on_deprovision: Vec::new(),
             tenant_url_scheme: None,
             tenant_url_domain: None,
+            mysql_tenant_users: false,
+            mysql_tenant_user_host: "%".into(),
+            mysql_tenant_user_prefix: "tnt_".into(),
+            sql_backstop: true,
         }
     }
 }

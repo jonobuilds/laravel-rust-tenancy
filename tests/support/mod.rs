@@ -383,6 +383,14 @@ pub async fn sweep(url: &str) {
             .filter(|name| name.starts_with(PREFIX))
             .collect();
 
+            // On MySQL, a leftover central database may list per-tenant users
+            // (`mysql_tenant_users`) a test didn't get to drop: drop them first. Only users the
+            // tests made are listed there, all named `tenancy_test_…`.
+            if let (Some(admin), TestDriver::MySql) = (&admin, driver()) {
+                for name in &leftovers {
+                    drop_listed_users(admin, name).await;
+                }
+            }
             for name in &leftovers {
                 manager
                     .drop(name)
@@ -402,6 +410,34 @@ pub async fn sweep(url: &str) {
             }
         })
         .await;
+}
+
+/// Drop the MySQL users listed in `database`'s `tenant_database_users` table, if it has one.
+async fn drop_listed_users(admin: &laravel::db::AnyConnection, database: &str) {
+    let listed = admin
+        .query(AssertSqlSafe(format!(
+            "SELECT username AS name FROM `{database}`.tenant_database_users"
+        )))
+        .select()
+        .await;
+    let Ok(rows) = listed else {
+        return;
+    };
+    for row in rows {
+        let Ok(user) = row.try_get::<String>("name") else {
+            continue;
+        };
+        if !user.starts_with(PREFIX)
+            || !user.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            continue;
+        }
+        let _ = admin
+            .query(AssertSqlSafe(format!("DROP USER IF EXISTS '{user}'@'%'")))
+            .unprepared()
+            .await;
+        let _ = writeln!(std::io::stderr(), "swept leftover test MySQL user {user}");
+    }
 }
 
 async fn names(admin: &laravel::db::AnyConnection, sql: &'static str) -> Vec<String> {

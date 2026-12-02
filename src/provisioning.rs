@@ -579,6 +579,12 @@ pub(crate) async fn provision(
     let database = crate::driver::database_name(&config, tenant.key())?;
     Box::pin(crate::protected::refuse(&config, &database)).await?;
     let created = prepare_database(&database, steps).await?;
+    // Its own MySQL user before anything connects to it as the tenant.
+    let made_user = if uses_mysql_users(&config)? {
+        Box::pin(crate::mysql_users::create(tenant.key(), &database)).await?
+    } else {
+        false
+    };
 
     let migrations = if steps.migrate {
         laravel::resolve::<TenantMigrations>()
@@ -667,9 +673,19 @@ pub(crate) async fn provision(
             if let Some(generation) = generation {
                 connections.forget_unready(tenant.connection_name(), generation);
             }
+            if made_user {
+                // A user made for a database this run was refused, such as an orphan.
+                let _ = Box::pin(crate::mysql_users::drop(tenant.key())).await;
+            }
             Err(error)
         }
     }
+}
+
+/// Whether tenants get their own MySQL user: the setting is on and tenants are on MySQL.
+pub(crate) fn uses_mysql_users(config: &crate::TenancyConfig) -> laravel::Result<bool> {
+    Ok(crate::mysql_users::enabled(config)
+        && crate::driver::tenant_driver(config)? == Driver::MySql)
 }
 
 /// `tenants:mark-ready` for one tenant: mark its existing database ready, with an identity,
@@ -927,6 +943,9 @@ pub(crate) async fn drop_database(
         false
     };
     connections.forget(connection);
+    if uses_mysql_users(&config)? {
+        Box::pin(crate::mysql_users::drop(key)).await?;
+    }
     let deleted_storage = if purge_files {
         crate::storage::delete_for_deprovision(key).await?
     } else {

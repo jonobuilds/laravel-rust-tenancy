@@ -5,14 +5,60 @@ Enable the `mysql` feature, and the framework's MySQL driver:
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.1.4", default-features = false, features = ["database-mysql"] }
-laravel-rust-tenancy = { version = "0.1.0-beta.3", default-features = false, features = ["mysql"] }
+laravel-rust-tenancy = { version = "0.1.0-beta.4", default-features = false, features = ["mysql"] }
 ```
 
 CI tests MySQL 8.4. **MariaDB isn't supported**: it shares the driver but not all of MySQL's SQL. The application refuses to boot on a `mariadb://` connection, and a MariaDB server behind a `mysql://` URL is refused when the package first talks to it (it asks the server's `VERSION()`).
 
-**Database per tenant on MySQL is experimental: application-level isolation.** Read [Isolation between tenants](#isolation-between-tenants) before relying on it.
+**Database per tenant on MySQL is supported with [a MySQL user per tenant](#a-mysql-user-per-tenant) (`mysql_tenant_users`), and experimental without it.** Without it, every tenant connection logs in as one user and the isolation is the application's; read [Isolation between tenants](#isolation-between-tenants).
+
+## A MySQL user per tenant
+
+Turn on `mysql_tenant_users`, and each tenant database gets its own MySQL user, granted that database and nothing else. The tenant's connection logs in as it, so **the server itself refuses any other database**, the central one included, whatever the SQL: a qualified name, `USE`, a view, a stored routine, `information_schema` (which lists only the databases a user can see). This is what makes MySQL database-per-tenant mode supported.
+
+```rust no_run
+use laravel::Application;
+use laravel_rust_tenancy::{TenancyConfig, mysql_users};
+
+let app = Application::configure()
+    // The central table that holds each tenant's user and password, encrypted.
+    .with_migrations(mysql_users::migrations())
+    .with_config(|config, _env| {
+        let tenancy = config.section_mut::<TenancyConfig>();
+        tenancy.mysql_tenant_users = true;
+        // The host part of the accounts: where the application connects from.
+        tenancy.mysql_tenant_user_host = "10.0.%".into();
+    })
+    .create();
+```
+
+- **Provisioning** creates the user before anything connects as the tenant: `mysql_tenant_user_prefix` (`tnt_` by default) plus 12 random letters and digits, with a random 40-character password, and `GRANT ALL PRIVILEGES ON` the tenant's database only (its `_` escaped, so the grant isn't a pattern). A run that's refused (an orphaned database, say) drops the user it made.
+- **Tenant connections** are the template connection with the database, user and password swapped. A tenant with no user is refused with `MySqlTenantUsers` rather than connect as the template's user.
+- **Deprovisioning** drops the database, then the user and its stored credentials.
+- **`tenants:db-users`** creates users for tenants provisioned before the setting was on. `--rotate` gives each user a new password; the previous one keeps working (`RETAIN CURRENT PASSWORD`), so connections other processes open meanwhile still log in. Once every process has registered the tenant again (after `readiness_revalidate_interval`, or a restart), `--discard-old` stops the previous one.
+
+### Where the credentials are kept
+
+In the central `tenant_database_users` table: the tenant key, the user name, and the password **encrypted with the application key** (`laravel::crypt`). Decrypting also tries `APP_PREVIOUS_KEYS`, so rotating `APP_KEY` keeps them readable; rotate the passwords afterwards if the old key may be exposed. They aren't derived from the application key: that would need a keyed hash the framework doesn't offer publicly, and every password would change with the key. Whoever can read the central database and the application key can log in as any tenant's user, as they can already as the template's user: protect both.
+
+### What the central user needs
+
+The central connection's user creates, alters and drops the tenant users, and passes on its privileges on the tenant databases:
+
+```sql
+GRANT CREATE USER ON *.* TO 'app'@'%';
+GRANT ALL PRIVILEGES ON `tenant\_%`.* TO 'app'@'%' WITH GRANT OPTION;
+```
+
+`CREATE USER` is a server-wide privilege: it lets the central user create, alter and drop any account that doesn't hold `SYSTEM_USER` (MySQL 8.0.16 and later protect accounts that do, `root` among them). Keep administrative accounts on `SYSTEM_USER`, and keep the central user's credentials as safe as the root password.
+
+### The SQL backstop
+
+With per-tenant users the package's [backstop](#isolation-between-tenants) is redundant: the server enforces more than it can. It stays on by default, and `sql_backstop = false` turns it off, which avoids its false positives (it refuses some harmless statements, such as `PREPARE`). The application refuses to boot with `sql_backstop = false` unless `mysql_tenant_users` is on and tenants are on MySQL.
 
 ## Isolation between tenants
+
+This section is about MySQL **without** `mysql_tenant_users`.
 
 Every tenant connection is the template connection with its database swapped, so **every tenant connection logs in as the same MySQL user**. With the grant below, that user can reach every tenant's database. A MySQL schema *is* a database, and a connection can name any database its user can reach (`` SELECT … FROM `tenant_globex`.invoices ``), so **one shared user gives no isolation between tenants at the database level**: one raw query, or one SQL injection, in a tenant's request can read or write another tenant's data. On PostgreSQL the server refuses cross-database references, which is why only PostgreSQL's database-per-tenant mode is marked supported.
 
@@ -26,9 +72,7 @@ As a **backstop, not a boundary**, the package reads each statement on a MySQL t
 - a NUL byte anywhere;
 - anything the reader can't classify: control characters, characters outside ASCII outside quotes or inside backtick quotes, braces (`{OJ …}`), and the rest listed under [The query guards](#the-query-guards).
 
-It can't prove a statement stays in the tenant's database: a stored routine, a view or a trigger defined elsewhere, or a form it doesn't know, isn't seen, and `information_schema` shows every schema the user can see: `SELECT … FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'tenant_globex'` lists another tenant's columns (metadata, not rows). It also doesn't see statements on the raw `SQLx` pool from `AnyConnection::typed()` (see [Connections](/database/connections#what-the-checks-don-t-see)). **Per-tenant MySQL users**, created with each tenant's database and granted only that database, are planned for 0.2; they make the boundary the server's.
-
-Until then, if tenants must not be able to reach each other's data through raw SQL, use PostgreSQL.
+It can't prove a statement stays in the tenant's database: a stored routine, a view or a trigger defined elsewhere, or a form it doesn't know, isn't seen, and `information_schema` shows every schema the user can see: `SELECT … FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'tenant_globex'` lists another tenant's columns (metadata, not rows). It also doesn't see statements on the raw `SQLx` pool from `AnyConnection::typed()` (see [Connections](/database/connections#what-the-checks-don-t-see)). [A MySQL user per tenant](#a-mysql-user-per-tenant) makes the boundary the server's: if tenants must not be able to reach each other's data through raw SQL, turn it on, or use PostgreSQL.
 
 ## The central database
 

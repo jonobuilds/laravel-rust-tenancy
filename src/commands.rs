@@ -16,6 +16,7 @@
 //! | `tenants:drop-database --tenant=KEY --force` | Drop one tenant's database |
 //! | `tenants:down [--tenant=KEY] [--message=TEXT] [--retry=SECONDS]` | Put tenants into maintenance |
 //! | `tenants:up [--tenant=KEY]` | Bring tenants out of maintenance |
+//! | `tenants:db-users [--tenant=KEY] [--rotate \| --discard-old]` | Create or rotate per-tenant MySQL users |
 //! | `tenants:seed [--tenant=KEY] [--seeder=NAME] [--force]` | Run the registered tenant seeders |
 //! | `tenants:migrate-fresh [--tenant=KEY] --force [--production] [--seed]` | Drop, recreate and migrate tenant databases |
 //! | `tenants:doctor` | List tenant tables that also exist in the central database, and orphaned tenant databases |
@@ -548,6 +549,73 @@ async fn fresh(tenant: &TenantEntry, tenants: &Tenants) -> laravel::Result<Strin
             report.migrated.join(", ")
         )
     })
+}
+
+/// Per-tenant MySQL users (`mysql_tenant_users`): create a user for each selected tenant that has
+/// none (tenants provisioned before the setting was on), or with `--rotate` give each user a new
+/// password. After a rotation the previous password keeps working, so connections other
+/// processes open meanwhile still log in, until `--discard-old` stops it.
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:db-users")]
+pub struct TenantDatabaseUsers {
+    #[command(flatten)]
+    selection: Selection,
+    /// Give each user a new password, keeping the previous one working.
+    #[arg(long)]
+    rotate: bool,
+    /// Stop each user's previous password working.
+    #[arg(long, conflicts_with = "rotate")]
+    discard_old: bool,
+}
+
+#[command]
+impl TenantDatabaseUsers {
+    async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
+        require_database_mode("tenants:db-users")?;
+        let config = with_config(Clone::clone)?;
+        if !crate::provisioning::uses_mysql_users(&config)? {
+            console.error("`mysql_tenant_users` is off, or tenants aren't on MySQL.");
+            return Ok(1);
+        }
+        let connections: Arc<crate::connections::TenantConnections> =
+            laravel::resolve::<crate::connections::TenantConnections>()
+                .await?
+                .into();
+        let mut targets = Targets::new(&tenants, &self.selection)?;
+        let mut summary = Summary::default();
+        while let Some(chunk) = targets.next_chunk().await? {
+            for tenant in chunk {
+                let key = tenant.key();
+                let result = if self.rotate {
+                    Box::pin(crate::mysql_users::rotate(key))
+                        .await
+                        .map(|()| "rotated its password".to_owned())
+                } else if self.discard_old {
+                    Box::pin(crate::mysql_users::discard_old(key))
+                        .await
+                        .map(|()| "discarded its previous password".to_owned())
+                } else {
+                    match database_name(key) {
+                        Ok(database) => Box::pin(crate::mysql_users::create(key, &database))
+                            .await
+                            .map(|made| {
+                                if made {
+                                    "created its user"
+                                } else {
+                                    "has a user"
+                                }
+                                .to_owned()
+                            }),
+                        Err(error) => Err(error),
+                    }
+                };
+                // Register it afresh in this process, with the current password.
+                connections.forget(tenant.connection_name());
+                summary.record(console, key, result);
+            }
+        }
+        Ok(summary.finish(console, "Checked"))
+    }
 }
 
 /// Show which tenant migrations have run, for each tenant.

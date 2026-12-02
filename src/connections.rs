@@ -180,7 +180,13 @@ impl TenantConnections {
             return Err(TenancyError::TenantIsCentral { database }.into_error());
         }
         let target = Target::new(driver, &database, config)?;
-        let tenant = tenant_config(template, &target, config)?;
+        // With per-tenant MySQL users, the tenant logs in as its own user, or not at all.
+        let credentials = if driver == Driver::MySql && crate::mysql_users::enabled(config) {
+            Some(Box::pin(crate::mysql_users::require(key)).await?)
+        } else {
+            None
+        };
+        let tenant = tenant_config(template, &target, config, credentials.as_ref())?;
         let identity = Box::pin(check_new(&target, &tenant, key, config, purpose, stored)).await?;
 
         let mut state = self.lock();
@@ -767,6 +773,9 @@ impl TenantConnections {
             }
             .into_error());
         }
+        if !others.enabled {
+            return Ok(());
+        }
         crate::tenant_guard::check(connection, driver, sql, &database, others)
     }
 
@@ -871,11 +880,13 @@ fn evict(state: &mut State, capacity: usize) -> Vec<String> {
 }
 
 /// The template's configuration pointed at the tenant's database: the database swapped in a
-/// server URL or typed options, or for SQLite, the tenant's checked file.
+/// server URL or typed options, or for SQLite, the tenant's checked file. With `credentials`
+/// (per-tenant MySQL users), the user and password are swapped too.
 fn tenant_config(
     mut template: ConnectionConfig,
     target: &Target,
     config: &TenancyConfig,
+    credentials: Option<&crate::mysql_users::Credentials>,
 ) -> laravel::Result<ConnectionConfig> {
     // A reader or writer endpoint has its own URL, which would still point at the template's
     // database. Refuse rather than send tenant queries there.
@@ -907,13 +918,25 @@ fn tenant_config(
         (_, Source::Url(url)) if url.starts_with("sqlite:") => {
             return Err(unsupported(config, "its URL doesn't match its driver"));
         }
-        (_, Source::Url(url)) => Source::Url(
-            with_database(&url, database).map_err(|reason| unsupported(config, reason))?,
-        ),
+        (_, Source::Url(url)) => {
+            let url =
+                with_database(&url, database).map_err(|reason| unsupported(config, reason))?;
+            Source::Url(match credentials {
+                Some(credentials) => with_credentials(&url, credentials)
+                    .map_err(|reason| unsupported(config, reason))?,
+                None => url,
+            })
+        }
         #[cfg(feature = "postgres")]
         (_, Source::Postgres(options)) => Source::Postgres(options.database(database)),
         #[cfg(feature = "mysql")]
-        (_, Source::MySql(options)) => Source::MySql(options.database(database)),
+        (_, Source::MySql(options)) => Source::MySql(match credentials {
+            Some(credentials) => options
+                .database(database)
+                .username(&credentials.username)
+                .password(&credentials.password),
+            None => options.database(database),
+        }),
         _ => {
             return Err(unsupported(
                 config,
@@ -923,6 +946,20 @@ fn tenant_config(
     };
 
     Ok(template)
+}
+
+/// `url` with its user and password replaced by `credentials`' (letters, digits and `_`, so
+/// nothing needs escaping).
+fn with_credentials(
+    url: &str,
+    credentials: &crate::mysql_users::Credentials,
+) -> Result<String, &'static str> {
+    let mut url = url::Url::parse(url).map_err(|_| "its URL can't be parsed")?;
+    url.set_username(&credentials.username)
+        .map_err(|()| "its URL can't carry a user")?;
+    url.set_password(Some(&credentials.password))
+        .map_err(|()| "its URL can't carry a password")?;
+    Ok(url.into())
 }
 
 /// `url` with its path replaced by `/database`.
