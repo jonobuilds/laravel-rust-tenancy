@@ -16,8 +16,10 @@ fn links(team: &impl Tenant) -> laravel::Result<(String, String)> {
 
 ## The tenant's host
 
-- **Its primary domain**, when `Tenant::primary_domain` returns one (a custom domain such as `app.acme.com`). It's normalised, and refused (`TenantUrlUnavailable`) when it's empty, a [central domain](/reference/configuration), or not a host name.
+- **Its primary domain**, when `Tenant::primary_domain` returns one (a custom domain such as `app.acme.com`). It's normalised, and refused (`TenantUrlUnavailable`) when it's empty, a [central domain](/reference/configuration), not a host name, or **another tenant's subdomain** (`globex.saas.test` for tenant `acme`, where `saas.test` is a central domain or the tenant URL domain; deeper names such as `www.acme.saas.test` count as another's too).
 - **Otherwise its subdomain** of `tenant_url_domain` (such as `example.com`, with a port if needed), or of `APP_URL`'s host and port when that's unset: `acme.example.com`. The subdomain is the tenant's validated key.
+
+However the host is made, a URL is never built on a central domain: a tenant whose key is a central domain's first label (`portal`, with `portal.saas.test` central) gets `TenantUrlUnavailable`, not a link to the central application. Reserved and invalid keys get `InvalidKey`.
 
 The scheme is `tenant_url_scheme` (`http` or `https`), or `APP_URL`'s when that's unset. `urls::origin(&tenant)` returns `scheme://host` on its own.
 

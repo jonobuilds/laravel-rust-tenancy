@@ -659,7 +659,6 @@ fn urls_app() -> Application {
 /// Links a job mails to the tenant's users (password resets, invitations, signed links) then
 /// point at a host the tenant doesn't own.
 #[laravel::test(app = urls_app)]
-#[ignore = "R5-5: fails on every driver (no database involved)"]
 async fn r5_5_tenant_urls_point_at_hosts_the_tenant_does_not_own(_app: Application) {
     let mut wrong = Vec::new();
     let portal = Site {

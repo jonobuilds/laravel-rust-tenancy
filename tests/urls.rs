@@ -187,3 +187,73 @@ async fn signed_tenant_urls(app: Application) {
     // `_tenant` is the package's.
     assert!(urls::signed_route(&acme, invoice, [("_tenant", "globex")]).is_err());
 }
+
+fn portal_app() -> Application {
+    app_with("https://saas.test", |config| {
+        config.central_domains = vec!["saas.test".into(), "portal.saas.test".into()];
+        config.tenant_url_domain = Some("tenants.test".into());
+    })
+}
+
+/// R5-5: a URL is never built on a central domain or on a host that resolves to another tenant,
+/// however the host was made; a tenant's own subdomain as its primary domain is fine.
+#[laravel::test(app = portal_app)]
+async fn tenant_urls_stay_on_the_tenants_own_hosts(_app: Application) {
+    let unavailable = |result: laravel::Result<String>| {
+        result.is_err_and(|error| {
+            is(&error, |error| {
+                matches!(error, TenancyError::TenantUrlUnavailable { .. })
+            })
+        })
+    };
+    let with = |key: &str, domain: &str| Team {
+        key: key.into(),
+        domain: Some(domain.into()),
+    };
+    // Another tenant's subdomain, of a central domain or of the tenant URL domain.
+    assert!(unavailable(urls::origin(&with("acme", "globex.saas.test"))));
+    assert!(unavailable(urls::origin(&with(
+        "acme",
+        "globex.tenants.test"
+    ))));
+    assert!(unavailable(urls::origin(&with(
+        "acme",
+        "x.acme.tenants.test"
+    ))));
+    // A central domain, as a primary domain or as the one a subdomain would make.
+    assert!(unavailable(urls::origin(&with("acme", "portal.saas.test"))));
+    // Its own subdomains, and a domain of its own.
+    assert_eq!(
+        urls::origin(&with("acme", "acme.saas.test")).unwrap(),
+        "https://acme.saas.test"
+    );
+    assert_eq!(
+        urls::origin(&with("acme", "ACME.tenants.test.")).unwrap(),
+        "https://acme.tenants.test"
+    );
+    assert_eq!(
+        urls::origin(&with("acme", "acme.com")).unwrap(),
+        "https://acme.com"
+    );
+    assert_eq!(
+        urls::origin(&team("acme")).unwrap(),
+        "https://acme.tenants.test"
+    );
+}
+
+fn portal_subdomain_app() -> Application {
+    app_with("https://saas.test", |config| {
+        config.central_domains = vec!["saas.test".into(), "portal.saas.test".into()];
+    })
+}
+
+/// R5-5: a key that is a central domain's first label gets no URL on it.
+#[laravel::test(app = portal_subdomain_app)]
+async fn a_key_that_names_a_central_domain_gets_no_url(_app: Application) {
+    let error = urls::origin(&team("portal")).unwrap_err();
+    assert!(error.to_string().contains("central domain"), "{error}");
+    assert_eq!(
+        urls::origin(&team("acme")).unwrap(),
+        "https://acme.saas.test"
+    );
+}

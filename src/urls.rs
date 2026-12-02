@@ -40,8 +40,10 @@ use crate::{TenancyError, Tenant, TenantKey};
 ///
 /// # Errors
 ///
-/// [`TenancyError::InvalidKey`] for an invalid key, and [`TenancyError::TenantUrlUnavailable`]
-/// when the tenant's primary domain is empty or a central domain, or no domain can be worked
+/// [`TenancyError::InvalidKey`] for an invalid or reserved key, and
+/// [`TenancyError::TenantUrlUnavailable`] when the tenant's primary domain is empty, not a host
+/// name, or another tenant's subdomain, when the host would be a central domain however it was
+/// built (a key that is a central domain's first label, say), or when no domain can be worked
 /// out.
 pub fn origin(tenant: &impl Tenant) -> laravel::Result<String> {
     let key = TenantKey::parse(tenant.tenant_key())?;
@@ -79,7 +81,41 @@ pub fn origin(tenant: &impl Tenant) -> laravel::Result<String> {
         }
         format!("{key}.{base}")
     };
+    // However the host was built, it's never a central domain or another tenant's.
+    let bare = crate::resolvers::normalize_host(&host);
+    if with_config(|config| config.is_central_domain(&bare))? {
+        return Err(unavailable(&key, "its host would be a central domain"));
+    }
+    if subdomain_of_another(&key, &bare)? {
+        return Err(unavailable(&key, "its host is another tenant's subdomain"));
+    }
     Ok(format!("{scheme}://{host}"))
+}
+
+/// Whether `host` (normalised, without a port) is a subdomain of the tenant URL domain or of a
+/// central domain whose label isn't exactly `key`: a host `SubdomainResolver` would give another
+/// tenant. Used by [`origin`] and by `TenantDomain::attach`.
+pub(crate) fn subdomain_of_another(key: &TenantKey, host: &str) -> laravel::Result<bool> {
+    let app_host = url::Url::parse(&laravel::config().app.url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase));
+    let bases = with_config(|config| {
+        let mut bases: Vec<String> = config
+            .central_domains
+            .iter()
+            .map(|domain| crate::resolvers::normalize_host(domain))
+            .collect();
+        match &config.tenant_url_domain {
+            Some(domain) => bases.push(crate::resolvers::normalize_host(domain)),
+            None => bases.extend(app_host),
+        }
+        bases
+    })?;
+    Ok(bases.iter().filter(|base| !base.is_empty()).any(|base| {
+        host.strip_suffix(base.as_str())
+            .and_then(|rest| rest.strip_suffix('.'))
+            .is_some_and(|label| !label.is_empty() && label != key.as_str())
+    }))
 }
 
 /// A primary domain, normalised, if it's a host name and not a central domain.

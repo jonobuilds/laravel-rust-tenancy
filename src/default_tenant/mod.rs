@@ -128,14 +128,22 @@ impl TenantDomain {
     /// [`TenancyError::InvalidKey`](crate::TenancyError::InvalidKey) for an invalid key,
     /// [`TenancyError::DomainNotAllowed`](crate::TenancyError::DomainNotAllowed) for an empty
     /// host, one with anything but ASCII letters, digits, `.` and `-` (attach an
-    /// internationalised domain in its punycode form, `xn--…`), or one of the
-    /// [central domains](crate::TenancyConfig::central_domains) (compared after normalising),
+    /// internationalised domain in its punycode form, `xn--…`), one of the
+    /// [central domains](crate::TenancyConfig::central_domains) (compared after normalising), or
+    /// another tenant's subdomain of a central domain or the tenant URL domain,
     /// or the insert's error, such as a domain that's taken.
     pub async fn attach(domain: &str, key: &str) -> laravel::Result<Self> {
         let key = TenantKey::parse(key)?;
         let domain = crate::resolvers::normalize_host(domain);
         if let Some(reason) = refused(&domain)? {
             return Err(crate::TenancyError::DomainNotAllowed { domain, reason }.into_error());
+        }
+        if crate::urls::subdomain_of_another(&key, &domain)? {
+            return Err(crate::TenancyError::DomainNotAllowed {
+                domain,
+                reason: "it's another tenant's subdomain of the tenant URL domain or a central domain",
+            }
+            .into_error());
         }
         Box::pin(tenancy::central(async move {
             Self::create()

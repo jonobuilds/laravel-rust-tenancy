@@ -17,6 +17,8 @@ With the `default-tenant` feature, the optional `tenant_domains` table holds the
 
 **Domains are stored and matched as lower-case ASCII only.** `TenantDomain::attach` refuses a host with anything but ASCII letters, digits, `.` and `-` with `DomainNotAllowed` (`422`): attach an internationalised domain in its punycode form (`xn--…`), which is also what browsers send as `Host`. The `domain` column has a binary collation (`utf8mb4_bin` on MySQL, `C` on PostgreSQL; SQLite compares bytes), and `find_domain` checks the row it gets back holds the host byte for byte. Without that, MySQL's default collation, which ignores case and accents, would let a tenant that stored `àcmé.test` receive every request for `acme.test`.
 
+`attach` also refuses another tenant's subdomain of a central domain or of the tenant URL domain (`globex.saas.test` for tenant `acme`), which `SubdomainResolver` would send to that tenant.
+
 A lookup you write yourself should do the same: compare the host exactly, and on MySQL give the column a binary collation.
 
 ## Behind a proxy
