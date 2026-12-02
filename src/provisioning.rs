@@ -76,18 +76,22 @@ pub(crate) struct Marker {
 pub(crate) async fn marker(connection: &AnyConnection) -> laravel::Result<Marker> {
     let driver = connection.driver();
     if table_exists(connection, driver, TABLE).await? {
-        // `*`, so a marker table from before the identity column still reads.
-        let row = connection
-            .query("SELECT * FROM tenant_provisioning WHERE id = 1")
-            .select_one()
+        // Columns by name, never `*`: SQLx's SQLite statement cache keeps a `SELECT *`'s column
+        // list from before a column was added.
+        let status = connection
+            .query("SELECT status FROM tenant_provisioning WHERE id = 1")
+            .scalar::<String>()
             .await?;
-        let status = row
-            .as_ref()
-            .and_then(|row| row.try_get::<String>("status").ok());
-        let identity = row
-            .as_ref()
-            .and_then(|row| row.try_get::<Option<String>>("identity").ok())
-            .flatten();
+        // A marker table from before the identity column has none.
+        let identity = match connection
+            .query("SELECT identity FROM tenant_provisioning WHERE id = 1")
+            .scalar::<Option<String>>()
+            .await
+        {
+            Ok(identity) => identity.flatten(),
+            Err(_) if !has_column(connection, "identity").await? => None,
+            Err(error) => return Err(error),
+        };
         return Ok(Marker {
             readiness: if status.as_deref() == Some("ready") {
                 Readiness::Ready
@@ -146,36 +150,57 @@ fn new_identity() -> String {
     format!("{:016x}{:016x}", half(), half())
 }
 
+/// Whether the marker table has `column`.
+pub(crate) async fn has_column(
+    connection: &AnyConnection,
+    column: &'static str,
+) -> laravel::Result<bool> {
+    let sql = match connection.driver() {
+        Driver::Postgres => {
+            "SELECT CAST(count(*) AS BIGINT) FROM information_schema.columns \
+             WHERE table_schema = current_schema() AND table_name = 'tenant_provisioning' \
+             AND column_name = $1"
+        }
+        Driver::MySql | Driver::MariaDb => {
+            "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() \
+             AND TABLE_NAME = 'tenant_provisioning' AND COLUMN_NAME = ?"
+        }
+        Driver::Sqlite => {
+            "SELECT count(*) FROM pragma_table_info('tenant_provisioning') WHERE name = ?"
+        }
+    };
+    Ok(connection
+        .query(sql)
+        .bind(column)
+        .scalar::<i64>()
+        .await?
+        .unwrap_or(0)
+        > 0)
+}
+
+/// Add `column` with `definition` to the marker table unless it has it. Both are the package's
+/// own constants.
+pub(crate) async fn add_column_if_missing(
+    connection: &AnyConnection,
+    column: &'static str,
+    definition: &'static str,
+) -> laravel::Result<()> {
+    if !has_column(connection, column).await? {
+        let sql = format!("ALTER TABLE tenant_provisioning ADD COLUMN {column} {definition}");
+        connection
+            .query(laravel::db::sqlx::AssertSqlSafe(sql))
+            .statement()
+            .await?;
+    }
+    Ok(())
+}
+
 /// Give the marker an identity if it has none: a database marked before identities existed, or
 /// whose marker table predates the column.
 async fn ensure_identity(connection: &AnyConnection) -> laravel::Result<()> {
     let driver = connection.driver();
-    let has_column = match driver {
-        Driver::Postgres => {
-            "SELECT CAST(count(*) AS BIGINT) FROM information_schema.columns \
-             WHERE table_schema = current_schema() AND table_name = 'tenant_provisioning' \
-             AND column_name = 'identity'"
-        }
-        Driver::MySql | Driver::MariaDb => {
-            "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() \
-             AND TABLE_NAME = 'tenant_provisioning' AND COLUMN_NAME = 'identity'"
-        }
-        Driver::Sqlite => {
-            "SELECT count(*) FROM pragma_table_info('tenant_provisioning') WHERE name = 'identity'"
-        }
-    };
-    if connection
-        .query(has_column)
-        .scalar::<i64>()
-        .await?
-        .unwrap_or(0)
-        == 0
-    {
-        connection
-            .query("ALTER TABLE tenant_provisioning ADD COLUMN identity VARCHAR(64)")
-            .statement()
-            .await?;
-    }
+    add_column_if_missing(connection, "identity", "VARCHAR(64)").await?;
+    crate::maintenance::add_columns(connection).await?;
     let fill = if driver == Driver::Postgres {
         "UPDATE tenant_provisioning SET identity = $1 WHERE id = 1 AND identity IS NULL"
     } else {
@@ -220,6 +245,9 @@ async fn create_table(connection: &AnyConnection) -> laravel::Result<()> {
              id INTEGER PRIMARY KEY CHECK (id = 1), \
              status VARCHAR(16) NOT NULL, \
              identity VARCHAR(64), \
+             maintenance_since VARCHAR(64), \
+             maintenance_message VARCHAR(1000), \
+             maintenance_retry_after BIGINT, \
              updated_at TIMESTAMPTZ NOT NULL DEFAULT now())"
         }
         Driver::MySql | Driver::MariaDb => {
@@ -227,6 +255,9 @@ async fn create_table(connection: &AnyConnection) -> laravel::Result<()> {
              id INT PRIMARY KEY CHECK (id = 1), \
              status VARCHAR(16) NOT NULL, \
              identity VARCHAR(64), \
+             maintenance_since VARCHAR(64), \
+             maintenance_message VARCHAR(1000), \
+             maintenance_retry_after BIGINT, \
              updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)"
         }
         Driver::Sqlite => {
@@ -234,6 +265,9 @@ async fn create_table(connection: &AnyConnection) -> laravel::Result<()> {
              id INTEGER PRIMARY KEY CHECK (id = 1), \
              status TEXT NOT NULL, \
              identity TEXT, \
+             maintenance_since TEXT, \
+             maintenance_message TEXT, \
+             maintenance_retry_after INTEGER, \
              updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
         }
     };
@@ -718,6 +752,61 @@ pub(crate) async fn mark_existing_ready(
             Err(error)
         }
     }
+}
+
+/// Run `work` on `tenant`'s existing database, outside its request checks (it may be not ready
+/// or in maintenance), after checking the database is the tenant's own ([`Owner::check`]).
+/// Forgets the not-ready registration the run made, so requests register the tenant afresh.
+pub(crate) async fn with_tenant_database<F>(
+    tenant: &TenantEntry,
+    operation: &'static str,
+    work: F,
+) -> laravel::Result<()>
+where
+    F: FnOnce(
+            AnyConnection,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = laravel::Result<()>> + Send>>
+        + Send
+        + 'static,
+{
+    require_database_mode(operation)?;
+    let config = with_config(Clone::clone)?;
+    let database = crate::driver::database_name(&config, tenant.key())?;
+    Box::pin(crate::protected::refuse(&config, &database)).await?;
+    if !AnyDatabaseManager::from_config()?.exists(&database).await? {
+        return Err(laravel::Error::msg(format!(
+            "the database {database} doesn't exist"
+        )));
+    }
+    let owner = Owner {
+        key: tenant.key().clone(),
+        database,
+        stored: tenant.database_identity().clone(),
+        created: false,
+        tenants: None,
+    };
+    let registration = Arc::new(Mutex::new(None::<u64>));
+    let noted = Arc::clone(&registration);
+    let result = tenant
+        .run_provisioning(Box::pin(async move {
+            *noted.lock().unwrap_or_else(PoisonError::into_inner) =
+                crate::tenancy::current_registration();
+            let connection = laravel::db::default_connection()?.outside_transaction();
+            owner.check(&marker(&connection).await?)?;
+            work(connection).await
+        }))
+        .await;
+    let generation = registration
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    if let Some(generation) = generation {
+        let connections: Arc<TenantConnections> =
+            laravel::resolve::<TenantConnections>().await?.into();
+        connections.forget_unready(tenant.connection_name(), generation);
+    }
+    result
 }
 
 /// `tenants:record-identity` for one tenant: store the identity of its existing, ready database

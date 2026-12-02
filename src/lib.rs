@@ -57,6 +57,7 @@ mod error;
 pub mod impersonation;
 pub mod jobs;
 mod key;
+pub mod maintenance;
 pub mod middleware;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
 pub mod migrations;
@@ -103,4 +104,7 @@ mod doc_pages {
 
     #[doc = include_str!("../docs/features/storage.md")]
     struct Storage;
+
+    #[doc = include_str!("../docs/features/maintenance.md")]
+    struct Maintenance;
 }

@@ -443,6 +443,17 @@ pub enum TenancyError {
         database: String,
     },
 
+    /// The tenant is in maintenance (`tenants:down`). Renders as `503`, like
+    /// [`TenantNotReady`](Self::TenantNotReady), but is its own error: the tenant is provisioned,
+    /// and an operator took it down on purpose.
+    #[error("tenant `{key}` is down for maintenance")]
+    TenantInMaintenance {
+        /// The tenant's key.
+        key: String,
+        /// How many seconds clients should wait, if the operator said.
+        retry_after: Option<u64>,
+    },
+
     /// A tenant storage path would leave the tenant's directory: empty, absolute, with an empty,
     /// `.` or `..` segment, a backslash or a control character.
     #[error("`{path}` isn't a path inside the tenant's storage")]
@@ -581,7 +592,9 @@ impl TenancyError {
             | Self::SignedUrlTenantMismatch
             | Self::ImpersonationRefused { .. }
             | Self::InvalidSignature => StatusCode::FORBIDDEN,
-            Self::TenantNotReady { .. } => StatusCode::SERVICE_UNAVAILABLE,
+            Self::TenantNotReady { .. } | Self::TenantInMaintenance { .. } => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             Self::DatabaseExists { .. } | Self::AlreadyProvisioned { .. } => StatusCode::CONFLICT,
             Self::DomainNotAllowed { .. } | Self::InvalidRedirectPath { .. } => {
                 StatusCode::UNPROCESSABLE_ENTITY

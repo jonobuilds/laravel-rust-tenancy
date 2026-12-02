@@ -14,6 +14,8 @@
 //! | `tenants:record-identity --tenant=KEY \| --all` | Store existing databases' identities on tenant rows (for upgrades to beta.4) |
 //! | `tenants:create-database [--tenant=KEY] [--migrate]` | Create missing tenant databases, then optionally migrate |
 //! | `tenants:drop-database --tenant=KEY --force` | Drop one tenant's database |
+//! | `tenants:down [--tenant=KEY] [--message=TEXT] [--retry=SECONDS]` | Put tenants into maintenance |
+//! | `tenants:up [--tenant=KEY]` | Bring tenants out of maintenance |
 //! | `tenants:doctor` | List tenant tables that also exist in the central database, and orphaned tenant databases |
 //!
 //! `tenants:create-database --migrate` is safe to run again after a partial failure: databases
@@ -295,6 +297,70 @@ impl RecordTenantIdentities {
             }
         }
         Ok(summary.finish(console, "Checked"))
+    }
+}
+
+/// Put tenants into maintenance: every request gets `503` (`TenantInMaintenance`) before any
+/// tenant code runs, and their queued jobs are released instead of run. Database-per-tenant mode
+/// only; the state is kept in each tenant's database.
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:down")]
+pub struct TenantsDown {
+    #[command(flatten)]
+    selection: Selection,
+    /// A message for operators, kept with the state and logged with the error.
+    #[arg(long)]
+    message: Option<String>,
+    /// How many seconds clients should wait, and released jobs wait before they're tried again
+    /// (60 when unset).
+    #[arg(long, value_name = "SECONDS")]
+    retry: Option<u64>,
+}
+
+#[command]
+impl TenantsDown {
+    async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
+        require_database_mode("tenants:down")?;
+        let mut maintenance = crate::maintenance::Maintenance::new();
+        maintenance.message.clone_from(&self.message);
+        maintenance.retry_after = self.retry;
+        let mut targets = Targets::new(&tenants, &self.selection)?;
+        let mut summary = Summary::default();
+        while let Some(chunk) = targets.next_chunk().await? {
+            for tenant in chunk {
+                let result = Box::pin(crate::maintenance::down(&tenant, maintenance.clone()))
+                    .await
+                    .map(|()| "down for maintenance".to_owned());
+                summary.record(console, tenant.key(), result);
+            }
+        }
+        Ok(summary.finish(console, "Took down"))
+    }
+}
+
+/// Bring tenants out of maintenance.
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:up")]
+pub struct TenantsUp {
+    #[command(flatten)]
+    selection: Selection,
+}
+
+#[command]
+impl TenantsUp {
+    async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
+        require_database_mode("tenants:up")?;
+        let mut targets = Targets::new(&tenants, &self.selection)?;
+        let mut summary = Summary::default();
+        while let Some(chunk) = targets.next_chunk().await? {
+            for tenant in chunk {
+                let result = Box::pin(crate::maintenance::up(&tenant))
+                    .await
+                    .map(|was| if was { "up" } else { "wasn't down" }.to_owned());
+                summary.record(console, tenant.key(), result);
+            }
+        }
+        Ok(summary.finish(console, "Brought up"))
     }
 }
 

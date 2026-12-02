@@ -224,7 +224,10 @@ impl From<JobTenant> for Stored {
 /// context payload.
 ///
 /// When the finder no longer knows the tenant, the job **fails for good** with
-/// [`TenancyError::TenantNotFound`], without running and without retries.
+/// [`TenancyError::TenantNotFound`], without running and without retries. When the tenant is in
+/// [maintenance](crate::maintenance), the job is **released** back onto its queue for the
+/// maintenance's `retry_after` (60 seconds when unset), without running or failing; a release
+/// counts as an attempt.
 ///
 /// See the [module example](self).
 pub struct TenantAware<F> {
@@ -260,6 +263,15 @@ impl<F: TenantFinder> Middleware for TenantAware<F> {
             return Ok(());
         };
 
-        tenancy::run(&tenant, next.run()).await?
+        tenancy::run(&tenant, async {
+            // A tenant in maintenance: back onto the queue, neither run nor failed.
+            if let Some(maintenance) = crate::maintenance::current().await? {
+                let seconds = i64::try_from(maintenance.release_delay()).unwrap_or(60);
+                attempt.release(laravel::time::ToSpan::seconds(seconds));
+                return Ok(());
+            }
+            next.run().await
+        })
+        .await?
     }
 }
