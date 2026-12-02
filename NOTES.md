@@ -238,6 +238,20 @@ Test-only: the tests use the documented `laravel::queue::tables!` (`laravel-rust
 
 Undocumented framework *behaviour* the package relies on (rather than APIs) is listed under "Framework details relied on" above, and in the second-review notes.
 
+## When `WithoutOverlapping` lands (laravel/rust-framework#388)
+
+As of 2nd December 2026 the pull request adding the `WithoutOverlapping` job middleware is open and not merged, and 0.1.3 doesn't have it, so nothing was built. When it lands: **`TenantAware` must run before it**, that is, come first (outermost) in the job's middleware group:
+
+```rust
+fn middleware(&self) -> MiddlewareGroup {
+    MiddlewareGroup::new()
+        .with(TenantAware::new(&self.tenant, Teams))   // first: re-enters the tenant
+        .with(WithoutOverlapping::new(self.import_id)) // then: its lock is in the tenant's cache segment
+}
+```
+
+The overlap lock is a cache lock. Taken inside the tenant scope, it goes through `TenantStore` and is named `tenant:{key}:…`, so two tenants' jobs with the same overlap key don't block each other. Taken before `TenantAware`, it's in the central segment: one tenant's job would hold up another's, and a release could free another tenant's lock. Re-check the order against the merged API (and whether it releases in a `failed` path, which job middleware doesn't wrap), add a test with two tenants and the same key, and say it in the README's queued-jobs section.
+
 ## Re-pin to 0.1.3, and departures from the package development guide
 
 **What 0.1.3 changed.** Compared file by file with 0.1.2, every crate's `src/` is identical. The only differences are version numbers in the manifests and the umbrella crate's `docs/` directory, which 0.1.2 excluded from the package. No connection-pool, model-update or dependency change is in 0.1.3; if those were expected, they are in a later release (0.1.4 is published). The full suite passes on 0.1.3, and the hidden-API table above still holds line for line.
