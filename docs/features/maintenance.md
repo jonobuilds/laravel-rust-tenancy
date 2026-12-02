@@ -32,6 +32,10 @@ The state is read with the readiness marker, so `check_tenant_readiness = false`
 
 `tenants:migrate-fresh` keeps the state: a tenant that was down is down in its new database, with the same message and retry, before it's migrated or seeded, until `tenants:up`.
 
+::: warning Maintenance is a courtesy to a cooperating tenant, not a control over a hostile one
+The state lives in the tenant's own database, which code running as the tenant can write. Tenant code with raw SQL or DDL there (its own, or an injection) can clear the state, or add a trigger on `tenant_provisioning` that clears it whenever it's written: `tenants:down` then succeeds, the process that ran it refuses the tenant, and every other process keeps serving it. The same goes for readiness, which lives in the same marker. To suspend a tenant against its will, refuse it centrally (from its row, in your own middleware) rather than with maintenance mode. A tenant can only keep itself up this way; it can't affect another tenant. See [Known limits](/project/known-limits#database-per-tenant).
+:::
+
 Markers made by 0.1.0-beta.4 have the columns from the start. An older marker gets them the first time the tenant goes down, or when `tenants:migrate` next marks it; until then it simply isn't down.
 
 ## From code

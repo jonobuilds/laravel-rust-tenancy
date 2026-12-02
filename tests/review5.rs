@@ -520,7 +520,7 @@ fn immunity_trigger() -> Vec<&'static str> {
 /// `check_tenant_maintenance_per_request`. A tenant taken down on purpose (to suspend it, or
 /// while it's restored) stays up.
 #[laravel::test(app = plain_app)]
-#[ignore = "R5-3: fails on PostgreSQL, MySQL and SQLite"]
+#[ignore = "R5-3: documented, not fixed (known limits): the state lives where the tenant can write it"]
 async fn r5_3_a_tenant_makes_itself_immune_to_maintenance_with_a_trigger(app: Application) {
     let Some(url) = database_url("r5_3") else {
         return;
