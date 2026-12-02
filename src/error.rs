@@ -50,6 +50,15 @@ pub enum TenancyError {
     #[error("this route isn't available on this host")]
     WrongDomain,
 
+    /// The request's host can't be read unambiguously: it carries more than one `Host` header,
+    /// or, with [`HostSource::ForwardedHost`](crate::HostSource::ForwardedHost), more than one
+    /// `X-Forwarded-Host` value. Renders as `400`.
+    #[error("the request carries more than one `{header}` value")]
+    AmbiguousHost {
+        /// The header.
+        header: &'static str,
+    },
+
     /// A central-only route was reached, but no central domains are configured, so the package
     /// can't tell central requests apart.
     #[error("`EnsureCentral` needs `TenancyConfig::central_domains` to be set")]
@@ -520,6 +529,7 @@ impl TenancyError {
             Self::TenantNotReady { .. } => StatusCode::SERVICE_UNAVAILABLE,
             Self::DatabaseExists { .. } | Self::AlreadyProvisioned { .. } => StatusCode::CONFLICT,
             Self::DomainNotAllowed { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::AmbiguousHost { .. } => StatusCode::BAD_REQUEST,
             Self::InvalidKey { .. }
             | Self::ReservedKey { .. }
             | Self::TenantNotFound

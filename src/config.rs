@@ -119,6 +119,10 @@ pub struct TenancyConfig {
     /// `mail`, `ftp`, `static`, `assets`, `cdn`, `status`, `docs` and `central`. Each entry is
     /// compared with the key exactly; keys are lower case.
     pub reserved_keys: Vec<String>,
+    /// Where resolvers and central-domain checks read the request's host. The default is
+    /// [`HostSource::Host`]: the `Host` header, whatever proxy is trusted. See
+    /// [`resolvers::request_host`](crate::resolvers::request_host).
+    pub host_source: HostSource,
 }
 
 impl Default for TenancyConfig {
@@ -157,6 +161,7 @@ impl Default for TenancyConfig {
             ]
             .map(String::from)
             .to_vec(),
+            host_source: HostSource::Host,
         }
     }
 }
@@ -343,4 +348,34 @@ pub enum Unresolved {
     NotFound,
     /// Continue as the central application, with no tenant.
     Central,
+}
+
+/// Where the package reads the host that chooses the tenant and decides whether a request is
+/// central.
+///
+/// `trust_proxies` in Laravel is for the scheme: it makes `X-Forwarded-Proto` count, so URLs
+/// and secure cookies are right behind a TLS-terminating proxy. It also makes the framework's
+/// `Request::host()` follow `X-Forwarded-Host`, which many proxies pass through from the client
+/// unchanged. The package therefore ignores forwarded hosts unless the application opts in.
+///
+/// ```
+/// use laravel_rust_tenancy::HostSource;
+///
+/// assert_eq!(HostSource::default(), HostSource::Host);
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HostSource {
+    /// The default. The request's `Host` header (or, over HTTP/2, its `:authority`), ignoring
+    /// `X-Forwarded-Host` even when a proxy is trusted. The proxy must pass `Host` through:
+    /// nginx's `proxy_set_header Host $host;`, which load balancers do by default.
+    #[default]
+    Host,
+    /// The first `X-Forwarded-Host` from a trusted proxy, falling back to `Host`, as the
+    /// framework's `Request::host()` reads it. Choose it only when every proxy in front of the
+    /// application **overwrites** `X-Forwarded-Host`. A request carrying more than one
+    /// forwarded-host value (two headers, or a comma-separated list) is refused with
+    /// [`TenancyError::AmbiguousHost`](crate::TenancyError::AmbiguousHost), because a proxy that
+    /// appends instead of overwriting leaves the client's value first.
+    ForwardedHost,
 }

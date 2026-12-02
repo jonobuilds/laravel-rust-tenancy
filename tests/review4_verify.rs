@@ -979,9 +979,17 @@ mod http {
     }
 
     fn app(trust_local_proxy: bool) -> Application {
-        support::database_builder(&support::unreachable_url(), |config| {
+        app_reading(trust_local_proxy, laravel_rust_tenancy::HostSource::Host)
+    }
+
+    fn app_reading(
+        trust_local_proxy: bool,
+        host_source: laravel_rust_tenancy::HostSource,
+    ) -> Application {
+        support::database_builder(&support::unreachable_url(), move |config| {
             config.mode = Mode::SingleDatabase;
             config.central_domains = vec!["saas.test".into()];
+            config.host_source = host_source;
         })
         .replace_env(Env::from_iter([
             ("APP_ENV", "local"),
@@ -1127,7 +1135,6 @@ mod http {
     ///
     /// The test client connects from 127.0.0.1, as a local proxy does.
     #[laravel::test(app = trusting_app)]
-    #[ignore = "V-8: fails on every driver (it doesn't use the database)"]
     async fn v8_a_forwarded_host_through_a_trusted_proxy_chooses_the_tenant(app: Application) {
         let mut chosen = Vec::new();
         for (path, forwarded) in [
@@ -1153,5 +1160,32 @@ mod http {
             }
         }
         assert!(chosen.is_empty(), "{chosen:#?}");
+    }
+
+    fn forwarding_app() -> Application {
+        app_reading(true, laravel_rust_tenancy::HostSource::ForwardedHost)
+    }
+
+    /// The fix for V-8, opted in: with `HostSource::ForwardedHost` a single forwarded host from
+    /// a trusted proxy chooses the tenant, and a request carrying more than one forwarded-host
+    /// value is refused with `400` (two headers: the unit tests in `src/resolvers.rs`).
+    #[laravel::test(app = forwarding_app)]
+    async fn fixes_v8_the_forwarded_host_is_opt_in_and_must_be_single(app: Application) {
+        app.get("http://internal.local/whoami")
+            .header("x-forwarded-host", "acme.saas.test")
+            .await
+            .assert_status(200)
+            .assert_see("acme");
+        app.get("http://internal.local/central-only")
+            .header("x-forwarded-host", "saas.test")
+            .await
+            .assert_status(200)
+            .assert_see("central");
+        for path in ["/whoami", "/by-domain", "/central-only"] {
+            app.get(format!("http://acme.saas.test{path}"))
+                .header("x-forwarded-host", "globex.saas.test, acme.saas.test")
+                .await
+                .assert_status(400);
+        }
     }
 }

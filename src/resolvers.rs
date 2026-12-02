@@ -11,7 +11,7 @@ use std::num::NonZeroUsize;
 use laravel::http::Request;
 
 use crate::config::with_config;
-use crate::{TenancyError, Tenant, TenantKey};
+use crate::{HostSource, TenancyError, Tenant, TenantKey};
 
 /// A host in the one form every resolver and central-domain check compares: ASCII lowercase,
 /// without a port, and without the trailing dot that DNS allows (`example.com.` is
@@ -41,6 +41,100 @@ pub fn normalize_host(host: &str) -> String {
         .strip_suffix('.')
         .unwrap_or(without_port)
         .to_ascii_lowercase()
+}
+
+/// The host that chooses the tenant and decides whether `request` is central, as every
+/// resolver and central-domain check in the package reads it, normalised by [`normalize_host`].
+///
+/// By default ([`HostSource::Host`]) it is the `Host` header, or the URI's authority when there
+/// is none (HTTP/2), and `X-Forwarded-Host` is ignored even when a proxy is trusted. With
+/// [`HostSource::ForwardedHost`] it is the framework's `Request::host()`, which follows a trusted
+/// proxy's `X-Forwarded-Host`. A host that isn't a valid host name, IP literal and port reads as
+/// the empty string, which no tenant and no central domain matches.
+///
+/// Use it in a custom resolver that reads the host.
+///
+/// # Errors
+///
+/// [`TenancyError::AmbiguousHost`] (`400`) when the request has more than one `Host` header, or,
+/// with [`HostSource::ForwardedHost`], more than one `X-Forwarded-Host` value.
+pub fn request_host(request: &Request) -> laravel::Result<String> {
+    let source = laravel::config()
+        .get::<crate::TenancyConfig>()
+        .map_or(HostSource::Host, |config| config.host_source);
+
+    host_from_headers(
+        request.headers(),
+        request
+            .uri()
+            .authority()
+            .map(laravel::axum::http::uri::Authority::as_str),
+        source,
+        || request.host(),
+    )
+}
+
+fn host_from_headers(
+    headers: &laravel::http::HeaderMap,
+    authority: Option<&str>,
+    source: HostSource,
+    framework_host: impl FnOnce() -> String,
+) -> laravel::Result<String> {
+    use laravel::http::header::HOST;
+
+    if source == HostSource::ForwardedHost {
+        let mut values = headers.get_all("x-forwarded-host").iter();
+        let first = values.next();
+        if values.next().is_some() || first.is_some_and(|value| value.as_bytes().contains(&b',')) {
+            return Err(TenancyError::AmbiguousHost {
+                header: "X-Forwarded-Host",
+            }
+            .into_error());
+        }
+
+        return Ok(normalize_host(&framework_host()));
+    }
+
+    let mut hosts = headers.get_all(HOST).iter();
+    let header = hosts.next();
+    if hosts.next().is_some() {
+        return Err(TenancyError::AmbiguousHost { header: "Host" }.into_error());
+    }
+    let host = match header {
+        Some(value) => value.to_str().ok(),
+        None => authority,
+    };
+
+    Ok(host
+        .filter(|host| is_valid_host(host))
+        .map_or_default(normalize_host))
+}
+
+/// A host name or IP literal, with an optional port: nothing a URL could read differently, such
+/// as `user@host` or a path.
+fn is_valid_host(value: &str) -> bool {
+    let (name, port) = match value.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((ip, port)) if ip.parse::<std::net::Ipv6Addr>().is_ok() => (None, port),
+            _ => return false,
+        },
+        None => match value.rfind(':') {
+            Some(colon) => (Some(&value[..colon]), &value[colon..]),
+            None => (Some(value), ""),
+        },
+    };
+    let port_ok = port.is_empty()
+        || port.strip_prefix(':').is_some_and(|digits| {
+            !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+        });
+    let name_ok = name.is_none_or(|name| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_'))
+    });
+
+    port_ok && name_ok
 }
 
 /// Reads a tenant key from a request.
@@ -428,12 +522,13 @@ impl TenantResolver for SubdomainResolver {
         &self,
         request: &Request,
     ) -> impl Future<Output = laravel::Result<Option<String>>> + Send {
-        let host = request.host();
-        let key = if self.central_domains.is_some() {
-            Ok(self.key_for_host(&host, &[]))
-        } else {
-            with_config(|config| self.key_for_host(&host, &config.central_domains))
-        };
+        let key = request_host(request).and_then(|host| {
+            if self.central_domains.is_some() {
+                Ok(self.key_for_host(&host, &[]))
+            } else {
+                with_config(|config| self.key_for_host(&host, &config.central_domains))
+            }
+        });
 
         std::future::ready(key)
     }
@@ -477,7 +572,7 @@ where
     Fut: Future<Output = laravel::Result<Option<String>>> + Send,
 {
     async fn resolve(&self, request: &Request) -> laravel::Result<Option<String>> {
-        (self.lookup)(normalize_host(&request.host())).await
+        (self.lookup)(request_host(request)?).await
     }
 }
 
@@ -565,5 +660,108 @@ impl TenantResolver for PathResolver {
         request: &Request,
     ) -> impl Future<Output = laravel::Result<Option<String>>> + Send {
         std::future::ready(Ok(Self::key_for_path(request.path())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use laravel::http::{HeaderMap, HeaderValue};
+
+    use super::host_from_headers;
+    use crate::{HostSource, TenancyError};
+
+    fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.append(*name, HeaderValue::from_str(value).unwrap());
+        }
+        map
+    }
+
+    fn ambiguous(result: laravel::Result<String>) -> bool {
+        result.is_err_and(|error| {
+            matches!(
+                error.downcast_ref::<TenancyError>(),
+                Some(TenancyError::AmbiguousHost { .. })
+            )
+        })
+    }
+
+    fn never() -> String {
+        unreachable!("the framework's host is read only for HostSource::ForwardedHost")
+    }
+
+    #[test]
+    fn the_host_header_is_read_and_forwarded_hosts_are_ignored() {
+        let map = headers(&[
+            ("host", "Acme.Saas.test:8080"),
+            ("x-forwarded-host", "globex.saas.test"),
+        ]);
+        assert_eq!(
+            host_from_headers(&map, None, HostSource::Host, never).unwrap(),
+            "acme.saas.test"
+        );
+        assert_eq!(
+            host_from_headers(
+                &HeaderMap::new(),
+                Some("acme.saas.test"),
+                HostSource::Host,
+                never
+            )
+            .unwrap(),
+            "acme.saas.test"
+        );
+        for bad in [
+            "user@acme.saas.test",
+            "acme.saas.test/x",
+            "acme saas",
+            "[nope]",
+            "a:b:c",
+            "acme.saas.test:",
+            "",
+        ] {
+            let map = headers(&[("host", bad)]);
+            assert_eq!(
+                host_from_headers(&map, None, HostSource::Host, never).unwrap(),
+                "",
+                "{bad}"
+            );
+        }
+        let two = headers(&[("host", "acme.saas.test"), ("host", "globex.saas.test")]);
+        assert!(ambiguous(host_from_headers(
+            &two,
+            None,
+            HostSource::Host,
+            never
+        )));
+    }
+
+    #[test]
+    fn a_forwarded_host_counts_only_when_single() {
+        let one = headers(&[("host", "internal"), ("x-forwarded-host", "acme.saas.test")]);
+        assert_eq!(
+            host_from_headers(&one, None, HostSource::ForwardedHost, || {
+                "Acme.saas.test".into()
+            })
+            .unwrap(),
+            "acme.saas.test"
+        );
+        let list = headers(&[("x-forwarded-host", "globex.saas.test, acme.saas.test")]);
+        assert!(ambiguous(host_from_headers(
+            &list,
+            None,
+            HostSource::ForwardedHost,
+            String::new
+        )));
+        let two = headers(&[
+            ("x-forwarded-host", "globex.saas.test"),
+            ("x-forwarded-host", "acme.saas.test"),
+        ]);
+        assert!(ambiguous(host_from_headers(
+            &two,
+            None,
+            HostSource::ForwardedHost,
+            String::new
+        )));
     }
 }

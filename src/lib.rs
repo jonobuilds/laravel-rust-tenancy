@@ -76,7 +76,7 @@ mod tenant_guard;
 ))]
 pub mod testing;
 
-pub use config::{CentralTableRule, Mode, TenancyConfig, Unresolved};
+pub use config::{CentralTableRule, HostSource, Mode, TenancyConfig, Unresolved};
 pub use directory::{TenantEntry, TenantWalk, Tenants};
 pub use error::TenancyError;
 pub use key::TenantKey;

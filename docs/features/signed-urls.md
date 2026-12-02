@@ -31,6 +31,6 @@ The framework's way to fix it is to trust the proxy, as its deployment guide say
 })
 ```
 
-Then signed URLs say `https://` and verify. Links signed before the change, with `http://`, stop verifying. Locally behind Herd the proxy is `127.0.0.1`; see [Local development with Herd](/guide/local-development-with-herd#https). The example app reads the list from `TRUSTED_PROXIES`.
+Then signed URLs say `https://` and verify. Links signed before the change, with `http://`, stop verifying. Locally behind Herd the proxy is `127.0.0.1`; see [Local development with Herd](/guide/local-development-with-herd#https). The example app reads the list from `TRUSTED_PROXIES`. Trusting a proxy doesn't change which tenant a request is for: the package reads the `Host` header, so the proxy must pass it through. See [Behind a proxy](/features/custom-domains#behind-a-proxy).
 
 Outside a request (a queued job, a command), the framework signs with `APP_URL`'s scheme and host. With subdomain or domain tenants that host is the central one, not the tenant's, so sign tenant URLs during a tenant's request.

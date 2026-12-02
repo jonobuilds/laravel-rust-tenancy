@@ -38,6 +38,7 @@
 
 - **The `Host` header is passed through unchanged**: `saas.test`, `acme.saas.test` and `globex.saas.test` reach the app as they are, so `SubdomainResolver` resolves `acme.saas.test` to `acme` with the central domain set to `saas.test`.
 - Herd adds **`X-Real-IP`**, and **`X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host`**. The framework drops the `X-Forwarded-*` headers before your code sees them, because it trusts no proxy until you tell it to (see [HTTPS](#https)). Requests come from `127.0.0.1`.
+- The package chooses the tenant from the `Host` header, never from `X-Forwarded-Host`, whether or not Herd is trusted. Herd's nginx sets `proxy_set_header Host $host;`, so that's the host the browser asked for.
 - Herd's nginx answers hosts it doesn't serve with its own `404`, so they never reach the app.
 - **`www.saas.test` reaches the app too**, as a subdomain like any other. `www` is one of the package's [reserved keys](/database/creating-and-removing-tenants#reserved-keys), so it never resolves as a tenant: it's a `404`. Add it to `TENANCY_CENTRAL_DOMAINS` if you want it central.
 
@@ -59,6 +60,8 @@ Herd terminates TLS in nginx and talks to the app over plain HTTP from `127.0.0.
 ```
 
 The example app does this when `TRUSTED_PROXIES=127.0.0.1` is in its `.env`. Trust `127.0.0.1` only where the app listens on the loopback address behind Herd; in production, trust your load balancer's addresses instead.
+
+Trusting the proxy is for the scheme. It doesn't change which tenant a request is for: the package reads the `Host` header, which Herd passes through. Leave `TenancyConfig::host_source` at its default. In production the proxy must pass `Host` through as Herd does; see [Behind a proxy](/features/custom-domains#behind-a-proxy) for nginx and load balancers.
 
 ### Tenant signed URLs over HTTPS
 
