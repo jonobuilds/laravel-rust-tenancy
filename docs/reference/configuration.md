@@ -1,0 +1,59 @@
+# Configuration
+
+The package's settings are the `TenancyConfig` section. `TenancyServiceProvider` sets the defaults. Change them in the application's config, which runs after the provider's:
+
+```rust
+let app = Application::configure()
+    .with_providers(|providers| {
+        providers.add(TenancyServiceProvider);
+    })
+    .with_config(|config, _env| {
+        let tenancy = config.section_mut::<TenancyConfig>();
+        tenancy.mode = Mode::Database;
+        tenancy.central_domains = vec!["example.com".into()];
+    })
+    .create();
+```
+
+The package reads no environment variables. Tenancy settings (mode, central connection, prefix, rules) are deployment structure, set in `src/app.rs`, not per-environment secrets.
+
+## `TenancyConfig`
+
+| Field | Default | What it does |
+|---|---|---|
+| `mode` | `Mode::Database` | How tenants are isolated: `Mode::Database` (each tenant has its own database, reached through its own connection) or `Mode::SingleDatabase` (tenants share one database, and rows carry a tenant column). See [Single-database mode](/single-database) |
+| `central_domains` | empty | Hosts that serve the central application rather than a tenant, such as `example.com` |
+| `central_connection` | `None` | The connection that holds central data, such as the tenants table, sessions and jobs. `None` uses the application's default connection |
+| `template_connection` | `"tenant_template"` | In database-per-tenant mode, the connection that tenant connections copy, with the database name swapped. See [Connections](/database/connections) |
+| `database_prefix` | `"tenant_"` | In database-per-tenant mode, the prefix of every tenant database's name: tenant `acme` uses database `tenant_acme`. `PostgresDatabaseManager::from_config` also refuses to create or drop any database whose name doesn't start with it. Must not be empty in this mode |
+| `verify_tenant_database` | `true` | In database-per-tenant mode, whether a tenant's connection is checked on first registration: the package connects once and fails with `DatabaseMismatch` unless the server reports the tenant's database. Turn it off only in tests that register connections without a server |
+| `tenant_tables` | empty | Tables that exist only in tenant databases, in addition to the tables of models declared with `tenant_model!` or `belongs_to_tenant!`. List tables reached only through raw SQL here |
+| `shared_tables` | empty | Tenant tables whose name also exists in the central database on purpose, such as `users`. `CentralTableRule::Always` doesn't refuse them on the central connection. `CentralTableRule::WhileInTenantScope` ignores this list |
+| `central_table_rule` | `CentralTableRule::WhileInTenantScope` | In database-per-tenant mode, when a query on the central connection that names a tenant table is refused. See [the central-connection rule](/database/tenant-tables#the-central-connection-rule) |
+| `tenant_column` | `"tenant_id"` | In single-database mode, the column that holds the tenant key |
+| `connection_cache_size` | 100 | The most idle tenant connections kept registered at once. See [Connections](/database/connections#connection-cache-size-bounds-idle-connections-not-open-connections) |
+| `unresolved` | `Unresolved::NotFound` | What a request for an unknown tenant gets: `Unresolved::NotFound` responds `404`, `Unresolved::Central` continues as the central application, with no tenant |
+| `tenant_cache_drivers` | empty | Cache drivers the application registered that keep tenants' keys apart, such as its own driver that returns a `TenantStore`. The package's own `tenancy-memory` and `tenancy-redis` drivers always count. Read by the default-cache boot check in database-per-tenant mode |
+| `allow_shared_default_cache` | `false` | Lets a database-per-tenant application boot with a default cache store that doesn't keep tenants' keys apart. Set it only when nothing tenant-specific uses the default store. See [Cache, locks and rate limits](/features/cache) |
+
+## `RedisStoreSettings`
+
+The settings of a `tenancy-redis` cache store (the `redis` feature):
+
+| Field | Default | What it does |
+|---|---|---|
+| `connection` | `"cache"` | The Redis connection for values |
+| `lock_connection` | `"default"` | The Redis connection for locks |
+| `prefix` | empty | The prefix of every key the store writes. `flush` deletes only keys with this prefix, so it must not be empty. Empty means the application's cache prefix |
+
+```rust
+config.cache.add_store("tenant", StoreConfig::custom(cache::REDIS_DRIVER).settings(RedisStoreSettings {
+    prefix: "my_app_tenancy:".into(),
+    ..RedisStoreSettings::default()
+}));
+config.cache.default = "tenant".into();
+```
+
+## Framework settings the boot check requires
+
+In database-per-tenant mode the application refuses to boot unless every database-backed framework driver is pinned to the central connection, and the default cache store keeps tenants apart. See [Pinning central drivers](/database/pinning-central-drivers) and [Cache, locks and rate limits](/features/cache).

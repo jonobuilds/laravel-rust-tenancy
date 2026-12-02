@@ -1,0 +1,108 @@
+import { defineConfig } from 'vitepress'
+
+const repo = 'https://github.com/jonobuilds/laravel-rust-tenancy'
+
+export default defineConfig({
+  title: 'laravel-rust-tenancy',
+  description: 'Unofficial multi-tenancy for Laravel Rust: a PostgreSQL database per tenant, checked on every query, failing closed.',
+  base: '/laravel-rust-tenancy/',
+  lang: 'en-GB',
+  cleanUrls: true,
+  lastUpdated: true,
+
+  head: [
+    ['link', { rel: 'icon', type: 'image/svg+xml', href: '/laravel-rust-tenancy/favicon.svg' }],
+  ],
+
+  markdown: {
+    theme: { light: 'github-light', dark: 'github-dark' },
+  },
+
+  themeConfig: {
+    logo: { light: '/logo.svg', dark: '/logo-dark.svg', alt: 'laravel-rust-tenancy' },
+
+    nav: [
+      { text: 'Guide', link: '/guide/introduction', activeMatch: '/guide/' },
+      { text: 'Reference', link: '/reference/configuration', activeMatch: '/reference/' },
+      { text: 'Changelog', link: '/project/changelog' },
+      {
+        text: '0.1.0-beta.1',
+        items: [
+          { text: 'Upgrade guide', link: '/project/upgrade-guide' },
+          { text: 'crates.io', link: 'https://crates.io/crates/laravel-rust-tenancy' },
+          { text: 'docs.rs', link: 'https://docs.rs/laravel-rust-tenancy' },
+        ],
+      },
+    ],
+
+    sidebar: [
+      {
+        text: 'Guide',
+        items: [
+          { text: 'Introduction', link: '/guide/introduction' },
+          { text: 'Installation', link: '/guide/installation' },
+          { text: 'Quick start', link: '/guide/quick-start' },
+          { text: 'How isolation works', link: '/guide/how-isolation-works' },
+        ],
+      },
+      {
+        text: 'Database per tenant',
+        items: [
+          { text: 'Connections', link: '/database/connections' },
+          { text: 'Pinning central drivers', link: '/database/pinning-central-drivers' },
+          { text: 'Tenant tables and the central rule', link: '/database/tenant-tables' },
+          { text: 'Migrations and console commands', link: '/database/migrations' },
+        ],
+      },
+      {
+        text: 'Features',
+        items: [
+          { text: 'Resolvers and middleware', link: '/features/resolvers-and-middleware' },
+          { text: 'Sessions', link: '/features/sessions' },
+          { text: 'Queued jobs', link: '/features/queued-jobs' },
+          { text: 'Cache, locks and rate limits', link: '/features/cache' },
+          { text: 'Signed URLs', link: '/features/signed-urls' },
+          { text: 'Custom domains', link: '/features/custom-domains' },
+          { text: 'Testing', link: '/features/testing' },
+        ],
+      },
+      {
+        text: 'Single database (experimental)',
+        items: [{ text: 'Single-database mode', link: '/single-database' }],
+      },
+      {
+        text: 'Reference',
+        items: [
+          { text: 'Configuration', link: '/reference/configuration' },
+          { text: 'Errors', link: '/reference/errors' },
+          { text: 'Console commands', link: '/reference/console-commands' },
+          { text: 'Version pairing', link: '/reference/version-pairing' },
+        ],
+      },
+      {
+        text: 'Project',
+        items: [
+          { text: 'Known limits', link: '/project/known-limits' },
+          { text: 'Security reviews', link: '/project/security-reviews' },
+          { text: 'Upgrade guide', link: '/project/upgrade-guide' },
+          { text: 'Changelog', link: '/project/changelog' },
+        ],
+      },
+    ],
+
+    socialLinks: [{ icon: 'github', link: repo }],
+
+    search: { provider: 'local' },
+
+    editLink: {
+      pattern: `${repo}/edit/main/docs/:path`,
+      text: 'Edit this page on GitHub',
+    },
+
+    outline: { level: [2, 3] },
+
+    footer: {
+      message: 'An unofficial package, not affiliated with or endorsed by Laravel. Released under the MIT licence.',
+    },
+  },
+})

@@ -1,0 +1,30 @@
+# Known limits
+
+What the package can't check or prevent in v0.1, collected in one place. Each links to where it's explained.
+
+## Both modes
+
+- **Queued mail and notifications can't be made tenant-aware** in this framework version. Send them from a `TenantAware` job. See [Queued jobs](/features/queued-jobs).
+- **Job model fields** are reloaded by the framework on the central connection before job middleware runs. Use `TenantRef<M>`. See [Model fields: use `TenantRef<M>`](/features/queued-jobs#model-fields-use-tenantref-m).
+- **Debounced jobs** dispatched inside a tenant scope aren't debounced. Nothing crosses tenants. See [Queued jobs](/features/queued-jobs).
+- **Streamed response bodies and spawned tasks** don't carry the tenant unless you wrap them in `tenancy::stream` or start them with `tenancy::spawn`. In database-per-tenant mode an unwrapped one fails closed. See [Essentials](/guide/how-isolation-works#essentials).
+- **Native SQLx queries** through `laravel::db::sqlx` aren't seen by `before_executing`, so they bypass both query guards and the execution-time scope check.
+- **`HeaderResolver` trusts a header the client chooses.** Use it only behind authentication that checks the caller may act for that tenant. See [Resolvers and middleware](/features/resolvers-and-middleware#headerresolver).
+- **`tenants:run`** (running another command for each tenant) is deferred to 0.2.
+
+## Database per tenant
+
+- **PostgreSQL only** for database-per-tenant mode.
+- **The central-connection rule watches the central connection by name**: a separate connection to the same database, on-demand or under another name, isn't watched. See [Tenant tables and the central rule](/database/tenant-tables#the-central-connection-rule).
+- **`connection_cache_size` bounds idle connections, not open connections.** See [Connections](/database/connections).
+
+## Single database (experimental)
+
+- **Single-database mode is experimental.** Reads are scoped only through `for_tenant()`; the write guard is best effort and not a boundary against raw SQL; a model whose key is reassigned can update or delete another tenant's row; a task that loses the scope looks central. Row-level security in 0.2 addresses these. See [Single-database mode](/single-database).
+- **Relations and eager loads aren't tenant-scoped.** Deferred to row-level security in 0.2, with composite foreign keys documented meanwhile.
+
+## Row-level security in 0.2
+
+The intended design is a transaction-scoped helper that runs `SELECT set_config('app.tenant_id', $1, true)` with the tenant key as a **bound parameter**, as the first statement of each tenant transaction. The third argument, `is_local = true`, scopes the setting to that transaction, so it can't leak to the next user of the pooled connection. That makes it safe behind a transaction-mode PgBouncer, and it needs no per-tenant pools. Open questions for 0.2: how to make sure every tenant query runs inside such a transaction (with a `before_executing` guard?), and the `FORCE ROW LEVEL SECURITY` migration helper.
+
+The framework changes the package would need are drafted in [`UPSTREAM_ISSUE.md`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPSTREAM_ISSUE.md).

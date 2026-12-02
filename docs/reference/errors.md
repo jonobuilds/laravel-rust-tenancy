@@ -1,0 +1,55 @@
+# Errors
+
+Every error the package raises is a `TenancyError`, returned as a `laravel::Error` with the status below through `TenancyError::into_error()`. Check for one with `error.is::<TenancyError>()`.
+
+Most are `500`: they mean the calling code or the configuration is wrong, not that the request was bad. Errors that a client could cause on purpose are `403` or `404`, and `WrongTenant` is a `404` so that a request can't learn that another tenant's row exists.
+
+```rust
+let error = TenancyError::NoTenant.into_error();
+
+assert_eq!(error.status(), 500);
+assert!(error.is::<TenancyError>());
+```
+
+| Variant | Status | When |
+|---|---|---|
+| `NoTenant` | 500 | Tenant-scoped work ran with no current tenant. This is a bug in the calling code rather than a bad request, so it renders as `500`. |
+| `InvalidKey` | 404 | A tenant key isn't 1 to 64 lowercase ASCII letters, digits, `_` or `-`. |
+| `TenantNotFound` | 404 | No tenant matches the request, and the application responds `404` to unknown tenants. |
+| `WrongDomain` | 404 | The route is for tenants and the request came to a central domain, or the route is central and the request came to another host. |
+| `NoCentralDomains` | 500 | A central-only route was reached, but no central domains are configured, so the package can't tell central requests apart. |
+| `NotConfigured` | 500 | The application didn't add `TenancyServiceProvider`. |
+| `WrongTenantType` | 500 | The current tenant isn't of the type that `tenancy::current` asked for. |
+| `CentralConnectionsUnset` | 500 | In database-per-tenant mode, database-backed framework drivers have no explicit connection, so they would follow the tenant connection inside tenant scopes. |
+| `TenantConnectionOutsideScope` | 500 | A query ran on a tenant's connection outside that tenant's scope, such as a `for_tenant()` builder awaited after its scope ended, or a task that kept the connection but lost the scope. |
+| `TestDatabaseExists` | 500 | `testing::with_tenant_database` found the test tenant's database already there, such as one left by an interrupted run. It refuses to reuse it. |
+| `RequiresDatabaseMode` | 500 | A per-tenant database command ran outside database-per-tenant mode. |
+| `InvalidSignature` | 403 | A request to a route behind `ValidateTenantSignature` had an invalid or expired signature. |
+| `SignedUrlTenantMismatch` | 403 | A tenant-signed URL was used for another tenant, or carried no tenant. |
+| `SignedUrlParameterReserved` | 500 | A route parameter passed to a tenant-signed URL helper was named `_tenant`. |
+| `SignedUrlTenantIgnored` | 500 | `_tenant` is in the application's `signed_url_ignore`, so clients could change it. |
+| `SharedDefaultCacheStore` | 500 | In database-per-tenant mode, the default cache store doesn't keep tenants' keys apart. |
+| `EmptyCachePrefix` | 500 | A `tenancy-redis` cache store was configured without a key prefix, so `flush` couldn't tell its keys from others in the same Redis database. |
+| `InvalidDatabasePrefix` | 500 | The configured database prefix isn't ASCII letters, digits and `_`. |
+| `DatabaseNameTooLong` | 500 | A tenant database name would be longer than PostgreSQL allows. |
+| `OutsidePrefix` | 500 | A database manager refused to touch a database outside its prefix. |
+| `InvalidDatabaseName` | 500 | A database name contains characters outside ASCII letters, digits, `_` and `-`. |
+| `UnsupportedTemplate` | 500 | The template connection can't be copied for a tenant. |
+| `ConnectionNameTaken` | 500 | A tenant's connection name is already a configured connection, such as the central one. |
+| `NotEnumerable` | 500 | The application's finder doesn't implement `TenantFinder::chunk`, so tenants can't be enumerated. |
+| `ChunkOutOfOrder` | 500 | A finder's chunk wasn't in ascending key order after its cursor. |
+| `WrongTenant` | 404 | A model row belongs to another tenant, or a write would move it to another tenant. Renders as `404`, so a request can't learn that another tenant's row exists. |
+| `TenantRowNotFound` | 404 | The current tenant has no row with the key a `TenantRef` holds. |
+| `SessionTenantMismatch` | 403 | The session belongs to another tenant, or to the central application. The session was invalidated. See `BindSessionToTenant`. |
+| `DatabaseMismatch` | 500 | A new tenant connection reached a different database than the tenant's. |
+| `EmptyDatabasePrefix` | 500 | In database-per-tenant mode, `database_prefix` is empty, so tenant keys would name databases directly, and the database manager would have no prefix to restrict it. |
+| `TenantIsCentral` | 500 | A tenant's database is the central connection's database. |
+| `ConnectionNameConflict` | 500 | Two tenants' `connection_name()` is the same name, which is already registered for the other tenant. |
+| `UserTenantMismatch` | 403 | The signed-in user doesn't belong to the current tenant. The user was logged out and the session invalidated. See `EnsureUserBelongsToTenant`. |
+| `TenantFlush` | 500 | A tenant tried to flush a `TenantStore`, which would remove every tenant's entries. |
+| `UncheckedTenantWrite` | 500 | In single-database mode, a write to a tenant table whose values the package can't check was refused inside a tenant scope. |
+| `TenantConnectionWithoutTenant` | 500 | No tenant key is in scope, but the default connection reaches a tenant's database, as in a task from `laravel::task::spawn` inside a tenant scope. |
+| `ScopeConnectionMismatch` | 500 | Tenant-scoped code ran inside a tenant scope, but the default connection isn't the tenant's, as when the framework runs a job inline in a fresh context. |
+| `TenantTableOnCentral` | 500 | In database-per-tenant mode, a query on the central connection named a tenant table. See `CentralTableRule`. |
+| `NoTenancyDecision` | 500 | `BindSessionToTenant` ran before any tenant or central decision, so it couldn't tell which tenant the session belongs to. Put `InitializeTenancy` or `EnsureCentral` before it. |
+| `NotPostgres` | 500 | A PostgreSQL-only operation was given a connection to another database. |
