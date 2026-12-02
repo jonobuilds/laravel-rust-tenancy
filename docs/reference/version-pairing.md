@@ -4,6 +4,7 @@ Each release of `laravel-rust-tenancy` supports exactly one `laravel-rust` versi
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.1.0-beta.4 | 0.1.4 |
 | 0.1.0-beta.3 | 0.1.4 |
 | 0.1.0-beta.2 | 0.1.4 |
 | 0.1.0-beta.1 | 0.1.4 |

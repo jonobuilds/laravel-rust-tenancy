@@ -4,9 +4,46 @@
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.1.0-beta.4 | `=0.1.4` |
 | 0.1.0-beta.3 | `=0.1.4` |
 | 0.1.0-beta.2 | `=0.1.4` |
 | 0.1.0-beta.1 | `=0.1.4` |
+
+## Upgrading to 0.1.0-beta.4
+
+It still pins `laravel-rust` `=0.1.4`. Change the version in your `Cargo.toml`:
+
+```toml
+laravel-rust-tenancy = "0.1.0-beta.4"
+```
+
+### If you use the built-in tenant model (`default-tenant`)
+
+Its `tenants` table gains a `database_identity` column, and `TenantRecords` now stores each tenant's database identity and serves a tenant only the database that carries it. Existing tenants have none recorded, so **requests for them are refused with `DatabaseIdentityMismatch` until you record it**. Straight after deploying:
+
+```bash
+cargo run -- migrate
+cargo run -- tenants:doctor                  # drop any orphaned database first
+cargo run -- tenants:record-identity --all
+```
+
+`tenants:record-identity` trusts that each tenant's existing database is its own: run `tenants:doctor` first, and don't run `--all` again later (see the "Database identity" page). A PostgreSQL tenant from before 0.1.0-beta.3 with no marker needs `tenants:mark-ready` first.
+
+### If you use your own tenant model
+
+Nothing changes until you opt in. The package logs a warning once per process that orphan protection is off. To turn it on: add a nullable `database_identity` column (64 characters), return `StoredIdentity::from_column(..)` from `Tenant::database_identity`, add `identity = database_identity` to your `tenant_finder!` (or implement `TenantFinder::store_database_identity`), deploy, then run the three commands above.
+
+### Likely
+
+- **`InitializeTenancy` runs one more query per request** in database-per-tenant mode, to read the tenant's maintenance state.
+- **`check_tenant_readiness = false`** now also turns off the maintenance check.
+- **Code that builds `TenancyConfig`, `ProvisionReport` or `DeprovisionReport` field by field** keeps compiling (they're `#[non_exhaustive]`); new fields default as before.
+
+### New, opt-in
+
+- **MySQL user per tenant**: register `mysql_users::migrations()`, grant the central user `CREATE USER` and `WITH GRANT OPTION` on the tenant databases, set `mysql_tenant_users = true`, deploy, then run `tenants:db-users` once to give existing tenants their users. Until a tenant has one, requests for it are refused with `MySqlTenantUsers`. See "A MySQL user per tenant" on the MySQL page.
+- **Impersonation**: register `impersonation::migrations()`.
+- **Tenant storage, maintenance mode, seeders and tenant URLs** need no migration.
 
 ## Upgrading to 0.1.0-beta.3
 

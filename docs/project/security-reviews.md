@@ -2,6 +2,8 @@
 
 The package was reviewed three times before its first release, and a fourth time before 0.1.0-beta.3, which added MySQL, SQLite and the tenant lifecycle; the fourth review's fixes were then verified. Each review had one question: **can one tenant read, write or affect another tenant's data, or can tenant-scoped code run with no tenant or the wrong one?** Each finding came with a test that asserts the safe behaviour, so it failed until the finding was fixed. Nothing under `src/` was changed by a reviewer.
 
+**0.1.0-beta.4 hasn't been reviewed yet.** It closes V-6 and V-7 for tenants that store their database identity, and adds per-tenant MySQL users, impersonation, tenant storage, maintenance mode and tenant URLs, each with its own tests, but none of it has had an independent review.
+
 The full reviews, with every finding, its evidence and the author's record of each fix, are in the repository:
 
 | Review | Reviewed | Reviewer | Evidence |

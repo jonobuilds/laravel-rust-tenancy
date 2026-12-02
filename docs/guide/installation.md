@@ -11,7 +11,7 @@
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.1.4", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.1.0-beta.3"
+laravel-rust-tenancy = "0.1.0-beta.4"
 ```
 
 For MySQL or SQLite, swap both features, as the driver pages show: [PostgreSQL](/database/postgresql), [MySQL](/database/mysql), [SQLite](/database/sqlite). The central and template connections must use the same driver; the application refuses to boot otherwise.
@@ -38,7 +38,7 @@ Each release of `laravel-rust-tenancy` supports exactly one `laravel-rust` versi
 
 ```toml
 [dev-dependencies]
-laravel-rust-tenancy = { version = "0.1.0-beta.3", features = ["testing"] }
+laravel-rust-tenancy = { version = "0.1.0-beta.4", features = ["testing"] }
 ```
 
 Next: the [Quick start](./quick-start).

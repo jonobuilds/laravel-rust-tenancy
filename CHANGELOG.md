@@ -2,6 +2,33 @@
 
 All notable changes to `laravel-rust-tenancy` are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/). Until 1.0, a minor version may change the public API. [UPGRADE.md](UPGRADE.md) says what to change when you upgrade.
 
+## [0.1.0-beta.4] - Unreleased
+
+The database identity on the tenant row, a MySQL user per tenant, impersonation, tenant storage, per-tenant maintenance mode, `tenants:seed` and `tenants:migrate-fresh`, and tenant URLs. Requires `laravel-rust` `=0.1.4` and Rust 1.99. The upgrade guide (`UPGRADE.md`) lists what to change.
+
+### Breaking
+
+- **`TenancyConfig` has new fields** (it's `#[non_exhaustive]`, so struct literals already couldn't name it). **`ProvisionReport` and `DeprovisionReport` gain fields** (`identity`, `deleted_storage`); both are `#[non_exhaustive]`.
+- **The `default-tenant` model's `tenants` table gains a nullable `database_identity` column** in a new migration, and `TenantRecord` a `database_identity` field. Run `migrate`, then `tenants:record-identity --all` once (see `UPGRADE.md`): until then, requests for existing tenants are refused with `DatabaseIdentityMismatch`.
+- **`InitializeTenancy` reads the tenant's maintenance state on every request** in database-per-tenant mode: one small query on the tenant's connection. `check_tenant_readiness = false` turns it off with the readiness check.
+- **The `tenant_provisioning` marker gains three columns** (`maintenance_since`, `maintenance_message`, `maintenance_retry_after`). New markers have them; older ones get them when the tenant is next provisioned or taken down, and read as "not down" until then.
+
+### Added
+
+- **Database identity on the tenant row.** `Tenant::database_identity` returns what the application stored (`StoredIdentity::Untracked`, `NotStored` or `Stored(id)`); `TenantFinder::store_database_identity` stores it, and `tenant_finder!(.., identity = column)` writes that. Provisioning stores a new database's identity as soon as its marker is written and returns it in `ProvisionReport::identity`; deprovisioning clears it before dropping. A tracked tenant is served only the database that carries its identity: registration reads the marker whatever the checks say, every scope entry compares the row's identity with the registration's (no query), and revalidation keeps comparing the marker. A mismatch is refused with `DatabaseIdentityMismatch` (`500`), by requests, `resume_provisioning`, the `ProvisionTenant` job and `tenants:create-database`, `tenants:migrate`, `tenants:mark-ready`. `tenants:record-identity --tenant=KEY | --all` records existing databases' identities. The built-in tenant model and the example app store it. Untracked tenants behave as before, and the package logs a warning once per process.
+- **A MySQL user per tenant** (`mysql_tenant_users`, off by default): provisioning creates a user granted the tenant's database only, tenant connections log in as it, deprovisioning drops it, and `tenants:db-users` creates users for existing tenants, rotates passwords (`--rotate`, keeping the old one until `--discard-old`). Credentials live in the central `tenant_database_users` table (`mysql_users::migrations()`), passwords encrypted with the application key. With it on, **MySQL database-per-tenant mode is supported**, and `sql_backstop = false` may turn off the package's SQL backstop.
+- **Impersonation** (`impersonation`): one-time tokens made centrally for a tenant, a user and the session guard of its user type, with a redirect path and a 60-second default lifetime, stored as a bcrypt hash in the central `tenant_impersonation_tokens` table (`impersonation::migrations()`); `impersonation::consume` signs the user in on the tenant's own host, once, and redirects; `current`, `is_impersonating`, `end`, and the `ImpersonationStarted` and `ImpersonationEnded` events.
+- **Tenant storage** (`storage`): `storage::disk(name)` is the current tenant's `TenantDisk`, every path under `{storage_prefix}/{key}/`, traversal refused (`OutsideTenantStorage`), the scope checked on every call (`TenantStorageMismatch`); `url` and `temporary_url` for assets; `TenantDisk::for_tenant` for central code; `delete_storage_on_deprovision`.
+- **Maintenance mode per tenant**: `tenants:down` and `tenants:up` (one tenant or all), `maintenance::{down, up, status}`. A tenant in maintenance answers `503` with `TenantInMaintenance` before any tenant code runs, and `TenantAware` jobs are released, not failed. Database-per-tenant mode.
+- **`tenants:seed`** runs the registered `TenantSeeders` in each tenant; **`tenants:migrate-fresh`** drops, recreates, migrates and optionally seeds tenant databases, with `--force`, and `--production` outside `local` and `testing`.
+- **Tenant URLs** (`urls`): `urls::to`, `urls::route` and `urls::origin` on a tenant's host from jobs and commands (its `Tenant::primary_domain`, or its subdomain of `tenant_url_domain` or `APP_URL`), and `urls::signed_route` for tenant-signed URLs where the framework can sign for the tenant's host.
+
+### Fixed
+
+- **V-7 (medium): an orphaned database reached the next tenant with its key**, by requests and through `tenants:create-database --migrate`. Closed for tenants that store their database identity; untracked tenants keep the old behaviour and a one-time warning.
+- **V-6 (low): within the revalidation interval, a database being provisioned again was served.** Closed for tracked tenants: the next request sees the row's identity change.
+- Marker reads name their columns: SQLx's SQLite statement cache kept a `SELECT *` column list from before a column was added, and panicked reading it.
+
 ## [0.1.0-beta.3] - 2026-12-02
 
 MySQL and SQLite support in both modes, and a tenant lifecycle API. Requires `laravel-rust` `=0.1.4` and Rust 1.99. The upgrade guide (`UPGRADE.md`) lists what to change.
