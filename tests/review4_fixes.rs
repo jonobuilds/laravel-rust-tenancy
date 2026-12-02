@@ -441,3 +441,76 @@ async fn the_generated_finder_walks_a_linguistic_column_in_byte_order(_app: Appl
     })
     .await;
 }
+
+// ---------------------------------------------------------------------------------------------
+// R4-15: empty hosts and central domains are never a tenant's.
+// ---------------------------------------------------------------------------------------------
+
+#[cfg(feature = "default-tenant")]
+mod domains {
+    use laravel::testing::MakesConsoleRequests as _;
+    use laravel_rust_tenancy::default_tenant::{self, TenantDomain, TenantRecord, TenantRecords};
+
+    use super::*;
+
+    fn central() -> String {
+        format!("{PREFIX}{}", process_key("r4_fix_domains"))
+    }
+
+    fn app() -> Application {
+        let url = url_or_unreachable();
+        database_builder_on(
+            &url,
+            &support::with_database_name(&url, &central()),
+            |config| {
+                config.mode = laravel_rust_tenancy::Mode::SingleDatabase;
+                config.central_domains = vec!["app.example.test".into()];
+            },
+        )
+        .with_migrations(default_tenant::migrations())
+        .with_migrations(default_tenant::domain_migrations())
+        .with_services(|app| {
+            app.instance(Tenants::new(TenantRecords));
+        })
+        .create()
+    }
+
+    #[laravel::test(app = app)]
+    async fn empty_hosts_and_central_domains_are_refused(app: Application) {
+        let Some(url) = support::database_url("empty_hosts_and_central_domains_are_refused") else {
+            return;
+        };
+        support::with_database(&url, &central(), async {
+            app.command("migrate").await.assert_successful();
+            TenantRecord::register("r4host", "Host").await.unwrap();
+            for host in ["", ":443", ".", "APP.example.test.", "app.example.test:8080"] {
+                let attached = TenantDomain::attach(host, "r4host").await;
+                assert!(
+                    attached.as_ref().is_err_and(|error| is(error, |error| matches!(
+                        error,
+                        TenancyError::DomainNotAllowed { .. }
+                    ))),
+                    "{host:?}: {:?}",
+                    attached.map(|domain| domain.domain)
+                );
+            }
+            // Even a row written around `attach` doesn't resolve.
+            laravel::db::default_connection()
+                .unwrap()
+                .query(
+                    "INSERT INTO tenant_domains (domain, tenant_key) VALUES ('app.example.test', 'r4host')",
+                )
+                .statement()
+                .await
+                .unwrap();
+            assert_eq!(
+                default_tenant::find_domain("app.example.test".into())
+                    .await
+                    .unwrap(),
+                None
+            );
+            assert_eq!(default_tenant::find_domain(String::new()).await.unwrap(), None);
+        })
+        .await;
+    }
+}

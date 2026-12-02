@@ -1482,7 +1482,6 @@ mod default_tenant_model {
     /// `InitializeTenancy` with `DomainResolver` (login, password reset, anything shared with the
     /// central site) then run as that tenant when reached on the central domain.
     #[laravel::test(app = domain_app)]
-    #[ignore = "R4-15: fails on PostgreSQL, MySQL and SQLite"]
     async fn r4_15_a_tenant_can_claim_a_central_domain(app: Application) {
         let Some(url) = database_url("r4_15_a_tenant_can_claim_a_central_domain") else {
             return;

@@ -436,6 +436,17 @@ pub enum TenancyError {
         database: String,
     },
 
+    /// [`TenantDomain::attach`](crate::default_tenant::TenantDomain::attach) was given a host
+    /// that can't belong to a tenant: empty, or one of the
+    /// [central domains](crate::TenancyConfig::central_domains).
+    #[error("`{domain}` can't be a tenant's domain: {reason}")]
+    DomainNotAllowed {
+        /// The host, normalised.
+        domain: String,
+        /// Why.
+        reason: &'static str,
+    },
+
     /// On MySQL, tenant migrations waited
     /// [`migration_lock_timeout`](crate::TenancyConfig::migration_lock_timeout) for the tenant's
     /// migration lock and didn't get it: another migration of the tenant is still running, or
@@ -488,6 +499,7 @@ impl TenancyError {
             | Self::InvalidSignature => StatusCode::FORBIDDEN,
             Self::TenantNotReady { .. } => StatusCode::SERVICE_UNAVAILABLE,
             Self::DatabaseExists { .. } | Self::AlreadyProvisioned { .. } => StatusCode::CONFLICT,
+            Self::DomainNotAllowed { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             Self::InvalidKey { .. }
             | Self::TenantNotFound
             | Self::WrongDomain

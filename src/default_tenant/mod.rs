@@ -114,11 +114,16 @@ impl TenantDomain {
     ///
     /// # Errors
     ///
-    /// [`TenancyError::InvalidKey`](crate::TenancyError::InvalidKey) for an invalid key, or the
-    /// insert's error, such as a domain that's taken.
+    /// [`TenancyError::InvalidKey`](crate::TenancyError::InvalidKey) for an invalid key,
+    /// [`TenancyError::DomainNotAllowed`](crate::TenancyError::DomainNotAllowed) for an empty
+    /// host or one of the [central domains](crate::TenancyConfig::central_domains) (compared
+    /// after normalising), or the insert's error, such as a domain that's taken.
     pub async fn attach(domain: &str, key: &str) -> laravel::Result<Self> {
         let key = TenantKey::parse(key)?;
         let domain = crate::resolvers::normalize_host(domain);
+        if let Some(reason) = refused(&domain)? {
+            return Err(crate::TenancyError::DomainNotAllowed { domain, reason }.into_error());
+        }
         Box::pin(tenancy::central(async move {
             Self::create()
                 .domain(domain)
@@ -135,9 +140,14 @@ impl TenantDomain {
 ///
 /// # Errors
 ///
-/// Returns the query's error.
+/// Returns the query's error. An empty host and the
+/// [central domains](crate::TenancyConfig::central_domains) never resolve to a tenant, whatever
+/// the table holds.
 pub async fn find_domain(host: String) -> laravel::Result<Option<String>> {
     let host = crate::resolvers::normalize_host(&host);
+    if refused(&host)?.is_some() {
+        return Ok(None);
+    }
     let row = Box::pin(tenancy::central(async move {
         TenantDomain::query()
             .filter(TenantDomain::domain.eq(host))
@@ -146,6 +156,17 @@ pub async fn find_domain(host: String) -> laravel::Result<Option<String>> {
     }))
     .await?;
     Ok(row.map(|row| row.tenant_key))
+}
+
+/// Why a normalised host can't be a tenant's domain, if it can't.
+fn refused(host: &str) -> laravel::Result<Option<&'static str>> {
+    if host.is_empty() {
+        return Ok(Some("the host is empty"));
+    }
+    if crate::config::with_config(|config| config.is_central_domain(host))? {
+        return Ok(Some("it's a central domain"));
+    }
+    Ok(None)
 }
 
 /// The migration that creates the central `tenants` table. Register it with
