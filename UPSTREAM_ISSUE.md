@@ -199,3 +199,44 @@ runs `DELETE FROM posts --` (SQLite stops reading at the NUL, so the `WHERE` is 
 ### How we found it
 
 A multi-tenancy package's SQL guard read the whole statement, while SQLite ran only the part before the NUL. The package now refuses any statement with a NUL on every driver (finding V-2 of its fourth security review's verification).
+
+---
+
+# Draft upstream issue 7: not posted
+
+Target: https://github.com/laravel/rust-framework
+
+**Title:** Sign a URL for a host other than the request's or `APP_URL`'s
+
+**Version:** `laravel-rust` 0.1.4 (`laravel-rust-http`, `src/routing/signed.rs`: `sign_route`, `sign_path`)
+
+### What I'm trying to do
+
+A multi-tenancy package serves each tenant on its own host: a subdomain (`acme.example.com`) or a custom domain (`app.acme.com`). A queued job or a console command, which has no request, needs to email a tenant's user a **signed** link on that tenant's host, such as an invoice download that only works for that tenant.
+
+### What stops it today
+
+- `url::signed_route` and `url::temporary_signed_route` sign for the origin the URL is built on, and that origin is the context's: the request's, or `APP_URL` outside a request (`Context::origin`). The signature covers the scheme and host, so swapping the host afterwards makes it invalid.
+- `sign_path(app, origin, path)` takes an origin, but it isn't exported from `laravel::url`, and there's no public way to change the context's origin for a block of code (nothing like Laravel's `URL::forceRootUrl`).
+- A route in a domain group (`route.domain("{tenant}.example.com")`) is built on its own host, so subdomain tenants work. A custom domain can't be matched by a domain pattern, so tenants on custom domains can't get signed links outside a request on their host.
+
+The package's `urls::signed_route` therefore signs only where the framework builds the tenant's host itself, and refuses elsewhere rather than return a URL that won't verify.
+
+### Proposal
+
+Either of these would be enough:
+
+1. Export a function that signs for an explicit origin, keeping the payload format:
+
+   ```rust
+   pub fn signed_route_on<H, T>(origin: &str, handler: H, parameters: impl RouteParams) -> Result<String>;
+   pub fn temporary_signed_route_on<H, T>(origin: &str, handler: H, expiration: impl Into<Moment>, parameters: impl RouteParams) -> Result<String>;
+   ```
+
+2. Or a scoped override of the context's origin for URL generation:
+
+   ```rust
+   laravel::url::with_origin("https://app.acme.com", async { url::signed_route(invoices::download, 42) }).await
+   ```
+
+Either should check the origin is `http` or `https` with a host, and leave verification (`ValidateSignature`, `Request::has_valid_signature`) unchanged: it already verifies against the request's own origin.
