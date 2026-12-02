@@ -182,8 +182,14 @@ impl Impersonation {
 
     /// Store the token's hash centrally and return the token. Call it from central code: it's
     /// refused inside any tenant scope, so code running as one tenant (a handler, a job, a
-    /// seeder) can't mint a link into another. The package performs no authorisation: deciding
-    /// who may impersonate whom is the application's job, before it calls this.
+    /// seeder) doesn't mint a link into another by mistake. The package performs no
+    /// authorisation: deciding who may impersonate whom is the application's job, before it
+    /// calls this.
+    ///
+    /// The refusal catches mistakes; it doesn't stop deliberate code. Tenant-scoped code that
+    /// wraps the call in [`tenancy::central`] leaves the scope and
+    /// creates a token for any tenant and user it names. Nothing in one process could prevent
+    /// that, so treat every call site as privileged.
     ///
     /// # Errors
     ///

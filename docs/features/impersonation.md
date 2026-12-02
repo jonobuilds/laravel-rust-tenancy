@@ -9,7 +9,7 @@ Support staff sometimes need to see what a customer sees. Impersonation lets cen
 It works in both modes and on every driver.
 
 ::: warning The application decides who may impersonate whom
-**The package performs no authorisation.** `Impersonation::create` makes a token for whatever tenant and user it's given. Before calling it, the application must check that the operator is allowed to impersonate, and allowed to impersonate that user of that tenant. The package's only guard is where it runs: `create` is refused inside any tenant scope (`ImpersonationInTenantScope`), so tenant code can't mint a link into another tenant; central code that takes the tenant or user from input must check them itself. An impersonated session can do anything the user can, including changing their password or email: check `impersonation::is_impersonating` before sensitive actions you want to keep from it. The consume URL carries the token, so it appears in access logs until it's spent.
+**The package performs no authorisation.** `Impersonation::create` makes a token for whatever tenant and user it's given. Before calling it, the application must check that the operator is allowed to impersonate, and allowed to impersonate that user of that tenant. The package's only guard is where it runs: `create` is refused inside any tenant scope (`ImpersonationInTenantScope`), so tenant code can't mint a link into another tenant by mistake; central code that takes the tenant or user from input must check them itself. An impersonated session can do anything the user can, including changing their password or email: check `impersonation::is_impersonating` before sensitive actions you want to keep from it. The consume URL carries the token, so it appears in access logs until it's spent.
 :::
 
 ## Setting up
@@ -111,6 +111,12 @@ async fn open_account<User: Authenticatable>(
 - `token.secret()` is the only copy of the token. Don't log or store it. Build the tenant's URL with the [tenant URL helpers](/features/tenant-urls), signed if you like: the consume route works behind `ValidateTenantSignature` unchanged.
 
 If the tenant [stores its database identity](/database/database-identity), the token is bound to it: a token made before the tenant was provisioned again under its key is refused.
+
+### The tenant-scope refusal catches mistakes, not deliberate code
+
+`create` is refused in a tenant scope, but **code running in a tenant scope can still create a token** by leaving the scope first: `tenancy::central(async { Impersonation::new::<User>(..).create().await }).await` runs centrally and succeeds, for any tenant and user it names. That's by design, and it can't be otherwise: the application's code, tenant routes and jobs included, runs in one process with the central connection, so nothing in the package can stop code that sets out to call `tenancy::central`.
+
+The refusal exists to catch the mistake of minting a link from tenant-scoped code without meaning to, such as a helper written for an admin panel and later called from a tenant route. It isn't a boundary between tenants. Treat every call site that reaches `Impersonation::create`, through `tenancy::central` or not, as privileged code: authorise the operator there, and don't let tenant input choose the tenant or user unchecked.
 
 ## What `consume` refuses
 

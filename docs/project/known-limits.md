@@ -12,6 +12,7 @@ What the package can't check or prevent in v0.1, collected in one place. Each li
 - **`HeaderResolver` trusts a header the client chooses.** Use it only behind authentication that checks the caller may act for that tenant. See [Resolvers and middleware](/features/resolvers-and-middleware#headerresolver).
 - **`tenants:run`** (running another command for each tenant) is deferred to 0.2.
 - **Impersonation signs in through the one session guard** the framework registers per application; the token is bound to that user type. See [Impersonation](/features/impersonation).
+- **Refusing `Impersonation::create` in a tenant scope catches mistakes, not deliberate code.** Tenant-scoped code that calls `tenancy::central` first creates a token for any tenant and user it names; the package performs no authorisation. See [Impersonation](/features/impersonation#the-tenant-scope-refusal-catches-mistakes-not-deliberate-code).
 - **Tenant-signed URLs can't be built from a job or command for a tenant on a custom domain**: the framework signs only for the host it builds a URL on. See [Tenant URLs](/features/tenant-urls#signed).
 - **Tenant storage URLs from `url()` are public**, as the disk's are. See [Tenant storage](/features/storage#urls).
 - **On a local disk, a symbolic link inside a tenant's storage prefix is followed**, even to another tenant's directory. The package can't create one; something with write access to the disk's directory can. Use object storage, or a disk only the application writes to. See [Tenant storage](/features/storage#what-s-refused).

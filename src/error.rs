@@ -527,8 +527,10 @@ pub enum TenancyError {
     },
 
     /// [`Impersonation::create`](crate::impersonation::Impersonation::create) was called inside
-    /// a tenant scope. Tokens are created by central code only, so one tenant's code can't mint a
-    /// link into another tenant. Renders as `500`: it's a mistake in the application.
+    /// a tenant scope. Tokens are created by central code only, so one tenant's code doesn't mint
+    /// a link into another tenant by mistake. It's a guard against mistakes, not a boundary:
+    /// code that calls `tenancy::central` first isn't in a tenant scope. Renders as `500`: it's a
+    /// mistake in the application.
     #[error(
         "impersonation tokens are created by central code only; this call ran inside tenant `{scope}`'s scope"
     )]
