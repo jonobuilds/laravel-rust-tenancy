@@ -109,7 +109,9 @@ jobs:
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
 
       # Per-tenant MySQL users (`mysql_tenant_users`) need it to create accounts and pass on its
-      # privileges on those databases; the tests name every account `tenancy_test_u…`.
+      # privileges on those databases; the tests name every account `tenancy_test_u…`. The image
+      # has binary logging on, so without `log_bin_trust_function_creators` a user without SUPER
+      # can't create the triggers some tests use to make a write fail.
       - name: A MySQL user that can only touch tenancy_test_ databases
         if: matrix.driver == 'mysql'
         run: |
@@ -117,6 +119,7 @@ jobs:
             CREATE USER 'tenancy'@'%' IDENTIFIED BY 'tenancy';
             GRANT ALL PRIVILEGES ON \`tenancy\\_test\\_%\`.* TO 'tenancy'@'%' WITH GRANT OPTION;
             GRANT CREATE USER ON *.* TO 'tenancy'@'%';
+            SET PERSIST log_bin_trust_function_creators = 1;
             SHOW GRANTS FOR 'tenancy'@'%';"
 
       - uses: actions/checkout@v7
