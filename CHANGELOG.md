@@ -6,6 +6,19 @@ All notable changes to `laravel-rust-tenancy` are recorded here. The format foll
 
 MySQL and SQLite support in both modes, and a tenant lifecycle API. Requires `laravel-rust` `=0.1.4` and Rust 1.99. The upgrade guide (`UPGRADE.md`) lists what to change.
 
+### Breaking
+
+- **A tenant database made outside `Tenants::provision` isn't ready**, so requests for it fail with `TenantNotReady` (`503`). Each tenant database now carries a `tenant_provisioning` marker, written by `Tenants::provision`, `tenants:create-database --migrate`, `tenants:migrate` and `testing::with_tenant_database`. Databases from earlier versions that have a `tenant_migrations` table count as ready. A tenant database without one (an application with no tenant migrations, or a database created by hand or restored from a backup) doesn't: run `tenants:create-database --migrate` once after upgrading, or call `provisioning::mark_ready` on it.
+
+### Security
+
+Four gaps in the single-database write guard. The first three affected **0.1.0-beta.1 and 0.1.0-beta.2** in the experimental single-database mode on PostgreSQL, the only driver those versions supported; the fourth only exists on MySQL, which is new in this release. Inside a tenant scope, each let a mass update or delete on a tenant table reach other tenants' rows. They're closed on every driver, read from tokens rather than from spaced text:
+
+- **Several statements in one call** (`SELECT 1; DELETE FROM posts`): the guard allowed the call on the strength of its first statement. PostgreSQL runs every statement through the simple protocol (`.unprepared()`), and SQLite always does.
+- **`OR(` without a space** (`… WHERE posts.tenant_id = 'acme' AND true OR(true)`): the guard looked for the text ` or `.
+- **`BETWEEN … AND`** (`… WHERE title BETWEEN '' AND posts.tenant_id = 't'`): the guard took the `AND` for a conjunction, so the tenant predicate looked like a top-level condition. On PostgreSQL this needed a tenant key that reads as a boolean, such as `t`, `true` or `yes`.
+- **`XOR`, and MySQL's `||`**, which are `OR`s there: refused at the top level of a `WHERE`. Not reachable on PostgreSQL, where `XOR` is a syntax error and `||` concatenates.
+
 ### Added
 
 - **MySQL and SQLite**, through new `mysql` and `sqlite` features (mapping to the framework's `database-mysql` and `database-sqlite`). `postgres` stays the default. Database-per-tenant mode is supported on all three drivers; single-database mode is experimental on all three. The tenant driver is the template connection's, and mixed central and tenant drivers refuse to boot. MariaDB isn't supported.
@@ -26,14 +39,13 @@ MySQL and SQLite support in both modes, and a tenant lifecycle API. Requires `la
 
 - `TenancyConfig::database_name_for(key, driver)` checks a name against the driver's limit; `DatabaseNameTooLong` carries the limit.
 - `MigrationStatus` has a `partially_applied` field, and `tenants:migrate:status` reports partially applied migrations.
-- `tenants:create-database` without `--migrate` leaves tenants not ready; with it, it provisions them. `tenants:migrate` marks each tenant ready when its run finishes.
+- `tenants:create-database` without `--migrate` leaves tenants not ready (see Breaking); with it, it provisions them. `tenants:migrate` marks each tenant ready when its run finishes.
 - The `testing` feature no longer turns on `postgres`; `testing::with_tenant_database` provisions and deprovisions through the lifecycle API.
 - SQLite tenant connections use write-ahead logging.
 - `actions/checkout` is v7 in every workflow.
 
 ### Fixed
 
-- **Single-database write guard** (on every driver): a call holding several statements (`SELECT 1; DELETE FROM posts`), which the guard let through on the strength of the first; a top-level `OR` written without spaces (`… AND true OR(true)`); `BETWEEN … AND`, whose `AND` the guard took for a conjunction; `XOR`; and MySQL's `||`. Each could widen a tenant's mass update or delete to other tenants' rows.
 - The central-database check now reads an SQLite URL's file name percent-decoded, as `SQLx` does.
 - The `testing` module's dependency line named 0.1.0-beta.1; it's now generated from the crate's version.
 
