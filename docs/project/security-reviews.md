@@ -1,6 +1,6 @@
 # Security reviews
 
-The package was reviewed three times before its first release, and a fourth time before 0.1.0-beta.3, which added MySQL, SQLite and the tenant lifecycle. Each review had one question: **can one tenant read, write or affect another tenant's data, or can tenant-scoped code run with no tenant or the wrong one?** Each finding came with a test that asserts the safe behaviour, so it failed until the finding was fixed. Nothing under `src/` was changed by a reviewer.
+The package was reviewed three times before its first release, and a fourth time before 0.1.0-beta.3, which added MySQL, SQLite and the tenant lifecycle; the fourth review's fixes were then verified. Each review had one question: **can one tenant read, write or affect another tenant's data, or can tenant-scoped code run with no tenant or the wrong one?** Each finding came with a test that asserts the safe behaviour, so it failed until the finding was fixed. Nothing under `src/` was changed by a reviewer.
 
 The full reviews, with every finding, its evidence and the author's record of each fix, are in the repository:
 
@@ -10,6 +10,7 @@ The full reviews, with every finding, its evidence and the author's record of ea
 | [REVIEW-2.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/REVIEW-2.md) | 1st December 2026, commit `e8f522b`, `laravel-rust` 0.1.2 | A reviewer who did not write the package | [`tests/review2.rs`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/tests/review2.rs) |
 | [REVIEW-3.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/REVIEW-3.md) | 1st December 2026, commit `74cf7e9`, `laravel-rust` 0.1.2 | A reviewer who did not write the package; scope: the fixes for the first two reviews | [`tests/review3.rs`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/tests/review3.rs) |
 | [REVIEW-4.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/REVIEW-4.md) | 2nd December 2026, branch `beta-3` at `2bdafeb`, `laravel-rust` 0.1.4 | A reviewer who did not write the package; scope: 0.1.0-beta.2 to beta.3 (MySQL, SQLite, both modes on every driver, the tenant lifecycle) | [`tests/review4.rs`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/tests/review4.rs), and the fixes' own tests in [`tests/review4_fixes.rs`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/tests/review4_fixes.rs) |
+| [REVIEW-4-VERIFY.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/REVIEW-4-VERIFY.md) | 2nd December 2026, branch `beta-3` at `5f89263`, `laravel-rust` 0.1.4 | A reviewer who did not write the package; scope: the fixes for REVIEW-4 | [`tests/review4_verify.rs`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/tests/review4_verify.rs) |
 
 ## First review
 
@@ -50,13 +51,30 @@ Of the suspicions, a pre-beta.3 PostgreSQL tenant could become not ready during 
 
 Every finding's test (`r4_*`) passes on PostgreSQL, MySQL and SQLite. Four of them were changed with their fixes, each saying why in the test: R4-6 expects a refusal rather than success (a name outside ASCII can't be classified), R4-11 allows one failed query within the revalidation interval on PostgreSQL and MySQL before the refusal, R4-16 sets a one-second lock timeout, and the not-ready test resumes provisioning rather than create a database that exists.
 
+## Verification of the fourth review's fixes
+
+A check of the fixes, not a new review. Of the sixteen findings, nine were closed, six partly closed, and one (R4-7) open by design on MySQL and relabelled. It found eight new findings, two medium and six low, none critical or high. **Its verdict: publish every driver as labelled**, PostgreSQL database per tenant as supported and the rest as experimental, once three sentences in the docs were corrected.
+
+| Finding | Severity | Status in 0.1.0-beta.3 |
+|---|---|---|
+| **V-8**: a forwarded host through a trusted proxy chose the tenant (every driver, both modes, **0.1.0-beta.1 onwards**, for anyone who trusted a proxy) | Medium | **Fixed.** Tenants come from the `Host` header; forwarded hosts are opt-in (`HostSource::ForwardedHost`) and refused when there's more than one. See [Behind a proxy](/features/custom-domains#behind-a-proxy) |
+| **V-7**: an orphaned database still reaches the next tenant with its key | Medium | **Open until 0.1.0-beta.4.** Documented in [Orphaned databases](/database/creating-and-removing-tenants#orphaned-databases) and [Known limits](/project/known-limits); `tenants:doctor` reports orphans |
+| V-1: `case` and `end` as names unbalanced the write guard (MySQL, SQLite; single database) | Low | Fixed |
+| V-2: a NUL byte in a comment ended the statement early on SQLite (single database) | Low | Fixed: a NUL is refused everywhere the package reads SQL |
+| V-3: SQL inside a string (`DO '…'`, `PREPARE … FROM '…'`) ran unread (PostgreSQL, MySQL; single database) | Low | Fixed: `DO`, `PREPARE`, `EXECUTE` and `DEALLOCATE` are refused in a tenant scope |
+| V-4: a prepared statement reached another tenant's database (MySQL; database per tenant) | Low | Fixed, as V-3 |
+| V-5: another tenant's schema was listed through `SHOW … FROM` (MySQL; database per tenant) | Low | Fixed. `information_schema` still lists every schema the user can see, as the [MySQL page](/database/mysql#isolation-between-tenants) says |
+| **V-6**: inside the revalidation interval, a database being provisioned again is served (PostgreSQL, MySQL) | Low | **Open until 0.1.0-beta.4.** Documented in [Readiness is per process](/database/creating-and-removing-tenants#readiness-is-per-process); the same key's new database, never another key's |
+
+Both open findings are closed by the same change, a database identity stored on the tenant row: see the [Roadmap](/project/roadmap). Their tests stay ignored with that reason; every other finding's test passes on PostgreSQL, MySQL and SQLite.
+
 ## Running the review tests
 
 Each review's tests run with the rest of the suite. The finding tests that are still ignored are documented limits, and fail by design with `-- --ignored`:
 
 ```bash
 TENANCY_TEST_DATABASE_URL=postgres://tenancy_test@127.0.0.1:5432/postgres cargo test --all-features --test review3
-TENANCY_TEST_DRIVER=sqlite cargo test --all-features --test review4 --test review4_fixes
+TENANCY_TEST_DRIVER=sqlite cargo test --all-features --test review4 --test review4_fixes --test review4_verify
 ```
 
 See [Known limits](./known-limits) for everything that remains.
