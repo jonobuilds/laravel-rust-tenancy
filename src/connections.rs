@@ -66,9 +66,13 @@ struct Check {
     /// The marker's identity when last checked. `None` for a database marked before identities
     /// existed, or when checks are off.
     identity: Option<String>,
-    /// Whether to check the database again on an interval and after failed queries: off with
-    /// [`TenancyConfig::verify_tenant_database`].
+    /// Whether to check the database again on an interval and after failed queries: off when
+    /// both [`TenancyConfig::verify_tenant_database`] and
+    /// [`TenancyConfig::check_tenant_readiness`] are.
     revalidate: bool,
+    /// Whether that check also compares the database the server reports
+    /// ([`TenancyConfig::verify_tenant_database`]).
+    verify_name: bool,
     /// When the database was last checked.
     checked: std::time::Instant,
     /// Queries started on the connection that haven't reported success: failed, or still
@@ -159,17 +163,25 @@ impl TenantConnections {
         let target = Target::new(driver, &database, config)?;
         let tenant = tenant_config(template, &target, config)?;
         let mut identity = None;
-        if config.verify_tenant_database {
+        let check_readiness = config.check_tenant_readiness && purpose == Purpose::Request;
+        if config.verify_tenant_database || check_readiness {
             if purpose == Purpose::Request && !Box::pin(target.exists()).await? {
                 return Err(not_ready(key, config));
             }
+            let connection = manager.connect(tenant.clone())?;
             // Boxed: the query's future is large, and `tenancy::run` holds this one.
-            let marker = Box::pin(verify_database(
-                &manager.connect(tenant.clone())?,
-                &target.expected,
-                purpose == Purpose::Request,
-            ))
-            .await?;
+            let marker = if config.verify_tenant_database {
+                Box::pin(verify_database(
+                    &connection,
+                    &target.expected,
+                    check_readiness,
+                ))
+                .await?
+            } else {
+                let marker = Box::pin(crate::provisioning::marker(&connection)).await;
+                connection.close().await;
+                Some(marker?)
+            };
             if let Some(marker) = marker {
                 if marker.readiness != crate::provisioning::Readiness::Ready {
                     return Err(not_ready(key, config));
@@ -204,7 +216,8 @@ impl TenantConnections {
             config: tenant.clone(),
             expected: target.expected.clone(),
             identity,
-            revalidate: config.verify_tenant_database,
+            revalidate: config.verify_tenant_database || config.check_tenant_readiness,
+            verify_name: config.verify_tenant_database,
             checked: std::time::Instant::now(),
             pending: 0,
             #[cfg(feature = "sqlite")]
@@ -569,6 +582,13 @@ async fn verify_database(
         // The canonical path of the file SQLite opened for `main`.
         Driver::Sqlite => "SELECT file FROM pragma_database_list WHERE name = 'main'",
     };
+    #[cfg(feature = "mysql")]
+    if connection.driver() == Driver::MySql
+        && let Err(error) = crate::driver::refuse_mariadb_server(connection).await
+    {
+        connection.close().await;
+        return Err(error);
+    }
     let actual = connection.query(sql).scalar::<String>().await;
     let marker = if read_marker
         && actual
@@ -600,7 +620,14 @@ async fn still_the_same(check: &Check) -> bool {
     let Ok(connection) = laravel::db::manager().connect(check.config.clone()) else {
         return false;
     };
-    match verify_database(&connection, &check.expected, true).await {
+    let marker = if check.verify_name {
+        verify_database(&connection, &check.expected, true).await
+    } else {
+        let marker = crate::provisioning::marker(&connection).await;
+        connection.close().await;
+        marker.map(Some)
+    };
+    match marker {
         Ok(Some(marker)) => {
             marker.readiness == crate::provisioning::Readiness::Ready
                 && marker.identity == check.identity
@@ -885,6 +912,7 @@ mod tests {
             expected: String::new(),
             identity: None,
             revalidate: true,
+            verify_name: true,
             checked: std::time::Instant::now(),
             pending: 0,
             #[cfg(feature = "sqlite")]

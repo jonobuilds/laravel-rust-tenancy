@@ -139,3 +139,46 @@ mod tests {
         assert!(!enabled(Driver::MariaDb));
     }
 }
+
+/// Whether a MySQL-protocol server's `VERSION()` is MariaDB's. The framework decides MySQL or
+/// MariaDB from the connection's configuration (`mysql://` or `mariadb://`), not from the server,
+/// so a MariaDB server behind a `mysql://` URL is only found by asking it.
+#[cfg_attr(not(feature = "mysql"), allow(dead_code))]
+pub(crate) fn is_mariadb_version(version: &str) -> bool {
+    version.to_ascii_lowercase().contains("mariadb")
+}
+
+/// Fail when `connection`, a MySQL connection, reaches a MariaDB server.
+///
+/// # Errors
+///
+/// [`TenancyError::UnsupportedDriver`], or the query's error.
+#[cfg(feature = "mysql")]
+pub(crate) async fn refuse_mariadb_server(
+    connection: &laravel::db::AnyConnection,
+) -> laravel::Result<()> {
+    let version = connection
+        .query("SELECT VERSION()")
+        .scalar::<String>()
+        .await?
+        .unwrap_or_default();
+    if is_mariadb_version(&version) {
+        return Err(TenancyError::UnsupportedDriver {
+            connection: connection.name().to_owned(),
+            driver: format!("MariaDB ({version})"),
+        }
+        .into_error());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod mariadb_tests {
+    #[test]
+    fn mariadb_is_told_from_its_version() {
+        assert!(super::is_mariadb_version("10.11.6-MariaDB-0+deb12u1"));
+        assert!(super::is_mariadb_version("11.4.2-MariaDB"));
+        assert!(!super::is_mariadb_version("9.7.4"));
+        assert!(!super::is_mariadb_version("8.4.3"));
+    }
+}

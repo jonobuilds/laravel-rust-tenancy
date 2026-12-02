@@ -219,6 +219,10 @@ fn unset() -> laravel::Error {
     .into_error()
 }
 
+/// The first canonical form of each configured SQLite directory, for [`canonical_directory`].
+static SEEN: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, PathBuf>>> =
+    std::sync::Mutex::new(None);
+
 /// The canonical form of `directory`, which must be an absolute path to an existing directory.
 pub(crate) fn canonical_directory(directory: &Path) -> laravel::Result<PathBuf> {
     let refuse = |reason: String| TenancyError::SqliteDirectory { reason }.into_error();
@@ -240,6 +244,24 @@ pub(crate) fn canonical_directory(directory: &Path) -> laravel::Result<PathBuf> 
         return Err(refuse(format!(
             "`{}` isn't valid UTF-8",
             directory.display()
+        )));
+    }
+    // The first canonical form of each configured path is kept for the life of the process: a
+    // symlink in the path repointed later (REVIEW-4 suspicion 7) would otherwise move every
+    // tenant registered after it to another directory without a word.
+    let mut seen = SEEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let first = seen
+        .get_or_insert_with(Default::default)
+        .entry(directory.to_path_buf())
+        .or_insert_with(|| canonical.clone());
+    if *first != canonical {
+        return Err(refuse(format!(
+            "`{}` resolved to `{}` and now resolves to `{}`; restart the process if the move is intended",
+            directory.display(),
+            first.display(),
+            canonical.display()
         )));
     }
     Ok(canonical)

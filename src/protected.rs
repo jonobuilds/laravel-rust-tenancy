@@ -81,9 +81,31 @@ pub(crate) async fn is_protected(
 ///
 /// As described, or when [`is_protected`] fails.
 pub(crate) async fn refuse(config: &TenancyConfig, database: &str) -> laravel::Result<()> {
+    central_known(config)?;
     if is_protected(config, database, true).await? {
         return Err(crate::TenancyError::ProtectedDatabase {
             database: database.to_owned(),
+        }
+        .into_error());
+    }
+    Ok(())
+}
+
+/// On MySQL, fail unless the central connection names its database. A MySQL connection with no
+/// database has none to protect, so the package can't tell the schema the application keeps its
+/// central tables in (by qualified name) from a tenant's: creating, migrating or dropping a
+/// tenant database is refused until the URL names one. Entering a tenant isn't affected.
+///
+/// # Errors
+///
+/// [`TenancyError::CentralDatabaseUnknown`](crate::TenancyError::CentralDatabaseUnknown).
+pub(crate) fn central_known(config: &TenancyConfig) -> laravel::Result<()> {
+    let driver = crate::driver::tenant_driver(config)?;
+    if matches!(driver, Driver::MySql | Driver::MariaDb)
+        && crate::connections::central_database(config).is_none()
+    {
+        return Err(crate::TenancyError::CentralDatabaseUnknown {
+            connection: crate::driver::central_connection_name(config),
         }
         .into_error());
     }
@@ -103,6 +125,8 @@ mod mysql {
     ) -> laravel::Result<bool> {
         let central = laravel::db::connection(&crate::driver::central_connection_name(config))?
             .outside_transaction();
+        // REVIEW-4 suspicion 6: a MariaDB server behind a `mysql://` URL.
+        crate::driver::refuse_mariadb_server(&central).await?;
         if let Some(current) = central
             .query("SELECT DATABASE() AS name")
             .scalar::<String>()

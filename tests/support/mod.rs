@@ -236,6 +236,7 @@ pub fn database_builder_on(
             }
             // Apps on the unreachable URL register connections without ever connecting.
             tenancy.verify_tenant_database = url_is_reachable;
+            tenancy.check_tenant_readiness = url_is_reachable;
             configure(tenancy);
         })
 }

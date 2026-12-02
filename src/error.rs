@@ -445,6 +445,17 @@ pub enum TenancyError {
         database: String,
     },
 
+    /// On MySQL, the central connection names no database, so the package can't tell the
+    /// central database from a tenant's, and won't create, migrate or drop a tenant database.
+    /// Name the database in the central connection's URL.
+    #[error(
+        "the central connection `{connection}` names no database, so tenant databases can't be told apart from it; name the database in its URL"
+    )]
+    CentralDatabaseUnknown {
+        /// The central connection.
+        connection: String,
+    },
+
     /// [`TenantDomain::attach`](crate::default_tenant::TenantDomain::attach) was given a host
     /// that can't belong to a tenant: empty, or one of the
     /// [central domains](crate::TenancyConfig::central_domains).
@@ -538,6 +549,7 @@ impl TenancyError {
             | Self::TenantTableOnCentral { .. }
             | Self::OutsideTenantDatabase { .. }
             | Self::MigrationLockTimeout { .. }
+            | Self::CentralDatabaseUnknown { .. }
             | Self::ScopeConnectionMismatch { .. }
             | Self::TenantConnectionWithoutTenant { .. }
             | Self::UncheckedTenantWrite { .. }

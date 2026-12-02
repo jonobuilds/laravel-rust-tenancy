@@ -101,6 +101,25 @@ async fn a_central_url_without_a_database_still_protects_the_central_database(ap
             "MySQL reads no database from the URL"
         );
         tenancy::run(&Team("test".into()), async {}).await.unwrap();
+        // REVIEW-4 suspicion 5: with no central database named, the package can't tell the
+        // schema the application uses for central tables from a tenant's, so it won't create,
+        // migrate or drop a tenant database until the URL names one.
+        let provisioned = Tenants::new(nobody())
+            .resume_provisioning(
+                &Team("test".into()),
+                laravel_rust_tenancy::provisioning::IfReady::Refuse,
+            )
+            .await;
+        assert!(
+            provisioned.as_ref().is_err_and(|error| matches!(
+                error.downcast_ref(),
+                Some(TenancyError::CentralDatabaseUnknown { .. })
+            )),
+            "{provisioned:?}"
+        );
+        app.command("tenants:drop-database --tenant=test --force --orphan")
+            .await
+            .assert_failed();
         return;
     }
     let error = tenancy::run(&Team("test".into()), async {})

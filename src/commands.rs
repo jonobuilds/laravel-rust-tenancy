@@ -425,6 +425,7 @@ impl DropTenantDatabase {
             }
         };
         // Then as the server or the file system sees it.
+        crate::protected::central_known(&config)?;
         if Box::pin(crate::protected::is_protected(&config, &database, true)).await? {
             return Ok(refuse_protected(console));
         }

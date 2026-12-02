@@ -669,3 +669,181 @@ mod behind_a_proxy {
             .assert_status(403);
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// REVIEW-4's unverified suspicions.
+// ---------------------------------------------------------------------------------------------
+
+async fn fails_part_way(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+    tx.query(support::q("CREATE TABLE half_done (id BIGINT PRIMARY KEY)"))
+        .statement()
+        .await?;
+    Err(laravel::Error::msg(
+        "the migration fails part-way on purpose",
+    ))
+}
+
+fn failing_later_app() -> Application {
+    support::database_builder(&url_or_unreachable(), |_| {})
+        .with_services(|app| {
+            app.instance(tenants());
+            app.instance(one_migration().add(
+                "2026_12_02_000003_fails_part_way",
+                laravel_rust_tenancy::tenant_migration!(fails_part_way),
+            ));
+        })
+        .create()
+}
+
+/// Suspicion 4: a ready tenant whose later migration fails part-way. By design it stays ready
+/// and is served (provisioning never makes a ready tenant unready); `tenants:migrate` reports the
+/// failure, and on MySQL, where the half-done table stays, `status` says partially applied.
+/// `tenants:mark-ready` refuses to vouch for it.
+#[laravel::test(app = failing_later_app)]
+async fn a_ready_tenant_whose_later_migration_fails_stays_ready(app: Application) {
+    use laravel::testing::MakesConsoleRequests as _;
+
+    let Some(url) = support::database_url("a_ready_tenant_whose_later_migration_fails_stays_ready")
+    else {
+        return;
+    };
+    let key = support::unique_key("r4later");
+    support::with_cleanup(&url, std::slice::from_ref(&key), async {
+        // Ready with the first migration only, as before a deploy that added the second.
+        legacy_tenant(&url, &key).await;
+        support::mark_ready(&url, &tenant_database(&key)).await;
+        assert!(tenancy::run(&Team(key.clone()), async {}).await.is_ok());
+
+        app.command(&format!("tenants:migrate --tenant={key}"))
+            .await
+            .assert_exit_code(1);
+        assert!(
+            tenancy::run(&Team(key.clone()), async {}).await.is_ok(),
+            "a ready tenant became unready"
+        );
+        let partial = Box::pin(tenancy::run(
+            &Team(key.clone()),
+            support::partially_applied(),
+        ))
+        .await
+        .unwrap();
+        if driver() == TestDriver::MySql {
+            assert_eq!(partial, ["2026_12_02_000003_fails_part_way"]);
+        } else {
+            assert!(partial.is_empty(), "{partial:?}");
+        }
+        app.command(&format!("tenants:mark-ready --tenant={key}"))
+            .await
+            .assert_exit_code(1);
+    })
+    .await;
+}
+
+/// Suspicion 7: the configured SQLite directory is a symlink, repointed while the process runs.
+/// The first directory it resolved to is kept; the next use refuses rather than move tenants.
+#[laravel::test]
+async fn a_repointed_sqlite_directory_is_refused() {
+    use laravel_rust_tenancy::database::SqliteDatabaseManager;
+
+    if driver() != TestDriver::Sqlite {
+        return;
+    }
+    let base = support::sqlite_dir().join(format!("r4_repoint_{}", std::process::id()));
+    let (first, second, link) = (base.join("first"), base.join("second"), base.join("link"));
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+    std::os::unix::fs::symlink(&first, &link).unwrap();
+    SqliteDatabaseManager::new(&link).unwrap();
+
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&second, &link).unwrap();
+    let moved = SqliteDatabaseManager::new(&link);
+    assert!(
+        moved
+            .as_ref()
+            .is_err_and(|error| is(error, |error| matches!(
+                error,
+                TenancyError::SqliteDirectory { .. }
+            ))),
+        "{moved:?}"
+    );
+}
+
+fn guard_app() -> Application {
+    let url = url_or_unreachable();
+    database_builder_on(
+        &url,
+        &support::with_database_name(&url, &format!("{PREFIX}{}", process_key("r4_fix_guard"))),
+        |config| {
+            config.mode = laravel_rust_tenancy::Mode::SingleDatabase;
+        },
+    )
+    .create()
+}
+
+/// Suspicion 10: the statement that panicked the write guard (R4-6) is now refused with an
+/// error, and the connection goes on working for the same tenant.
+#[laravel::test(app = guard_app)]
+async fn a_refused_statement_leaves_the_connection_working(_app: Application) {
+    let Some(url) = support::database_url("a_refused_statement_leaves_the_connection_working")
+    else {
+        return;
+    };
+    let central = format!("{PREFIX}{}", process_key("r4_fix_guard"));
+    support::with_database(&url, &central, async {
+        let team = Team("tenant_a".into());
+        let run = |sql: &'static str| {
+            let team = team.clone();
+            async move {
+                Box::pin(tenancy::run(&team, async move {
+                    laravel::db::default_connection()?
+                        .query(sql)
+                        .statement()
+                        .await
+                        .map(drop)
+                }))
+                .await
+            }
+        };
+        for _ in 0..3 {
+            let refused =
+                run("UPDATE posts SET ann\u{e9}e = 2026 WHERE posts.tenant_id = 'tenant_a'")
+                    .await
+                    .unwrap();
+            assert!(refused.is_err());
+            run("SELECT 1").await.unwrap().unwrap();
+        }
+    })
+    .await;
+}
+
+fn readiness_only_app() -> Application {
+    support::database_builder(&url_or_unreachable(), |config| {
+        config.verify_tenant_database = false;
+    })
+    .create()
+}
+
+/// Suspicion 12: turning the identity check off (`verify_tenant_database = false`) no longer
+/// turns the readiness check off: a database that isn't provisioned is still refused.
+#[laravel::test(app = readiness_only_app)]
+async fn turning_off_the_identity_check_keeps_the_readiness_check(_app: Application) {
+    let Some(url) =
+        support::database_url("turning_off_the_identity_check_keeps_the_readiness_check")
+    else {
+        return;
+    };
+    let key = support::unique_key("r4identity");
+    support::with_cleanup(&url, std::slice::from_ref(&key), async {
+        assert!(not_ready(&tenancy::run(&Team(key.clone()), async {}).await));
+        laravel_rust_tenancy::database::AnyDatabaseManager::from_config()
+            .unwrap()
+            .create(&tenant_database(&key))
+            .await
+            .unwrap();
+        assert!(not_ready(&tenancy::run(&Team(key.clone()), async {}).await));
+        support::mark_ready(&url, &tenant_database(&key)).await;
+        assert!(tenancy::run(&Team(key.clone()), async {}).await.is_ok());
+    })
+    .await;
+}

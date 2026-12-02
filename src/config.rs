@@ -45,8 +45,18 @@ pub struct TenancyConfig {
     /// In database-per-tenant mode, whether a tenant's connection is checked on first
     /// registration: the package connects once and fails with
     /// [`TenancyError::DatabaseMismatch`] unless the server reports the tenant's database. The
-    /// default is `true`. Turn it off only in tests that register connections without a server.
+    /// default is `true`. Turning it off doesn't turn off the readiness check
+    /// ([`check_tenant_readiness`](Self::check_tenant_readiness)); turn both off only in tests
+    /// that register connections without a server.
     pub verify_tenant_database: bool,
+    /// In database-per-tenant mode, whether a tenant's connection is registered for a request
+    /// only when its database exists and its provisioning marker says ready (otherwise
+    /// [`TenancyError::TenantNotReady`]), and checked again on
+    /// [`readiness_revalidate_interval`](Self::readiness_revalidate_interval). It needs a
+    /// connection to the tenant's database. The default is `true`, independent of
+    /// [`verify_tenant_database`](Self::verify_tenant_database). Turn it off only in tests that
+    /// register connections without a server.
+    pub check_tenant_readiness: bool,
     /// In database-per-tenant mode on SQLite, the directory that holds tenant databases: tenant
     /// `acme` is the file `tenant_acme.sqlite` in it. It must be an absolute path to an existing
     /// directory; the application refuses to boot otherwise. Every file the package creates,
@@ -128,6 +138,7 @@ impl Default for TenancyConfig {
             template_connection: "tenant_template".into(),
             database_prefix: "tenant_".into(),
             verify_tenant_database: true,
+            check_tenant_readiness: true,
             sqlite_directory: None,
             tenant_tables: Vec::new(),
             shared_tables: Vec::new(),
