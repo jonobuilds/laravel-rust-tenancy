@@ -103,6 +103,26 @@ impl PostgresDatabaseManager {
     }
 
     /// Validate `database` for `action` before any SQL is built.
+    /// Every database on the server whose name starts with the prefix, in name order. Empty when
+    /// the manager has no prefix.
+    pub(crate) async fn prefixed_databases(&self) -> laravel::Result<Vec<String>> {
+        let Some(prefix) = &self.prefix else {
+            return Ok(Vec::new());
+        };
+        let rows = self
+            .admin
+            .query(
+                "SELECT datname::text AS name FROM pg_database \
+                 WHERE left(datname, length($1)) = $1 ORDER BY datname",
+            )
+            .bind(prefix.clone())
+            .select()
+            .await?;
+        rows.iter()
+            .map(|row| row.try_get::<String>("name"))
+            .collect()
+    }
+
     fn check(&self, action: &'static str, database: &str) -> laravel::Result<()> {
         check_database_name(database, Driver::Postgres)?;
         check_prefix(action, database, self.prefix.as_deref())

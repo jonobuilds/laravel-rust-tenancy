@@ -184,6 +184,29 @@ impl TenantDatabaseManager for SqliteDatabaseManager {
 }
 
 impl SqliteDatabaseManager {
+    /// Every `{prefix}….sqlite` file in the directory, as database names (without the
+    /// extension), in name order. Empty when the manager has no prefix.
+    pub(crate) fn prefixed_databases(&self) -> laravel::Result<Vec<String>> {
+        let Some(prefix) = &self.prefix else {
+            return Ok(Vec::new());
+        };
+        let suffix = format!(".{EXTENSION}");
+        let entries = std::fs::read_dir(&self.directory)
+            .map_err(|error| io_error(&self.directory, &error))?;
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|error| io_error(&self.directory, &error))?;
+            if let Some(name) = entry.file_name().to_str()
+                && let Some(database) = name.strip_suffix(&suffix)
+                && database.starts_with(prefix.as_str())
+            {
+                names.push(database.to_owned());
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
     /// Remove `database`'s file and the files SQLite and the migrator keep beside it.
     fn remove(&self, database: &str) -> laravel::Result<()> {
         let path = self.check("drop", database)?;

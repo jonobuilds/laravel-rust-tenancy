@@ -178,6 +178,27 @@ mod any {
             }
         }
 
+        /// Every database under the manager's prefix: on PostgreSQL and MySQL those the central
+        /// user can see on the server, on SQLite the files in the directory.
+        #[cfg_attr(
+            not(any(feature = "postgres", feature = "mysql")),
+            allow(
+                clippy::unused_async,
+                clippy::unused_async_trait_impl,
+                reason = "SQLite lists files without waiting"
+            )
+        )]
+        pub(crate) async fn prefixed_databases(&self) -> laravel::Result<Vec<String>> {
+            match self {
+                #[cfg(feature = "postgres")]
+                Self::Postgres(manager) => manager.prefixed_databases().await,
+                #[cfg(feature = "mysql")]
+                Self::MySql(manager) => manager.prefixed_databases().await,
+                #[cfg(feature = "sqlite")]
+                Self::Sqlite(manager) => manager.prefixed_databases(),
+            }
+        }
+
         /// The prefix the manager is restricted to, if any.
         #[must_use]
         pub fn prefix(&self) -> Option<&str> {

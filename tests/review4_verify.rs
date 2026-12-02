@@ -935,6 +935,51 @@ async fn v7_an_orphaned_database_still_reaches_the_next_tenant_with_its_key(app:
     .await;
 }
 
+fn doctor_prefix() -> String {
+    format!("{PREFIX}{}_", process_key("doc"))
+}
+
+fn doctor_app() -> Application {
+    support::database_builder(&url_or_unreachable(), |config| {
+        config.database_prefix = doctor_prefix();
+    })
+    .with_services(|app| {
+        // Only `kept` has a tenant row.
+        app.instance(Tenants::new(find_with(|key: TenantKey| async move {
+            Ok((key.as_str() == "kept").then(|| Team(key.into())))
+        })));
+    })
+    .create()
+}
+
+/// Until V-7 is fixed in 0.1.0-beta.4, `tenants:doctor` finds orphans: a database under the
+/// tenant prefix whose key has no tenant is listed, and the command exits 1. Once it's dropped
+/// with `--orphan`, the command exits 0.
+#[laravel::test(app = doctor_app)]
+async fn fixes_v7_doctor_reports_orphaned_databases(app: Application) {
+    let Some(url) = database_url("fixes_v7_doctor_reports_orphaned_databases") else {
+        return;
+    };
+    let keys = ["kept".to_owned(), "orphan".to_owned()];
+    support::with_cleanup(&url, &keys, async {
+        let manager = laravel_rust_tenancy::database::AnyDatabaseManager::from_config().unwrap();
+        for key in &keys {
+            manager.create(&tenant_database(key)).await.unwrap();
+        }
+        let orphan = tenant_database("orphan");
+        app.command("tenants:doctor")
+            .await
+            .assert_exit_code(1)
+            .assert_output_contains(&orphan)
+            .assert_output_contains("--tenant=orphan --orphan --force");
+        app.command("tenants:drop-database --tenant=orphan --orphan --force")
+            .await
+            .assert_exit_code(0);
+        app.command("tenants:doctor").await.assert_exit_code(0);
+    })
+    .await;
+}
+
 /// R4-13's opt-in holds everywhere else: `provision`, `resume_provisioning(.., Refuse)` and the
 /// `ProvisionTenant` job's steps refuse a ready database, and the refusal leaves it as it was.
 #[laravel::test(app = lifecycle_app)]

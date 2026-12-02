@@ -103,6 +103,28 @@ impl MySqlDatabaseManager {
         self.prefix.as_deref()
     }
 
+    /// Every database the central user can see whose name starts with the prefix (compared
+    /// without regard to case, as MySQL may store names), in name order. Empty when the manager
+    /// has no prefix.
+    pub(crate) async fn prefixed_databases(&self) -> laravel::Result<Vec<String>> {
+        let Some(prefix) = &self.prefix else {
+            return Ok(Vec::new());
+        };
+        let rows = self
+            .admin
+            .query(
+                "SELECT SCHEMA_NAME AS name FROM information_schema.SCHEMATA \
+                 WHERE LOWER(LEFT(SCHEMA_NAME, CHAR_LENGTH(?))) = LOWER(?) ORDER BY SCHEMA_NAME",
+            )
+            .bind(prefix.clone())
+            .bind(prefix.clone())
+            .select()
+            .await?;
+        rows.iter()
+            .map(|row| row.try_get::<String>("name"))
+            .collect()
+    }
+
     fn check(&self, action: &'static str, database: &str) -> laravel::Result<()> {
         check_database_name(database, Driver::MySql)?;
         check_prefix(action, database, self.prefix.as_deref())

@@ -13,7 +13,7 @@
 //! | `tenants:mark-ready [--tenant=KEY]` | Mark fully migrated databases ready (for upgrades from beta.1 and beta.2) |
 //! | `tenants:create-database [--tenant=KEY] [--migrate]` | Create missing tenant databases, then optionally migrate |
 //! | `tenants:drop-database --tenant=KEY --force` | Drop one tenant's database |
-//! | `tenants:doctor` | List tenant tables that also exist in the central database |
+//! | `tenants:doctor` | List tenant tables that also exist in the central database, and orphaned tenant databases |
 //!
 //! `tenants:create-database --migrate` is safe to run again after a partial failure: databases
 //! that exist are skipped, and migrations that ran are skipped.
@@ -441,12 +441,21 @@ impl DropTenantDatabase {
     }
 }
 
-/// Check for tenant tables that also exist in the central database.
+/// Check for tenant tables that also exist in the central database, and for orphaned tenant
+/// databases.
 ///
 /// A tenant table (a model declared with `tenant_model!` or `belongs_to_tenant!`, or a table in
 /// `TenancyConfig::tenant_tables`) with the same name in the central database is where a query
 /// that lost its tenant scope would silently read or write central rows. The command lists each
-/// one, says whether it's in `shared_tables`, and exits with status 1 if any isn't.
+/// one and says whether it's in `shared_tables`.
+///
+/// In database-per-tenant mode it also lists **orphaned databases**: every database under the
+/// tenant prefix (on SQLite, every file in the directory) whose key has no tenant the
+/// [`Tenants`] finder knows. Until 0.1.0-beta.4, a database left behind when its tenant's row was
+/// deleted is served to the next tenant created with that key. Without a [`Tenants`] service the
+/// orphan check is skipped with a warning.
+///
+/// It exits with status 1 if any table isn't in `shared_tables` or any orphan is found.
 #[derive(Debug, clap::Parser)]
 #[command(name = "tenants:doctor")]
 pub struct Doctor;
@@ -506,26 +515,79 @@ impl Doctor {
             ]);
         }
 
+        let mut failed = false;
         if rows.is_empty() {
             console.success(format!(
                 "No tenant table also exists in the central database (connection `{central}`)."
             ));
-            return Ok(0);
-        }
-        console.table(
-            ["Tenant table in central database", "Shared", "Advice"],
-            rows,
-        );
-        if unshared == 0 {
-            console.warn("Every same-named table is listed in shared_tables.");
-            Ok(0)
         } else {
-            console.error(format!(
-                "{unshared} tenant table(s) also exist in the central database and aren't in shared_tables."
+            console.table(
+                ["Tenant table in central database", "Shared", "Advice"],
+                rows,
+            );
+            if unshared == 0 {
+                console.warn("Every same-named table is listed in shared_tables.");
+            } else {
+                console.error(format!(
+                    "{unshared} tenant table(s) also exist in the central database and aren't in shared_tables."
+                ));
+                failed = true;
+            }
+        }
+
+        if with_config(|config| config.mode == crate::Mode::Database)? {
+            failed |= Box::pin(report_orphans(console)).await?;
+        }
+        Ok(u8::from(failed))
+    }
+}
+
+/// In database-per-tenant mode: list databases under the tenant prefix whose key has no tenant.
+/// Returns whether any was found.
+async fn report_orphans(console: &mut Console) -> laravel::Result<bool> {
+    let tenants = match laravel::container::resolve::<Tenants>().await {
+        Ok(tenants) => tenants,
+        Err(error) => {
+            console.warn(format!(
+                "Orphaned databases weren't checked: no Tenants service ({error})."
             ));
-            Ok(1)
+            return Ok(false);
+        }
+    };
+    let manager = AnyDatabaseManager::from_config()?;
+    let prefix = manager.prefix().unwrap_or_default().to_owned();
+    let mut orphans = Vec::new();
+    for database in manager.prefixed_databases().await? {
+        let rest = database.get(prefix.len()..).unwrap_or_default();
+        let (key, owned) = match TenantKey::parse(rest) {
+            Ok(key) => {
+                let owned = tenants.find(&key).await?.is_some();
+                (key.to_string(), owned)
+            }
+            // Not a key any tenant could have, so no tenant owns it.
+            Err(_) => (rest.to_owned(), false),
+        };
+        if !owned {
+            orphans.push([
+                database,
+                key.clone(),
+                format!(
+                    "no tenant has this key, and a new tenant created with it would be served this database: check its data, then `tenants:drop-database --tenant={key} --orphan --force`"
+                ),
+            ]);
         }
     }
+
+    if orphans.is_empty() {
+        console.success(format!("No orphaned database under the prefix `{prefix}`."));
+        return Ok(false);
+    }
+    let count = orphans.len();
+    console.table(["Orphaned database", "Key", "Advice"], orphans);
+    console.error(format!(
+        "{count} database(s) under the prefix `{prefix}` belong to no tenant."
+    ));
+    Ok(true)
 }
 
 /// The central database's tables (and views) whose name matches `table` ignoring case, joined
