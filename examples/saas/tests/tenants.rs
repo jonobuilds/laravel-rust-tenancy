@@ -92,7 +92,7 @@ async fn the_projects_route_serves_the_requested_team(app: Application) {
             .assert_status(200)
             .assert_see("Acme's projects")
             .assert_see("Anvil");
-        app.get("http://initech.localhost/projects")
+        app.get("http://umbrella.localhost/projects")
             .await
             .assert_status(404);
     }))
