@@ -37,6 +37,9 @@ Nothing changes until you opt in. The package logs a warning once per process th
 
 - **`tenants:down` reaches other processes within `readiness_revalidate_interval`** (30 seconds by default). Set `check_tenant_maintenance_per_request = true` to read the state on every request instead, at one query each.
 - **`check_tenant_readiness = false`** now also turns off the maintenance check.
+- **`TenantDomain::attach` refuses non-ASCII hosts** (attach IDNs as punycode, `xn--…`) and another tenant's subdomain of a central domain or the tenant URL domain. `migrate` adds a `default-tenant` domains migration that gives `tenant_domains.domain` a binary collation. A row already holding a non-ASCII domain no longer resolves: replace it with its punycode form.
+- **`Impersonation::create` inside a tenant scope** now fails with `ImpersonationInTenantScope`. Call it from central code, or wrap the call in `tenancy::central` deliberately, after your own authorisation check.
+- **A custom `TenantFinder` that returns a tenant whose key differs from the one asked for** (a lookup by a case-insensitive collation, say) is refused with `FinderReturnedOtherTenant`.
 - **Code that builds `TenancyConfig`, `ProvisionReport` or `DeprovisionReport` field by field** keeps compiling (they're `#[non_exhaustive]`); new fields default as before.
 
 ### New, opt-in

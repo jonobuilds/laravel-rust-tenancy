@@ -1,8 +1,8 @@
 # Security reviews
 
-The package was reviewed three times before its first release, and a fourth time before 0.1.0-beta.3, which added MySQL, SQLite and the tenant lifecycle; the fourth review's fixes were then verified. Each review had one question: **can one tenant read, write or affect another tenant's data, or can tenant-scoped code run with no tenant or the wrong one?** Each finding came with a test that asserts the safe behaviour, so it failed until the finding was fixed. Nothing under `src/` was changed by a reviewer.
+The package was reviewed three times before its first release, a fourth time before 0.1.0-beta.3, which added MySQL, SQLite and the tenant lifecycle (whose fixes were then verified), and a fifth time before 0.1.0-beta.4. Each review had one question: **can one tenant read, write or affect another tenant's data, or can tenant-scoped code run with no tenant or the wrong one?** Each finding came with a test that asserts the safe behaviour, so it failed until the finding was fixed. Nothing under `src/` was changed by a reviewer.
 
-**0.1.0-beta.4 hasn't been reviewed yet.** It closes V-6 and V-7 for tenants that store their database identity, and adds per-tenant MySQL users, impersonation, tenant storage, maintenance mode and tenant URLs, each with its own tests, but none of it has had an independent review.
+**0.1.0-beta.4 was reviewed by REVIEW-5**, which covered its seven features: the database identity, per-tenant MySQL users, impersonation, tenant storage, maintenance mode, `tenants:seed` and `tenants:migrate-fresh`, and tenant URLs. Its findings were fixed or documented before release: see [Fifth review](#fifth-review).
 
 The full reviews, with every finding, its evidence and the author's record of each fix, are in the repository:
 
@@ -12,6 +12,7 @@ The full reviews, with every finding, its evidence and the author's record of ea
 | [REVIEW-2.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/REVIEW-2.md) | 1st December 2026, commit `e8f522b`, `laravel-rust` 0.1.2 | A reviewer who did not write the package | [`tests/review2.rs`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/tests/review2.rs) |
 | [REVIEW-3.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/REVIEW-3.md) | 1st December 2026, commit `74cf7e9`, `laravel-rust` 0.1.2 | A reviewer who did not write the package; scope: the fixes for the first two reviews | [`tests/review3.rs`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/tests/review3.rs) |
 | [REVIEW-4.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/REVIEW-4.md) | 2nd December 2026, branch `beta-3` at `2bdafeb`, `laravel-rust` 0.1.4 | A reviewer who did not write the package; scope: 0.1.0-beta.2 to beta.3 (MySQL, SQLite, both modes on every driver, the tenant lifecycle) | [`tests/review4.rs`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/tests/review4.rs), and the fixes' own tests in [`tests/review4_fixes.rs`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/tests/review4_fixes.rs) |
+| [REVIEW-5.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/REVIEW-5.md) | 2nd December 2026, branch `beta-4` at `93efa14`, `laravel-rust` 0.1.4 | A reviewer who did not write the package; scope: the seven features of 0.1.0-beta.4 | [`tests/review5.rs`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/tests/review5.rs) |
 | [REVIEW-4-VERIFY.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/REVIEW-4-VERIFY.md) | 2nd December 2026, branch `beta-3` at `5f89263`, `laravel-rust` 0.1.4 | A reviewer who did not write the package; scope: the fixes for REVIEW-4 | [`tests/review4_verify.rs`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/tests/review4_verify.rs) |
 
 ## First review
@@ -70,13 +71,31 @@ A check of the fixes, not a new review. Of the sixteen findings, nine were close
 
 Both open findings are closed by the same change, a database identity stored on the tenant row: see the [Roadmap](/project/roadmap). Their tests stay ignored with that reason; every other finding's test passes on PostgreSQL, MySQL and SQLite.
 
+## Fifth review
+
+Nine findings (R5-1 to R5-9), three medium and six low, none critical or high: none gave cross-tenant access, another user's session or out-of-prefix file access with the default configuration and ordinary application code. As a tenant's own MySQL user, with the package's SQL backstop off, the reviewer reached no other tenant's database and not the central one, which is what makes MySQL database-per-tenant mode **supported with `mysql_tenant_users` on** (experimental without it). Its verdict was to publish every mode as labelled.
+
+| Finding | Severity | Status in 0.1.0-beta.4 |
+|---|---|---|
+| **R5-1**: an orphaned database whose marker the previous owner set to `provisioning` was adopted by the next tenant with its key, through the `ProvisionTenant` job | Medium | **Fixed.** The tenant's row is the authority: a new database's identity is stored on the row before the database is created, and an existing database is continued only when its marker carries the stored identity. See [Database identity](/database/database-identity) |
+| **R5-2**: an orphaned database whose marker had no identity was adopted through `tenants:migrate` | Medium | **Fixed**, as R5-1: a tenant with no identity stored never continues an existing database, whatever its marker says. Only `tenants:record-identity`, run by an operator, adopts one |
+| **R5-7**: on MySQL, a look-alike domain (`àcmé.test`) resolved another tenant's host (`acme.test`), and blocked its owner from attaching it | Medium | **Fixed.** Domains are lower-case ASCII only (punycode for IDNs), the column compares bytes, and the lookup checks the row exactly. See [Custom domains](/features/custom-domains) |
+| R5-3: a tenant with raw DDL in its own database made itself immune to `tenants:down` | Low | **Documented** in [Known limits](/project/known-limits) and [Maintenance mode](/features/maintenance#where-the-state-lives): maintenance and readiness aren't enforceable against code that can run arbitrary SQL in its own database. Only that tenant is affected |
+| R5-4: `tenants:migrate-fresh` brought a tenant out of maintenance | Low | Fixed: the state is carried to the new database |
+| R5-5: tenant URLs were built on a central domain, or on another tenant's subdomain | Low | Fixed: `urls` refuses both, and `TenantDomain::attach` refuses another tenant's subdomain |
+| R5-6: code in one tenant's scope could create an impersonation token for any tenant | Low | Fixed: `Impersonation::create` is refused inside any tenant scope. The [impersonation page](/features/impersonation) now opens with who authorises impersonation: the application, not the package |
+| R5-8: a tenant's MySQL password reached query listeners in clear text | Low | Fixed: the server generates the password, which never appears in a statement |
+| R5-9: a tenant whose stored password couldn't be decrypted kept its MySQL account after deprovisioning | Low | Fixed: the account is dropped by name; a failed drop is reported and listed by `tenants:doctor` |
+
+The review's string-equality audit then found two more places a security-relevant value was matched by a collation, both fixed: `Tenants::find` (and every lookup by key) now refuses a tenant whose key isn't exactly the one asked for (`FinderReturnedOtherTenant`), and the `tenant_database_users` key and user name columns compare bytes. Its test for R5-3 stays ignored, as a documented limit; every other finding's test passes on PostgreSQL, MySQL and SQLite.
+
 ## Running the review tests
 
 Each review's tests run with the rest of the suite. The finding tests that are still ignored are documented limits, and fail by design with `-- --ignored`:
 
 ```bash
 TENANCY_TEST_DATABASE_URL=postgres://tenancy_test@127.0.0.1:5432/postgres cargo test --all-features --test review3
-TENANCY_TEST_DRIVER=sqlite cargo test --all-features --test review4 --test review4_fixes --test review4_verify
+TENANCY_TEST_DRIVER=sqlite cargo test --all-features --test review4 --test review4_fixes --test review4_verify --test review5
 ```
 
 See [Known limits](./known-limits) for everything that remains.
