@@ -294,9 +294,6 @@ pub struct CreateTenantDatabases {
 impl CreateTenantDatabases {
     async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
         require_database_mode("tenants:create-database")?;
-        if self.migrate {
-            tenant_migrations().await?;
-        }
         let mut targets = Targets::new(&tenants, &self.selection)?;
         let mut summary = Summary::default();
         while let Some(chunk) = targets.next_chunk().await? {

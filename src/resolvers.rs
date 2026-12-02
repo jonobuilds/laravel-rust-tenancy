@@ -137,6 +137,76 @@ pub trait TenantFinder: Send + Sync + 'static {
     }
 }
 
+/// Generate a [`TenantFinder`] for a model whose tenant key is in one column, with the `find` and
+/// keyset `chunk` methods an application would otherwise write by hand.
+///
+/// `tenant_finder!(Teams, Team, slug)` defines a unit struct `Teams` (prefix it with `pub` or
+/// another visibility, and doc comments, as for any struct) whose finder looks `Team` up by its
+/// `slug` column, and walks teams in `slug` order. The model must implement
+/// [`Tenant`](crate::Tenant) with that column as its key. Implement the trait by hand for
+/// anything else, such as a key spread over several columns or a soft-deleted row.
+///
+/// ```no_run
+/// use laravel::model::model;
+/// use laravel_rust_tenancy::{Tenant, tenant_finder};
+///
+/// #[model]
+/// pub struct Team {
+///     pub id: i64,
+///     pub slug: String,
+/// }
+///
+/// impl Tenant for Team {
+///     fn tenant_key(&self) -> String { self.slug.clone() }
+/// }
+///
+/// tenant_finder!(
+///     /// Finds teams by slug.
+///     pub Teams, Team, slug
+/// );
+/// ```
+#[macro_export]
+macro_rules! tenant_finder {
+    ($(#[$meta:meta])* $vis:vis $finder:ident, $model:ty, $column:ident $(,)?) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, Default)]
+        $vis struct $finder;
+
+        impl $crate::resolvers::TenantFinder for $finder {
+            type Tenant = $model;
+
+            async fn find(
+                &self,
+                key: &$crate::TenantKey,
+            ) -> ::laravel::Result<::std::option::Option<$model>> {
+                <$model>::query()
+                    .filter(
+                        ::laravel::db::col(::std::stringify!($column))
+                            .eq(::std::borrow::ToOwned::to_owned(key.as_str())),
+                    )
+                    .first()
+                    .await
+            }
+
+            async fn chunk(
+                &self,
+                after: ::std::option::Option<&$crate::TenantKey>,
+                limit: ::std::num::NonZeroUsize,
+            ) -> ::laravel::Result<::std::vec::Vec<$model>> {
+                let after = after.map_or_else(::std::string::String::new, |key| {
+                    ::std::borrow::ToOwned::to_owned(key.as_str())
+                });
+                <$model>::query()
+                    .filter(::laravel::db::col(::std::stringify!($column)).gt(after))
+                    .order_by(::std::stringify!($column))
+                    .limit(::std::convert::TryFrom::try_from(limit.get()).unwrap_or(u64::MAX))
+                    .get()
+                    .await
+            }
+        }
+    };
+}
+
 /// A [`TenantFinder`] made from async closures. See [`find_with`] and
 /// [`chunk_with`](Self::chunk_with).
 pub struct FindWith<T, F, C = NotEnumerable> {

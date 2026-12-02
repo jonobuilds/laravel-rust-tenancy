@@ -45,6 +45,11 @@ pub mod commands;
 mod config;
 mod connections;
 pub mod database;
+#[cfg(all(
+    feature = "default-tenant",
+    any(feature = "postgres", feature = "mysql", feature = "sqlite")
+))]
+pub mod default_tenant;
 mod directory;
 mod driver;
 mod error;
