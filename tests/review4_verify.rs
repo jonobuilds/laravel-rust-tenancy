@@ -1,11 +1,13 @@
 //! Verification of the fixes to REVIEW-4's findings.
 //!
 //! Run on each driver with `TENANCY_TEST_DRIVER` (see `tests/support/mod.rs`). The `v_*` tests
-//! are new findings: each is `#[ignore]`d and fails today on the drivers its doc comment names
-//! (`cargo test --all-features --test review4_verify -- --ignored`); on a driver where the attack
-//! doesn't exist it runs the nearest form and passes. The `holds_*` tests are attacks on the
-//! fixes that didn't get through, and `documents_*` tests record behaviour the report describes.
-//! All of those pass.
+//! are new findings. V-1 to V-5 and V-8 are fixed and un-ignored, each with a `fixes_*` test
+//! where the fix needed more than the finding's own test. V-6 and V-7 stay `#[ignore]`d until
+//! 0.1.0-beta.4 and fail on the drivers their doc comments name
+//! (`cargo test --all-features --test review4_verify -- --ignored`); on a driver where an attack
+//! doesn't exist the test runs the nearest form and passes. The `holds_*` tests are attacks on
+//! the fixes that didn't get through, and `documents_*` tests record behaviour the report
+//! describes. All of those pass.
 //!
 //! See REVIEW-4-VERIFY.md.
 
@@ -801,7 +803,7 @@ fn lifecycle_app() -> Application {
 /// the query succeeds, and the half-provisioned database is served. SQLite checks the file on
 /// every entry and refuses.
 #[laravel::test(app = lifecycle_app)]
-#[ignore = "V-6: fails on PostgreSQL and MySQL; passes on SQLite"]
+#[ignore = "V-6: open until 0.1.0-beta.4 (database identity on the tenant row); documented in known limits. Fails on PostgreSQL and MySQL"]
 async fn v6_inside_the_interval_a_database_being_provisioned_again_is_served(_app: Application) {
     let Some(url) =
         database_url("v6_inside_the_interval_a_database_being_provisioned_again_is_served")
@@ -878,7 +880,7 @@ async fn v6_inside_the_interval_a_database_being_provisioned_again_is_served(_ap
 /// The example's `signup` deletes the new row when `provision` is refused, which is what keeps
 /// it safe there; the package doesn't.
 #[laravel::test(app = lifecycle_app)]
-#[ignore = "V-7: fails on PostgreSQL, MySQL and SQLite"]
+#[ignore = "V-7: open until 0.1.0-beta.4 (database identity on the tenant row); documented, and tenants:doctor finds orphans. Fails on every driver"]
 async fn v7_an_orphaned_database_still_reaches_the_next_tenant_with_its_key(app: Application) {
     let Some(url) =
         database_url("v7_an_orphaned_database_still_reaches_the_next_tenant_with_its_key")
