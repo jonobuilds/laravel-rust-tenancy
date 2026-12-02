@@ -120,18 +120,43 @@ fn commands_app(url: &str, keys: Vec<String>) -> Application {
         .create()
 }
 
-/// Applied tenant migrations recorded in `team`'s database.
+/// Applied tenant migrations recorded in `team`'s database, read directly, so a tenant that
+/// isn't ready can be inspected.
 async fn recorded(team: &Team) -> Vec<(String, i64)> {
-    tenancy::run(team, support::applied_migrations())
-        .await
-        .unwrap()
+    let connection = tenant_database(team);
+    let applied = support::applied_migrations_on(&connection).await;
+    connection.close().await;
+    applied
+}
+
+fn tenant_database(team: &Team) -> laravel::db::AnyConnection {
+    let url = support::url_or_unreachable();
+    support::direct_connection(&url, &format!("{PREFIX}{}", team.0))
 }
 
 /// Partially applied tenant migrations in `team`'s database (MySQL only).
 async fn partial(team: &Team) -> Vec<String> {
-    tenancy::run(team, support::partially_applied())
-        .await
-        .unwrap()
+    let connection = tenant_database(team);
+    let partial = support::partially_applied_on(&connection).await;
+    connection.close().await;
+    partial
+}
+
+/// Whether a request may enter `team` now.
+async fn is_ready(team: &Team) -> bool {
+    match tenancy::run(team, async {}).await {
+        Ok(()) => true,
+        Err(error) => {
+            assert!(
+                matches!(
+                    error.downcast_ref(),
+                    Some(laravel_rust_tenancy::TenancyError::TenantNotReady { .. })
+                ),
+                "{error}"
+            );
+            false
+        }
+    }
 }
 
 // Enumeration, without a server.
@@ -369,12 +394,14 @@ async fn create_then_migrate_can_be_rerun_after_a_partial_failure(app: Applicati
     with_cleanup(&url, std::slice::from_ref(&key), async {
         let command = format!("tenants:create-database --tenant={key} --migrate");
 
-        // First run: the database is created, two migrations apply, the third fails.
+        // First run: the database is created, two migrations apply, the third fails. The tenant
+        // isn't ready, so requests for it are refused.
         app.command(&command)
             .await
             .assert_exit_code(1)
             .assert_error_output_contains("not allowed to finish yet");
         assert_eq!(recorded(&team).await.len(), 2);
+        assert!(!is_ready(&team).await, "a half-provisioned tenant is ready");
 
         // Running again before the cause is fixed changes nothing and fails the same way.
         app.command(&command).await.assert_exit_code(1);
@@ -390,12 +417,20 @@ async fn create_then_migrate_can_be_rerun_after_a_partial_failure(app: Applicati
                 .assert_exit_code(1)
                 .assert_error_output_contains("partially applied");
         }
-        tenancy::run(&team, async {
-            support::execute("CREATE TABLE allow_finish (id INT)").await;
-            support::forget_partial_migrations().await;
-        })
-        .await
-        .unwrap();
+        let connection = tenant_database(&team);
+        connection
+            .query("CREATE TABLE allow_finish (id INT)")
+            .statement()
+            .await
+            .unwrap();
+        if support::driver() == support::TestDriver::MySql {
+            connection
+                .query("DELETE FROM tenant_migrations WHERE status <> 'applied'")
+                .statement()
+                .await
+                .unwrap();
+        }
+        connection.close().await;
         app.command(&command)
             .await
             .assert_successful()
@@ -408,6 +443,10 @@ async fn create_then_migrate_can_be_rerun_after_a_partial_failure(app: Applicati
                 ("2026_12_01_000002_create_tasks".to_owned(), 1),
                 ("2026_12_01_000003_create_reports".to_owned(), 2),
             ]
+        );
+        assert!(
+            is_ready(&team).await,
+            "a finished run leaves the tenant ready"
         );
 
         // And again: nothing left to do.
@@ -442,6 +481,12 @@ async fn drop_database_drops_one_tenant_and_is_idempotent(app: Application) {
             .await
             .assert_successful()
             .assert_output_contains(&format!("created database {database}"));
+        // Created but not migrated: not ready yet.
+        assert!(!is_ready(&Team(key.clone())).await);
+        app.command(&format!("tenants:migrate --tenant={key}"))
+            .await
+            .assert_successful();
+        assert!(is_ready(&Team(key.clone())).await);
 
         // Open the tenant's pool in this process, so dropping must close it first.
         tenancy::run(&Team(key.clone()), support::scalar("SELECT 'open'"))

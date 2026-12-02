@@ -27,7 +27,7 @@ use laravel::context::{self, Context};
 use tokio::task::JoinHandle;
 
 use crate::config::with_config;
-use crate::connections::{Lease, TenantConnections};
+use crate::connections::{Lease, Purpose, TenantConnections};
 use crate::single_guard::WriteKind;
 use crate::{Mode, TenancyError, Tenant, TenantKey};
 
@@ -202,9 +202,18 @@ pub fn current<T: Tenant>() -> laravel::Result<T> {
 /// # }).unwrap();
 /// ```
 pub async fn run<T: Tenant, F: Future>(tenant: &T, future: F) -> laravel::Result<F::Output> {
+    run_as(tenant, Purpose::Request, future).await
+}
+
+/// [`run`] for `purpose`: provisioning may enter a tenant whose database isn't ready yet.
+pub(crate) async fn run_as<T: Tenant, F: Future>(
+    tenant: &T,
+    purpose: Purpose,
+    future: F,
+) -> laravel::Result<F::Output> {
     let key = TenantKey::parse(tenant.tenant_key())?;
     let connection = match Context::current() {
-        Some(_) => tenant_connection(tenant, &key).await?,
+        Some(_) => tenant_connection(tenant, &key, purpose).await?,
         None => None,
     };
     let _mirror = Mirror::set(Some(key.as_str()));
@@ -230,6 +239,7 @@ pub async fn run<T: Tenant, F: Future>(tenant: &T, future: F) -> laravel::Result
 async fn tenant_connection<T: Tenant>(
     tenant: &T,
     key: &TenantKey,
+    purpose: Purpose,
 ) -> laravel::Result<Option<(String, Lease)>> {
     let config = with_config(Clone::clone)?;
     if config.mode != Mode::Database {
@@ -242,7 +252,7 @@ async fn tenant_connection<T: Tenant>(
     }
     let connections: Arc<TenantConnections> = laravel::resolve::<TenantConnections>().await?.into();
     // Boxed: first registration runs a query, and its future is large.
-    let lease = Box::pin(connections.enter(&name, key, &config)).await?;
+    let lease = Box::pin(connections.enter(&name, key, &config, purpose)).await?;
 
     Ok(Some((name, lease)))
 }

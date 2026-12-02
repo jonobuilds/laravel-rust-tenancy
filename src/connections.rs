@@ -9,6 +9,18 @@ use laravel::db::Driver;
 use crate::config::with_config;
 use crate::{TenancyConfig, TenancyError, TenantKey};
 
+/// Why a tenant connection is being entered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    /// Ordinary tenant work. A new registration needs the tenant to be ready: its database
+    /// exists and is marked provisioned. An entry registered for provisioning and not yet ready
+    /// is refused.
+    Request,
+    /// [`Tenants::provision`](crate::Tenants::provision) and the commands built on it: the
+    /// database exists, but may not be ready yet.
+    Provisioning,
+}
+
 /// The tenant connections registered with the application's database manager.
 ///
 /// Holds at most [`TenancyConfig::connection_cache_size`] idle connections. A connection in use
@@ -37,6 +49,9 @@ struct Entry {
     generation: u64,
     /// When the connection was last entered, on `State::clock`.
     last_used: u64,
+    /// Whether the tenant was ready when registered, or was marked ready by provisioning since.
+    /// A connection registered for provisioning isn't, until provisioning finishes.
+    ready: bool,
 }
 
 /// Marks a tenant connection as in use until dropped.
@@ -73,8 +88,9 @@ impl TenantConnections {
         name: &str,
         key: &TenantKey,
         config: &TenancyConfig,
+        purpose: Purpose,
     ) -> laravel::Result<Lease> {
-        if let Some(lease) = self.lease_registered(name, key, config) {
+        if let Some(lease) = self.lease_registered(name, key, config, purpose) {
             return lease;
         }
 
@@ -90,17 +106,24 @@ impl TenantConnections {
         let target = Target::new(driver, &database, config)?;
         let tenant = tenant_config(template, &target, config)?;
         if config.verify_tenant_database {
+            if purpose == Purpose::Request && !Box::pin(target.exists()).await? {
+                return Err(not_ready(key, config));
+            }
             // Boxed: the query's future is large, and `tenancy::run` holds this one.
-            Box::pin(verify_database(
+            let ready = Box::pin(verify_database(
                 &manager.connect(tenant.clone())?,
                 &target.expected,
+                purpose == Purpose::Request,
             ))
             .await?;
+            if !ready {
+                return Err(not_ready(key, config));
+            }
         }
 
         let mut state = self.lock();
         // Another request may have registered the connection while this one verified it.
-        if let Some(lease) = self.lease_entry(&mut state, name, key, config) {
+        if let Some(lease) = self.lease_entry(&mut state, name, key, config, purpose) {
             return lease;
         }
         if manager
@@ -126,6 +149,7 @@ impl TenantConnections {
                 active: 1,
                 generation: now,
                 last_used: now,
+                ready: purpose == Purpose::Request,
             },
         );
         Self::evict_idle(&mut state, config);
@@ -143,9 +167,10 @@ impl TenantConnections {
         name: &str,
         key: &TenantKey,
         config: &TenancyConfig,
+        purpose: Purpose,
     ) -> Option<laravel::Result<Lease>> {
         let mut state = self.lock();
-        self.lease_entry(&mut state, name, key, config)
+        self.lease_entry(&mut state, name, key, config, purpose)
     }
 
     /// [`lease_registered`](Self::lease_registered) with the lock held.
@@ -155,10 +180,15 @@ impl TenantConnections {
         name: &str,
         key: &TenantKey,
         config: &TenancyConfig,
+        purpose: Purpose,
     ) -> Option<laravel::Result<Lease>> {
         state.clock += 1;
         let now = state.clock;
         let entry = state.entries.get_mut(name)?;
+        if purpose == Purpose::Request && !entry.ready {
+            // Registered by provisioning in this process, which hasn't finished.
+            return Some(Err(not_ready(key, config)));
+        }
         if entry.key != *key {
             return Some(Err(TenancyError::ConnectionNameConflict {
                 name: name.to_owned(),
@@ -314,6 +344,18 @@ struct Target {
 }
 
 impl Target {
+    /// Whether the tenant's database exists: its file, or a central query on the server.
+    async fn exists(&self) -> laravel::Result<bool> {
+        if let Some(path) = &self.path {
+            return Ok(path.exists());
+        }
+        crate::database::TenantDatabaseManager::exists(
+            &crate::database::AnyDatabaseManager::from_config()?,
+            &self.database,
+        )
+        .await
+    }
+
     fn new(driver: Driver, database: &str, config: &TenancyConfig) -> laravel::Result<Self> {
         match driver {
             #[cfg(feature = "sqlite")]
@@ -354,11 +396,24 @@ impl Target {
     }
 }
 
-/// Fail unless `connection` reaches `expected`, as the server reports it.
+/// The not-ready error, with the configured status.
+fn not_ready(key: &TenantKey, config: &TenancyConfig) -> laravel::Error {
+    laravel::Error::new(
+        config.not_ready_status,
+        TenancyError::TenantNotReady {
+            key: key.to_string(),
+        },
+    )
+}
+
+/// Fail unless `connection` reaches `expected`, as the server reports it. With
+/// `check_readiness`, also read the tenant's provisioning marker, and return whether it says
+/// ready; otherwise return `true`.
 async fn verify_database(
     connection: &laravel::db::AnyConnection,
     expected: &str,
-) -> laravel::Result<()> {
+    check_readiness: bool,
+) -> laravel::Result<bool> {
     let sql = match connection.driver() {
         Driver::Postgres => "SELECT current_database()::text",
         Driver::MySql | Driver::MariaDb => "SELECT DATABASE()",
@@ -366,11 +421,23 @@ async fn verify_database(
         Driver::Sqlite => "SELECT file FROM pragma_database_list WHERE name = 'main'",
     };
     let actual = connection.query(sql).scalar::<String>().await;
+    let ready = if check_readiness
+        && actual
+            .as_ref()
+            .is_ok_and(|actual| actual.as_deref() == Some(expected))
+    {
+        Some(crate::provisioning::readiness(connection).await)
+    } else {
+        None
+    };
     connection.close().await;
 
     let actual = actual?;
     if actual.as_deref() == Some(expected) {
-        Ok(())
+        match ready {
+            Some(ready) => Ok(ready? == crate::provisioning::Readiness::Ready),
+            None => Ok(true),
+        }
     } else {
         Err(TenancyError::DatabaseMismatch {
             expected: expected.to_owned(),
@@ -395,6 +462,26 @@ impl TenantConnections {
             .into_error());
         }
         Ok(())
+    }
+
+    /// Mark `name` ready after provisioning finished, so requests in this process may use it.
+    pub(crate) fn mark_ready(&self, name: &str) {
+        if let Some(entry) = self.lock().entries.get_mut(name) {
+            entry.ready = true;
+        }
+    }
+
+    /// After provisioning failed: forget `name` if it was registered for provisioning and never
+    /// became ready, so the next request checks the database afresh.
+    pub(crate) fn forget_unready(&self, name: &str) {
+        let unready = self
+            .lock()
+            .entries
+            .get(name)
+            .is_some_and(|entry| !entry.ready);
+        if unready {
+            self.forget(name);
+        }
     }
 
     /// Unregister `name` and close its pools, such as before its database is dropped.
@@ -517,6 +604,7 @@ mod tests {
                             active,
                             generation: last_used,
                             last_used,
+                            ready: true,
                         },
                     )
                 })

@@ -34,15 +34,12 @@
 //! ```
 
 use std::panic::AssertUnwindSafe;
-use std::sync::Arc;
 
 use futures_util::FutureExt as _;
 
 use crate::config::with_config;
-use crate::connections::TenantConnections;
 use crate::database::{AnyDatabaseManager, TenantDatabaseManager as _};
-use crate::migrations::TenantMigrations;
-use crate::{Mode, TenancyError, Tenant, TenantKey, tenancy};
+use crate::{Mode, TenancyError, Tenant, TenantEntry, TenantKey, tenancy};
 
 /// Run `future` as `tenant`, as [`tenancy::run`] does. It takes anything that can be awaited,
 /// such as a model's create builder, and boxes it, so a test that awaits large framework futures
@@ -58,9 +55,12 @@ pub async fn as_tenant<T: Tenant, F: IntoFuture>(
     Box::pin(tenancy::run(tenant, future.into_future())).await
 }
 
-/// Create `tenant`'s database, run the tenant migrations if a [`TenantMigrations`] service is
-/// registered, run `body`, then drop the database, even if `body` panics (the panic is then
-/// resumed). Database-per-tenant mode only.
+/// Provision `tenant` (create its database, run the tenant migrations if a
+/// [`TenantMigrations`](crate::migrations::TenantMigrations) service is registered, and mark it
+/// ready), run `body`, then deprovision it, even if `body` panics (the panic is then resumed).
+/// Database-per-tenant mode only. It runs the same code as
+/// [`Tenants::provision`](crate::Tenants::provision) and
+/// [`Tenants::deprovision`](crate::Tenants::deprovision).
 ///
 /// `body` runs outside the tenant scope: use [`as_tenant`] inside it. Give each test its own
 /// tenant key, such as one that includes `std::process::id()` and the test's name, so tests that
@@ -98,29 +98,30 @@ pub async fn with_tenant_database<T: Tenant, F: Future>(
     if manager.exists(&database).await? {
         return Err(TenancyError::TestDatabaseExists { database }.into_error());
     }
-    manager.create(&database).await?;
+    let entry = TenantEntry::new(tenant.clone())?;
 
     let outcome = AssertUnwindSafe(Box::pin(async {
-        if let Ok(migrations) = laravel::resolve::<TenantMigrations>().await {
-            let migrations: Arc<TenantMigrations> = migrations.into();
-            as_tenant(tenant, async move {
-                migrations
-                    .migrate(&laravel::db::default_connection()?)
-                    .await
-            })
-            .await??;
-        }
+        crate::provisioning::provision(
+            &entry,
+            crate::provisioning::Steps {
+                create: true,
+                migrate: true,
+            },
+            "testing::with_tenant_database",
+        )
+        .await?;
         Ok::<_, laravel::Error>(body.await)
     }))
     .catch_unwind()
     .await;
 
-    // Close this process's pools for the tenant before dropping its database.
-    if let Ok(connections) = laravel::resolve::<TenantConnections>().await {
-        let connections: Arc<TenantConnections> = connections.into();
-        connections.forget(&tenant.connection_name());
-    }
-    let dropped = manager.drop(&database).await;
+    // Closes this process's pools for the tenant, then drops its database.
+    let dropped = crate::provisioning::deprovision(
+        &key,
+        &tenant.connection_name(),
+        "testing::with_tenant_database",
+    )
+    .await;
 
     match outcome {
         Err(panic) => std::panic::resume_unwind(panic),

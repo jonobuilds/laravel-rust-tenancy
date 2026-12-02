@@ -9,6 +9,7 @@
 //!   suffix, so it is one plain path component with no separator or `.`;
 //! - an existing file must not be a symlink, a directory or anything but a regular file, must not
 //!   have other hard links, and must canonicalise to a path whose parent is the directory;
+//! - a new file is created exclusively (`O_CREAT | O_EXCL`), which never follows a symlink;
 //! - after connecting, `PRAGMA database_list` must report that same canonical path for `main`.
 //!
 //! Anything else is refused with [`TenancyError::OutsideDirectory`].
@@ -142,22 +143,33 @@ impl SqliteDatabaseManager {
 impl TenantDatabaseManager for SqliteDatabaseManager {
     async fn create(&self, database: &str) -> laravel::Result<()> {
         let path = self.check("create", database)?;
-        if exists(&path)? {
-            return Err(laravel::Error::msg(format!(
-                "the SQLite database `{}` already exists",
-                path.display()
-            )));
-        }
+        // Create the file exclusively: this fails when anything is at the path, a symlink
+        // included, so two concurrent creates can't both succeed, and nothing swapped in after
+        // the check is followed. An empty file is a valid, empty SQLite database.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    laravel::Error::msg(format!(
+                        "the SQLite database `{}` already exists",
+                        path.display()
+                    ))
+                } else {
+                    io_error(&path, &error)
+                }
+            })?;
 
         let options = SqliteConnectOptions::new()
             .filename(&path)
-            .create_if_missing(true);
+            .create_if_missing(false);
         let mut connection = SqliteConnection::connect_with(&options).await?;
         let verified = verify_file(&mut connection, &path).await;
         let closed = connection.close().await;
         verified?;
         closed?;
-        // The file exists now: check it again, as a later open would.
+        // Check the file again, as a later open would.
         checked_file(&self.directory, &file_name(database, ""))?;
         Ok(())
     }

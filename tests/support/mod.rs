@@ -446,7 +446,10 @@ where
     for team in &teams {
         let name = database_name(tenancy, &team.0);
         match manager.create(&name).await {
-            Ok(()) => created.push(name),
+            Ok(()) => {
+                mark_ready(url, &name).await;
+                created.push(name);
+            }
             Err(error) => {
                 failure = Some(format!("creating {name}: {error}"));
                 break;
@@ -467,6 +470,26 @@ where
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic);
     }
+}
+
+/// A connection to the tenant database `name` that bypasses tenancy, for inspecting a tenant
+/// that isn't ready. Close it when done.
+pub fn direct_connection(url: &str, name: &str) -> laravel::db::AnyConnection {
+    laravel::db::manager()
+        .connect(ConnectionConfig::new(with_database_name(url, name)))
+        .expect("a connection to the tenant database")
+}
+
+/// Mark the tenant database `name` provisioned, as an application does for a database it made
+/// itself, so requests may enter it.
+pub async fn mark_ready(url: &str, name: &str) {
+    let connection = laravel::db::manager()
+        .connect(ConnectionConfig::new(with_database_name(url, name)))
+        .expect("a connection to the tenant database");
+    laravel_rust_tenancy::provisioning::mark_ready(&connection)
+        .await
+        .unwrap_or_else(|error| panic!("marking {name} ready: {error}"));
+    connection.close().await;
 }
 
 /// A key that is the same for every call in this process, for databases an application's
@@ -595,14 +618,18 @@ const SQLITE_SLEEP: &str = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x 
 /// The applied tenant migrations recorded in the current database, with their batches. On MySQL
 /// only rows marked `applied` count; see [`partially_applied`].
 pub async fn applied_migrations() -> Vec<(String, i64)> {
+    applied_migrations_on(&laravel::db::default_connection().expect("a default connection")).await
+}
+
+/// [`applied_migrations`] on `connection`.
+pub async fn applied_migrations_on(connection: &laravel::db::AnyConnection) -> Vec<(String, i64)> {
     let sql = if driver() == TestDriver::MySql {
         "SELECT migration, CAST(batch AS SIGNED) AS batch FROM tenant_migrations \
          WHERE status = 'applied' ORDER BY migration"
     } else {
         "SELECT migration, CAST(batch AS BIGINT) AS batch FROM tenant_migrations ORDER BY migration"
     };
-    laravel::db::default_connection()
-        .expect("a default connection")
+    connection
         .query(sql)
         .select()
         .await
@@ -619,11 +646,15 @@ pub async fn applied_migrations() -> Vec<(String, i64)> {
 
 /// On MySQL, the tenant migrations recorded as started but not finished. Always empty elsewhere.
 pub async fn partially_applied() -> Vec<String> {
+    partially_applied_on(&laravel::db::default_connection().expect("a default connection")).await
+}
+
+/// [`partially_applied`] on `connection`.
+pub async fn partially_applied_on(connection: &laravel::db::AnyConnection) -> Vec<String> {
     if driver() != TestDriver::MySql {
         return Vec::new();
     }
-    laravel::db::default_connection()
-        .expect("a default connection")
+    connection
         .query(
             "SELECT migration FROM tenant_migrations WHERE status <> 'applied' ORDER BY migration",
         )
@@ -696,8 +727,8 @@ pub async fn table_exists(table: &str) -> bool {
 pub fn verify_sql_fragment() -> &'static str {
     match driver() {
         TestDriver::Postgres => "current_database()",
-        TestDriver::MySql => "DATABASE()",
-        TestDriver::Sqlite => "pragma_database_list",
+        TestDriver::MySql => "SELECT DATABASE()",
+        TestDriver::Sqlite => "SELECT file FROM pragma_database_list",
     }
 }
 

@@ -202,7 +202,7 @@ impl TenantMigrations {
         Ok(ran)
     }
 
-    async fn run_pending(
+    pub(crate) async fn run_pending(
         &self,
         connection: &AnyConnection,
         starting: &mut (impl FnMut(&str) + Send),
@@ -465,7 +465,7 @@ async fn recorded(connection: &AnyConnection, dialect: Dialect) -> laravel::Resu
     Ok(recorded)
 }
 
-mod lock {
+pub(crate) mod lock {
     use laravel::db::{AnyConnection, Driver};
 
     use crate::TenancyError;
@@ -474,7 +474,7 @@ mod lock {
     ///
     /// The connection is detached, so a lock that isn't released, for example after a panic, is
     /// released when the connection closes. It never returns to a pool still holding the lock.
-    pub(super) enum Lock {
+    pub(crate) enum Lock {
         /// `pg_advisory_lock`, scoped to the tenant's database.
         #[cfg(feature = "postgres")]
         Postgres(laravel::db::sqlx::PgConnection),
@@ -492,7 +492,7 @@ mod lock {
     const MYSQL_LOCK_NAME: &str = "CONCAT('tenancy_migrate:', LEFT(SHA2(DATABASE(), 256), 40))";
 
     impl Lock {
-        pub(super) async fn acquire(connection: &AnyConnection) -> laravel::Result<Self> {
+        pub(crate) async fn acquire(connection: &AnyConnection) -> laravel::Result<Self> {
             match connection.driver() {
                 #[cfg(feature = "postgres")]
                 Driver::Postgres => postgres(connection).await,
@@ -509,7 +509,7 @@ mod lock {
             }
         }
 
-        pub(super) async fn release(self) -> laravel::Result<()> {
+        pub(crate) async fn release(self) -> laravel::Result<()> {
             use laravel::db::sqlx::{self, Connection as _};
             match self {
                 #[cfg(feature = "postgres")]

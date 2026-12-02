@@ -55,6 +55,8 @@ pub mod middleware;
 pub mod migrations;
 pub mod models;
 mod provider;
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
+pub mod provisioning;
 pub mod resolvers;
 pub mod signed;
 mod single_guard;

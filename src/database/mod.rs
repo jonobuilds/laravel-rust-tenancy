@@ -2,7 +2,7 @@
 //!
 //! [`AnyDatabaseManager::from_config`] picks the manager for the template connection's driver,
 //! restricted to [`TenancyConfig::database_prefix`](crate::TenancyConfig::database_prefix). The
-//! package's console commands, `Tenants::provision` and the testing
+//! package's console commands, [`Tenants::provision`](crate::Tenants::provision) and the testing
 //! helpers all use it.
 
 use std::future::Future;

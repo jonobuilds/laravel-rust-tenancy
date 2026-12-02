@@ -72,6 +72,10 @@ pub struct TenancyConfig {
     pub connection_cache_size: NonZeroUsize,
     /// What a request for an unknown tenant gets. The default is [`Unresolved::NotFound`].
     pub unresolved: Unresolved,
+    /// The status a request gets for a tenant whose row exists but whose database isn't
+    /// provisioned yet ([`TenancyError::TenantNotReady`]). The default is `503 Service
+    /// Unavailable`. See [`Tenants::provision`](crate::Tenants::provision).
+    pub not_ready_status: laravel::http::StatusCode,
     /// Cache drivers the application registered that keep tenants' keys apart, such as its own
     /// driver that returns a [`TenantStore`](crate::cache::TenantStore). The package's own
     /// `tenancy-memory` and `tenancy-redis` drivers always count. Read by the default-cache boot
@@ -110,6 +114,7 @@ impl Default for TenancyConfig {
             tenant_column: "tenant_id".into(),
             connection_cache_size: NonZeroUsize::new(100).expect("100 is not zero"),
             unresolved: Unresolved::NotFound,
+            not_ready_status: laravel::http::StatusCode::SERVICE_UNAVAILABLE,
             tenant_cache_drivers: Vec::new(),
             allow_shared_default_cache: false,
         }

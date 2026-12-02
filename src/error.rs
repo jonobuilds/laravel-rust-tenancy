@@ -397,6 +397,23 @@ pub enum TenancyError {
         migration: String,
     },
 
+    /// The tenant's row exists but its database isn't provisioned yet: it doesn't exist, or
+    /// [`Tenants::provision`](crate::Tenants::provision) hasn't finished. Renders as `503` by
+    /// default; see [`TenancyConfig::not_ready_status`](crate::TenancyConfig::not_ready_status).
+    #[error("tenant `{key}` isn't ready: its database isn't provisioned yet")]
+    TenantNotReady {
+        /// The tenant's key.
+        key: String,
+    },
+
+    /// A tenant operation would have dropped or provisioned the central or template
+    /// connection's database.
+    #[error("refusing to touch `{database}`: it's the central or template connection's database")]
+    ProtectedDatabase {
+        /// The database.
+        database: String,
+    },
+
     /// A PostgreSQL-only operation was given a connection to another database.
     #[error("connection `{connection}` isn't PostgreSQL; {operation} needs PostgreSQL")]
     NotPostgres {
@@ -422,6 +439,7 @@ impl TenancyError {
             | Self::UserTenantMismatch
             | Self::SignedUrlTenantMismatch
             | Self::InvalidSignature => StatusCode::FORBIDDEN,
+            Self::TenantNotReady { .. } => StatusCode::SERVICE_UNAVAILABLE,
             Self::InvalidKey { .. }
             | Self::TenantNotFound
             | Self::WrongDomain
@@ -464,7 +482,8 @@ impl TenancyError {
             | Self::UnsupportedDriver { .. }
             | Self::SqliteDirectory { .. }
             | Self::OutsideDirectory { .. }
-            | Self::PartiallyApplied { .. } => StatusCode::INTERNAL_SERVER_ERROR,
+            | Self::PartiallyApplied { .. }
+            | Self::ProtectedDatabase { .. } => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 

@@ -24,7 +24,6 @@ use laravel::console::{Console, clap, command};
 use laravel::container::Inject;
 
 use crate::config::with_config;
-use crate::connections::TenantConnections;
 use crate::database::{AnyDatabaseManager, TenantDatabaseManager};
 use crate::migrations::{MigrationStatus, TenantMigrations};
 use crate::{TenancyError, TenantEntry, TenantKey, Tenants};
@@ -113,31 +112,22 @@ impl Summary {
     }
 }
 
-/// Run `tenant`'s pending migrations and describe what ran.
-async fn migrate(
-    tenant: &TenantEntry,
-    migrations: Arc<TenantMigrations>,
-) -> laravel::Result<String> {
-    let ran = Arc::new(Mutex::new(Vec::new()));
-    let recorded = Arc::clone(&ran);
-    tenant
-        .run(async move {
-            let applied = migrations
-                .migrate(&laravel::db::default_connection()?)
-                .await?;
-            recorded
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .extend(applied);
-            Ok(())
-        })
-        .await?;
-
-    let ran = ran.lock().unwrap_or_else(PoisonError::into_inner);
-    Ok(if ran.is_empty() {
+/// Run `tenant`'s pending migrations through the provisioning code path, which marks it ready
+/// when they finish, and describe what ran.
+async fn migrate(tenant: &TenantEntry) -> laravel::Result<String> {
+    let report = crate::provisioning::provision(
+        tenant,
+        crate::provisioning::Steps {
+            create: false,
+            migrate: true,
+        },
+        "tenants:migrate",
+    )
+    .await?;
+    Ok(if report.migrated.is_empty() {
         "nothing to migrate".to_owned()
     } else {
-        format!("migrated {}", ran.join(", "))
+        format!("migrated {}", report.migrated.join(", "))
     })
 }
 
@@ -145,12 +135,7 @@ async fn migrate(
 /// drop per-tenant databases; in single-database mode they would run tenant migrations on the
 /// shared database or drop a `tenant_*` database that the mode never uses.
 fn require_database_mode(command: &'static str) -> laravel::Result<()> {
-    let mode = with_config(|config| config.mode)?;
-    if mode == crate::Mode::Database {
-        Ok(())
-    } else {
-        Err(TenancyError::RequiresDatabaseMode { command, mode }.into_error())
-    }
+    crate::provisioning::require_database_mode(command)
 }
 
 fn database_name(key: &TenantKey) -> laravel::Result<String> {
@@ -213,12 +198,13 @@ pub struct MigrateTenants {
 impl MigrateTenants {
     async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
         require_database_mode("tenants:migrate")?;
-        let migrations = tenant_migrations().await?;
+        // Fail early, before touching any tenant, when there's nothing to run.
+        tenant_migrations().await?;
         let mut targets = Targets::new(&tenants, &self.selection)?;
         let mut summary = Summary::default();
         while let Some(chunk) = targets.next_chunk().await? {
             for tenant in chunk {
-                let result = migrate(&tenant, Arc::clone(&migrations)).await;
+                let result = migrate(&tenant).await;
                 summary.record(console, tenant.key(), result);
             }
         }
@@ -308,33 +294,36 @@ pub struct CreateTenantDatabases {
 impl CreateTenantDatabases {
     async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
         require_database_mode("tenants:create-database")?;
-        let manager = AnyDatabaseManager::from_config()?;
-        let migrations = if self.migrate {
-            Some(tenant_migrations().await?)
-        } else {
-            None
-        };
+        if self.migrate {
+            tenant_migrations().await?;
+        }
         let mut targets = Targets::new(&tenants, &self.selection)?;
         let mut summary = Summary::default();
         while let Some(chunk) = targets.next_chunk().await? {
             for tenant in chunk {
-                let result = async {
-                    let database = database_name(tenant.key())?;
-                    let mut message = if manager.exists(&database).await? {
-                        format!("database {database} exists")
+                let result = crate::provisioning::provision(
+                    &tenant,
+                    crate::provisioning::Steps {
+                        create: true,
+                        migrate: self.migrate,
+                    },
+                    "tenants:create-database",
+                )
+                .await
+                .map(|report| {
+                    let created = if report.created {
+                        format!("created database {}", report.database)
                     } else {
-                        manager.create(&database).await?;
-                        format!("created database {database}")
+                        format!("database {} exists", report.database)
                     };
-                    if let Some(migrations) = &migrations {
-                        message = format!(
-                            "{message}; {}",
-                            migrate(&tenant, Arc::clone(migrations)).await?
-                        );
+                    if !self.migrate {
+                        created
+                    } else if report.migrated.is_empty() {
+                        format!("{created}; nothing to migrate")
+                    } else {
+                        format!("{created}; migrated {}", report.migrated.join(", "))
                     }
-                    Ok(message)
-                }
-                .await;
+                });
                 summary.record(console, tenant.key(), result);
             }
         }
@@ -400,18 +389,13 @@ impl DropTenantDatabase {
             }
         };
 
-        let manager = AnyDatabaseManager::from_config()?;
-        if !manager.exists(&database).await? {
-            console.info(format!("{key}: database {database} doesn't exist."));
-            return Ok(0);
+        let report =
+            crate::provisioning::deprovision(&key, &connection, "tenants:drop-database").await?;
+        if report.dropped {
+            console.success(format!("{key}: {report}"));
+        } else {
+            console.info(format!("{key}: {report}."));
         }
-
-        // Close this process's pools for the tenant before dropping its database.
-        let connections: Arc<TenantConnections> =
-            laravel::resolve::<TenantConnections>().await?.into();
-        connections.forget(&connection);
-        manager.drop(&database).await?;
-        console.success(format!("{key}: dropped database {database}"));
         Ok(0)
     }
 }
