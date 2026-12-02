@@ -2013,3 +2013,1230 @@ async fn r5_9_mysql_a_tenant_whose_password_cannot_be_decrypted_keeps_its_accoun
     })
     .await;
 }
+
+// ---------------------------------------------------------------------------------------------
+// Verification of the fixes (REVIEW-5-VERIFY.md).
+//
+// - `fixed_*` tests are new attacks on the fixes that didn't get through. They pass.
+// - `v5_*` tests assert the safe behaviour, fail today, and are ignored: V5-1 is a documented
+//   limit, V5-2 a new finding.
+// - `documents_*` tests record behaviour that is by design and that an operator should know.
+// ---------------------------------------------------------------------------------------------
+
+/// What a departing tenant can leave in its own marker before its row is deleted.
+fn tampered_markers() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (
+            "status provisioning",
+            "UPDATE tenant_provisioning SET status = 'provisioning' WHERE id = 1",
+        ),
+        (
+            "identity NULL",
+            "UPDATE tenant_provisioning SET identity = NULL WHERE id = 1",
+        ),
+        (
+            "provisioning, identity NULL",
+            "UPDATE tenant_provisioning SET status = 'provisioning', identity = NULL WHERE id = 1",
+        ),
+        (
+            "another well-formed identity",
+            "UPDATE tenant_provisioning SET identity = 'ffffffffffffffffffffffffffffffff' \
+             WHERE id = 1",
+        ),
+        (
+            "an empty identity",
+            "UPDATE tenant_provisioning SET identity = '' WHERE id = 1",
+        ),
+        ("no marker row", "DELETE FROM tenant_provisioning"),
+        ("no marker table", "DROP TABLE tenant_provisioning"),
+    ]
+}
+
+/// Every path that could hand the database under `key`'s name to the tenant its row describes
+/// now, except `tenants:record-identity`. Returns the paths that didn't refuse, or that changed
+/// the identity the row stores.
+async fn adoption_gauntlet(app: &Application, key: &str) -> Vec<String> {
+    let before = rows()[key].clone();
+    let mut through = Vec::new();
+    let mut note = |path: String, refused: bool| {
+        if !refused || rows()[key] != before {
+            through.push(path);
+        }
+    };
+    note("a request".into(), read_note(&load(key)).await.is_err());
+    for if_ready in [IfReady::Refuse, IfReady::Migrate] {
+        let resumed = tenants()
+            .await
+            .resume_provisioning(&load(key), if_ready)
+            .await;
+        note(
+            format!("resume_provisioning({if_ready:?})"),
+            resumed.is_err(),
+        );
+    }
+    note(
+        "Tenants::provision".into(),
+        tenants().await.provision(&load(key)).await.is_err(),
+    );
+    note(
+        "the ProvisionTenant job".into(),
+        ProvisionTenant::new(&TenantKey::parse(key).unwrap())
+            .dispatch_sync()
+            .await
+            .is_err(),
+    );
+    note(
+        "testing::with_tenant_database".into(),
+        laravel_rust_tenancy::testing::with_tenant_database(&load(key), async {})
+            .await
+            .is_err(),
+    );
+    note(
+        "testing::as_tenant".into(),
+        laravel_rust_tenancy::testing::as_tenant(&load(key), async {})
+            .await
+            .is_err(),
+    );
+    for command in [
+        "tenants:migrate",
+        "tenants:create-database",
+        "tenants:create-database --migrate",
+        "tenants:mark-ready",
+        "tenants:down",
+        "tenants:up",
+        "tenants:seed",
+        "tenants:migrate-fresh --force",
+        "tenants:migrate-fresh --force --seed",
+    ] {
+        let exit = app
+            .command(&format!("{command} --tenant={key}"))
+            .await
+            .exit_code();
+        note(command.to_owned(), exit == 1);
+    }
+    through
+}
+
+/// The secret note in `key`'s database, read around the package.
+async fn secret_is_intact(url: &str, key: &str) -> bool {
+    let direct = support::direct_connection(url, &tenant_database(key));
+    let notes = direct
+        .query("SELECT COUNT(*) FROM notes")
+        .scalar::<i64>()
+        .await
+        .unwrap();
+    direct.close().await;
+    notes == Some(1)
+}
+
+/// R5-1 and R5-2 again, with seven markers instead of two. Whatever the previous owner left in
+/// its marker, the tenant that takes its key gets the database through nothing: not with no
+/// identity on its row, and not with an identity of its own that the marker doesn't carry (what
+/// a run that stopped after storing one leaves). Nothing is stored, and the old data is neither
+/// read, migrated, seeded nor dropped.
+#[laravel::test(app = identity_app)]
+async fn fixed_no_marker_gets_an_orphan_adopted(app: Application) {
+    let Some(url) = database_url("fixed_no_marker_gets_an_orphan_adopted") else {
+        return;
+    };
+    for (index, (marker, tamper)) in tampered_markers().into_iter().enumerate() {
+        let key = unique_key(&format!("v5m{index}"));
+        rows().insert(key.clone(), None);
+        with_cleanup(&url, std::slice::from_ref(&key), async {
+            provision_with_a_secret(&key).await;
+            Box::pin(tenancy::run(&load(&key), async {
+                execute(tamper).await;
+            }))
+            .await
+            .unwrap();
+            orphan_then_take_the_key(&key);
+
+            let through = adoption_gauntlet(&app, &key).await;
+            assert!(
+                through.is_empty(),
+                "marker `{marker}`, no identity stored: {through:?}"
+            );
+            rows().insert(
+                key.clone(),
+                Some("0123456789abcdef0123456789abcdef".to_owned()),
+            );
+            let through = adoption_gauntlet(&app, &key).await;
+            assert!(
+                through.is_empty(),
+                "marker `{marker}`, another identity stored: {through:?}"
+            );
+            assert!(secret_is_intact(&url, &key).await, "marker `{marker}`");
+        })
+        .await;
+        rows().remove(&key);
+    }
+}
+
+/// The three places a provisioning run can stop, by the state each leaves.
+///
+/// - Identity stored, database not created: provisioning again makes the database under a new
+///   identity. Nobody else can use the window: a database someone makes under the name can't
+///   carry an identity that was never written anywhere but the row.
+/// - Database created, marker not written: refused on every path, with the stored identity or
+///   without. The tenant finishes by deprovisioning and provisioning again.
+/// - Marker written, not ready: the tenant's own run resumes and finishes; requests are refused
+///   until it does.
+#[laravel::test(app = identity_app)]
+async fn fixed_a_run_that_stops_part_way_is_finished_only_by_its_own_tenant(app: Application) {
+    let Some(url) = database_url("fixed_a_run_that_stops_part_way") else {
+        return;
+    };
+    let (a, b, c) = (unique_key("v5ca"), unique_key("v5cb"), unique_key("v5cc"));
+    with_cleanup(&url, &[a.clone(), b.clone(), c.clone()], async {
+        // Stopped after storing the identity.
+        let left = "0123456789abcdef0123456789abcdef".to_owned();
+        rows().insert(a.clone(), Some(left.clone()));
+        assert!(read_note(&load(&a)).await.is_err());
+        tenants().await.provision(&load(&a)).await.unwrap();
+        let stored = rows()[&a].clone();
+        assert!(stored.is_some() && stored != Some(left));
+        assert_eq!(read_note(&load(&a)).await.unwrap(), None);
+
+        // Stopped after creating the database: no marker row.
+        rows().insert(b.clone(), None);
+        provision_with_a_secret(&b).await;
+        let direct = support::direct_connection(&url, &tenant_database(&b));
+        direct
+            .query("DELETE FROM tenant_provisioning")
+            .statement()
+            .await
+            .unwrap();
+        direct.close().await;
+        // Forget this process's registration, as another process would have none.
+        let stored = rows()[&b].clone();
+        rows().insert(b.clone(), None);
+        let through = adoption_gauntlet(&app, &b).await;
+        assert!(
+            through.is_empty(),
+            "no marker row, nothing stored: {through:?}"
+        );
+        rows().insert(b.clone(), stored);
+        let through = adoption_gauntlet(&app, &b).await;
+        assert!(
+            through.is_empty(),
+            "no marker row, its identity stored: {through:?}"
+        );
+        assert!(
+            tenants()
+                .await
+                .deprovision(&load(&b))
+                .await
+                .unwrap()
+                .dropped
+        );
+        tenants().await.provision(&load(&b)).await.unwrap();
+        assert_eq!(read_note(&load(&b)).await.unwrap(), None);
+
+        // Stopped after writing the marker: `provisioning`, with the stored identity.
+        rows().insert(c.clone(), None);
+        provision_with_a_secret(&c).await;
+        let direct = support::direct_connection(&url, &tenant_database(&c));
+        direct
+            .query("UPDATE tenant_provisioning SET status = 'provisioning' WHERE id = 1")
+            .statement()
+            .await
+            .unwrap();
+        direct.close().await;
+        let stored = rows()[&c].clone();
+        // Somebody else's row for the key: refused. (Also forgets this process's registration.)
+        rows().insert(c.clone(), None);
+        let through = adoption_gauntlet(&app, &c).await;
+        assert!(
+            through.is_empty(),
+            "provisioning, nothing stored: {through:?}"
+        );
+        rows().insert(c.clone(), stored);
+        let unready = read_note(&load(&c)).await.unwrap_err();
+        assert!(
+            is(&unready, |error| matches!(
+                error,
+                TenancyError::TenantNotReady { .. }
+            )),
+            "{unready:?}"
+        );
+        tenants()
+            .await
+            .resume_provisioning(&load(&c), IfReady::Refuse)
+            .await
+            .unwrap();
+        assert_eq!(read_note(&load(&c)).await.unwrap().as_deref(), Some(SECRET));
+    })
+    .await;
+    for key in [a, b, c] {
+        rows().remove(&key);
+    }
+}
+
+/// `tenants:record-identity` is the one path that adopts, and it adopts whatever is ready: an
+/// orphan nobody touched, and an orphan whose marker lost its identity (R5-2's database). It
+/// asks nothing and prints the same line for both, so the operator isn't told that the second
+/// marker had no identity. It refuses a marker that says `provisioning` (R5-1's database).
+#[laravel::test(app = identity_app)]
+async fn documents_record_identity_adopts_any_ready_database_without_asking(app: Application) {
+    let Some(url) = database_url("documents_record_identity_adopts") else {
+        return;
+    };
+    let keys = [unique_key("v5ra"), unique_key("v5rb"), unique_key("v5rc")];
+    let tamper = [
+        None,
+        Some("UPDATE tenant_provisioning SET identity = NULL WHERE id = 1"),
+        Some("UPDATE tenant_provisioning SET status = 'provisioning' WHERE id = 1"),
+    ];
+    with_cleanup(&url, &keys, async {
+        let mut said = Vec::new();
+        for (key, tamper) in keys.iter().zip(tamper) {
+            rows().insert(key.clone(), None);
+            provision_with_a_secret(key).await;
+            if let Some(sql) = tamper {
+                Box::pin(tenancy::run(&load(key), async {
+                    execute(sql).await;
+                }))
+                .await
+                .unwrap();
+            }
+            orphan_then_take_the_key(key);
+            assert!(read_note(&load(key)).await.is_err());
+            let recorded = app
+                .command(&format!("tenants:record-identity --tenant={key}"))
+                .await;
+            said.push((
+                recorded.exit_code(),
+                recorded.output().replace(key.as_str(), "KEY"),
+                read_note(&load(key)).await.ok().flatten(),
+            ));
+        }
+        // Adopted, both times, with the same words.
+        assert_eq!(said[0].0, 0, "{said:?}");
+        assert_eq!(said[1].0, 0, "{said:?}");
+        assert_eq!(
+            said[0].1, said[1].1,
+            "the two adoptions read differently now"
+        );
+        assert_eq!(said[0].2.as_deref(), Some(SECRET));
+        assert_eq!(said[1].2.as_deref(), Some(SECRET));
+        // Not adopted.
+        assert_eq!((said[2].0, said[2].2.clone()), (1, None), "{said:?}");
+    })
+    .await;
+    for key in keys {
+        rows().remove(&key);
+    }
+}
+
+/// One store of one key's identity, held until it's released.
+struct Gate {
+    key: String,
+    entered: std::sync::Arc<tokio::sync::Notify>,
+    release: std::sync::Arc<tokio::sync::Notify>,
+}
+
+static GATE: LazyLock<Mutex<Option<Gate>>> = LazyLock::new(Mutex::default);
+
+/// `Shops`, with a store that can be made slow: a finder whose central write waits (a lock, a
+/// slow network, a pool with no free connection).
+struct SlowShops;
+
+impl TenantFinder for SlowShops {
+    type Tenant = Shop;
+
+    async fn find(&self, key: &TenantKey) -> laravel::Result<Option<Shop>> {
+        Shops.find(key).await
+    }
+
+    async fn store_database_identity(
+        &self,
+        key: &TenantKey,
+        identity: Option<String>,
+    ) -> laravel::Result<()> {
+        let gate = {
+            let mut gate = GATE.lock().unwrap_or_else(PoisonError::into_inner);
+            if gate.as_ref().is_some_and(|gate| gate.key == key.as_str()) {
+                gate.take()
+            } else {
+                None
+            }
+        };
+        if let Some(gate) = gate {
+            gate.entered.notify_one();
+            gate.release.notified().await;
+        }
+        Shops.store_database_identity(key, identity).await
+    }
+}
+
+fn slow_app() -> Application {
+    database_builder(&url_or_unreachable(), |_| {})
+        .with_services(|app| {
+            app.instance(Tenants::new(SlowShops));
+            app.instance(TenantMigrations::new().add(
+                "2026_12_04_000001_create_notes",
+                tenant_migration!(create_notes),
+            ));
+        })
+        .create()
+}
+
+/// **V5-1. Low, and documented (known limits). Every driver, database-per-tenant mode, tenants
+/// that track identities.**
+///
+/// The identity is stored on the row before the database is created, by a plain write, and a
+/// run that loses the race to create the database leaves the row as it is. Two runs for one
+/// tenant (a `ProvisionTenant` job delivered twice, a signup retried) can interleave so that the
+/// loser's write lands last: both see no database, the winner stores its identity, creates the
+/// database, writes its marker and stores its identity again, and then the loser's delayed store
+/// arrives, before its own `CREATE DATABASE` fails. The row then holds an identity no database
+/// carries. The tenant is provisioned and ready, and is refused with `DatabaseIdentityMismatch`
+/// on every path, `tenants:record-identity` included, until someone edits the row by hand or
+/// drops the new database and provisions again.
+///
+/// It fails closed (nobody else gets in), and the window is narrow: the loser's store has to
+/// take longer than the winner's whole create-and-mark. Here the loser's store is held open to
+/// make the order certain. The known-limits page says this can happen; it doesn't say how to
+/// recover.
+#[laravel::test(app = slow_app)]
+#[ignore = "V5-1: documented, not fixed (known limits); fails on PostgreSQL, MySQL and SQLite"]
+async fn v5_1_two_provisioning_runs_leave_a_tenant_refused_by_its_own_identity(app: Application) {
+    let Some(url) = database_url("v5_1") else {
+        return;
+    };
+    let key = unique_key("v5race");
+    rows().insert(key.clone(), None);
+    with_cleanup(&url, std::slice::from_ref(&key), async {
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        *GATE.lock().unwrap_or_else(PoisonError::into_inner) = Some(Gate {
+            key: key.clone(),
+            entered: std::sync::Arc::clone(&entered),
+            release: std::sync::Arc::clone(&release),
+        });
+        // The first run sees no database and starts to store its identity: held there.
+        let slow = Box::pin(async { tenants().await.provision(&load(&key)).await });
+        // The second run does everything meanwhile; then the first is let go.
+        let fast = Box::pin(async {
+            entered.notified().await;
+            let provisioned = tenants().await.provision(&load(&key)).await;
+            release.notify_one();
+            provisioned
+        });
+        let (slow, fast) = futures_util::future::join(slow, fast).await;
+        let read = read_note(&load(&key)).await;
+        let recorded = app
+            .command(&format!("tenants:record-identity --tenant={key}"))
+            .await
+            .exit_code();
+        assert!(
+            read.is_ok(),
+            "the run that created the database returned {:?} and the one that lost returned \
+             {:?}; the tenant's requests now get: {:?} (`tenants:record-identity` exits {recorded})",
+            fast.map(|_| "ready").map_err(|error| error.to_string()),
+            slow.map(|_| "ready").map_err(|error| error.to_string()),
+            read.map_err(|error| error.to_string()),
+        );
+    })
+    .await;
+    rows().remove(&key);
+}
+
+fn hosts_app() -> Application {
+    web_app("hosts")
+}
+
+/// The collation of `table.column` on the central connection, as the server reports it.
+async fn collation_of(table: &str, column: &str) -> Option<String> {
+    let central = laravel::db::connection(CENTRAL).unwrap();
+    let sql = match driver() {
+        TestDriver::Sqlite => return None,
+        TestDriver::MySql => format!(
+            "SELECT CAST(COLLATION_NAME AS CHAR) AS v FROM information_schema.COLUMNS \
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '{table}' AND COLUMN_NAME = '{column}'"
+        ),
+        TestDriver::Postgres => format!(
+            "SELECT collation_name::text AS v FROM information_schema.columns \
+             WHERE table_schema = current_schema() AND table_name = '{table}' \
+             AND column_name = '{column}'"
+        ),
+    };
+    self::column(&central, &sql).await.unwrap().pop()
+}
+
+/// A domains row written around `attach`, as raw SQL or an older release would.
+async fn plant_domain(domain: &str, key: &str) -> laravel::Result<TenantDomain> {
+    let (domain, key) = (domain.to_owned(), key.to_owned());
+    Box::pin(tenancy::central(async move {
+        TenantDomain::create().domain(domain).tenant_key(key).await
+    }))
+    .await
+}
+
+/// R5-7 at attach and at lookup: every spelling of one host (case, a trailing dot, a port,
+/// padding) is one row and one tenant; nothing that isn't an ASCII host name is attached; and a
+/// row planted around `attach` with any of those strings resolves for nobody and takes nothing
+/// from the tenant that owns the real host. The column compares bytes on MySQL and PostgreSQL,
+/// and kept its unique index.
+#[laravel::test(app = hosts_app)]
+async fn fixed_one_host_is_one_tenant_however_it_is_spelled(app: Application) {
+    let Some(url) = database_url("fixed_one_host_is_one_tenant") else {
+        return;
+    };
+    with_database(&url, &central_name("hosts"), async {
+        app.command("migrate").await.assert_successful();
+        let (owner, other) = (unique_key("v5own"), unique_key("v5oth"));
+        TenantRecord::register(&owner, "Owner").await.unwrap();
+        TenantRecord::register(&other, "Other").await.unwrap();
+        let pid = std::process::id();
+        let real = format!("acme-{pid}.test");
+
+        match driver() {
+            TestDriver::MySql => assert_eq!(
+                collation_of("tenant_domains", "domain").await.as_deref(),
+                Some("utf8mb4_bin")
+            ),
+            TestDriver::Postgres => assert_eq!(
+                collation_of("tenant_domains", "domain").await.as_deref(),
+                Some("C")
+            ),
+            TestDriver::Sqlite => {}
+        }
+
+        let attached = TenantDomain::attach(&format!(" ACME-{pid}.Test.:8443 "), &owner)
+            .await
+            .unwrap();
+        assert_eq!(attached.domain, real);
+        let spellings = [
+            real.clone(),
+            real.to_uppercase(),
+            format!("{real}."),
+            format!("{real}:443"),
+            format!("Acme-{pid}.TEST.:8080"),
+            format!("  {real}\t"),
+        ];
+        for spelling in &spellings {
+            assert_eq!(
+                default_tenant::find_domain(spelling.clone()).await.unwrap(),
+                Some(owner.clone()),
+                "{spelling:?}"
+            );
+            assert!(
+                TenantDomain::attach(spelling, &other).await.is_err(),
+                "{spelling:?} was attached a second time"
+            );
+        }
+
+        // Not host names: refused at attach, and resolved for nobody when planted.
+        let not_hosts = [
+            format!("àcmé-{pid}.test"),
+            format!("acme-{pid}.test\u{200b}"),
+            format!("\u{ff41}cme-{pid}.test"),
+            format!("acme-{pid}\u{3002}test"),
+            format!("\u{212a}cme-{pid}.test"),
+            format!("ACME-{pid}.TEST"),
+            format!("acme_{pid}.test"),
+            format!("acme-{pid}.test/"),
+            format!("acme-{pid}.test:80."),
+            format!("user@acme-{pid}.test"),
+            format!("%61cme-{pid}.test"),
+            format!("a cme-{pid}.test"),
+            "[::1]".to_owned(),
+        ];
+        for host in &not_hosts {
+            // (The upper-case spelling is attachable: it's the real host, which is taken.)
+            assert!(
+                TenantDomain::attach(host, &other).await.is_err(),
+                "{host:?} was attached"
+            );
+            plant_domain(host, &other).await.unwrap();
+        }
+        for host in &not_hosts {
+            let found = default_tenant::find_domain(host.clone()).await.unwrap();
+            assert!(
+                found.is_none() || found.as_deref() == Some(owner.as_str()),
+                "{host:?} resolves to {found:?}"
+            );
+        }
+        for spelling in &spellings {
+            assert_eq!(
+                default_tenant::find_domain(spelling.clone()).await.unwrap(),
+                Some(owner.clone()),
+                "{spelling:?}, after planting"
+            );
+        }
+        // The unique index is still there.
+        assert!(plant_domain(&real, &other).await.is_err());
+
+        // An internationalised domain goes in as punycode, and only that form resolves.
+        let puny = format!("xn--cm-fmay{pid}.test");
+        TenantDomain::attach(&puny, &other).await.unwrap();
+        assert_eq!(
+            default_tenant::find_domain(puny.to_uppercase())
+                .await
+                .unwrap(),
+            Some(other.clone())
+        );
+
+        // Another tenant's subdomain of a central domain, in any spelling.
+        for spelling in [
+            format!("{owner}.saas.test"),
+            format!("{}.SAAS.test.", owner.to_uppercase()),
+            format!("{owner}.saas.test:8443"),
+        ] {
+            assert!(
+                TenantDomain::attach(&spelling, &other).await.is_err(),
+                "{spelling:?} was attached by another tenant"
+            );
+        }
+    })
+    .await;
+}
+
+/// What `attach` still stores that isn't a host anyone can reach: a trailing dot left after one
+/// is stripped, and empty labels. None of them resolves for a real host, so nothing is taken
+/// from anyone; they're rows a stricter check would refuse.
+#[laravel::test(app = odd_hosts_app)]
+async fn documents_attach_stores_hosts_with_empty_labels(app: Application) {
+    let Some(url) = database_url("documents_attach_stores_hosts_with_empty_labels") else {
+        return;
+    };
+    with_database(&url, &central_name("oddhosts"), async {
+        app.command("migrate").await.assert_successful();
+        let (owner, other) = (unique_key("v5oo"), unique_key("v5ot"));
+        TenantRecord::register(&owner, "Owner").await.unwrap();
+        TenantRecord::register(&other, "Other").await.unwrap();
+        let pid = std::process::id();
+        let real = format!("dots-{pid}.test");
+        TenantDomain::attach(&real, &owner).await.unwrap();
+
+        let mut stored = Vec::new();
+        for odd in [
+            format!("{real}.."),
+            format!("dots-{pid}..test"),
+            format!(".{real}"),
+            format!("-{real}"),
+            format!("{owner}.saas.test.."),
+            "saas.test..".to_owned(),
+        ] {
+            if let Ok(row) = TenantDomain::attach(&odd, &other).await {
+                stored.push((odd, row.domain));
+            }
+        }
+        // The real host, and the owner's subdomain, still resolve as before.
+        assert_eq!(
+            default_tenant::find_domain(real.clone()).await.unwrap(),
+            Some(owner.clone())
+        );
+        assert_eq!(
+            default_tenant::find_domain(format!("{owner}.saas.test"))
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            default_tenant::find_domain("saas.test".to_owned())
+                .await
+                .unwrap(),
+            None
+        );
+        let rows: Vec<&str> = stored.iter().map(|(_, row)| row.as_str()).collect();
+        assert!(
+            !rows.contains(&"saas.test.") && rows.contains(&format!("{real}.").as_str()),
+            "what `attach` stores changed: update REVIEW-5-VERIFY.md ({stored:?})"
+        );
+    })
+    .await;
+}
+
+fn odd_hosts_app() -> Application {
+    web_app("oddhosts")
+}
+
+fn loose_app() -> Application {
+    web_app("loose")
+}
+
+/// R5-7 on a schema that still compares loosely (an application that skipped the new migration,
+/// or its own table): `find_domain` checks the row it's given, so the look-alike row resolves
+/// for nobody. MySQL only; the other drivers have no such collation here.
+#[laravel::test(app = loose_app)]
+async fn fixed_mysql_a_loose_collation_resolves_no_lookalike(app: Application) {
+    if driver() != TestDriver::MySql {
+        return;
+    }
+    let Some(url) = database_url("fixed_mysql_a_loose_collation") else {
+        return;
+    };
+    with_database(&url, &central_name("loose"), async {
+        app.command("migrate").await.assert_successful();
+        let (attacker, victim) = (unique_key("v5la"), unique_key("v5lv"));
+        TenantRecord::register(&attacker, "Attacker").await.unwrap();
+        TenantRecord::register(&victim, "Victim").await.unwrap();
+        let central = laravel::db::connection(CENTRAL).unwrap();
+        central
+            .query(
+                "ALTER TABLE tenant_domains MODIFY domain VARCHAR(255) \
+                 COLLATE utf8mb4_0900_ai_ci NOT NULL",
+            )
+            .unprepared()
+            .await
+            .unwrap();
+        let pid = std::process::id();
+        let (lookalike, real) = (format!("àcmé-{pid}.test"), format!("acme-{pid}.test"));
+        plant_domain(&lookalike, &attacker).await.unwrap();
+        // The database says the two are equal.
+        let equal = central
+            .query("SELECT COUNT(*) FROM tenant_domains WHERE domain = ?")
+            .bind(real.clone())
+            .scalar::<i64>()
+            .await
+            .unwrap();
+        assert_eq!(equal, Some(1));
+        for spelling in [real.clone(), real.to_uppercase(), lookalike.clone()] {
+            assert_eq!(
+                default_tenant::find_domain(spelling.clone()).await.unwrap(),
+                None,
+                "{spelling:?}"
+            );
+        }
+    })
+    .await;
+}
+
+fn lax_finder() -> impl TenantFinder<Tenant = Team> {
+    // Answers `KEY-x` with tenant `KEY`, as a lookup under a loose collation would.
+    find_with(|key: TenantKey| async move {
+        Ok(Some(Team(key.as_str().trim_end_matches("-x").to_owned())))
+    })
+}
+
+fn lax_app() -> Application {
+    database_builder(&url_or_unreachable(), |_| {})
+        .with_services(|app| {
+            app.instance(Tenants::new(lax_finder()));
+            app.instance(TenantMigrations::new().add(
+                "2026_12_04_000001_create_notes",
+                tenant_migration!(create_notes),
+            ));
+            app.instance(TenantSeeders::new().add("mark", seed_mark));
+        })
+        .with_routing(|routing, _config| {
+            routing.routes(|route: &mut Router| {
+                route
+                    .middleware(InitializeTenancy::new(HeaderResolver::new(), lax_finder()))
+                    .group(|route| {
+                        route.get("/hello", || async { tenancy::require_key() });
+                    });
+            });
+        })
+        .create()
+}
+
+/// The `FinderReturnedOtherTenant` check, on the lookups the fix's own test doesn't reach: a
+/// finder that answers one key with another tenant is refused by the provisioning job and by
+/// every console command that takes `--tenant`, as it is by requests, and nothing is created
+/// under either key.
+#[laravel::test(app = lax_app)]
+async fn fixed_a_finder_that_answers_with_another_tenant_runs_nothing(app: Application) {
+    let Some(url) = database_url("fixed_a_finder_that_answers_with_another_tenant") else {
+        return;
+    };
+    let real = unique_key("v5lax");
+    let asked = format!("{real}-x");
+    with_cleanup(&url, &[real.clone(), asked.clone()], async {
+        let other = |error: &laravel::Error| {
+            is(error, |error| {
+                matches!(error, TenancyError::FinderReturnedOtherTenant { .. })
+            })
+        };
+        let job = ProvisionTenant::new(&TenantKey::parse(&asked).unwrap())
+            .dispatch_sync()
+            .await
+            .unwrap_err();
+        assert!(other(&job), "{job:?}");
+        hello(&app, &asked).await.assert_status(500);
+        for command in [
+            "tenants:migrate",
+            "tenants:create-database",
+            "tenants:create-database --migrate",
+            "tenants:mark-ready",
+            "tenants:record-identity",
+            "tenants:down",
+            "tenants:up",
+            "tenants:seed",
+            "tenants:migrate-fresh --force",
+            "tenants:drop-database --force",
+        ] {
+            app.command(&format!("{command} --tenant={asked}"))
+                .await
+                .assert_exit_code(1)
+                .assert_error_output_contains("the tenant finder returned tenant");
+        }
+        let manager = laravel_rust_tenancy::database::AnyDatabaseManager::from_config().unwrap();
+        for key in [&real, &asked] {
+            assert!(
+                !laravel_rust_tenancy::database::TenantDatabaseManager::exists(
+                    &manager,
+                    &tenant_database(key)
+                )
+                .await
+                .unwrap(),
+                "a database was created for {key}"
+            );
+        }
+    })
+    .await;
+}
+
+fn generated_app() -> Application {
+    users_app_on("genpw")
+}
+
+static SEEN: LazyLock<Mutex<Vec<String>>> = LazyLock::new(Mutex::default);
+
+fn seen_containing(secrets: &[String]) -> Vec<String> {
+    SEEN.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .filter(|line| secrets.iter().any(|secret| line.contains(secret.as_str())))
+        .map(|line| line.chars().take(60).collect())
+        .collect()
+}
+
+/// A password as `with_credentials` should put it in a URL, to look for in errors.
+fn percent(text: &str) -> String {
+    text.bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() {
+                char::from(byte).to_string()
+            } else {
+                format!("%{byte:02X}")
+            }
+        })
+        .collect()
+}
+
+/// R5-8, the generated passwords, end to end on a real server.
+///
+/// - The server's result set is the only place a new password appears: a listener and a
+///   before-executing hook, given every statement's text and bindings on every connection, never
+///   see one, at create, at rotation, or when a rotation fails after the server changed the
+///   password. Nor do the commands print one.
+/// - A rotation that fails between the `ALTER USER` and storing the password leaves the tenant
+///   working on the password it has stored.
+/// - A password made of every printable ASCII character, `%4f` and `%00` included, reaches the
+///   server exactly: the tenant connects with it through the package's URL.
+/// - When the tenant can't connect (a locked account, a wrong password), the error carries no
+///   password, encoded or not, and no URL.
+/// - Three hundred passwords from this server's generator: all printable ASCII.
+#[laravel::test(app = generated_app)]
+async fn fixed_mysql_generated_passwords_reach_only_the_credentials_table(app: Application) {
+    if driver() != TestDriver::MySql {
+        return;
+    }
+    let Some(url) = database_url("fixed_mysql_generated_passwords") else {
+        return;
+    };
+    with_database(&url, &central_name("genpw"), async {
+        app.command("migrate").await.assert_successful();
+        let record = |query: &laravel::db::QueryInfo| {
+            SEEN.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(format!("{} {:?}", query.sql, query.bindings));
+        };
+        laravel::db::listen(record);
+        laravel::db::manager().before_executing(move |query| {
+            record(query);
+            Ok(())
+        });
+        let key = unique_key("v5gen");
+        with_cleanup(&url, std::slice::from_ref(&key), async {
+            let team = Team(key.clone());
+            let central = laravel::db::connection(CENTRAL).unwrap();
+            let forget = || async {
+                // Forgets this process's registration, whatever it reports.
+                let _ = app
+                    .command(&format!("tenants:db-users --tenant={key}"))
+                    .await;
+            };
+            let reach =
+                || async { Box::pin(tenancy::run(&team, support::current_database())).await };
+            let mut secrets = Vec::new();
+            let mut printed = String::new();
+
+            tenants().await.provision(&team).await.unwrap();
+            let (user, first) = credentials(&key).await;
+            secrets.push(first.clone());
+            let rotated = app
+                .command(&format!("tenants:db-users --rotate --tenant={key}"))
+                .await;
+            rotated.assert_successful();
+            printed.push_str(rotated.output());
+            let (_, second) = credentials(&key).await;
+            secrets.push(second.clone());
+            assert_ne!(first, second);
+
+            // A rotation that fails after the server changed the password.
+            central
+                .query(
+                    "CREATE TRIGGER v5_no_update BEFORE UPDATE ON tenant_database_users \
+                     FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'v5: not stored'",
+                )
+                .unprepared()
+                .await
+                .unwrap();
+            let failed = app
+                .command(&format!("tenants:db-users --rotate --tenant={key}"))
+                .await;
+            central
+                .query("DROP TRIGGER v5_no_update")
+                .unprepared()
+                .await
+                .unwrap();
+            failed.assert_exit_code(1);
+            printed.push_str(failed.output());
+            printed.push_str(failed.error_output());
+            assert_eq!(
+                credentials(&key).await.1,
+                second,
+                "the row kept what it had"
+            );
+            forget().await;
+            assert!(
+                reach().await.unwrap().ends_with(&key),
+                "locked out by a failed rotation"
+            );
+
+            // The listing prints no password either.
+            let listed = app
+                .command(&format!("tenants:db-users --tenant={key}"))
+                .await;
+            listed.assert_successful();
+            printed.push_str(listed.output());
+
+            // Every printable ASCII character, through the package's URL.
+            let mut nasty: String = (0x20_u8..0x7f).map(char::from).collect();
+            nasty.push_str("%4f%00%2F+%");
+            let literal = nasty.replace('\\', "\\\\").replace('\'', "''");
+            let account = format!("'{user}'@'%'");
+            central
+                .query(AssertSqlSafe(format!(
+                    "ALTER USER {account} IDENTIFIED BY '{literal}'"
+                )))
+                .unprepared()
+                .await
+                .unwrap();
+            central
+                .query("UPDATE tenant_database_users SET password = ? WHERE tenant_key = ?")
+                .bind(laravel::crypt::encrypt_string(&nasty).unwrap())
+                .bind(key.clone())
+                .statement()
+                .await
+                .unwrap();
+            forget().await;
+            assert!(
+                reach().await.is_ok_and(|database| database.ends_with(&key)),
+                "a password of every printable ASCII character didn't survive the URL"
+            );
+
+            // Errors when the tenant can't connect: no password, no URL.
+            let mut errors = Vec::new();
+            central
+                .query(AssertSqlSafe(format!("ALTER USER {account} ACCOUNT LOCK")))
+                .unprepared()
+                .await
+                .unwrap();
+            forget().await;
+            errors.push(reach().await.unwrap_err());
+            central
+                .query(AssertSqlSafe(format!(
+                    "ALTER USER {account} IDENTIFIED BY 'v5-not-the-stored-one' ACCOUNT UNLOCK"
+                )))
+                .unprepared()
+                .await
+                .unwrap();
+            forget().await;
+            errors.push(reach().await.unwrap_err());
+            for error in &errors {
+                let text = format!("{error} | {error:?} | {error:#?}");
+                for secret in [nasty.clone(), percent(&nasty), "mysql://".to_owned()] {
+                    assert!(
+                        !text.contains(&secret),
+                        "an error carries {secret:?}: {text}"
+                    );
+                }
+            }
+
+            // What this server's generator makes.
+            let mut alphabet = std::collections::BTreeSet::new();
+            let mut shortest = usize::MAX;
+            for _ in 0..300 {
+                let rows = central
+                    .query(AssertSqlSafe(format!(
+                        "ALTER USER {account} IDENTIFIED BY RANDOM PASSWORD"
+                    )))
+                    .select()
+                    .await
+                    .unwrap();
+                let generated: String = rows[0].try_get("generated password").unwrap();
+                shortest = shortest.min(generated.len());
+                alphabet.extend(generated.chars());
+            }
+            assert!(
+                alphabet.iter().all(char::is_ascii_graphic) && shortest >= 20,
+                "the generator made {alphabet:?}, as short as {shortest}"
+            );
+            println!(
+                "generated passwords use {} characters: {}",
+                alphabet.len(),
+                alphabet.iter().collect::<String>()
+            );
+
+            // The row no longer holds the account's password: give both a known one. (Not a
+            // rotation: see V5-2 for what a third and fourth rotation in one process do.)
+            let known = "v5-Known-Password-0123456789";
+            central
+                .query(AssertSqlSafe(format!(
+                    "ALTER USER {account} IDENTIFIED BY '{known}'"
+                )))
+                .unprepared()
+                .await
+                .unwrap();
+            central
+                .query("UPDATE tenant_database_users SET password = ? WHERE tenant_key = ?")
+                .bind(laravel::crypt::encrypt_string(known).unwrap())
+                .bind(key.clone())
+                .statement()
+                .await
+                .unwrap();
+            forget().await;
+            assert!(reach().await.unwrap().ends_with(&key));
+            let report = tenants().await.deprovision(&team).await.unwrap();
+            assert!(
+                report.dropped && report.mysql_user_left.is_none(),
+                "{report}"
+            );
+            assert!(
+                support::leftover_mysql_users(&central)
+                    .await
+                    .iter()
+                    .all(|(name, _)| *name != user)
+            );
+
+            let leaked = seen_containing(&secrets);
+            assert!(
+                leaked.is_empty(),
+                "a listener or hook was given a password: {leaked:?}"
+            );
+            for secret in &secrets {
+                assert!(
+                    !printed.contains(secret.as_str()),
+                    "a command printed a password"
+                );
+            }
+        })
+        .await;
+    })
+    .await;
+}
+
+fn central_mint_app() -> Application {
+    web_app("mint2")
+}
+
+/// R5-6: `Impersonation::create` is refused in a tenant's scope whichever tenant the token is
+/// for, its own included. The way out is the documented one, `tenancy::central`, which code
+/// running as a tenant has to call by name: the check stops a mistake, and is no boundary
+/// against the application's own code (nothing in one process could be).
+#[laravel::test(app = central_mint_app)]
+async fn documents_impersonation_is_minted_only_where_code_says_central(app: Application) {
+    let Some(url) = database_url("documents_impersonation_is_minted") else {
+        return;
+    };
+    with_database(&url, &central_name("mint2"), async {
+        app.command("migrate").await.assert_successful();
+        with_tenants(&url, &["v5ma", "v5mb"], |teams| async move {
+            let (a, b) = (teams[0].clone(), teams[1].clone());
+            for target in [a.clone(), b.clone()] {
+                let refused = Box::pin(tenancy::run(&a, async move {
+                    Impersonation::new::<User>(&target, 1)
+                        .started_by("tenant a's code")
+                        .create()
+                        .await
+                }))
+                .await
+                .unwrap()
+                .unwrap_err();
+                assert!(
+                    is(&refused, |error| matches!(
+                        error,
+                        TenancyError::ImpersonationInTenantScope { .. }
+                    )),
+                    "{refused:?}"
+                );
+            }
+            let target = b.clone();
+            let minted = Box::pin(tenancy::run(&a, async move {
+                Box::pin(tenancy::central(async move {
+                    Impersonation::new::<User>(&target, 1)
+                        .started_by("tenant a's code, saying central")
+                        .create()
+                        .await
+                }))
+                .await
+            }))
+            .await
+            .unwrap();
+            assert!(
+                minted.is_ok(),
+                "update REVIEW-5-VERIFY.md: {:?}",
+                minted.err()
+            );
+        })
+        .await;
+    })
+    .await;
+}
+
+/// R5-5, more spellings: a primary domain that is another tenant's subdomain or a central
+/// domain is refused with a port, a trailing dot or capitals; a key that is a central domain's
+/// first label gets no URL; and a tenant's own subdomain as its primary domain is fine.
+#[laravel::test(app = urls_app)]
+async fn fixed_tenant_urls_stay_on_the_tenants_hosts_in_every_spelling(_app: Application) {
+    for domain in [
+        "globex.saas.test",
+        "GLOBEX.SAAS.TEST",
+        "globex.saas.test.",
+        "globex.saas.test:8443",
+        "deep.globex.saas.test",
+        "globex.portal.saas.test",
+        "portal.saas.test",
+        "Portal.Saas.Test.",
+        "saas.test",
+    ] {
+        let site = Site {
+            key: "acme",
+            domain: Some(domain),
+        };
+        let origin = urls::origin(&site);
+        assert!(origin.is_err(), "{domain:?} gave {origin:?}");
+    }
+    assert!(
+        urls::origin(&Site {
+            key: "portal",
+            domain: None
+        })
+        .is_err()
+    );
+    assert!(
+        urls::origin(&Site {
+            key: "portal",
+            domain: Some("portal.saas.test")
+        })
+        .is_err()
+    );
+    assert_eq!(
+        urls::origin(&Site {
+            key: "acme",
+            domain: Some("Acme.Saas.Test.")
+        })
+        .unwrap(),
+        "https://acme.saas.test"
+    );
+    assert_eq!(
+        urls::origin(&Site {
+            key: "acme",
+            domain: Some("shop.acme.example")
+        })
+        .unwrap(),
+        "https://shop.acme.example"
+    );
+}
+
+fn rotations_app() -> Application {
+    users_app_on("rotate")
+}
+
+/// **V5-2. Medium. MySQL with `mysql_tenant_users`. Introduced by the fix for R5-8.**
+///
+/// `rotate` now runs `ALTER USER … IDENTIFIED BY RANDOM PASSWORD RETAIN CURRENT PASSWORD` with
+/// `select()`, which prepares the statement and caches it on the connection. On the MySQL this
+/// was tested against (9.7.4), executing that one prepared statement again goes wrong: the
+/// third execution reports success and returns a password the account doesn't accept, and the
+/// fourth fails with error 1396 and leaves the account with an **empty password**. (Plain SQL
+/// shows the same: `PREPARE`, then `EXECUTE` four times. A statement prepared afresh each time,
+/// or sent as text, is fine every time.)
+///
+/// So a process that rotates one tenant's password a third time on the same central connection
+/// stores a password that doesn't work (the tenant can't open a connection once
+/// `--discard-old` runs), and a fourth time leaves the tenant's account open to anyone who can
+/// reach the server, with its grant on the tenant's database. The command reports a failure and
+/// nothing says the account is now open. `tenants:db-users --rotate` run as its own process
+/// each time prepares the statement once and isn't affected.
+#[laravel::test(app = rotations_app)]
+#[ignore = "V5-2: fails on MySQL (9.7.4); nothing to test on PostgreSQL and SQLite"]
+async fn v5_2_mysql_rotating_again_in_one_process_leaves_an_account_without_a_password(
+    app: Application,
+) {
+    if driver() != TestDriver::MySql {
+        return;
+    }
+    let Some(url) = database_url("v5_2") else {
+        return;
+    };
+    with_database(&url, &central_name("rotate"), async {
+        app.command("migrate").await.assert_successful();
+        let key = unique_key("v5rot");
+        with_cleanup(&url, std::slice::from_ref(&key), async {
+            let team = Team(key.clone());
+            tenants().await.provision(&team).await.unwrap();
+            let database = tenant_database(&key);
+            let logs_in = |user: String, password: String| {
+                let (url, database) = (url.clone(), database.clone());
+                async move {
+                    let raw = connect_as(&url, &user, &password, &database);
+                    let ok = raw.query("SELECT 1").scalar::<i64>().await.is_ok();
+                    raw.close().await;
+                    ok
+                }
+            };
+            let mut wrong = Vec::new();
+            for rotation in 1..=6 {
+                let rotated = app
+                    .command(&format!("tenants:db-users --rotate --tenant={key}"))
+                    .await;
+                let (user, stored) = credentials(&key).await;
+                if rotated.exit_code() != 0 {
+                    wrong.push(format!(
+                        "rotation {rotation} failed: {}",
+                        rotated.error_output().lines().next().unwrap_or_default()
+                    ));
+                }
+                if !logs_in(user.clone(), stored).await {
+                    wrong.push(format!(
+                        "after rotation {rotation} the stored password doesn't log in"
+                    ));
+                }
+                if logs_in(user, String::new()).await {
+                    // Nothing after this matters.
+                    wrong.push(format!(
+                        "after rotation {rotation} the account logs in with no password"
+                    ));
+                }
+                if wrong
+                    .last()
+                    .is_some_and(|last| last.ends_with("no password"))
+                {
+                    break;
+                }
+            }
+            // Drops the account whatever state it's in.
+            let report = tenants().await.deprovision(&team).await.unwrap();
+            assert!(report.mysql_user_left.is_none(), "{report}");
+            assert!(wrong.is_empty(), "{}", wrong.join("; "));
+        })
+        .await;
+    })
+    .await;
+}
