@@ -324,7 +324,6 @@ fn dynamic_app() -> Application {
 /// `EXECUTE` (through `unprepared()`; the binary protocol `statement()` uses can't send them).
 /// SQLite has no dynamic SQL.
 #[laravel::test(app = dynamic_app)]
-#[ignore = "V-3: fails on PostgreSQL and MySQL; passes on SQLite"]
 async fn v3_sql_inside_a_string_runs_unread(_app: Application) {
     with_shared("dynamic", async {
         let ran: laravel::Result<()> = match driver() {
@@ -541,7 +540,6 @@ async fn b_notes(b: &Team) -> String {
 /// `unprepared()`) names the other database only inside the string, so tenant A's connection
 /// writes to tenant B's table, and reads it through a view it leaves in its own database.
 #[laravel::test(app = reach_app)]
-#[ignore = "V-4: fails on MySQL; passes on PostgreSQL and SQLite"]
 async fn v4_a_prepared_statement_reaches_another_tenants_database(_app: Application) {
     let Some(url) = database_url("v4_a_prepared_statement_reaches_another_tenants_database") else {
         return;
@@ -585,10 +583,9 @@ async fn v4_a_prepared_statement_reaches_another_tenants_database(_app: Applicat
 
 /// **V-5. MySQL; database-per-tenant mode. R4-7's backstop.** Forms that name another tenant's
 /// database with a one-part name, which the backstop takes for a table: `SHOW … FROM database`.
-/// And `information_schema`, which it allows by design, lists every tenant's tables and columns
-/// and (through `PROCESSLIST`) the statements other tenants are running. Metadata, not rows.
+/// (`information_schema`, which it allows by design, lists every tenant's tables and columns:
+/// that part is `documents_information_schema_lists_other_tenants_columns_on_mysql`.)
 #[laravel::test(app = reach_app)]
-#[ignore = "V-5: fails on MySQL; passes on PostgreSQL and SQLite"]
 async fn v5_another_tenants_schema_is_listed_through_one_part_names(_app: Application) {
     let Some(url) = database_url("v5_another_tenants_schema_is_listed_through_one_part_names")
     else {
@@ -606,10 +603,6 @@ async fn v5_another_tenants_schema_is_listed_through_one_part_names(_app: Applic
                 read(format!("SHOW TABLES FROM `{other}`")).await,
                 read(format!("SHOW COLUMNS FROM notes FROM `{other}`")).await,
                 read(format!("SHOW CREATE DATABASE `{other}`")).await,
-                read(format!(
-                    "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = '{other}' AND TABLE_NAME = 'notes' ORDER BY ORDINAL_POSITION LIMIT 1"
-                ))
-                .await,
             ]
         }))
         .await
@@ -618,6 +611,37 @@ async fn v5_another_tenants_schema_is_listed_through_one_part_names(_app: Applic
             seen.iter().all(|result| !matches!(result, Ok(Some(_)))),
             "tenant A's connection listed tenant B's schema: {seen:?}"
         );
+    })
+    .await;
+}
+
+/// Split out of V-5 when it was fixed: `information_schema` stays readable on MySQL tenant
+/// connections (the package's own queries read it), and it lists every schema the user can see,
+/// another tenant's included. Metadata, not rows; the MySQL page says so, and per-tenant database
+/// users (0.2) close it. This test records that it is still visible.
+#[laravel::test(app = reach_app)]
+async fn documents_information_schema_lists_other_tenants_columns_on_mysql(_app: Application) {
+    let Some(url) =
+        database_url("documents_information_schema_lists_other_tenants_columns_on_mysql")
+    else {
+        return;
+    };
+    with_tenants(&url, &["r4via", "r4vib"], |teams| async move {
+        let (a, b) = (teams[0].clone(), teams[1].clone());
+        seed_notes(&b).await;
+        if driver() != TestDriver::MySql {
+            return;
+        }
+        let other = tenant_database(&b.0);
+        let seen = Box::pin(tenancy::run(&a, async move {
+            read(format!(
+                "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = '{other}' AND TABLE_NAME = 'notes' ORDER BY ORDINAL_POSITION LIMIT 1"
+            ))
+            .await
+        }))
+        .await
+        .unwrap();
+        assert!(matches!(seen, Ok(Some(_))), "{seen:?}");
     })
     .await;
 }

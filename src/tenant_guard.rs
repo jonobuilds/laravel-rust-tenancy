@@ -39,6 +39,8 @@ pub(crate) struct Others {
     pub(crate) protected: Vec<String>,
 }
 
+const DYNAMIC: &str = "`DO`, `PREPARE`, `EXECUTE` and `DEALLOCATE` run SQL the package can't read";
+
 /// MySQL's system schemas a tenant connection never needs.
 const SYSTEM_SCHEMAS: &[&str] = &["mysql", "sys", "performance_schema"];
 
@@ -100,6 +102,9 @@ fn sqlite_reason(sql: &str) -> Option<&'static str> {
     if has_unreadable(sql, Dialect::Sqlite) {
         return Some("the statement has something the package can't read");
     }
+    if crate::sql::runs_dynamic_sql(sql, Dialect::Sqlite) {
+        return Some(DYNAMIC);
+    }
     for tokens in lexings(sql, Dialect::Sqlite) {
         let words = || tokens.iter().filter_map(word);
         if words().any(|word| word == "attach" || word == "detach") {
@@ -138,6 +143,9 @@ fn mysql_reason(sql: &str, database: &str, others: &Others) -> Option<&'static s
     if has_unreadable(sql, Dialect::MySql) {
         return Some("the statement has something the package can't read");
     }
+    if crate::sql::runs_dynamic_sql(sql, Dialect::MySql) {
+        return Some(DYNAMIC);
+    }
     lexings(sql, Dialect::MySql)
         .iter()
         .find_map(|tokens| mysql_tokens_reason(tokens, database, others))
@@ -168,6 +176,9 @@ fn mysql_tokens_reason(tokens: &[Token], database: &str, others: &Others) -> Opt
     let own = |part: &str| {
         part.eq_ignore_ascii_case(database) || part.eq_ignore_ascii_case("information_schema")
     };
+    if let Some(reason) = show_reason(tokens, &own) {
+        return Some(reason);
+    }
     let known_other = |part: &str| {
         let lower = part.to_ascii_lowercase();
         (!others.prefix.is_empty() && lower.starts_with(&others.prefix.to_ascii_lowercase()))
@@ -246,6 +257,41 @@ fn mysql_tokens_reason(tokens: &[Token], database: &str, others: &Others) -> Opt
     None
 }
 
+/// MySQL's `SHOW` statements name a database with a one-part name after `FROM` or `IN`
+/// (`SHOW TABLES FROM db`, `SHOW COLUMNS FROM notes FROM db`), which the table-position rule
+/// takes for a table (V-5). In a `SHOW` statement, a one-part name after `FROM` or `IN` must be
+/// the tenant's own database, except the first one after `COLUMNS`, `FIELDS`, `INDEX`,
+/// `INDEXES` or `KEYS`, which is the table.
+fn show_reason(tokens: &[Token], own: &dyn Fn(&str) -> bool) -> Option<&'static str> {
+    for statement in tokens.split(|token| *token == Token::Punct(';')) {
+        if statement.first().and_then(word) != Some("show") {
+            continue;
+        }
+        let mut table_first = false;
+        let mut seen = 0;
+        for (index, token) in statement.iter().enumerate() {
+            match word(token) {
+                Some("columns" | "fields" | "index" | "indexes" | "keys") if seen == 0 => {
+                    table_first = true;
+                }
+                Some("from" | "in") => {
+                    seen += 1;
+                    let Some(target) = statement.get(index + 1).and_then(name) else {
+                        continue;
+                    };
+                    let dotted = statement.get(index + 2) == Some(&Token::Punct('.'));
+                    let is_table = table_first && seen == 1;
+                    if !dotted && !is_table && !own(target) {
+                        return Some("`SHOW … FROM` names another database");
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,6 +333,19 @@ mod tests {
             "HANDLER tenant_b.notes OPEN",
             "SELECT * FROM `te\u{f1}ant`.notes",
             "SELECT * FROM\x0btenant_b.notes",
+            "SHOW TABLES FROM tenant_b",
+            "SHOW FULL TABLES IN `tenant_b`",
+            "SHOW COLUMNS FROM notes FROM tenant_b",
+            "SHOW INDEX FROM notes IN crm",
+            "SHOW TABLE STATUS FROM tenant_b",
+            "SHOW TRIGGERS FROM central",
+            "SHOW EVENTS IN tenant_b",
+            "SHOW OPEN TABLES FROM tenant_b",
+            "SELECT 1; SHOW TABLES FROM tenant_b",
+            "PREPARE s FROM 'SELECT 1'",
+            "EXECUTE s",
+            "DEALLOCATE PREPARE s",
+            "DO SLEEP(1)",
         ] {
             assert!(mysql(refused).is_some(), "{refused:?} was allowed");
         }
@@ -299,6 +358,12 @@ mod tests {
             "INSERT INTO notes (id, body) VALUES (1, 'x')",
             "SELECT GET_LOCK('x', 0)",
             "SELECT body FROM notes -- tenant_b.notes\n",
+            "SHOW TABLES",
+            "SHOW TABLES FROM tenant_a",
+            "SHOW COLUMNS FROM notes",
+            "SHOW FULL COLUMNS FROM `notes` FROM tenant_a",
+            "SHOW INDEX FROM notes WHERE Key_name IN ('PRIMARY')",
+            "SHOW TABLES LIKE 'no%'",
         ] {
             assert!(mysql(allowed).is_none(), "{allowed:?} was refused");
         }

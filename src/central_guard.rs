@@ -65,6 +65,16 @@ impl CentralGuard {
             }
             .into_error());
         }
+        // Inside a tenant scope only: central code (such as a central migration's `DO` block) is
+        // left alone under `CentralTableRule::Always`.
+        if tenancy::in_tenant_scope() && crate::sql::runs_dynamic_sql(sql, dialect) {
+            return Err(TenancyError::TenantTableOnCentral {
+                table: "(SQL run from a string: `DO`, `PREPARE`, `EXECUTE` or `DEALLOCATE`)"
+                    .to_owned(),
+                connection: connection.to_owned(),
+            }
+            .into_error());
+        }
         let mut tables: Vec<&String> = self.tenant_tables.iter().collect();
         tables.sort();
         for table in tables {

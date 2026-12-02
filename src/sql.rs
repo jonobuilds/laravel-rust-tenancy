@@ -124,6 +124,26 @@ pub(crate) fn has_unreadable(sql: &str, dialect: Dialect) -> bool {
     lexer.unreadable || (dialect == Dialect::Sqlite && sqlite_string_as_identifier(&tokens))
 }
 
+/// Whether `sql` runs SQL held in a string, which no reader of the statement can see (V-3, V-4):
+/// a statement that starts with `DO` (PostgreSQL's anonymous block, MySQL's `DO expr`), or the
+/// bare word `PREPARE`, `EXECUTE` or `DEALLOCATE` anywhere, in any reading of the dialect. `DO`
+/// elsewhere, as in `ON CONFLICT DO NOTHING`, doesn't count.
+pub(crate) fn runs_dynamic_sql(sql: &str, dialect: Dialect) -> bool {
+    lexings(sql, dialect).iter().any(|tokens| {
+        let mut first = true;
+        tokens.iter().any(|token| {
+            let starts = std::mem::replace(&mut first, *token == Token::Punct(';'));
+            match token {
+                Token::Word(word) => {
+                    (starts && word == "do")
+                        || matches!(word.as_str(), "prepare" | "execute" | "deallocate")
+                }
+                _ => false,
+            }
+        })
+    })
+}
+
 /// Whether `sql` holds a NUL byte anywhere. SQLite stops reading a statement at a NUL, and the
 /// `SQLx` driver then never returns (see `UPSTREAM_ISSUE.md`), so every reader refuses one on
 /// every driver.
@@ -1222,6 +1242,32 @@ mod tests {
                 assert!(has_unreadable(sql, dialect), "{dialect:?}: {sql:?}");
             }
             assert!(!has_unreadable("SELECT 1 -- fine\n", dialect));
+        }
+    }
+
+    #[test]
+    fn dynamic_sql_is_detected() {
+        for (sql, dialect) in [
+            ("DO 'BEGIN DELETE FROM posts; END'", PG),
+            ("do $$ begin end $$", PG),
+            ("SELECT 1; DO 'x'", PG),
+            ("PREPARE s FROM 'DELETE FROM posts'; EXECUTE s", MY),
+            ("DEALLOCATE PREPARE s", MY),
+            ("EXPLAIN ANALYZE EXECUTE s(1)", PG),
+            ("DO SLEEP(1)", MY),
+        ] {
+            assert!(runs_dynamic_sql(sql, dialect), "{dialect:?}: {sql}");
+        }
+        for (sql, dialect) in [
+            ("INSERT INTO posts VALUES (1) ON CONFLICT DO NOTHING", PG),
+            (
+                "INSERT INTO posts VALUES (1) ON CONFLICT (id) DO UPDATE SET a = 1",
+                LITE,
+            ),
+            ("SELECT 'PREPARE s' FROM posts", MY),
+            ("SELECT `execute` FROM posts", MY),
+        ] {
+            assert!(!runs_dynamic_sql(sql, dialect), "{dialect:?}: {sql}");
         }
     }
 }

@@ -101,6 +101,13 @@ pub(crate) fn check(sql: &str, driver: Driver) -> laravel::Result<()> {
             "it has quoting, comments or characters the guard can't read reliably on this database",
         );
     }
+    // Dynamic SQL runs text the guard never reads, whatever the statement itself names (V-3).
+    if crate::sql::runs_dynamic_sql(sql, dialect) {
+        return refuse(
+            named(),
+            "`DO`, `PREPARE`, `EXECUTE` and `DEALLOCATE` run SQL the guard can't read",
+        );
+    }
     if tenant_tables.is_empty() {
         return Ok(());
     }

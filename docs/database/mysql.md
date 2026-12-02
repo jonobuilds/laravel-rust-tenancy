@@ -21,9 +21,12 @@ As a **backstop, not a boundary**, the package reads each statement on a MySQL t
 - `USE`, and statements that create, drop, alter or rename a database or schema;
 - a name with three or more parts, a two-part name in a table position (after `FROM`, `JOIN`, `INTO`, `UPDATE`, `TABLE`, `HANDLER`, …) and a two-part name called as a function, unless the first part is the tenant's own database or `information_schema` (which the package's own queries read);
 - any two-part name whose first part is another tenant's database (the prefix), the central or template database, or `mysql`, `sys` or `performance_schema`;
+- SQL run from a string: `PREPARE`, `EXECUTE` and `DEALLOCATE` anywhere, and `DO` as a statement. `PREPARE s FROM '…'` names its tables only inside the string, so the backstop can't read them;
+- `SHOW` naming another database with a one-part name: `SHOW TABLES FROM other`, `SHOW COLUMNS FROM notes FROM other` and the like (`SHOW … FROM` the tenant's own database is allowed);
+- a NUL byte anywhere;
 - anything the reader can't classify: control characters, characters outside ASCII outside quotes or inside backtick quotes, braces (`{OJ …}`), and the rest listed under [The query guards](#the-query-guards).
 
-It can't prove a statement stays in the tenant's database: a stored routine, a view or a trigger defined elsewhere, or a form it doesn't know, isn't seen, and `information_schema` shows every schema the user can see. It also doesn't see statements on the raw `SQLx` pool from `AnyConnection::typed()` (see [Connections](/database/connections#what-the-checks-don-t-see)). **Per-tenant MySQL users**, created with each tenant's database and granted only that database, are planned for 0.2; they make the boundary the server's.
+It can't prove a statement stays in the tenant's database: a stored routine, a view or a trigger defined elsewhere, or a form it doesn't know, isn't seen, and `information_schema` shows every schema the user can see: `SELECT … FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'tenant_globex'` lists another tenant's columns (metadata, not rows). It also doesn't see statements on the raw `SQLx` pool from `AnyConnection::typed()` (see [Connections](/database/connections#what-the-checks-don-t-see)). **Per-tenant MySQL users**, created with each tenant's database and granted only that database, are planned for 0.2; they make the boundary the server's.
 
 Until then, if tenants must not be able to reach each other's data through raw SQL, use PostgreSQL.
 
