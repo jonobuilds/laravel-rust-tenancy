@@ -17,6 +17,9 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Twenty test binaries, each linking the whole framework, fill the runner's disk with debug
+  # info. Without it they're a fraction of the size; tests and their checks are unchanged.
+  CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
   latest-framework:
@@ -52,6 +55,9 @@ jobs:
       TENANCY_TEST_REDIS_URL: redis://127.0.0.1:6379/15
 
     steps:
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
