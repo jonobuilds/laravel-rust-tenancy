@@ -1,4 +1,5 @@
 use std::num::NonZeroUsize;
+use std::path::PathBuf;
 
 use crate::{TenancyError, TenantKey};
 
@@ -44,8 +45,24 @@ pub struct TenancyConfig {
     /// In database-per-tenant mode, whether a tenant's connection is checked on first
     /// registration: the package connects once and fails with
     /// [`TenancyError::DatabaseMismatch`] unless the server reports the tenant's database. The
-    /// default is `true`. Turn it off only in tests that register connections without a server.
+    /// default is `true`. Turning it off doesn't turn off the readiness check
+    /// ([`check_tenant_readiness`](Self::check_tenant_readiness)); turn both off only in tests
+    /// that register connections without a server.
     pub verify_tenant_database: bool,
+    /// In database-per-tenant mode, whether a tenant's connection is registered for a request
+    /// only when its database exists and its provisioning marker says ready (otherwise
+    /// [`TenancyError::TenantNotReady`]), and checked again on
+    /// [`readiness_revalidate_interval`](Self::readiness_revalidate_interval). It needs a
+    /// connection to the tenant's database. The default is `true`, independent of
+    /// [`verify_tenant_database`](Self::verify_tenant_database). Turn it off only in tests that
+    /// register connections without a server.
+    pub check_tenant_readiness: bool,
+    /// In database-per-tenant mode on SQLite, the directory that holds tenant databases: tenant
+    /// `acme` is the file `tenant_acme.sqlite` in it. It must be an absolute path to an existing
+    /// directory; the application refuses to boot otherwise. Every file the package creates,
+    /// opens or deletes is checked to resolve inside it, symlinks included. Not used by other
+    /// drivers. The default is `None`.
+    pub sqlite_directory: Option<PathBuf>,
     /// Tables that exist only in tenant databases, in addition to the tables of models declared
     /// with `tenant_model!` or `belongs_to_tenant!`. List tables reached only through raw SQL
     /// here. See [`central_table_rule`](Self::central_table_rule).
@@ -65,6 +82,10 @@ pub struct TenancyConfig {
     pub connection_cache_size: NonZeroUsize,
     /// What a request for an unknown tenant gets. The default is [`Unresolved::NotFound`].
     pub unresolved: Unresolved,
+    /// The status a request gets for a tenant whose row exists but whose database isn't
+    /// provisioned yet ([`TenancyError::TenantNotReady`]). The default is `503 Service
+    /// Unavailable`. See [`Tenants::provision`](crate::Tenants::provision).
+    pub not_ready_status: laravel::http::StatusCode,
     /// Cache drivers the application registered that keep tenants' keys apart, such as its own
     /// driver that returns a [`TenantStore`](crate::cache::TenantStore). The package's own
     /// `tenancy-memory` and `tenancy-redis` drivers always count. Read by the default-cache boot
@@ -77,6 +98,31 @@ pub struct TenancyConfig {
     /// limiting, `remember`) would share entries between tenants whose user IDs repeat. Set it
     /// only when nothing tenant-specific uses the default store.
     pub allow_shared_default_cache: bool,
+    /// In database-per-tenant mode, how long a registered tenant connection is trusted before
+    /// the package checks again, at the next scope entry, that its database is still the one it
+    /// registered: still ready, with the same identity in its marker. A query that fails on the
+    /// connection also makes the next entry check. On SQLite the file's path and inode are also
+    /// checked on every entry. The default is 30 seconds. See
+    /// [`provisioning`](crate::provisioning).
+    pub readiness_revalidate_interval: std::time::Duration,
+    /// On MySQL, how long tenant migrations wait for a tenant's migration lock before failing
+    /// with [`TenancyError::MigrationLockTimeout`]. MySQL's named locks are shared by the whole
+    /// server, so any session (another tenant's, through raw SQL) can hold one; the wait must
+    /// end. The default is 30 seconds. PostgreSQL's advisory lock belongs to the tenant's own
+    /// database and SQLite's lock file sits beside the tenant's file, so they wait as long as
+    /// another migration of the same tenant runs.
+    pub migration_lock_timeout: std::time::Duration,
+    /// Keys that never name a tenant: names a subdomain or a database shouldn't take, such as
+    /// `www` or `admin`. [`TenantKey::parse`](crate::TenantKey::parse) refuses them with
+    /// [`TenancyError::ReservedKey`] inside the application, so they never resolve as tenants,
+    /// can't be entered, and can't be provisioned. The default is `www`, `api`, `admin`, `app`,
+    /// `mail`, `ftp`, `static`, `assets`, `cdn`, `status`, `docs` and `central`. Each entry is
+    /// compared with the key exactly; keys are lower case.
+    pub reserved_keys: Vec<String>,
+    /// Where resolvers and central-domain checks read the request's host. The default is
+    /// [`HostSource::Host`]: the `Host` header, whatever proxy is trusted. See
+    /// [`resolvers::request_host`](crate::resolvers::request_host).
+    pub host_source: HostSource,
 }
 
 impl Default for TenancyConfig {
@@ -96,14 +142,26 @@ impl Default for TenancyConfig {
             template_connection: "tenant_template".into(),
             database_prefix: "tenant_".into(),
             verify_tenant_database: true,
+            check_tenant_readiness: true,
+            sqlite_directory: None,
             tenant_tables: Vec::new(),
             shared_tables: Vec::new(),
             central_table_rule: CentralTableRule::WhileInTenantScope,
             tenant_column: "tenant_id".into(),
             connection_cache_size: NonZeroUsize::new(100).expect("100 is not zero"),
             unresolved: Unresolved::NotFound,
+            not_ready_status: laravel::http::StatusCode::SERVICE_UNAVAILABLE,
             tenant_cache_drivers: Vec::new(),
             allow_shared_default_cache: false,
+            readiness_revalidate_interval: std::time::Duration::from_secs(30),
+            migration_lock_timeout: std::time::Duration::from_secs(30),
+            reserved_keys: [
+                "www", "api", "admin", "app", "mail", "ftp", "static", "assets", "cdn", "status",
+                "docs", "central",
+            ]
+            .map(String::from)
+            .to_vec(),
+            host_source: HostSource::Host,
         }
     }
 }
@@ -133,17 +191,20 @@ impl TenancyConfig {
 }
 
 impl TenancyConfig {
-    /// The longest database name PostgreSQL allows, in bytes.
+    /// The longest database name PostgreSQL allows, in bytes, which is also the strictest limit
+    /// of the supported drivers. [`database_name`](Self::database_name) uses it;
+    /// [`database_name_for`](Self::database_name_for) uses each driver's own.
     pub const MAX_DATABASE_NAME_LEN: usize = 63;
 
     /// The name of `key`'s database: the [database prefix](Self::database_prefix) followed by
-    /// the key.
+    /// the key, checked against PostgreSQL's limit of
+    /// [`MAX_DATABASE_NAME_LEN`](Self::MAX_DATABASE_NAME_LEN) bytes. The package itself uses
+    /// [`database_name_for`](Self::database_name_for) with the template connection's driver.
     ///
     /// # Errors
     ///
     /// Returns [`TenancyError::InvalidDatabasePrefix`] when the prefix isn't ASCII letters,
-    /// digits and `_`, and [`TenancyError::DatabaseNameTooLong`] when the name is longer than
-    /// [`MAX_DATABASE_NAME_LEN`](Self::MAX_DATABASE_NAME_LEN).
+    /// digits and `_`, and [`TenancyError::DatabaseNameTooLong`] when the name is too long.
     ///
     /// ```
     /// use laravel_rust_tenancy::{TenancyConfig, TenantKey};
@@ -153,10 +214,41 @@ impl TenancyConfig {
     /// # Ok::<_, laravel::Error>(())
     /// ```
     pub fn database_name(&self, key: &TenantKey) -> laravel::Result<String> {
+        self.checked_name(key, Self::MAX_DATABASE_NAME_LEN)
+    }
+
+    /// [`database_name`](Self::database_name) checked against `driver`'s limit: 63 bytes on
+    /// PostgreSQL, 64 characters on MySQL, and 128 on SQLite, where the name becomes a file name.
+    ///
+    /// # Errors
+    ///
+    /// As [`database_name`](Self::database_name).
+    ///
+    /// ```
+    /// use laravel::db::Driver;
+    /// use laravel_rust_tenancy::{TenancyConfig, TenantKey};
+    ///
+    /// let mut config = TenancyConfig::default();
+    /// config.database_prefix = "t".into();
+    /// let key = TenantKey::parse("a".repeat(63))?;
+    ///
+    /// assert!(config.database_name_for(&key, Driver::MySql).is_ok());
+    /// assert!(config.database_name_for(&key, Driver::Postgres).is_err());
+    /// # Ok::<_, laravel::Error>(())
+    /// ```
+    pub fn database_name_for(
+        &self,
+        key: &TenantKey,
+        driver: laravel::db::Driver,
+    ) -> laravel::Result<String> {
+        self.checked_name(key, crate::driver::max_database_name_len(driver))
+    }
+
+    fn checked_name(&self, key: &TenantKey, limit: usize) -> laravel::Result<String> {
         check_database_prefix(&self.database_prefix)?;
         let name = format!("{}{key}", self.database_prefix);
-        if name.len() > Self::MAX_DATABASE_NAME_LEN {
-            return Err(TenancyError::DatabaseNameTooLong { name }.into_error());
+        if name.len() > limit {
+            return Err(TenancyError::DatabaseNameTooLong { name, limit }.into_error());
         }
 
         Ok(name)
@@ -195,6 +287,12 @@ pub(crate) fn with_config<R>(read: impl FnOnce(&TenancyConfig) -> R) -> laravel:
 /// plus [`TenancyConfig::tenant_tables`]. The rule is a backstop behind the scope check that every
 /// tenant-scoped helper makes: it catches plain model queries and raw SQL, which don't go through
 /// those helpers.
+///
+/// A query "names" a tenant table when the table's name appears anywhere in it as a word or
+/// quoted identifier, in every reading of the dialect: a column or alias of the same name counts
+/// too, which errs on the side of refusing. A statement the reader can't classify (a control
+/// character, a byte outside ASCII outside quotes, PostgreSQL's `U&` forms, braces, SQLite's
+/// string-as-identifier) is refused whenever the rule applies.
 ///
 /// ```
 /// use laravel_rust_tenancy::CentralTableRule;
@@ -250,4 +348,34 @@ pub enum Unresolved {
     NotFound,
     /// Continue as the central application, with no tenant.
     Central,
+}
+
+/// Where the package reads the host that chooses the tenant and decides whether a request is
+/// central.
+///
+/// `trust_proxies` in Laravel is for the scheme: it makes `X-Forwarded-Proto` count, so URLs
+/// and secure cookies are right behind a TLS-terminating proxy. It also makes the framework's
+/// `Request::host()` follow `X-Forwarded-Host`, which many proxies pass through from the client
+/// unchanged. The package therefore ignores forwarded hosts unless the application opts in.
+///
+/// ```
+/// use laravel_rust_tenancy::HostSource;
+///
+/// assert_eq!(HostSource::default(), HostSource::Host);
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HostSource {
+    /// The default. The request's `Host` header (or, over HTTP/2, its `:authority`), ignoring
+    /// `X-Forwarded-Host` even when a proxy is trusted. The proxy must pass `Host` through:
+    /// nginx's `proxy_set_header Host $host;`, which load balancers do by default.
+    #[default]
+    Host,
+    /// The first `X-Forwarded-Host` from a trusted proxy, falling back to `Host`, as the
+    /// framework's `Request::host()` reads it. Choose it only when every proxy in front of the
+    /// application **overwrites** `X-Forwarded-Host`. A request carrying more than one
+    /// forwarded-host value (two headers, or a comma-separated list) is refused with
+    /// [`TenancyError::AmbiguousHost`](crate::TenancyError::AmbiguousHost), because a proxy that
+    /// appends instead of overwriting leaves the client's value first.
+    ForwardedHost,
 }

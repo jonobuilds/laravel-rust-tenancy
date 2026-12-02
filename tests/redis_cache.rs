@@ -20,7 +20,7 @@ use laravel::redis::Commands as _;
 use laravel::time::ToSpan as _;
 use laravel_rust_tenancy::cache::{REDIS_DRIVER, RedisStoreSettings};
 use laravel_rust_tenancy::{TenancyError, tenancy};
-use support::{Team, UNREACHABLE_URL, database_builder};
+use support::{Team, database_builder, unreachable_url};
 
 const URL_VAR: &str = "TENANCY_TEST_REDIS_URL";
 
@@ -50,7 +50,7 @@ fn prefix() -> String {
 fn app() -> Application {
     // Unset, the URL is never connected to: the tests return before touching the store.
     let url = std::env::var(URL_VAR).unwrap_or_else(|_| "redis://127.0.0.1:1".into());
-    database_builder(UNREACHABLE_URL, |_| {})
+    database_builder(&unreachable_url(), |_| {})
         .with_config(move |config, _env| {
             config
                 .redis

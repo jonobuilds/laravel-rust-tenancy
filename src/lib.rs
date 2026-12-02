@@ -40,30 +40,43 @@ pub mod auth;
 mod boot_check;
 pub mod cache;
 mod central_guard;
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
 pub mod commands;
 mod config;
 mod connections;
 pub mod database;
+#[cfg(all(
+    feature = "default-tenant",
+    any(feature = "postgres", feature = "mysql", feature = "sqlite")
+))]
+pub mod default_tenant;
 mod directory;
+mod driver;
 mod error;
 pub mod jobs;
 mod key;
 pub mod middleware;
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
 pub mod migrations;
 pub mod models;
+mod protected;
 mod provider;
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
+pub mod provisioning;
 pub mod resolvers;
 pub mod signed;
 mod single_guard;
 mod sql;
 pub mod tenancy;
 mod tenant;
-#[cfg(feature = "testing")]
+mod tenant_guard;
+#[cfg(all(
+    feature = "testing",
+    any(feature = "postgres", feature = "mysql", feature = "sqlite")
+))]
 pub mod testing;
 
-pub use config::{CentralTableRule, Mode, TenancyConfig, Unresolved};
+pub use config::{CentralTableRule, HostSource, Mode, TenancyConfig, Unresolved};
 pub use directory::{TenantEntry, TenantWalk, Tenants};
 pub use error::TenancyError;
 pub use key::TenantKey;

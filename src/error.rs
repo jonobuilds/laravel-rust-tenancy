@@ -32,6 +32,15 @@ pub enum TenancyError {
         key: String,
     },
 
+    /// The key is one the application reserves
+    /// ([`TenancyConfig::reserved_keys`](crate::TenancyConfig::reserved_keys)), such as `www`: it
+    /// never names a tenant. Renders as `404`, like an unknown tenant.
+    #[error("`{key}` is a reserved name and can't be a tenant key")]
+    ReservedKey {
+        /// The key.
+        key: String,
+    },
+
     /// No tenant matches the request, and the application responds `404` to unknown tenants.
     #[error("no tenant matches this request")]
     TenantNotFound,
@@ -40,6 +49,15 @@ pub enum TenancyError {
     /// central and the request came to another host.
     #[error("this route isn't available on this host")]
     WrongDomain,
+
+    /// The request's host can't be read unambiguously: it carries more than one `Host` header,
+    /// or, with [`HostSource::ForwardedHost`](crate::HostSource::ForwardedHost), more than one
+    /// `X-Forwarded-Host` value. Renders as `400`.
+    #[error("the request carries more than one `{header}` value")]
+    AmbiguousHost {
+        /// The header.
+        header: &'static str,
+    },
 
     /// A central-only route was reached, but no central domains are configured, so the package
     /// can't tell central requests apart.
@@ -149,11 +167,13 @@ pub enum TenancyError {
         prefix: String,
     },
 
-    /// A tenant database name would be longer than PostgreSQL allows.
-    #[error("tenant database name `{name}` is longer than 63 bytes")]
+    /// A tenant database name would be longer than the tenant driver allows.
+    #[error("tenant database name `{name}` is longer than {limit} bytes")]
     DatabaseNameTooLong {
         /// The name that was too long.
         name: String,
+        /// The driver's limit.
+        limit: usize,
     },
 
     /// A database manager refused to touch a database outside its prefix.
@@ -269,9 +289,11 @@ pub enum TenancyError {
     #[error("a tenant can't flush the shared cache store; flush from central code")]
     TenantFlush,
 
-    /// In single-database mode, a write to a tenant table whose values the package can't check
-    /// was refused inside a tenant scope.
-    #[error("refused a write to tenant table `{table}`: {reason}")]
+    /// In single-database mode, inside a tenant scope, a write to a tenant table that the package
+    /// can't recognise as tenant-checked was refused, or a statement it can't read at all (a read
+    /// too, whatever it names). `table` is the first tenant table the statement names, or
+    /// `(none named)`.
+    #[error("refused a statement inside a tenant scope (tenant table `{table}`): {reason}")]
     UncheckedTenantWrite {
         /// The table.
         table: String,
@@ -322,6 +344,165 @@ pub enum TenancyError {
     )]
     NoTenancyDecision,
 
+    /// An operation for one driver was given a connection to another.
+    #[error("connection `{connection}` isn't {expected}; {operation} needs {expected}")]
+    WrongDriver {
+        /// The connection's name.
+        connection: String,
+        /// What needed the driver.
+        operation: &'static str,
+        /// The driver it needed.
+        expected: &'static str,
+    },
+
+    /// In database-per-tenant mode, the central and template connections use different drivers.
+    #[error(
+        "the central connection uses {central} but the template connection uses {tenant}; mixed central and tenant drivers aren't supported"
+    )]
+    MixedDrivers {
+        /// The central connection's driver.
+        central: String,
+        /// The template connection's driver.
+        tenant: String,
+    },
+
+    /// A connection uses a driver this build of the package wasn't compiled for.
+    #[error(
+        "connection `{connection}` uses {driver}; enable the `{feature}` feature of laravel-rust-tenancy"
+    )]
+    DriverNotEnabled {
+        /// The connection's name.
+        connection: String,
+        /// Its driver.
+        driver: String,
+        /// The package feature that enables it.
+        feature: &'static str,
+    },
+
+    /// A connection uses a driver the package doesn't support, such as MariaDB.
+    #[error("connection `{connection}` uses {driver}, which laravel-rust-tenancy doesn't support")]
+    UnsupportedDriver {
+        /// The connection's name.
+        connection: String,
+        /// Its driver.
+        driver: String,
+    },
+
+    /// SQLite tenants need [`TenancyConfig::sqlite_directory`](crate::TenancyConfig::sqlite_directory),
+    /// and it isn't usable.
+    #[error("`TenancyConfig::sqlite_directory` {reason}")]
+    SqliteDirectory {
+        /// What's wrong with it.
+        reason: String,
+    },
+
+    /// An SQLite tenant file doesn't resolve to a regular file inside the configured directory,
+    /// such as a symlink, or a path that leaves it.
+    #[error("refusing to use `{path}`: it isn't a regular file inside `{directory}`")]
+    OutsideDirectory {
+        /// The path that was refused.
+        path: String,
+        /// The configured directory.
+        directory: String,
+    },
+
+    /// A tenant migration failed on a driver that can't roll back schema changes (MySQL), so
+    /// some of its changes may have been applied. It's reported, and later runs refuse to
+    /// continue, until it's repaired by hand and its row in `tenant_migrations` is deleted.
+    #[error(
+        "tenant migration `{migration}` is partially applied: it failed on a database that can't roll back schema changes; repair the schema by hand, then delete its row from `tenant_migrations`"
+    )]
+    PartiallyApplied {
+        /// The migration's name.
+        migration: String,
+    },
+
+    /// The tenant's row exists but its database isn't provisioned yet: it doesn't exist, or
+    /// [`Tenants::provision`](crate::Tenants::provision) hasn't finished. Renders as `503` by
+    /// default; see [`TenancyConfig::not_ready_status`](crate::TenancyConfig::not_ready_status).
+    #[error("tenant `{key}` isn't ready: its database isn't provisioned yet")]
+    TenantNotReady {
+        /// The tenant's key.
+        key: String,
+    },
+
+    /// A tenant operation would have dropped or provisioned the central or template
+    /// connection's database.
+    #[error("refusing to touch `{database}`: it's the central or template connection's database")]
+    ProtectedDatabase {
+        /// The database.
+        database: String,
+    },
+
+    /// [`Tenants::provision`](crate::Tenants::provision) creates a new tenant's database, and it
+    /// already exists: a tenant before this one used the key and its database wasn't dropped, or
+    /// a concurrent call created it first. The existing database is left alone. Renders as `409`.
+    #[error(
+        "tenant database `{database}` already exists; provisioning a new tenant never adopts an existing database"
+    )]
+    DatabaseExists {
+        /// The database.
+        database: String,
+    },
+
+    /// [`Tenants::resume_provisioning`](crate::Tenants::resume_provisioning) found the tenant's
+    /// database already marked ready, and wasn't told to adopt a ready database. Renders as
+    /// `409`.
+    #[error(
+        "tenant database `{database}` is already provisioned; pass `IfReady::Migrate` to migrate a ready tenant"
+    )]
+    AlreadyProvisioned {
+        /// The database.
+        database: String,
+    },
+
+    /// On MySQL, the central connection names no database, so the package can't tell the
+    /// central database from a tenant's, and won't create, migrate or drop a tenant database.
+    /// Name the database in the central connection's URL.
+    #[error(
+        "the central connection `{connection}` names no database, so tenant databases can't be told apart from it; name the database in its URL"
+    )]
+    CentralDatabaseUnknown {
+        /// The central connection.
+        connection: String,
+    },
+
+    /// [`TenantDomain::attach`](crate::default_tenant::TenantDomain::attach) was given a host
+    /// that can't belong to a tenant: empty, or one of the
+    /// [central domains](crate::TenancyConfig::central_domains).
+    #[error("`{domain}` can't be a tenant's domain: {reason}")]
+    DomainNotAllowed {
+        /// The host, normalised.
+        domain: String,
+        /// Why.
+        reason: &'static str,
+    },
+
+    /// On MySQL, tenant migrations waited
+    /// [`migration_lock_timeout`](crate::TenancyConfig::migration_lock_timeout) for the tenant's
+    /// migration lock and didn't get it: another migration of the tenant is still running, or
+    /// another session holds the lock. Nothing was migrated; run it again.
+    #[error(
+        "timed out after {seconds}s waiting for the tenant migration lock of `{database}`: another migration of this tenant is running, or another session holds the lock; nothing was migrated"
+    )]
+    MigrationLockTimeout {
+        /// The tenant database.
+        database: String,
+        /// How long it waited, in seconds.
+        seconds: u64,
+    },
+
+    /// On a MySQL or SQLite tenant connection, a statement that reaches, or may reach, outside
+    /// the tenant's own database was refused. This is a backstop, not a boundary: see the
+    /// database pages of the documentation.
+    #[error("refused on tenant connection `{connection}`: {reason}")]
+    OutsideTenantDatabase {
+        /// The tenant connection.
+        connection: String,
+        /// Why.
+        reason: &'static str,
+    },
+
     /// A PostgreSQL-only operation was given a connection to another database.
     #[error("connection `{connection}` isn't PostgreSQL; {operation} needs PostgreSQL")]
     NotPostgres {
@@ -347,7 +528,12 @@ impl TenancyError {
             | Self::UserTenantMismatch
             | Self::SignedUrlTenantMismatch
             | Self::InvalidSignature => StatusCode::FORBIDDEN,
+            Self::TenantNotReady { .. } => StatusCode::SERVICE_UNAVAILABLE,
+            Self::DatabaseExists { .. } | Self::AlreadyProvisioned { .. } => StatusCode::CONFLICT,
+            Self::DomainNotAllowed { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::AmbiguousHost { .. } => StatusCode::BAD_REQUEST,
             Self::InvalidKey { .. }
+            | Self::ReservedKey { .. }
             | Self::TenantNotFound
             | Self::WrongDomain
             | Self::WrongTenant
@@ -373,6 +559,9 @@ impl TenancyError {
             | Self::NotEnumerable
             | Self::NoTenancyDecision
             | Self::TenantTableOnCentral { .. }
+            | Self::OutsideTenantDatabase { .. }
+            | Self::MigrationLockTimeout { .. }
+            | Self::CentralDatabaseUnknown { .. }
             | Self::ScopeConnectionMismatch { .. }
             | Self::TenantConnectionWithoutTenant { .. }
             | Self::UncheckedTenantWrite { .. }
@@ -382,7 +571,15 @@ impl TenancyError {
             | Self::TenantIsCentral { .. }
             | Self::DatabaseMismatch { .. }
             | Self::ChunkOutOfOrder { .. }
-            | Self::NotPostgres { .. } => StatusCode::INTERNAL_SERVER_ERROR,
+            | Self::NotPostgres { .. }
+            | Self::WrongDriver { .. }
+            | Self::MixedDrivers { .. }
+            | Self::DriverNotEnabled { .. }
+            | Self::UnsupportedDriver { .. }
+            | Self::SqliteDirectory { .. }
+            | Self::OutsideDirectory { .. }
+            | Self::PartiallyApplied { .. }
+            | Self::ProtectedDatabase { .. } => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 

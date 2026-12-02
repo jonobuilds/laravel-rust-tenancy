@@ -10,9 +10,10 @@
 //! | `tenants:list` | Each tenant's key, connection, database and whether the database exists |
 //! | `tenants:migrate [--tenant=KEY]` | Run the [`TenantMigrations`] service's pending migrations |
 //! | `tenants:migrate:status [--tenant=KEY]` | Each tenant migration's batch, or `Pending` |
+//! | `tenants:mark-ready [--tenant=KEY]` | Mark fully migrated databases ready (for upgrades from beta.1 and beta.2) |
 //! | `tenants:create-database [--tenant=KEY] [--migrate]` | Create missing tenant databases, then optionally migrate |
 //! | `tenants:drop-database --tenant=KEY --force` | Drop one tenant's database |
-//! | `tenants:doctor` | List tenant tables that also exist in the central database |
+//! | `tenants:doctor` | List tenant tables that also exist in the central database, and orphaned tenant databases |
 //!
 //! `tenants:create-database --migrate` is safe to run again after a partial failure: databases
 //! that exist are skipped, and migrations that ran are skipped.
@@ -24,8 +25,7 @@ use laravel::console::{Console, clap, command};
 use laravel::container::Inject;
 
 use crate::config::with_config;
-use crate::connections::TenantConnections;
-use crate::database::{PostgresDatabaseManager, TenantDatabaseManager};
+use crate::database::{AnyDatabaseManager, TenantDatabaseManager};
 use crate::migrations::{MigrationStatus, TenantMigrations};
 use crate::{TenancyError, TenantEntry, TenantKey, Tenants};
 
@@ -113,31 +113,25 @@ impl Summary {
     }
 }
 
-/// Run `tenant`'s pending migrations and describe what ran.
-async fn migrate(
-    tenant: &TenantEntry,
-    migrations: Arc<TenantMigrations>,
-) -> laravel::Result<String> {
-    let ran = Arc::new(Mutex::new(Vec::new()));
-    let recorded = Arc::clone(&ran);
-    tenant
-        .run(async move {
-            let applied = migrations
-                .migrate(&laravel::db::default_connection()?)
-                .await?;
-            recorded
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .extend(applied);
-            Ok(())
-        })
-        .await?;
-
-    let ran = ran.lock().unwrap_or_else(PoisonError::into_inner);
-    Ok(if ran.is_empty() {
+/// Run `tenant`'s pending migrations through the provisioning code path, which marks it ready
+/// when they finish, and describe what ran.
+async fn migrate(tenant: &TenantEntry) -> laravel::Result<String> {
+    let report = crate::provisioning::provision(
+        tenant,
+        crate::provisioning::Steps {
+            create: false,
+            existing: crate::provisioning::Existing::Continue(
+                crate::provisioning::IfReady::Migrate,
+            ),
+            migrate: true,
+        },
+        "tenants:migrate",
+    )
+    .await?;
+    Ok(if report.migrated.is_empty() {
         "nothing to migrate".to_owned()
     } else {
-        format!("migrated {}", ran.join(", "))
+        format!("migrated {}", report.migrated.join(", "))
     })
 }
 
@@ -145,16 +139,11 @@ async fn migrate(
 /// drop per-tenant databases; in single-database mode they would run tenant migrations on the
 /// shared database or drop a `tenant_*` database that the mode never uses.
 fn require_database_mode(command: &'static str) -> laravel::Result<()> {
-    let mode = with_config(|config| config.mode)?;
-    if mode == crate::Mode::Database {
-        Ok(())
-    } else {
-        Err(TenancyError::RequiresDatabaseMode { command, mode }.into_error())
-    }
+    crate::provisioning::require_database_mode(command)
 }
 
 fn database_name(key: &TenantKey) -> laravel::Result<String> {
-    with_config(|config| config.database_name(key))?
+    with_config(|config| crate::driver::database_name(config, key))?
 }
 
 async fn tenant_migrations() -> laravel::Result<Arc<TenantMigrations>> {
@@ -172,7 +161,7 @@ pub struct ListTenants {
 #[command]
 impl ListTenants {
     async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
-        let manager = PostgresDatabaseManager::from_config()?;
+        let manager = AnyDatabaseManager::from_config()?;
         let mut targets = Targets::new(&tenants, &self.selection)?;
         let mut rows = Vec::new();
         while let Some(chunk) = targets.next_chunk().await? {
@@ -213,16 +202,47 @@ pub struct MigrateTenants {
 impl MigrateTenants {
     async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
         require_database_mode("tenants:migrate")?;
-        let migrations = tenant_migrations().await?;
+        // Fail early, before touching any tenant, when there's nothing to run.
+        tenant_migrations().await?;
         let mut targets = Targets::new(&tenants, &self.selection)?;
         let mut summary = Summary::default();
         while let Some(chunk) = targets.next_chunk().await? {
             for tenant in chunk {
-                let result = migrate(&tenant, Arc::clone(&migrations)).await;
+                let result = migrate(&tenant).await;
                 summary.record(console, tenant.key(), result);
             }
         }
         Ok(summary.finish(console, "Migrated"))
+    }
+}
+
+/// Mark existing tenant databases ready, for upgrades.
+///
+/// Gives each selected tenant's database a provisioning marker that says `ready`, with an
+/// identity, after checking that every registered tenant migration is recorded as applied. Run
+/// it once after upgrading from 0.1.0-beta.1 or beta.2, whose PostgreSQL tenants have no marker;
+/// see UPGRADE.md. A tenant with pending or partially applied migrations is reported and left as
+/// it is: run `tenants:migrate`, which marks it ready when it finishes.
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:mark-ready")]
+pub struct MarkTenantsReady {
+    #[command(flatten)]
+    selection: Selection,
+}
+
+#[command]
+impl MarkTenantsReady {
+    async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
+        require_database_mode("tenants:mark-ready")?;
+        let mut targets = Targets::new(&tenants, &self.selection)?;
+        let mut summary = Summary::default();
+        while let Some(chunk) = targets.next_chunk().await? {
+            for tenant in chunk {
+                let result = Box::pin(crate::provisioning::mark_existing_ready(&tenant)).await;
+                summary.record(console, tenant.key(), result);
+            }
+        }
+        Ok(summary.finish(console, "Marked"))
     }
 }
 
@@ -258,10 +278,20 @@ impl TenantMigrationStatus {
                 let statuses =
                     std::mem::take(&mut *statuses.lock().unwrap_or_else(PoisonError::into_inner));
                 let pending = statuses.iter().filter(|status| status.is_pending()).count();
+                let partial = statuses
+                    .iter()
+                    .filter(|status| status.partially_applied)
+                    .count();
                 summary.record(
                     console,
                     tenant.key(),
-                    result.map(|()| format!("{pending} pending")),
+                    result.map(|()| {
+                        if partial == 0 {
+                            format!("{pending} pending")
+                        } else {
+                            format!("{pending} pending, {partial} partially applied")
+                        }
+                    }),
                 );
                 if !statuses.is_empty() {
                     console.table(["Migration", "Batch"], statuses.iter().map(status_row));
@@ -273,12 +303,14 @@ impl TenantMigrationStatus {
 }
 
 fn status_row(status: &MigrationStatus) -> [String; 2] {
-    [
-        status.name.to_owned(),
+    let batch = if status.partially_applied {
+        "Partially applied".to_owned()
+    } else {
         status
             .batch
-            .map_or_else(|| "Pending".to_owned(), |batch| batch.to_string()),
-    ]
+            .map_or_else(|| "Pending".to_owned(), |batch| batch.to_string())
+    };
+    [status.name.to_owned(), batch]
 }
 
 /// Create tenant databases that don't exist yet, then optionally run tenant migrations.
@@ -296,33 +328,37 @@ pub struct CreateTenantDatabases {
 impl CreateTenantDatabases {
     async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
         require_database_mode("tenants:create-database")?;
-        let manager = PostgresDatabaseManager::from_config()?;
-        let migrations = if self.migrate {
-            Some(tenant_migrations().await?)
-        } else {
-            None
-        };
         let mut targets = Targets::new(&tenants, &self.selection)?;
         let mut summary = Summary::default();
         while let Some(chunk) = targets.next_chunk().await? {
             for tenant in chunk {
-                let result = async {
-                    let database = database_name(tenant.key())?;
-                    let mut message = if manager.exists(&database).await? {
-                        format!("database {database} exists")
+                let result = crate::provisioning::provision(
+                    &tenant,
+                    // Known tenants: their databases are theirs, ready or not.
+                    crate::provisioning::Steps {
+                        create: true,
+                        existing: crate::provisioning::Existing::Continue(
+                            crate::provisioning::IfReady::Migrate,
+                        ),
+                        migrate: self.migrate,
+                    },
+                    "tenants:create-database",
+                )
+                .await
+                .map(|report| {
+                    let created = if report.created {
+                        format!("created database {}", report.database)
                     } else {
-                        manager.create(&database).await?;
-                        format!("created database {database}")
+                        format!("database {} exists", report.database)
                     };
-                    if let Some(migrations) = &migrations {
-                        message = format!(
-                            "{message}; {}",
-                            migrate(&tenant, Arc::clone(migrations)).await?
-                        );
+                    if !self.migrate {
+                        created
+                    } else if report.migrated.is_empty() {
+                        format!("{created}; nothing to migrate")
+                    } else {
+                        format!("{created}; migrated {}", report.migrated.join(", "))
                     }
-                    Ok(message)
-                }
-                .await;
+                });
                 summary.record(console, tenant.key(), result);
             }
         }
@@ -359,15 +395,16 @@ impl DropTenantDatabase {
             console.error(format!("Refusing to drop {database} without --force."));
             return Ok(1);
         }
-        let protected = with_config(|config| {
-            let template = crate::connections::database_of(&config.template_connection);
-            [crate::connections::central_database(config), template]
-        })?;
-        if protected.iter().flatten().any(|name| *name == database) {
+        let config = with_config(Clone::clone)?;
+        let refuse_protected = |console: &mut Console| {
             console.error(format!(
                 "Refusing to drop {database}: it's the central or template connection's database."
             ));
-            return Ok(1);
+            1
+        };
+        // By name first, before anything reaches a server.
+        if Box::pin(crate::protected::is_protected(&config, &database, false)).await? {
+            return Ok(refuse_protected(console));
         }
 
         let tenant = tenants.find(&key).await?;
@@ -387,29 +424,38 @@ impl DropTenantDatabase {
                 return Ok(1);
             }
         };
-
-        let manager = PostgresDatabaseManager::from_config()?;
-        if !manager.exists(&database).await? {
-            console.info(format!("{key}: database {database} doesn't exist."));
-            return Ok(0);
+        // Then as the server or the file system sees it.
+        crate::protected::central_known(&config)?;
+        if Box::pin(crate::protected::is_protected(&config, &database, true)).await? {
+            return Ok(refuse_protected(console));
         }
 
-        // Close this process's pools for the tenant before dropping its database.
-        let connections: Arc<TenantConnections> =
-            laravel::resolve::<TenantConnections>().await?.into();
-        connections.forget(&connection);
-        manager.drop(&database).await?;
-        console.success(format!("{key}: dropped database {database}"));
+        let report =
+            crate::provisioning::deprovision(&key, &connection, "tenants:drop-database").await?;
+        if report.dropped {
+            console.success(format!("{key}: {report}"));
+        } else {
+            console.info(format!("{key}: {report}."));
+        }
         Ok(0)
     }
 }
 
-/// Check for tenant tables that also exist in the central database.
+/// Check for tenant tables that also exist in the central database, and for orphaned tenant
+/// databases.
 ///
 /// A tenant table (a model declared with `tenant_model!` or `belongs_to_tenant!`, or a table in
 /// `TenancyConfig::tenant_tables`) with the same name in the central database is where a query
 /// that lost its tenant scope would silently read or write central rows. The command lists each
-/// one, says whether it's in `shared_tables`, and exits with status 1 if any isn't.
+/// one and says whether it's in `shared_tables`.
+///
+/// In database-per-tenant mode it also lists **orphaned databases**: every database under the
+/// tenant prefix (on SQLite, every file in the directory) whose key has no tenant the
+/// [`Tenants`] finder knows. Until 0.1.0-beta.4, a database left behind when its tenant's row was
+/// deleted is served to the next tenant created with that key. Without a [`Tenants`] service the
+/// orphan check is skipped with a warning.
+///
+/// It exits with status 1 if any table isn't in `shared_tables` or any orphan is found.
 #[derive(Debug, clap::Parser)]
 #[command(name = "tenants:doctor")]
 pub struct Doctor;
@@ -431,10 +477,7 @@ impl Doctor {
                 .iter()
                 .map(|table| table.to_ascii_lowercase())
                 .collect();
-            let central = config
-                .central_connection
-                .clone()
-                .unwrap_or_else(|| laravel::config().database.default.clone());
+            let central = crate::driver::central_connection_name(config);
             (tables, shared, central)
         })?;
         tables.sort();
@@ -447,22 +490,11 @@ impl Doctor {
             // Match names as the guards do, ignoring case, so a central table created as
             // `"Notes"` is found for a declared `notes`. Only schemas on the search path count,
             // as for an unqualified name in a query.
-            let found = connection
-                .query(
-                    "SELECT string_agg(quote_ident(c.relname), ', ' ORDER BY c.relname) \
-                     FROM pg_catalog.pg_class c \
-                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-                     WHERE lower(c.relname) = lower($1) \
-                     AND n.nspname = ANY (current_schemas(false)) \
-                     AND c.relkind IN ('r', 'p', 'v', 'm', 'f')",
-                )
-                .bind(table.as_str())
-                .scalar::<Option<String>>()
-                .await?
-                .flatten();
+            let found = central_table_matches(&connection, table).await?;
             let Some(found) = found else {
                 continue;
             };
+            let unquoted = found.trim_matches(|c| c == '"' || c == '`');
             let is_shared = shared.contains(table);
             if !is_shared {
                 unshared += 1;
@@ -473,7 +505,7 @@ impl Doctor {
                 "rename one of the tables, or list it in shared_tables if both are intended"
             };
             rows.push([
-                if found == *table {
+                if unquoted == *table {
                     table.clone()
                 } else {
                     format!("{table} (central: {found})")
@@ -483,24 +515,113 @@ impl Doctor {
             ]);
         }
 
+        let mut failed = false;
         if rows.is_empty() {
             console.success(format!(
                 "No tenant table also exists in the central database (connection `{central}`)."
             ));
-            return Ok(0);
-        }
-        console.table(
-            ["Tenant table in central database", "Shared", "Advice"],
-            rows,
-        );
-        if unshared == 0 {
-            console.warn("Every same-named table is listed in shared_tables.");
-            Ok(0)
         } else {
-            console.error(format!(
-                "{unshared} tenant table(s) also exist in the central database and aren't in shared_tables."
+            console.table(
+                ["Tenant table in central database", "Shared", "Advice"],
+                rows,
+            );
+            if unshared == 0 {
+                console.warn("Every same-named table is listed in shared_tables.");
+            } else {
+                console.error(format!(
+                    "{unshared} tenant table(s) also exist in the central database and aren't in shared_tables."
+                ));
+                failed = true;
+            }
+        }
+
+        if with_config(|config| config.mode == crate::Mode::Database)? {
+            failed |= Box::pin(report_orphans(console)).await?;
+        }
+        Ok(u8::from(failed))
+    }
+}
+
+/// In database-per-tenant mode: list databases under the tenant prefix whose key has no tenant.
+/// Returns whether any was found.
+async fn report_orphans(console: &mut Console) -> laravel::Result<bool> {
+    let tenants = match laravel::container::resolve::<Tenants>().await {
+        Ok(tenants) => tenants,
+        Err(error) => {
+            console.warn(format!(
+                "Orphaned databases weren't checked: no Tenants service ({error})."
             ));
-            Ok(1)
+            return Ok(false);
+        }
+    };
+    let manager = AnyDatabaseManager::from_config()?;
+    let prefix = manager.prefix().unwrap_or_default().to_owned();
+    let mut orphans = Vec::new();
+    for database in manager.prefixed_databases().await? {
+        let rest = database.get(prefix.len()..).unwrap_or_default();
+        let (key, owned) = match TenantKey::parse(rest) {
+            Ok(key) => {
+                let owned = tenants.find(&key).await?.is_some();
+                (key.to_string(), owned)
+            }
+            // Not a key any tenant could have, so no tenant owns it.
+            Err(_) => (rest.to_owned(), false),
+        };
+        if !owned {
+            orphans.push([
+                database,
+                key.clone(),
+                format!(
+                    "no tenant has this key, and a new tenant created with it would be served this database: check its data, then `tenants:drop-database --tenant={key} --orphan --force`"
+                ),
+            ]);
         }
     }
+
+    if orphans.is_empty() {
+        console.success(format!("No orphaned database under the prefix `{prefix}`."));
+        return Ok(false);
+    }
+    let count = orphans.len();
+    console.table(["Orphaned database", "Key", "Advice"], orphans);
+    console.error(format!(
+        "{count} database(s) under the prefix `{prefix}` belong to no tenant."
+    ));
+    Ok(true)
+}
+
+/// The central database's tables (and views) whose name matches `table` ignoring case, joined
+/// with `, `, or `None`. Matched as the guards match, so a central `"Notes"` is found for a
+/// declared `notes`. On PostgreSQL only schemas on the search path count, as for an unqualified
+/// name in a query; on MySQL, the connection's database; on SQLite, the `main` database.
+async fn central_table_matches(
+    connection: &laravel::db::AnyConnection,
+    table: &str,
+) -> laravel::Result<Option<String>> {
+    use laravel::db::Driver;
+    let sql = match connection.driver() {
+        Driver::Postgres => {
+            "SELECT string_agg(quote_ident(c.relname), ', ' ORDER BY c.relname) \
+             FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE lower(c.relname) = lower($1) \
+             AND n.nspname = ANY (current_schemas(false)) \
+             AND c.relkind IN ('r', 'p', 'v', 'm', 'f')"
+        }
+        Driver::MySql | Driver::MariaDb => {
+            "SELECT GROUP_CONCAT(CONCAT('`', TABLE_NAME, '`') ORDER BY TABLE_NAME SEPARATOR ', ') \
+             FROM information_schema.TABLES \
+             WHERE TABLE_SCHEMA = DATABASE() AND LOWER(TABLE_NAME) = LOWER(?)"
+        }
+        Driver::Sqlite => {
+            "SELECT group_concat('\"' || name || '\"', ', ') FROM (SELECT name FROM sqlite_master \
+             WHERE type IN ('table', 'view') AND lower(name) = lower(?) ORDER BY name)"
+        }
+    };
+    Ok(connection
+        .query(sql)
+        .bind(table)
+        .scalar::<Option<String>>()
+        .await?
+        .flatten())
 }

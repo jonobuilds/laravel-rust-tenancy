@@ -12,27 +12,30 @@
 [![CI](https://github.com/jonobuilds/laravel-rust-tenancy/actions/workflows/ci.yml/badge.svg)](https://github.com/jonobuilds/laravel-rust-tenancy/actions/workflows/ci.yml)
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](LICENSE)
 
-An **unofficial** package for [Laravel Rust](https://laravel.com/rust/docs) (`laravel-rust` 0.1.4, beta), not affiliated with or endorsed by Laravel. Each tenant gets its own PostgreSQL database, and everything a request, job or command does for a tenant runs against that database. The package **fails closed**: when no tenant is set, or the tenant and the connection disagree, tenant work errors instead of running unscoped or against the central database.
+An **unofficial** package for [Laravel Rust](https://laravel.com/rust/docs) (`laravel-rust` 0.1.4, beta), not affiliated with or endorsed by Laravel. Each tenant gets its own database, on PostgreSQL, MySQL or SQLite, and everything a request, job or command does for a tenant runs against that database. The package **fails closed**: when no tenant is set, or the tenant and the connection disagree, tenant work errors instead of running unscoped or against the central database.
 
 **Documentation: [jonobuilds.github.io/laravel-rust-tenancy](https://jonobuilds.github.io/laravel-rust-tenancy/)**
 
-## Modes
+## Drivers and modes
 
-| Mode | Status in v0.1 | How tenants are kept apart |
-|---|---|---|
-| **Database per tenant** | **Supported.** Use this mode | Each tenant has its own database. Inside a tenant scope the default connection is the tenant's, every tenant helper checks that the scope and the connection agree, and every query on a tenant connection is checked when it executes |
-| Single database | **Experimental** until row-level security in 0.2 | Shared tables with a tenant column. Reads are scoped only where you use `for_tenant()`, and writes are checked by a best-effort guard. See [Single-database mode](https://jonobuilds.github.io/laravel-rust-tenancy/single-database) |
+| | PostgreSQL | MySQL | SQLite |
+|---|---|---|---|
+| **Database per tenant** | **Supported**. The database enforces the boundary: a tenant connection can't name another database | Experimental: application-level isolation. A tenant connection can name any database its user can reach; the package's refusal of such statements is a backstop, not a boundary. Per-tenant MySQL users are planned for 0.2 | Experimental: application-level isolation. Any connection can open any file it can reach, so the boundary is the package's own checks |
+| **Single database** | Experimental. Database-enforced isolation through row-level security is planned for 0.2 | Experimental. Application-level scoping only; no database-enforced isolation is planned | Experimental. Application-level scoping only; no database-enforced isolation is planned |
+
+**Application-level** isolation or scoping means the package protects code that goes through it (`for_tenant()`, the model hooks, `TenantBound`, the guards) and refuses the raw SQL it recognises as crossing tenants, but **cannot prove a raw query stays inside its tenant**. Only a boundary the database enforces can: today, a database per tenant on PostgreSQL; row-level security on PostgreSQL once it lands. Use database-per-tenant mode on PostgreSQL when tenants must not reach each other's data. See [Single-database mode](https://jonobuilds.github.io/laravel-rust-tenancy/single-database), and each driver's caveats: [PostgreSQL](https://jonobuilds.github.io/laravel-rust-tenancy/database/postgresql), [MySQL](https://jonobuilds.github.io/laravel-rust-tenancy/database/mysql), [SQLite](https://jonobuilds.github.io/laravel-rust-tenancy/database/sqlite).
 
 ## Requirements
 
 - Rust 1.99 or newer
 - `laravel-rust` `=0.1.4`
-- PostgreSQL
+- PostgreSQL, MySQL (8.4 is tested; not MariaDB) or SQLite, through the `postgres` (default), `mysql` or `sqlite` feature
 
 Each release of `laravel-rust-tenancy` supports exactly one `laravel-rust` version, and pins it with `=`. The package relies on a few hidden framework APIs and on framework behaviour that can change in a patch release while Laravel Rust is in beta, so a version it hasn't been checked against isn't allowed to build.
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.1.0-beta.3 | 0.1.4 |
 | 0.1.0-beta.2 | 0.1.4 |
 | 0.1.0-beta.1 | 0.1.4 |
 
@@ -43,8 +46,10 @@ Each release of `laravel-rust-tenancy` supports exactly one `laravel-rust` versi
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.1.4", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.1.0-beta.2"
+laravel-rust-tenancy = "0.1.0-beta.3"
 ```
+
+For MySQL or SQLite, use the framework's `database-mysql` or `database-sqlite` feature, and this package's `mysql` or `sqlite` feature with `default-features = false`.
 
 Add the provider, and say what a tenant is:
 
@@ -73,10 +78,12 @@ tenancy::run(&team, async {
 
 The application **refuses to boot** in database-per-tenant mode until the configuration is safe: a template connection for tenant databases, every database-backed framework driver pinned to the central connection, a non-empty database prefix, and a default cache store that keeps tenants apart. The [quick start](https://jonobuilds.github.io/laravel-rust-tenancy/guide/quick-start) walks through all seven steps, and the [example app](examples/saas) is a complete, runnable version of them.
 
+New tenants are provisioned from code (`Tenants::provision`), a queued job (`ProvisionTenant`) or the console. Until a tenant's database is ready, its requests get `503`, never the central database or another tenant's. A `tenant_finder!` macro and an optional built-in tenant model (`default-tenant`) cut the boilerplate. See [Creating and removing tenants](https://jonobuilds.github.io/laravel-rust-tenancy/database/creating-and-removing-tenants).
+
 ## Documentation
 
 - **Guide:** [Introduction](https://jonobuilds.github.io/laravel-rust-tenancy/guide/introduction), [Installation](https://jonobuilds.github.io/laravel-rust-tenancy/guide/installation), [Quick start](https://jonobuilds.github.io/laravel-rust-tenancy/guide/quick-start), [How isolation works](https://jonobuilds.github.io/laravel-rust-tenancy/guide/how-isolation-works)
-- **Database per tenant:** [Connections](https://jonobuilds.github.io/laravel-rust-tenancy/database/connections), [Pinning central drivers](https://jonobuilds.github.io/laravel-rust-tenancy/database/pinning-central-drivers), [Tenant tables and the central rule](https://jonobuilds.github.io/laravel-rust-tenancy/database/tenant-tables), [Migrations and console commands](https://jonobuilds.github.io/laravel-rust-tenancy/database/migrations)
+- **Database per tenant:** [Creating and removing tenants](https://jonobuilds.github.io/laravel-rust-tenancy/database/creating-and-removing-tenants), [Connections](https://jonobuilds.github.io/laravel-rust-tenancy/database/connections), [Pinning central drivers](https://jonobuilds.github.io/laravel-rust-tenancy/database/pinning-central-drivers), [Tenant tables and the central rule](https://jonobuilds.github.io/laravel-rust-tenancy/database/tenant-tables), [Migrations and console commands](https://jonobuilds.github.io/laravel-rust-tenancy/database/migrations), [PostgreSQL](https://jonobuilds.github.io/laravel-rust-tenancy/database/postgresql), [MySQL](https://jonobuilds.github.io/laravel-rust-tenancy/database/mysql), [SQLite](https://jonobuilds.github.io/laravel-rust-tenancy/database/sqlite)
 - **Features:** [Resolvers and middleware](https://jonobuilds.github.io/laravel-rust-tenancy/features/resolvers-and-middleware), [Sessions](https://jonobuilds.github.io/laravel-rust-tenancy/features/sessions), [Queued jobs](https://jonobuilds.github.io/laravel-rust-tenancy/features/queued-jobs), [Cache, locks and rate limits](https://jonobuilds.github.io/laravel-rust-tenancy/features/cache), [Signed URLs](https://jonobuilds.github.io/laravel-rust-tenancy/features/signed-urls), [Custom domains](https://jonobuilds.github.io/laravel-rust-tenancy/features/custom-domains), [Testing](https://jonobuilds.github.io/laravel-rust-tenancy/features/testing)
 - **Reference:** [Configuration](https://jonobuilds.github.io/laravel-rust-tenancy/reference/configuration), [Errors](https://jonobuilds.github.io/laravel-rust-tenancy/reference/errors), [Console commands](https://jonobuilds.github.io/laravel-rust-tenancy/reference/console-commands), [API on docs.rs](https://docs.rs/laravel-rust-tenancy)
 - **Project:** [Known limits](https://jonobuilds.github.io/laravel-rust-tenancy/project/known-limits), [Security reviews](https://jonobuilds.github.io/laravel-rust-tenancy/project/security-reviews), [Changelog](CHANGELOG.md)
@@ -89,7 +96,7 @@ Read [the essentials](https://jonobuilds.github.io/laravel-rust-tenancy/guide/ho
 cargo test --all-features
 ```
 
-Tests that need PostgreSQL read the server from **`TENANCY_TEST_DATABASE_URL` only**, and Redis tests from `TENANCY_TEST_REDIS_URL`. If unset, they skip locally and fail in CI. [compose.yaml](compose.yaml) starts PostgreSQL on port 54329:
+Every suite runs on each driver: **`TENANCY_TEST_DRIVER`** selects `postgres` (the default), `mysql` or `sqlite`. Tests that need a server read it from **`TENANCY_TEST_DATABASE_URL` only**, and Redis tests from `TENANCY_TEST_REDIS_URL`. If unset, they skip locally and fail in CI. SQLite needs no server. [compose.yaml](compose.yaml) starts PostgreSQL on port 54329 and MySQL on port 33069:
 
 ```bash
 docker compose up -d
@@ -99,7 +106,15 @@ docker compose up -d
 TENANCY_TEST_DATABASE_URL=postgres://tenancy:tenancy@127.0.0.1:54329/postgres cargo test --all-features
 ```
 
-Setting up a test role, and testing your own application with the `testing` feature: [Testing](https://jonobuilds.github.io/laravel-rust-tenancy/features/testing).
+```bash
+TENANCY_TEST_DRIVER=mysql TENANCY_TEST_DATABASE_URL=mysql://tenancy_test:tenancy@127.0.0.1:33069/information_schema cargo test --all-features
+```
+
+```bash
+TENANCY_TEST_DRIVER=sqlite cargo test --all-features
+```
+
+Setting up test users, and testing your own application with the `testing` feature: [Testing](https://jonobuilds.github.io/laravel-rust-tenancy/features/testing).
 
 ## Contributing
 

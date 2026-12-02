@@ -49,8 +49,8 @@ use laravel_rust_tenancy::{
     tenancy, tenant_model,
 };
 use support::{
-    PREFIX, Team, UNREACHABLE_URL, database_builder, database_builder_on, database_url, execute,
-    process_key, url_or_unreachable, with_database, with_database_name, with_keys,
+    PREFIX, Team, database_builder, database_builder_on, database_url, execute, process_key,
+    unreachable_url, url_or_unreachable, with_database, with_database_name, with_keys,
 };
 
 /// A throwaway key for these tests only.
@@ -181,7 +181,7 @@ async fn on_pinged(event: Event<Pinged>) -> laravel::Result<()> {
 }
 
 fn scope_builder() -> laravel::foundation::ApplicationBuilder {
-    database_builder(UNREACHABLE_URL, |config| {
+    database_builder(&unreachable_url(), |config| {
         config.central_domains = vec!["example.test".into()];
     })
     .with_events(|events, _config| {
@@ -209,6 +209,12 @@ fn scope_app() -> Application {
             );
             config.cache.default = "tenant".into();
             config.queue.default = "sync".into();
+            // A tenant called `central` attacks the cache segments below; the key is reserved
+            // by default, which an application can undo.
+            config
+                .section_mut::<laravel_rust_tenancy::TenancyConfig>()
+                .reserved_keys
+                .clear();
         })
         .create()
 }
@@ -571,7 +577,7 @@ fn cache_boot_app(
     default: &'static str,
     configure: impl FnOnce(&mut TenancyConfig) + 'static,
 ) -> Application {
-    database_builder(UNREACHABLE_URL, configure)
+    database_builder(&unreachable_url(), configure)
         .with_config(move |config, _env| {
             config
                 .cache
@@ -623,7 +629,7 @@ async fn f6_database_mode_boots_with_a_tenant_scoped_or_opted_out_default_cache_
 }
 
 fn single_scope_app() -> Application {
-    database_builder(UNREACHABLE_URL, |config| {
+    database_builder(&unreachable_url(), |config| {
         config.mode = Mode::SingleDatabase;
     })
     .create()
@@ -1004,7 +1010,9 @@ async fn with_posts<Fut: Future<Output = ()>>(test: &'static str, body: Fut) {
 async fn posts() -> Vec<String> {
     laravel::db::default_connection()
         .unwrap()
-        .query("SELECT id, tenant_id, slug, title FROM posts ORDER BY id")
+        .query(support::q(
+            "SELECT id, tenant_id, slug, title FROM posts ORDER BY id",
+        ))
         .select()
         .await
         .unwrap()
@@ -1107,7 +1115,9 @@ async fn r2_3_the_write_guard_refuses_raw_sql_that_sets_the_tenant_column(_app: 
     with_posts("raw", async {
         let result = Box::pin(tenancy::run(&team(B), async {
             laravel::db::default_connection()?
-                .query("UPDATE posts SET tenant_id = $1 WHERE tenant_id = $2")
+                .query(support::q(
+                    "UPDATE posts SET tenant_id = $1 WHERE tenant_id = $2",
+                ))
                 .bind(A)
                 .bind(B)
                 .statement()
@@ -1163,10 +1173,10 @@ async fn r2_5_the_write_guard_allows_a_tenants_update_of_its_own_rows(_app: Appl
         // predicate is recognised as scoped.
         let literal = Box::pin(tenancy::run(&team(B), async {
             laravel::db::default_connection()?
-                .query(
+                .query(support::q(
                     "update \"posts\" set \"title\" = $1\n\
                      where \"tenant_id\" = 'tenant_b'\n   and \"slug\" = $2",
-                )
+                ))
                 .bind("B edits its own post")
                 .bind("hello")
                 .statement()
@@ -1201,7 +1211,9 @@ async fn r2_5_the_write_guard_allows_a_tenants_update_of_its_own_rows(_app: Appl
         // touches, so the allowlist refuses it. This is the trade-off of the allowlist.
         let bound = Box::pin(tenancy::run(&team(B), async {
             laravel::db::default_connection()?
-                .query("update \"posts\" set \"title\" = $1\nwhere \"tenant_id\" = $2")
+                .query(support::q(
+                    "update \"posts\" set \"title\" = $1\nwhere \"tenant_id\" = $2",
+                ))
                 .bind("unverifiable")
                 .bind(B)
                 .statement()

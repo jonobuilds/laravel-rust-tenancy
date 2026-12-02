@@ -4,8 +4,47 @@
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.1.0-beta.3 | `=0.1.4` |
 | 0.1.0-beta.2 | `=0.1.4` |
 | 0.1.0-beta.1 | `=0.1.4` |
+
+## Upgrading to 0.1.0-beta.3
+
+It still pins `laravel-rust` `=0.1.4`. Change the version in your `Cargo.toml`:
+
+```toml
+laravel-rust-tenancy = "0.1.0-beta.3"
+```
+
+PostgreSQL applications need nothing else to keep building. MySQL and SQLite are new: see the driver pages in the documentation.
+
+### Likely
+
+- **Behind a proxy, the tenant now comes from the `Host` header.** If you call `trust_proxies`, make sure the proxy passes `Host` through (nginx: `proxy_set_header Host $host;`; load balancers do by default). If it rewrites `Host` to an internal name and puts the public host in `X-Forwarded-Host`, overwriting the client's, set `TenancyConfig::host_source = HostSource::ForwardedHost`. See "Behind a proxy" on the custom domains page.
+- **Don't delete a tenant's row without deprovisioning it first**, and run `tenants:doctor` after upgrading: it now lists orphaned databases, which until 0.1.0-beta.4 are served to the next tenant created with the same key.
+- **Tenants need to be provisioned before requests reach them.** Each tenant database now carries a `tenant_provisioning` marker, written by `Tenants::provision`, `tenants:create-database --migrate` and `tenants:migrate`. A request for a tenant whose database isn't marked ready gets `TenantNotReady` (`503`).
+- **Run `tenants:mark-ready` once, straight after deploying 0.1.0-beta.3, before you add any new tenant migration.** Your existing tenant databases have no marker. Until they get one, a PostgreSQL tenant counts as ready only while every registered tenant migration is recorded as applied in its `tenant_migrations` table, so the first deploy that adds a tenant migration would make every tenant unready until `tenants:migrate` reached it. `tenants:mark-ready` checks each tenant's migrations and writes a `ready` marker, with an identity, to each one that is fully migrated; it reports and skips the rest, for `tenants:migrate`. A tenant database with no `tenant_migrations` table (an application without tenant migrations, or a database created by hand) never counted as ready: run `tenants:mark-ready` for it too, or call `provisioning::mark_ready` on it.
+
+  ```bash
+  cargo run -- tenants:mark-ready
+  ```
+- **`Tenants::provision` is for new tenants only.** It fails with `DatabaseExists` (`409`) when the tenant's database already exists, rather than adopt it. To carry on with a tenant whose provisioning stopped part-way, call `Tenants::resume_provisioning(&tenant, IfReady::Refuse)`; pass `IfReady::Migrate` only when a ready database is known to be this tenant's. `tenants:migrate` and `tenants:create-database` work on known tenants and are unchanged. To remove a tenant, deprovision it first, then delete its row.
+- **`tenants:create-database` without `--migrate` leaves tenants not ready.** Add `--migrate`, or run `tenants:migrate` afterwards.
+
+### Possible
+
+- **Reserved keys.** `www`, `api`, `admin`, `app`, `mail`, `ftp`, `static`, `assets`, `cdn`, `status`, `docs` and `central` are no longer valid tenant keys inside the application (`ReservedKey`, `404`). If a tenant has one of them, remove it from `TenancyConfig::reserved_keys`.
+- **Hand-written `TenantFinder::chunk` must order keys by their bytes** (`ORDER BY key COLLATE "C"` on PostgreSQL), or two keys differing in `-` and `_` make every command that walks tenants fail with `ChunkOutOfOrder` under a linguistic collation. `tenant_finder!` does it for you.
+- **New `TenancyConfig` fields**: `check_tenant_readiness`, `readiness_revalidate_interval`, `migration_lock_timeout` and `reserved_keys`. `TenancyConfig` is `#[non_exhaustive]`, so code that builds it from `default()` is unaffected. Tests that turn `verify_tenant_database` off to register connections without a server must turn `check_tenant_readiness` off too.
+- **`TenancyError` has new variants**: `DatabaseExists`, `AlreadyProvisioned`, `ReservedKey`, `DomainNotAllowed`, `MigrationLockTimeout`, `CentralDatabaseUnknown` and `OutsideTenantDatabase`. It's `#[non_exhaustive]`.
+- **Single-database mode: inside a tenant scope, a statement the guard can't read reliably is refused whatever it names** (a dollar-quoted `DO` block, an `E'…'` string, a `U&` identifier, a character outside ASCII outside quotes, a control character other than tab and line breaks), and so are writes through a table alias.
+- **More statements are refused**: a NUL byte anywhere; inside a tenant scope, `DO`, `PREPARE`, `EXECUTE` and `DEALLOCATE`; on MySQL tenant connections, `SHOW … FROM` another database; in single-database mode, writes that use `CASE` or `END` as names. See "Statements the package can't read" in How isolation works.
+- **`TenantDomain::attach` refuses central domains and empty hosts**, and `find_domain` never resolves them.
+- **`MigrationStatus` has a new field, `partially_applied`.** Code that builds one with a struct literal needs it (`false` outside MySQL).
+- **`TenancyError::DatabaseNameTooLong` has a new field, `limit`.** Match it with `{ .. }`.
+- **The `testing` feature no longer enables `postgres`.** `postgres` is still a default feature; if you turn default features off, enable your driver's feature next to `testing`.
+- **Single-database mode: the write guard refuses more.** Inside a tenant scope, on tenant tables, it now refuses a call holding several statements, a `WHERE` with a top-level `OR` however it's spaced, `XOR` or `BETWEEN`, and any write (model writes included) that holds a dollar-quoted or `E'…'` string. On MySQL and SQLite it also refuses multi-table writes, update modifiers and conflict clauses. Rewrite such statements to start from `for_tenant()`, or run them centrally.
+- **A database whose central and template connections use different drivers refuses to boot** (`MixedDrivers`), as does a connection on MariaDB (`UnsupportedDriver`) or on a driver whose feature isn't enabled (`DriverNotEnabled`).
 
 ## Upgrading to 0.1.0-beta.2
 
@@ -48,7 +87,7 @@ Do this for every new `laravel-rust` version, before releasing a `laravel-rust-t
    - `Context::current()` captures the database defaults and `Context::scope` restores them. `tenancy::stream` and the scope check depend on it.
    - Inline jobs (`dispatch_sync`, the `sync` queue) still run in a fresh context, and job model fields are still reloaded before job middleware.
    - Every database-backed framework driver still appears in the boot check (`src/boot_check.rs`): compare it with every config field that names a connection (session, cache stores and locks, queue connections, failed jobs, batches, features, workflow, and anything new). Do the same for every place the framework picks a cache store.
-3. **Check the hidden APIs** in NOTES.md's table (`Raw::__verbatim`, `UserProvider::__id_column` and `__resolve`, the `laravel::axum` re-export). `tests/tripwire.rs` fails if the `UserProvider` trait's items change: review `TenantUsers` in `src/auth.rs` before updating its snapshot.
+3. **Check the hidden APIs** in NOTES.md's table (`Raw::__verbatim`, used by `for_tenant()` and by the finder macro `tenant_finder!` through `resolvers::__byte_ordered`; `UserProvider::__id_column` and `__resolve`; the `laravel::axum` re-export). `the_generated_finder_walks_a_linguistic_column_in_byte_order` in `tests/review4_fixes.rs` and `holds_the_generated_finder_walks_awkward_keys_in_byte_order` in `tests/review4_verify.rs` fail if the finder's byte ordering breaks. `tests/tripwire.rs` fails if the `UserProvider` trait's items change: review `TenantUsers` in `src/auth.rs` before updating its snapshot.
 4. **Re-read the upstream drafts** in UPSTREAM_ISSUE.md. Where the framework now offers what an issue asked for (an exported migrator, a hook for queued mail, wrappable cache stores, middleware around `failed`), plan to adopt it.
 5. **Bump the pin** in `Cargo.toml`, `examples/saas/Cargo.toml`, this file's table, and the version references in README.md, the documentation site (`docs/`), SPEC.md and the source comments.
 6. **Run everything:** the quality bar (`cargo fmt --check`, clippy with `-D warnings`, `cargo test --all-features` against PostgreSQL, and with `TENANCY_TEST_REDIS_URL` set, `cargo test --doc`, rustdoc with `-D warnings`) and the example's `smoke.sh`.

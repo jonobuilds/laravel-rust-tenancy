@@ -1,0 +1,569 @@
+//! Tenant databases as SQLite files in one directory.
+//!
+//! A tenant database named `tenant_acme` is the file `tenant_acme.sqlite` in
+//! [`TenancyConfig::sqlite_directory`]. Before any file operation the package proves the path is
+//! a regular file inside that directory:
+//!
+//! - the directory is canonicalised, and must still canonicalise to the same path each time;
+//! - the file name is built from a validated name (ASCII letters, digits, `_`, `-`) and a fixed
+//!   suffix, so it is one plain path component with no separator or `.`;
+//! - an existing file must not be a symlink, a directory or anything but a regular file, must not
+//!   have other hard links, and must canonicalise to a path whose parent is the directory;
+//! - a new file is created exclusively (`O_CREAT | O_EXCL`), which never follows a symlink;
+//! - after connecting, `PRAGMA database_list` must report that same canonical path for `main`.
+//!
+//! Anything else is refused with [`TenancyError::OutsideDirectory`].
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+
+use laravel::config::database::Source;
+use laravel::db::sqlx::Connection as _;
+use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+use laravel::db::{DatabaseManager, Driver};
+
+use super::{TenantDatabaseManager, check_database_name, check_prefix};
+use crate::config::{check_database_prefix, with_config};
+use crate::{TenancyConfig, TenancyError};
+
+/// The extension of a tenant database file.
+pub(crate) const EXTENSION: &str = "sqlite";
+
+/// The files SQLite keeps beside a database, removed with it.
+const SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
+
+/// The suffix of the migrator's lock file, beside the database. See `migrations::lock`.
+pub(crate) const LOCK_SUFFIX: &str = "-lock";
+
+/// Creates and drops tenant databases as SQLite files in one directory.
+///
+/// ```no_run
+/// use laravel_rust_tenancy::database::{SqliteDatabaseManager, TenantDatabaseManager};
+///
+/// # async fn example() -> laravel::Result<()> {
+/// let manager = SqliteDatabaseManager::new("/var/lib/app/tenants")?
+///     .restrict_to_prefix("tenant_")?;
+///
+/// manager.create("tenant_acme").await?; // creates /var/lib/app/tenants/tenant_acme.sqlite
+/// assert!(manager.exists("tenant_acme").await?);
+///
+/// // Refused before any file operation: the name isn't a plain file name.
+/// assert!(manager.drop("../central").await.is_err());
+/// # Ok(()) }
+/// ```
+#[derive(Debug, Clone)]
+pub struct SqliteDatabaseManager {
+    directory: PathBuf,
+    prefix: Option<String>,
+}
+
+impl SqliteDatabaseManager {
+    /// A manager for the files in `directory`, with no prefix restriction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TenancyError::SqliteDirectory`] when `directory` isn't absolute, doesn't exist,
+    /// isn't a directory, or its canonical path isn't valid UTF-8.
+    pub fn new(directory: impl AsRef<Path>) -> laravel::Result<Self> {
+        Ok(Self {
+            directory: canonical_directory(directory.as_ref())?,
+            prefix: None,
+        })
+    }
+
+    /// A manager for [`TenancyConfig::sqlite_directory`], restricted to
+    /// [`TenancyConfig::database_prefix`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the package isn't configured, the directory isn't set or usable, or
+    /// the prefix is empty or invalid.
+    ///
+    /// # Panics
+    ///
+    /// Panics outside a Laravel application context.
+    pub fn from_config() -> laravel::Result<Self> {
+        let (directory, prefix) = with_config(|config: &TenancyConfig| {
+            (
+                config.sqlite_directory.clone(),
+                config.database_prefix.clone(),
+            )
+        })?;
+        let directory = directory.ok_or_else(unset)?;
+        Self::new(directory)?.restrict_to_prefix(prefix)
+    }
+
+    /// Refuse to create or drop any database whose name doesn't start with `prefix`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TenancyError::InvalidDatabasePrefix`] when `prefix` is empty or isn't ASCII
+    /// letters, digits and `_`.
+    pub fn restrict_to_prefix(mut self, prefix: impl Into<String>) -> laravel::Result<Self> {
+        let prefix = prefix.into();
+        check_database_prefix(&prefix)?;
+        if prefix.is_empty() {
+            return Err(TenancyError::InvalidDatabasePrefix { prefix }.into_error());
+        }
+        self.prefix = Some(prefix);
+        Ok(self)
+    }
+
+    /// The prefix the manager is restricted to, if any.
+    #[must_use]
+    pub fn prefix(&self) -> Option<&str> {
+        self.prefix.as_deref()
+    }
+
+    /// The canonical directory the manager works in.
+    #[must_use]
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    /// The checked path of `database`'s file: `{directory}/{database}.sqlite`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TenancyError::InvalidDatabaseName`] for a name that isn't a plain file name, and
+    /// [`TenancyError::OutsideDirectory`] when the file exists but isn't a regular file inside
+    /// the directory, or the directory itself has moved.
+    pub fn path(&self, database: &str) -> laravel::Result<PathBuf> {
+        check_database_name(database, Driver::Sqlite)?;
+        checked_file(&self.directory, &file_name(database, ""))
+    }
+
+    fn check(&self, action: &'static str, database: &str) -> laravel::Result<PathBuf> {
+        check_database_name(database, Driver::Sqlite)?;
+        check_prefix(action, database, self.prefix.as_deref())?;
+        self.path(database)
+    }
+}
+
+impl TenantDatabaseManager for SqliteDatabaseManager {
+    async fn create(&self, database: &str) -> laravel::Result<()> {
+        let path = self.check("create", database)?;
+        // Create the file exclusively: this fails when anything is at the path, a symlink
+        // included, so two concurrent creates can't both succeed, and nothing swapped in after
+        // the check is followed. An empty file is a valid, empty SQLite database.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    laravel::Error::msg(format!(
+                        "the SQLite database `{}` already exists",
+                        path.display()
+                    ))
+                } else {
+                    io_error(&path, &error)
+                }
+            })?;
+
+        let options = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(false);
+        let mut connection = SqliteConnection::connect_with(&options).await?;
+        let verified = verify_file(&mut connection, &path).await;
+        let closed = connection.close().await;
+        verified?;
+        closed?;
+        // Check the file again, as a later open would.
+        checked_file(&self.directory, &file_name(database, ""))?;
+        Ok(())
+    }
+
+    fn drop(&self, database: &str) -> impl Future<Output = laravel::Result<()>> + Send {
+        std::future::ready(self.remove(database))
+    }
+
+    fn exists(&self, database: &str) -> impl Future<Output = laravel::Result<bool>> + Send {
+        std::future::ready(self.path(database).and_then(|path| exists(&path)))
+    }
+}
+
+impl SqliteDatabaseManager {
+    /// Every `{prefix}….sqlite` file in the directory, as database names (without the
+    /// extension), in name order. Empty when the manager has no prefix.
+    pub(crate) fn prefixed_databases(&self) -> laravel::Result<Vec<String>> {
+        let Some(prefix) = &self.prefix else {
+            return Ok(Vec::new());
+        };
+        let suffix = format!(".{EXTENSION}");
+        let entries = std::fs::read_dir(&self.directory)
+            .map_err(|error| io_error(&self.directory, &error))?;
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|error| io_error(&self.directory, &error))?;
+            if let Some(name) = entry.file_name().to_str()
+                && let Some(database) = name.strip_suffix(&suffix)
+                && database.starts_with(prefix.as_str())
+            {
+                names.push(database.to_owned());
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    /// Remove `database`'s file and the files SQLite and the migrator keep beside it.
+    fn remove(&self, database: &str) -> laravel::Result<()> {
+        let path = self.check("drop", database)?;
+        if !exists(&path)? {
+            return Err(laravel::Error::msg(format!(
+                "the SQLite database `{}` doesn't exist",
+                path.display()
+            )));
+        }
+
+        // Sidecars first, so a crash never leaves a write-ahead log for a later database of the
+        // same name to replay. Each one is checked like the database itself.
+        for suffix in SIDECARS {
+            remove_if_present(&self.directory, &file_name(database, suffix))?;
+        }
+        std::fs::remove_file(&path).map_err(|error| io_error(&path, &error))?;
+        for suffix in [LOCK_SUFFIX.to_owned(), format!("{LOCK_SUFFIX}-journal")] {
+            remove_if_present(&self.directory, &file_name(database, &suffix))?;
+        }
+        Ok(())
+    }
+}
+
+/// `{database}.sqlite{suffix}`.
+pub(crate) fn file_name(database: &str, suffix: &str) -> String {
+    format!("{database}.{EXTENSION}{suffix}")
+}
+
+fn unset() -> laravel::Error {
+    TenancyError::SqliteDirectory {
+        reason: "must be set when the template connection uses SQLite".to_owned(),
+    }
+    .into_error()
+}
+
+/// The first canonical form of each configured SQLite directory, for [`canonical_directory`].
+static SEEN: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, PathBuf>>> =
+    std::sync::Mutex::new(None);
+
+/// The canonical form of `directory`, which must be an absolute path to an existing directory.
+pub(crate) fn canonical_directory(directory: &Path) -> laravel::Result<PathBuf> {
+    let refuse = |reason: String| TenancyError::SqliteDirectory { reason }.into_error();
+    if !directory.is_absolute() {
+        return Err(refuse(format!(
+            "must be an absolute path, not `{}`",
+            directory.display()
+        )));
+    }
+    let canonical = std::fs::canonicalize(directory)
+        .map_err(|error| refuse(format!("`{}` can't be used: {error}", directory.display())))?;
+    if !canonical.is_dir() {
+        return Err(refuse(format!(
+            "`{}` isn't a directory",
+            directory.display()
+        )));
+    }
+    if canonical.to_str().is_none() {
+        return Err(refuse(format!(
+            "`{}` isn't valid UTF-8",
+            directory.display()
+        )));
+    }
+    // The first canonical form of each configured path is kept for the life of the process: a
+    // symlink in the path repointed later (REVIEW-4 suspicion 7) would otherwise move every
+    // tenant registered after it to another directory without a word.
+    let mut seen = SEEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let first = seen
+        .get_or_insert_with(Default::default)
+        .entry(directory.to_path_buf())
+        .or_insert_with(|| canonical.clone());
+    if *first != canonical {
+        return Err(refuse(format!(
+            "`{}` resolved to `{}` and now resolves to `{}`; restart the process if the move is intended",
+            directory.display(),
+            first.display(),
+            canonical.display()
+        )));
+    }
+    Ok(canonical)
+}
+
+/// The path of `file_name` in `directory` (already canonical), proven to be inside it.
+///
+/// A missing file is fine: `file_name` is one plain component, so `directory/file_name` is in
+/// the directory. An existing file must be a regular file (not a symlink, even one that points
+/// back inside), have no other hard links, and canonicalise to `directory/file_name`. The
+/// directory must still canonicalise to itself, so a directory swapped for a symlink after boot
+/// is refused.
+pub(crate) fn checked_file(directory: &Path, file_name: &str) -> laravel::Result<PathBuf> {
+    let candidate = directory.join(file_name);
+    let refuse = || {
+        TenancyError::OutsideDirectory {
+            path: candidate.display().to_string(),
+            directory: directory.display().to_string(),
+        }
+        .into_error()
+    };
+    let is_plain = !file_name.is_empty()
+        && !file_name.contains(['/', '\\', '\0'])
+        && file_name != "."
+        && file_name != ".."
+        && Path::new(file_name).file_name() == Some(file_name.as_ref());
+    if !is_plain {
+        return Err(refuse());
+    }
+    if std::fs::canonicalize(directory).ok().as_deref() != Some(directory) {
+        return Err(refuse());
+    }
+
+    match std::fs::symlink_metadata(&candidate) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(candidate),
+        Err(error) => Err(io_error(&candidate, &error)),
+        Ok(metadata) => {
+            if !metadata.file_type().is_file() {
+                return Err(refuse());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                if metadata.nlink() > 1 {
+                    return Err(refuse());
+                }
+            }
+            let canonical = match std::fs::canonicalize(&candidate) {
+                Ok(canonical) => canonical,
+                // Gone since it was looked at, such as a `-shm` file SQLite removed as the last
+                // connection closed: as if it were missing, and its name is already inside the
+                // directory.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
+                Err(error) => return Err(io_error(&candidate, &error)),
+            };
+            if canonical != candidate {
+                return Err(refuse());
+            }
+            Ok(canonical)
+        }
+    }
+}
+
+/// What makes a file the same file however it's reached: its device and inode on Unix, its
+/// canonical path elsewhere.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FileIdentity {
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+    #[cfg(not(unix))]
+    path: PathBuf,
+}
+
+/// The identity of the file at `path`, following symlinks; `None` when there's no file.
+pub(crate) fn identity(path: &Path) -> Option<FileIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let metadata = std::fs::metadata(path).ok()?;
+        Some(FileIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(FileIdentity {
+            path: std::fs::canonicalize(path).ok()?,
+        })
+    }
+}
+
+/// Whether the checked `path` exists.
+fn exists(path: &Path) -> laravel::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(io_error(path, &error)),
+    }
+}
+
+/// Remove `file_name` from `directory` if it's there, after checking it.
+fn remove_if_present(directory: &Path, file_name: &str) -> laravel::Result<()> {
+    let path = checked_file(directory, file_name)?;
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_error(&path, &error)),
+    }
+}
+
+fn io_error(path: &Path, error: &std::io::Error) -> laravel::Error {
+    laravel::Error::msg(format!("`{}`: {error}", path.display()))
+}
+
+/// The file `PRAGMA database_list` reports for `main`.
+pub(crate) const MAIN_FILE_SQL: &str = "SELECT file FROM pragma_database_list WHERE name = 'main'";
+
+/// A statement that fails unless the connection's main database is the file at `expected` (a
+/// canonical path), for a pool to run on every new connection. `json()` of text that is never
+/// JSON raises the error; `CASE` evaluates it only on a mismatch.
+pub(crate) fn verify_file_sql(expected: &str) -> String {
+    format!(
+        "SELECT CASE WHEN file = '{}' THEN 1 ELSE json('not the tenant file: ' || file) END \
+         FROM pragma_database_list WHERE name = 'main'",
+        expected.replace('\'', "''")
+    )
+}
+
+/// Fail unless `connection`'s main database is the file at `expected`.
+async fn verify_file(connection: &mut SqliteConnection, expected: &Path) -> laravel::Result<()> {
+    let actual: Option<String> = laravel::db::sqlx::query_scalar(MAIN_FILE_SQL)
+        .fetch_optional(&mut *connection)
+        .await?;
+    if actual.as_deref().map(Path::new) == Some(expected) {
+        Ok(())
+    } else {
+        Err(TenancyError::DatabaseMismatch {
+            expected: expected.display().to_string(),
+            actual,
+        }
+        .into_error())
+    }
+}
+
+/// The connection options for an existing tenant file at `path`: never created on open, so a
+/// pool reopened after the file is deleted fails rather than make a new empty database. Tenants
+/// use write-ahead logging, so readers don't wait for a writer.
+pub(crate) fn tenant_source(path: &Path) -> Source {
+    Source::Sqlite(
+        SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(false)
+            .journal_mode(laravel::db::sqlx::sqlite::SqliteJournalMode::Wal),
+    )
+}
+
+/// The boot check for an SQLite template: a URL to a file (never in memory, read-only,
+/// immutable or through a custom VFS), and a usable `sqlite_directory`.
+pub(crate) fn check_template(
+    manager: &DatabaseManager,
+    config: &TenancyConfig,
+) -> laravel::Result<()> {
+    let template = manager.configuration(&config.template_connection)?;
+    check_template_source(&template.source).map_err(|reason| {
+        TenancyError::UnsupportedTemplate {
+            connection: config.template_connection.clone(),
+            reason: reason.to_owned(),
+        }
+        .into_error()
+    })?;
+    let directory = config.sqlite_directory.as_deref().ok_or_else(unset)?;
+    canonical_directory(directory)?;
+    Ok(())
+}
+
+/// Why an SQLite template source can't be used for tenants, if it can't.
+///
+/// `laravel-rust` 0.1.4 parses SQLite URLs with `SQLx` 0.9, which accepts exactly four query
+/// parameters: `mode` (`ro`, `rw`, `rwc`, `memory`), `cache` (`private`, `shared`), `immutable`
+/// and `vfs`. Anything else is a configuration error there already.
+pub(crate) fn check_template_source(source: &Source) -> Result<(), &'static str> {
+    let Source::Url(url) = source else {
+        return Err(
+            "an SQLite template must be a URL, so the package can check it isn't in memory",
+        );
+    };
+    let rest = url
+        .strip_prefix("sqlite://")
+        .or_else(|| url.strip_prefix("sqlite:"))
+        .ok_or("an SQLite template must be an `sqlite:` URL")?;
+    let (file, params) = rest.split_once('?').unwrap_or((rest, ""));
+    if file.is_empty() || file == ":memory:" {
+        return Err("in-memory SQLite databases can't hold tenants");
+    }
+    for (key, value) in url::form_urlencoded::parse(params.as_bytes()) {
+        match (&*key, &*value) {
+            ("mode", "memory") => return Err("in-memory SQLite databases can't hold tenants"),
+            ("mode", "ro") => return Err("a read-only SQLite template can't hold tenants"),
+            ("mode", "rw" | "rwc")
+            | ("cache", "private" | "shared")
+            | ("immutable", "false" | "0") => {}
+            ("immutable", _) => return Err("an immutable SQLite template can't hold tenants"),
+            ("vfs", _) => return Err("a custom SQLite VFS can't be checked for tenants"),
+            _ => return Err("its URL has a parameter the package doesn't recognise"),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn in_memory_and_odd_templates_are_refused() {
+        let url = |url: &str| check_template_source(&Source::Url(url.into()));
+        assert!(url("sqlite:///tmp/central.sqlite").is_ok());
+        assert!(url("sqlite://central.sqlite?mode=rwc&cache=private").is_ok());
+        for refused in [
+            "sqlite::memory:",
+            "sqlite://:memory:",
+            "sqlite://?mode=memory",
+            "sqlite://a.sqlite?mode=memory",
+            "sqlite://a.sqlite?mode=ro",
+            "sqlite://a.sqlite?immutable=true",
+            "sqlite://a.sqlite?vfs=memdb",
+            "sqlite://a.sqlite?unknown=1",
+            "sqlite:",
+            "postgres://localhost/a",
+        ] {
+            assert!(url(refused).is_err(), "{refused} passed");
+        }
+    }
+
+    /// R4-12: the statement each new pool connection runs fails unless it opened the tenant's
+    /// own file.
+    #[test]
+    fn the_per_connection_check_fails_on_another_file() {
+        let directory = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("tenancy_verify_{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let (mine, other) = (
+            directory.join("mine.sqlite"),
+            directory.join("other.sqlite"),
+        );
+        let run = |path: PathBuf, expected: PathBuf| {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    let options = SqliteConnectOptions::new()
+                        .filename(&path)
+                        .create_if_missing(true);
+                    let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
+                    let sql = verify_file_sql(expected.to_str().unwrap());
+                    laravel::db::sqlx::raw_sql(laravel::db::sqlx::AssertSqlSafe(sql))
+                        .execute(&mut connection)
+                        .await
+                        .map(drop)
+                })
+        };
+        assert!(run(mine.clone(), mine.clone()).is_ok());
+        assert!(run(other, mine.clone()).is_err());
+        // A quote in the path is escaped, not SQL.
+        assert!(run(mine.clone(), directory.join("it's.sqlite")).is_err());
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn file_names_must_be_one_plain_component() {
+        let directory = std::env::temp_dir();
+        let directory = std::fs::canonicalize(directory).unwrap();
+        for name in ["", ".", "..", "../x", "a/b", "/abs", "a\\b", "a\0b"] {
+            assert!(checked_file(&directory, name).is_err(), "{name:?} passed");
+        }
+        assert!(canonical_directory(Path::new("relative/dir")).is_err());
+    }
+}

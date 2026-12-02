@@ -46,7 +46,7 @@ fn teams() -> Finder {
 
 async fn record(job: &str, label: &str) -> laravel::Result<()> {
     laravel::db::connection(CENTRAL)?
-        .query("INSERT INTO seen (job, label) VALUES ($1, $2)")
+        .query(support::q("INSERT INTO seen (job, label) VALUES ($1, $2)"))
         .bind(job)
         .bind(label)
         .statement()
@@ -108,7 +108,9 @@ async fn create_invoices(label: &'static str) {
     execute("CREATE TABLE invoices (id BIGINT PRIMARY KEY, label TEXT NOT NULL)").await;
     laravel::db::default_connection()
         .unwrap()
-        .query("INSERT INTO invoices (id, label) VALUES (1, $1)")
+        .query(support::q(
+            "INSERT INTO invoices (id, label) VALUES (1, $1)",
+        ))
         .bind(label)
         .statement()
         .await
@@ -165,7 +167,7 @@ async fn tenant_ref_loads_the_tenants_row_where_a_model_field_loads_the_central_
             // The queue stores TenantRef as the bare key, not as a model.
             let payloads: Vec<String> = laravel::db::connection(CENTRAL)
                 .unwrap()
-                .query("SELECT payload FROM jobs ORDER BY id")
+                .query(support::q("SELECT payload FROM jobs ORDER BY id"))
                 .select()
                 .await
                 .unwrap()
@@ -180,7 +182,7 @@ async fn tenant_ref_loads_the_tenants_row_where_a_model_field_loads_the_central_
 
             let seen: Vec<(String, String)> = laravel::db::connection(CENTRAL)
                 .unwrap()
-                .query("SELECT job, label FROM seen ORDER BY job")
+                .query(support::q("SELECT job, label FROM seen ORDER BY job"))
                 .select()
                 .await
                 .unwrap()

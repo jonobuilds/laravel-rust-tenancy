@@ -2,7 +2,7 @@
 
 Every error the package raises is a `TenancyError`, returned as a `laravel::Error` with the status below through `TenancyError::into_error()`. Check for one with `error.is::<TenancyError>()`.
 
-Most are `500`: they mean the calling code or the configuration is wrong, not that the request was bad. Errors that a client could cause on purpose are `403` or `404`, and `WrongTenant` is a `404` so that a request can't learn that another tenant's row exists.
+Most are `500`: they mean the calling code or the configuration is wrong, not that the request was bad. Errors that a client could cause on purpose are `403` or `404`, and `WrongTenant` is a `404` so that a request can't learn that another tenant's row exists. `TenantNotReady` is a `503`, as the tenant will be available once provisioned. `DatabaseExists` and `AlreadyProvisioned` are `409`, and `DomainNotAllowed` is `422`, for signup and onboarding routes to pass on.
 
 ```rust
 let error = TenancyError::NoTenant.into_error();
@@ -15,6 +15,7 @@ assert!(error.is::<TenancyError>());
 |---|---|---|
 | `NoTenant` | 500 | Tenant-scoped work ran with no current tenant. This is a bug in the calling code rather than a bad request, so it renders as `500`. |
 | `InvalidKey` | 404 | A tenant key isn't 1 to 64 lowercase ASCII letters, digits, `_` or `-`. |
+| `ReservedKey` | 404 | A tenant key is in `TenancyConfig::reserved_keys`, such as `www`, so it never names a tenant. |
 | `TenantNotFound` | 404 | No tenant matches the request, and the application responds `404` to unknown tenants. |
 | `WrongDomain` | 404 | The route is for tenants and the request came to a central domain, or the route is central and the request came to another host. |
 | `NoCentralDomains` | 500 | A central-only route was reached, but no central domains are configured, so the package can't tell central requests apart. |
@@ -31,13 +32,14 @@ assert!(error.is::<TenancyError>());
 | `SharedDefaultCacheStore` | 500 | In database-per-tenant mode, the default cache store doesn't keep tenants' keys apart. |
 | `EmptyCachePrefix` | 500 | A `tenancy-redis` cache store was configured without a key prefix, so `flush` couldn't tell its keys from others in the same Redis database. |
 | `InvalidDatabasePrefix` | 500 | The configured database prefix isn't ASCII letters, digits and `_`. |
-| `DatabaseNameTooLong` | 500 | A tenant database name would be longer than PostgreSQL allows. |
+| `DatabaseNameTooLong` | 500 | A tenant database name would be longer than the tenant driver allows: 63 bytes on PostgreSQL, 64 on MySQL, 128 on SQLite. |
 | `OutsidePrefix` | 500 | A database manager refused to touch a database outside its prefix. |
 | `InvalidDatabaseName` | 500 | A database name contains characters outside ASCII letters, digits, `_` and `-`. |
 | `UnsupportedTemplate` | 500 | The template connection can't be copied for a tenant. |
 | `ConnectionNameTaken` | 500 | A tenant's connection name is already a configured connection, such as the central one. |
 | `NotEnumerable` | 500 | The application's finder doesn't implement `TenantFinder::chunk`, so tenants can't be enumerated. |
 | `ChunkOutOfOrder` | 500 | A finder's chunk wasn't in ascending key order after its cursor. |
+| `AmbiguousHost` | 400 | The request's host can't be read unambiguously: it has two `Host` headers, or, with `HostSource::ForwardedHost`, more than one `X-Forwarded-Host` value. See [Behind a proxy](/features/custom-domains#behind-a-proxy). |
 | `WrongTenant` | 404 | A model row belongs to another tenant, or a write would move it to another tenant. Renders as `404`, so a request can't learn that another tenant's row exists. |
 | `TenantRowNotFound` | 404 | The current tenant has no row with the key a `TenantRef` holds. |
 | `SessionTenantMismatch` | 403 | The session belongs to another tenant, or to the central application. The session was invalidated. See `BindSessionToTenant`. |
@@ -47,9 +49,24 @@ assert!(error.is::<TenancyError>());
 | `ConnectionNameConflict` | 500 | Two tenants' `connection_name()` is the same name, which is already registered for the other tenant. |
 | `UserTenantMismatch` | 403 | The signed-in user doesn't belong to the current tenant. The user was logged out and the session invalidated. See `EnsureUserBelongsToTenant`. |
 | `TenantFlush` | 500 | A tenant tried to flush a `TenantStore`, which would remove every tenant's entries. |
-| `UncheckedTenantWrite` | 500 | In single-database mode, a write to a tenant table whose values the package can't check was refused inside a tenant scope. |
+| `UncheckedTenantWrite` | 500 | In single-database mode, inside a tenant scope, a write to a tenant table the package can't recognise as tenant-checked was refused, or a statement it can't read at all, reads included. See [Statements the package can't read](/guide/how-isolation-works#statements-the-package-can-t-read). |
 | `TenantConnectionWithoutTenant` | 500 | No tenant key is in scope, but the default connection reaches a tenant's database, as in a task from `laravel::task::spawn` inside a tenant scope. |
 | `ScopeConnectionMismatch` | 500 | Tenant-scoped code ran inside a tenant scope, but the default connection isn't the tenant's, as when the framework runs a job inline in a fresh context. |
-| `TenantTableOnCentral` | 500 | In database-per-tenant mode, a query on the central connection named a tenant table. See `CentralTableRule`. |
+| `TenantTableOnCentral` | 500 | In database-per-tenant mode, a query on the central connection named a tenant table, or couldn't be read, where the central-connection rule applies. See `CentralTableRule`. |
 | `NoTenancyDecision` | 500 | `BindSessionToTenant` ran before any tenant or central decision, so it couldn't tell which tenant the session belongs to. Put `InitializeTenancy` or `EnsureCentral` before it. |
+| `TenantNotReady` | 503 | The tenant's row exists but its database isn't provisioned yet: it doesn't exist, or provisioning hasn't finished. The status is `TenancyConfig::not_ready_status`. See [Not-ready tenants](/database/creating-and-removing-tenants#not-ready-tenants). |
+| `ProtectedDatabase` | 500 | A tenant operation would have dropped or provisioned the central or template connection's database. |
+| `WrongDriver` | 500 | An operation for one driver was given a connection to another. |
+| `MixedDrivers` | 500 | In database-per-tenant mode, the central and template connections use different drivers. The application refuses to boot. |
+| `DriverNotEnabled` | 500 | A connection uses a driver this build of the package wasn't compiled for. Enable its feature. |
+| `UnsupportedDriver` | 500 | A connection uses a driver the package doesn't support, such as MariaDB. |
+| `SqliteDirectory` | 500 | SQLite tenants need `TenancyConfig::sqlite_directory`, and it isn't set, isn't absolute, or isn't a directory. |
+| `OutsideDirectory` | 500 | An SQLite tenant file doesn't resolve to a regular file inside the configured directory, such as a symlink, a hard link, or a path that leaves it. See [SQLite](/database/sqlite#the-path-check). |
+| `PartiallyApplied` | 500 | A tenant migration failed on MySQL after some of its schema changes, so it's partially applied. Later runs refuse to pass it until it's repaired. See [MySQL](/database/mysql#migrations-mysql-can-t-roll-back-schema-changes). |
 | `NotPostgres` | 500 | A PostgreSQL-only operation was given a connection to another database. |
+| `DatabaseExists` | 409 | `Tenants::provision` found the new tenant's database already there (an earlier tenant's, or a concurrent call's). It's left alone: a new tenant never adopts an existing database. |
+| `AlreadyProvisioned` | 409 | `Tenants::resume_provisioning` found the database already marked ready, and wasn't given `IfReady::Migrate`. |
+| `DomainNotAllowed` | 422 | `TenantDomain::attach` was given an empty host or a central domain. |
+| `MigrationLockTimeout` | 500 | On MySQL, tenant migrations waited `migration_lock_timeout` for the tenant's lock and didn't get it. Nothing was migrated. |
+| `CentralDatabaseUnknown` | 500 | On MySQL, the central connection names no database, so the package won't create, migrate or drop a tenant database. |
+| `OutsideTenantDatabase` | 500 | On a MySQL or SQLite tenant connection, a statement that names, or may name, another database was refused. A backstop, not a boundary: see [MySQL](/database/mysql#isolation-between-tenants) and [SQLite](/database/sqlite#isolation-between-tenants). |

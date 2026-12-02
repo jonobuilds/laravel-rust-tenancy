@@ -9,6 +9,18 @@ use laravel::db::Driver;
 use crate::config::with_config;
 use crate::{TenancyConfig, TenancyError, TenantKey};
 
+/// Why a tenant connection is being entered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    /// Ordinary tenant work. A new registration needs the tenant to be ready: its database
+    /// exists and is marked provisioned. An entry registered for provisioning and not yet ready
+    /// is refused.
+    Request,
+    /// [`Tenants::provision`](crate::Tenants::provision) and the commands built on it: the
+    /// database exists, but may not be ready yet.
+    Provisioning,
+}
+
 /// The tenant connections registered with the application's database manager.
 ///
 /// Holds at most [`TenancyConfig::connection_cache_size`] idle connections. A connection in use
@@ -37,6 +49,52 @@ struct Entry {
     generation: u64,
     /// When the connection was last entered, on `State::clock`.
     last_used: u64,
+    /// Whether the tenant was ready when registered, or was marked ready by provisioning since.
+    /// A connection registered for provisioning isn't, until provisioning finishes.
+    ready: bool,
+    /// What the database was when last checked: its marker's identity, and on SQLite its file.
+    check: Check,
+}
+
+/// What a registered tenant connection is checked against, and when it was last checked.
+#[derive(Debug, Clone)]
+struct Check {
+    /// The connection's configuration, for checking with a fresh connection.
+    config: ConnectionConfig,
+    /// What the server must report: the database's name, or SQLite's canonical path.
+    expected: String,
+    /// The marker's identity when last checked. `None` for a database marked before identities
+    /// existed, or when checks are off.
+    identity: Option<String>,
+    /// Whether to check the database again on an interval and after failed queries: off when
+    /// both [`TenancyConfig::verify_tenant_database`] and
+    /// [`TenancyConfig::check_tenant_readiness`] are.
+    revalidate: bool,
+    /// Whether that check also compares the database the server reports
+    /// ([`TenancyConfig::verify_tenant_database`]).
+    verify_name: bool,
+    /// When the database was last checked.
+    checked: std::time::Instant,
+    /// Queries started on the connection that haven't reported success: failed, or still
+    /// running. Read when no scope holds the connection.
+    pending: u64,
+    /// On SQLite, the tenant file's path and identity at registration, checked on every entry.
+    #[cfg(feature = "sqlite")]
+    file: Option<(
+        std::path::PathBuf,
+        Option<crate::database::sqlite::FileIdentity>,
+    )>,
+}
+
+/// The outcome of looking a registered connection up.
+enum Looked {
+    /// Leased.
+    Lease(Lease),
+    /// Due a check with a fresh connection before it's leased again.
+    Due { generation: u64, check: Box<Check> },
+    /// Its SQLite file isn't the one registered: forget it and register again.
+    #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+    Stale { generation: u64 },
 }
 
 /// Marks a tenant connection as in use until dropped.
@@ -44,6 +102,13 @@ pub(crate) struct Lease {
     connections: Arc<TenantConnections>,
     name: String,
     generation: u64,
+}
+
+impl Lease {
+    /// The registration this lease was taken on.
+    pub(crate) const fn generation(&self) -> u64 {
+        self.generation
+    }
 }
 
 impl Drop for Lease {
@@ -73,33 +138,65 @@ impl TenantConnections {
         name: &str,
         key: &TenantKey,
         config: &TenancyConfig,
+        purpose: Purpose,
     ) -> laravel::Result<Lease> {
-        if let Some(lease) = self.lease_registered(name, key, config) {
-            return lease;
+        if let Some(lease) = self.lease_existing(name, key, config, purpose).await? {
+            return Ok(lease);
         }
 
         let manager = laravel::db::manager();
         let template = manager
             .configuration(&config.template_connection)
             .map_err(|_| unsupported(config, "it isn't defined"))?;
-        let database = config.database_name(key)?;
-        if central_database(config).as_deref() == Some(database.as_str()) {
+        let driver = crate::driver::tenant_driver(config)?;
+        let database = config.database_name_for(key, driver)?;
+        // Boxed: on MySQL this asks the server.
+        if Box::pin(crate::protected::is_protected(
+            config,
+            &database,
+            config.verify_tenant_database,
+        ))
+        .await?
+        {
             return Err(TenancyError::TenantIsCentral { database }.into_error());
         }
-        let tenant = tenant_config(template, &database, config)?;
-        if config.verify_tenant_database {
+        let target = Target::new(driver, &database, config)?;
+        let tenant = tenant_config(template, &target, config)?;
+        let mut identity = None;
+        let check_readiness = config.check_tenant_readiness && purpose == Purpose::Request;
+        if config.verify_tenant_database || check_readiness {
+            if purpose == Purpose::Request && !Box::pin(target.exists()).await? {
+                return Err(not_ready(key, config));
+            }
+            let connection = manager.connect(tenant.clone())?;
             // Boxed: the query's future is large, and `tenancy::run` holds this one.
-            Box::pin(verify_database(
-                &manager.connect(tenant.clone())?,
-                &database,
-            ))
-            .await?;
+            let marker = if config.verify_tenant_database {
+                Box::pin(verify_database(
+                    &connection,
+                    &target.expected,
+                    check_readiness,
+                ))
+                .await?
+            } else {
+                let marker = Box::pin(crate::provisioning::marker(&connection)).await;
+                connection.close().await;
+                Some(marker?)
+            };
+            if let Some(marker) = marker {
+                if marker.readiness != crate::provisioning::Readiness::Ready {
+                    return Err(not_ready(key, config));
+                }
+                identity = marker.identity;
+            }
         }
 
         let mut state = self.lock();
         // Another request may have registered the connection while this one verified it.
-        if let Some(lease) = self.lease_entry(&mut state, name, key, config) {
-            return lease;
+        match self.lease_entry(&mut state, name, key, config, purpose, false) {
+            Some(Ok(Looked::Lease(lease))) => return Ok(lease),
+            Some(Err(error)) => return Err(error),
+            Some(Ok(_)) => unreachable!("an entry leased without checks is leased"),
+            None => {}
         }
         if manager
             .connection_names()
@@ -115,6 +212,20 @@ impl TenantConnections {
         }
         state.clock += 1;
         let now = state.clock;
+        let check = Check {
+            config: tenant.clone(),
+            expected: target.expected.clone(),
+            identity,
+            revalidate: config.verify_tenant_database || config.check_tenant_readiness,
+            verify_name: config.verify_tenant_database,
+            checked: std::time::Instant::now(),
+            pending: 0,
+            #[cfg(feature = "sqlite")]
+            file: target.path.clone().map(|path| {
+                let identity = crate::database::sqlite::identity(&path);
+                (path, identity)
+            }),
+        };
         manager.add_connection(name, tenant);
         state.entries.insert(
             name.to_owned(),
@@ -124,6 +235,8 @@ impl TenantConnections {
                 active: 1,
                 generation: now,
                 last_used: now,
+                ready: purpose == Purpose::Request,
+                check,
             },
         );
         Self::evict_idle(&mut state, config);
@@ -135,28 +248,61 @@ impl TenantConnections {
         })
     }
 
-    /// Lease `name` if it's registered, or fail when it's registered for another tenant.
-    fn lease_registered(
+    /// Lease `name` if it's registered and still its tenant's database; `None` when it must be
+    /// registered (again).
+    async fn lease_existing(
         self: &Arc<Self>,
         name: &str,
         key: &TenantKey,
         config: &TenancyConfig,
-    ) -> Option<laravel::Result<Lease>> {
-        let mut state = self.lock();
-        self.lease_entry(&mut state, name, key, config)
+        purpose: Purpose,
+    ) -> laravel::Result<Option<Lease>> {
+        // A registered connection is leased as it is, checked again first when it's due, or
+        // forgotten and registered afresh when its database isn't the one it registered.
+        for _ in 0..2 {
+            let looked = {
+                let mut state = self.lock();
+                self.lease_entry(&mut state, name, key, config, purpose, true)
+            };
+            match looked {
+                None => break,
+                Some(Err(error)) => return Err(error),
+                Some(Ok(Looked::Lease(lease))) => return Ok(Some(lease)),
+                Some(Ok(Looked::Stale { generation })) => {
+                    self.forget_generation(name, generation);
+                    break;
+                }
+                Some(Ok(Looked::Due { generation, check })) => {
+                    if Box::pin(still_the_same(&check)).await {
+                        self.checked(name, generation);
+                    } else {
+                        self.forget_generation(name, generation);
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(None)
     }
 
-    /// [`lease_registered`](Self::lease_registered) with the lock held.
+    /// Lease the registered `name`, or say it's due a check or stale; `None` when it isn't
+    /// registered, or an error when it's registered for another tenant or isn't ready.
     fn lease_entry(
         self: &Arc<Self>,
         state: &mut State,
         name: &str,
         key: &TenantKey,
         config: &TenancyConfig,
-    ) -> Option<laravel::Result<Lease>> {
+        purpose: Purpose,
+        checks: bool,
+    ) -> Option<laravel::Result<Looked>> {
         state.clock += 1;
         let now = state.clock;
         let entry = state.entries.get_mut(name)?;
+        if purpose == Purpose::Request && !entry.ready {
+            // Registered by provisioning in this process, which hasn't finished.
+            return Some(Err(not_ready(key, config)));
+        }
         if entry.key != *key {
             return Some(Err(TenancyError::ConnectionNameConflict {
                 name: name.to_owned(),
@@ -166,16 +312,42 @@ impl TenantConnections {
             }
             .into_error()));
         }
+        if checks && purpose == Purpose::Request {
+            let generation = entry.generation;
+            #[cfg(feature = "sqlite")]
+            if !entry.check.same_file() {
+                return Some(Ok(Looked::Stale { generation }));
+            }
+            let due = entry.check.revalidate
+                && (entry.check.checked.elapsed() >= config.readiness_revalidate_interval
+                    || (entry.active == 0 && entry.check.pending > 0));
+            if due {
+                return Some(Ok(Looked::Due {
+                    generation,
+                    check: Box::new(entry.check.clone()),
+                }));
+            }
+        }
         entry.active += 1;
         entry.last_used = now;
         let generation = entry.generation;
         Self::evict_idle(state, config);
 
-        Some(Ok(Lease {
+        Some(Ok(Looked::Lease(Lease {
             connections: Arc::clone(self),
             name: name.to_owned(),
             generation,
-        }))
+        })))
+    }
+
+    /// Record that the registration `generation` of `name` was checked just now.
+    fn checked(&self, name: &str, generation: u64) {
+        if let Some(entry) = self.lock().entries.get_mut(name)
+            && entry.generation == generation
+        {
+            entry.check.checked = std::time::Instant::now();
+            entry.check.pending = 0;
+        }
     }
 
     fn evict_idle(state: &mut State, config: &TenancyConfig) {
@@ -209,12 +381,17 @@ pub(crate) fn tenant_connection_in_use() -> Option<String> {
     }
     let name = laravel::db::manager().default_connection_name();
     let database = database_of(&name)?;
+    let driver = laravel::db::manager().connection(&name).ok()?.driver();
     let is_tenant = database.starts_with(&config.database_prefix)
-        && Some(&database) != central_database(&config).as_ref();
+        && !central_database(&config)
+            .is_some_and(|central| crate::protected::same_name(driver, &central, &database));
     is_tenant.then_some(name)
 }
 
-/// A connection's database name, as the driver reads it from its configuration.
+/// A connection's database name, as the driver reads it from its configuration. For SQLite it's
+/// the file's name without its extension, so `tenant_acme.sqlite` is `tenant_acme`: the central
+/// and template protections then compare it like a server's database name, which errs on the
+/// side of refusing (two files of the same name in different directories count as the same).
 pub(crate) fn database_of(connection: &str) -> Option<String> {
     let source = laravel::db::manager()
         .configuration(connection)
@@ -226,14 +403,83 @@ pub(crate) fn database_of(connection: &str) -> Option<String> {
             &url.parse::<laravel::db::sqlx::postgres::PgConnectOptions>()
                 .ok()?,
         )),
+        #[cfg(feature = "mysql")]
+        Source::Url(url) if url.starts_with("mysql:") => url
+            .parse::<laravel::db::sqlx::mysql::MySqlConnectOptions>()
+            .ok()?
+            .get_database()
+            .map(str::to_owned),
+        Source::Url(url) if url.starts_with("sqlite:") => sqlite_stem(&sqlite_url_path(&url)?),
         Source::Url(url) => {
             let url = url::Url::parse(&url).ok()?;
             Some(url.path().trim_start_matches('/').to_owned()).filter(|name| !name.is_empty())
         }
         #[cfg(feature = "postgres")]
         Source::Postgres(options) => Some(postgres_database(&options)),
+        #[cfg(feature = "mysql")]
+        Source::MySql(options) => options.get_database().map(str::to_owned),
+        #[cfg(feature = "sqlite")]
+        Source::Sqlite(options) => sqlite_stem(options.get_filename()),
+        #[allow(
+            unreachable_patterns,
+            reason = "reachable with other drivers' features"
+        )]
         _ => None,
     }
+}
+
+/// The file an SQLite connection opens, as its configuration gives it (relative paths are
+/// relative to the working directory, as SQLite reads them); `None` for an in-memory database or
+/// another driver.
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+pub(crate) fn sqlite_path_of(connection: &str) -> Option<std::path::PathBuf> {
+    let source = laravel::db::manager()
+        .configuration(connection)
+        .ok()?
+        .source;
+    let path = match source {
+        Source::Url(url) if url.starts_with("sqlite:") => sqlite_url_path(&url)?,
+        #[cfg(feature = "sqlite")]
+        Source::Sqlite(options) => options.get_filename().to_path_buf(),
+        _ => return None,
+    };
+    sqlite_stem(&path).map(|_| path)
+}
+
+/// The file an `sqlite:` URL names, percent-decoded as `SQLx` decodes it.
+fn sqlite_url_path(url: &str) -> Option<std::path::PathBuf> {
+    let rest = url
+        .strip_prefix("sqlite://")
+        .or_else(|| url.strip_prefix("sqlite:"))?;
+    let file = rest.split_once('?').map_or(rest, |(file, _)| file);
+    Some(std::path::PathBuf::from(percent_decode(file)?))
+}
+
+/// `text` with `%XX` escapes decoded, as `SQLx` decodes an SQLite URL's file name; `None` when
+/// the result isn't UTF-8 or an escape is malformed.
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = text.get(index + 1..index + 3)?;
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+/// An SQLite file's name without its extension; `None` for an in-memory database.
+fn sqlite_stem(path: &std::path::Path) -> Option<String> {
+    if path.as_os_str().is_empty() || path == std::path::Path::new(":memory:") {
+        return None;
+    }
+    Some(path.file_stem()?.to_str()?.to_owned())
 }
 
 /// The database PostgreSQL connects to with `options`: the one named, or, when none is (as in
@@ -246,22 +492,118 @@ fn postgres_database(options: &laravel::db::sqlx::postgres::PgConnectOptions) ->
         .to_owned()
 }
 
-/// Fail unless `connection` reaches `expected`, as the server reports it.
+/// Where a tenant connection points, per driver.
+struct Target {
+    driver: Driver,
+    /// The tenant database's name.
+    database: String,
+    /// What the server must report for the connection: the database name, or for SQLite the
+    /// file's canonical path.
+    expected: String,
+    /// For SQLite, the checked path of the tenant's file.
+    #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+    path: Option<std::path::PathBuf>,
+}
+
+impl Target {
+    /// Whether the tenant's database exists: its file, or a central query on the server.
+    async fn exists(&self) -> laravel::Result<bool> {
+        if let Some(path) = &self.path {
+            return Ok(path.exists());
+        }
+        crate::database::TenantDatabaseManager::exists(
+            &crate::database::AnyDatabaseManager::from_config()?,
+            &self.database,
+        )
+        .await
+    }
+
+    fn new(driver: Driver, database: &str, config: &TenancyConfig) -> laravel::Result<Self> {
+        match driver {
+            #[cfg(feature = "sqlite")]
+            Driver::Sqlite => {
+                use crate::database::sqlite;
+                let directory = config
+                    .sqlite_directory
+                    .as_deref()
+                    .ok_or_else(|| unsupported(config, "SQLite tenants need `sqlite_directory`"))?;
+                let directory = sqlite::canonical_directory(directory)?;
+                let path = sqlite::checked_file(&directory, &sqlite::file_name(database, ""))?;
+                let expected = path
+                    .to_str()
+                    .ok_or_else(|| unsupported(config, "the tenant path isn't valid UTF-8"))?
+                    .to_owned();
+                Ok(Self {
+                    driver,
+                    database: database.to_owned(),
+                    expected,
+                    path: Some(path),
+                })
+            }
+            _ => {
+                if !crate::driver::enabled(driver) {
+                    return Err(unsupported(
+                        config,
+                        "its driver isn't enabled in laravel-rust-tenancy",
+                    ));
+                }
+                Ok(Self {
+                    driver,
+                    database: database.to_owned(),
+                    expected: database.to_owned(),
+                    path: None,
+                })
+            }
+        }
+    }
+}
+
+/// The not-ready error, with the configured status.
+fn not_ready(key: &TenantKey, config: &TenancyConfig) -> laravel::Error {
+    laravel::Error::new(
+        config.not_ready_status,
+        TenancyError::TenantNotReady {
+            key: key.to_string(),
+        },
+    )
+}
+
+/// Fail unless `connection` reaches `expected`, as the server reports it. With `read_marker`,
+/// also read the tenant's provisioning marker and return it; otherwise return `None`. Closes
+/// `connection`.
 async fn verify_database(
     connection: &laravel::db::AnyConnection,
     expected: &str,
-) -> laravel::Result<()> {
+    read_marker: bool,
+) -> laravel::Result<Option<crate::provisioning::Marker>> {
     let sql = match connection.driver() {
         Driver::Postgres => "SELECT current_database()::text",
         Driver::MySql | Driver::MariaDb => "SELECT DATABASE()",
-        Driver::Sqlite => return Ok(()),
+        // The canonical path of the file SQLite opened for `main`.
+        Driver::Sqlite => "SELECT file FROM pragma_database_list WHERE name = 'main'",
     };
+    #[cfg(feature = "mysql")]
+    if connection.driver() == Driver::MySql
+        && let Err(error) = crate::driver::refuse_mariadb_server(connection).await
+    {
+        connection.close().await;
+        return Err(error);
+    }
     let actual = connection.query(sql).scalar::<String>().await;
+    let marker = if read_marker
+        && actual
+            .as_ref()
+            .is_ok_and(|actual| actual.as_deref() == Some(expected))
+    {
+        Some(crate::provisioning::marker(connection).await)
+    } else {
+        None
+    };
     connection.close().await;
 
     let actual = actual?;
     if actual.as_deref() == Some(expected) {
-        Ok(())
+        marker.transpose()
     } else {
         Err(TenancyError::DatabaseMismatch {
             expected: expected.to_owned(),
@@ -271,21 +613,158 @@ async fn verify_database(
     }
 }
 
+/// Whether the database `check` describes is still the one registered: the server reports the
+/// same database, its marker says ready, and the marker's identity is the one registered. Any
+/// error counts as no.
+async fn still_the_same(check: &Check) -> bool {
+    let Ok(connection) = laravel::db::manager().connect(check.config.clone()) else {
+        return false;
+    };
+    let marker = if check.verify_name {
+        verify_database(&connection, &check.expected, true).await
+    } else {
+        let marker = crate::provisioning::marker(&connection).await;
+        connection.close().await;
+        marker.map(Some)
+    };
+    match marker {
+        Ok(Some(marker)) => {
+            marker.readiness == crate::provisioning::Readiness::Ready
+                && marker.identity == check.identity
+        }
+        _ => false,
+    }
+}
+
+#[cfg(feature = "sqlite")]
+impl Check {
+    /// On SQLite, whether the tenant's path still passes the directory check and is the file
+    /// registered (same device and inode). Always `true` on other drivers.
+    fn same_file(&self) -> bool {
+        let Some((path, registered)) = &self.file else {
+            return true;
+        };
+        let (Some(directory), Some(file_name)) = (
+            path.parent(),
+            path.file_name().and_then(|name| name.to_str()),
+        ) else {
+            return false;
+        };
+        if crate::database::sqlite::checked_file(directory, file_name).is_err() {
+            return false;
+        }
+        match registered {
+            Some(registered) => {
+                crate::database::sqlite::identity(path).as_ref() == Some(registered)
+            }
+            None => true,
+        }
+    }
+}
+
 impl TenantConnections {
     /// The execution-time check, run before every query in database-per-tenant mode: a query on
     /// a tenant connection this registry registered runs only inside that tenant's scope. A
     /// query built in one scope and run after it (a `for_tenant()` builder awaited later, or a
     /// task that kept the connection but lost the scope) is refused rather than reach a database
     /// with no tenant checked.
-    pub(crate) fn check_query(&self, connection: &str) -> laravel::Result<()> {
-        let registered = self.lock().entries.contains_key(connection);
-        if registered && !crate::tenancy::in_scope_of(connection) {
+    ///
+    /// On MySQL and SQLite tenant connections it also runs the
+    /// [backstop](crate::tenant_guard), which refuses statements that name another database.
+    pub(crate) fn check_query(
+        &self,
+        connection: &str,
+        driver: Driver,
+        sql: &str,
+        others: &crate::tenant_guard::Others,
+    ) -> laravel::Result<()> {
+        let database = self
+            .lock()
+            .entries
+            .get(connection)
+            .map(|entry| entry.database.clone());
+        let Some(database) = database else {
+            return Ok(());
+        };
+        if !crate::tenancy::in_scope_of(connection) {
             return Err(TenancyError::TenantConnectionOutsideScope {
                 connection: connection.to_owned(),
             }
             .into_error());
         }
-        Ok(())
+        crate::tenant_guard::check(connection, driver, sql, &database, others)
+    }
+
+    /// Mark the registration `generation` of `name` ready after provisioning finished, so
+    /// requests in this process may use it, and record the marker's identity. A later
+    /// registration of the same name (after a deprovision and a new provision started) is left
+    /// alone: it isn't the one this provisioning run prepared.
+    pub(crate) fn mark_ready(&self, name: &str, generation: u64, identity: Option<String>) {
+        if let Some(entry) = self.lock().entries.get_mut(name)
+            && entry.generation == generation
+        {
+            entry.ready = true;
+            entry.check.identity = identity;
+            entry.check.checked = std::time::Instant::now();
+            entry.check.pending = 0;
+        }
+    }
+
+    /// After provisioning failed: forget the registration `generation` of `name` if it never
+    /// became ready and no other scope (a concurrent provisioning run) is using it, so the next
+    /// request checks the database afresh.
+    pub(crate) fn forget_unready(&self, name: &str, generation: u64) {
+        let unready = self.lock().entries.get(name).is_some_and(|entry| {
+            !entry.ready && entry.generation == generation && entry.active == 0
+        });
+        if unready {
+            self.forget_generation(name, generation);
+        }
+    }
+
+    /// [`forget`](Self::forget) `name` if it's still the registration `generation`.
+    fn forget_generation(&self, name: &str, generation: u64) {
+        let current = self
+            .lock()
+            .entries
+            .get(name)
+            .is_some_and(|entry| entry.generation == generation);
+        if current {
+            self.forget(name);
+        }
+    }
+
+    /// A query is about to run on `connection`: count it until it reports success.
+    pub(crate) fn started(&self, connection: &str) {
+        if let Some(entry) = self.lock().entries.get_mut(connection) {
+            entry.check.pending += 1;
+        }
+    }
+
+    /// A query on `connection` succeeded. Transaction control is reported here without having
+    /// been counted as started, so it isn't counted.
+    pub(crate) fn succeeded(&self, connection: &str, sql: &str) {
+        let first = sql
+            .trim_start()
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .next()
+            .unwrap_or_default();
+        let control = [
+            "BEGIN",
+            "START",
+            "COMMIT",
+            "ROLLBACK",
+            "SAVEPOINT",
+            "RELEASE",
+        ]
+        .iter()
+        .any(|word| word.eq_ignore_ascii_case(first));
+        if control {
+            return;
+        }
+        if let Some(entry) = self.lock().entries.get_mut(connection) {
+            entry.check.pending = entry.check.pending.saturating_sub(1);
+        }
     }
 
     /// Unregister `name` and close its pools, such as before its database is dropped.
@@ -316,10 +795,11 @@ fn evict(state: &mut State, capacity: usize) -> Vec<String> {
     evicted
 }
 
-/// The template's configuration with its database swapped for `database`.
+/// The template's configuration pointed at the tenant's database: the database swapped in a
+/// server URL or typed options, or for SQLite, the tenant's checked file.
 fn tenant_config(
     mut template: ConnectionConfig,
-    database: &str,
+    target: &Target,
     config: &TenancyConfig,
 ) -> laravel::Result<ConnectionConfig> {
     // A reader or writer endpoint has its own URL, which would still point at the template's
@@ -331,16 +811,38 @@ fn tenant_config(
         ));
     }
 
-    template.source = match template.source {
-        Source::Url(url) => Source::Url(
+    let database = target.database.as_str();
+    template.source = match (target.driver, template.source) {
+        #[cfg(feature = "sqlite")]
+        (Driver::Sqlite, source) => {
+            crate::database::sqlite::check_template_source(&source)
+                .map_err(|reason| unsupported(config, reason))?;
+            let path = target.path.as_deref().expect("an SQLite target has a path");
+            // Every connection the pool opens checks it opened this file, and fails (so the pool
+            // discards it) otherwise.
+            template
+                .init_sql
+                .push(laravel::db::sqlx::SqlSafeStr::into_sql_str(
+                    laravel::db::sqlx::AssertSqlSafe(crate::database::sqlite::verify_file_sql(
+                        &target.expected,
+                    )),
+                ));
+            crate::database::sqlite::tenant_source(path)
+        }
+        (_, Source::Url(url)) if url.starts_with("sqlite:") => {
+            return Err(unsupported(config, "its URL doesn't match its driver"));
+        }
+        (_, Source::Url(url)) => Source::Url(
             with_database(&url, database).map_err(|reason| unsupported(config, reason))?,
         ),
         #[cfg(feature = "postgres")]
-        Source::Postgres(options) => Source::Postgres(options.database(database)),
+        (_, Source::Postgres(options)) => Source::Postgres(options.database(database)),
+        #[cfg(feature = "mysql")]
+        (_, Source::MySql(options)) => Source::MySql(options.database(database)),
         _ => {
             return Err(unsupported(
                 config,
-                "only URL and PostgreSQL sources are supported",
+                "only URL and typed PostgreSQL or MySQL sources are supported",
             ));
         }
     };
@@ -394,12 +896,88 @@ mod tests {
                             active,
                             generation: last_used,
                             last_used,
+                            ready: true,
+                            check: check(),
                         },
                     )
                 })
                 .collect(),
             clock: 0,
         }
+    }
+
+    fn check() -> Check {
+        Check {
+            config: ConnectionConfig::new("sqlite::memory:"),
+            expected: String::new(),
+            identity: None,
+            revalidate: true,
+            verify_name: true,
+            checked: std::time::Instant::now(),
+            pending: 0,
+            #[cfg(feature = "sqlite")]
+            file: None,
+        }
+    }
+
+    /// REVIEW-4 suspicion 2: a provisioning run that finishes after a deprovision and a second
+    /// provision of the same tenant have started marked the *second* run's registration ready,
+    /// by connection name. Now it marks only the registration it used.
+    #[test]
+    fn mark_ready_acts_on_its_own_registration_only() {
+        let connections = Arc::new(TenantConnections::default());
+        let mut first = state(&[("acme", 0, 1)]).entries.remove("acme").unwrap();
+        first.ready = false;
+        connections.lock().entries.insert("acme".into(), first);
+        // Deprovisioned, then a second provisioning run registered the name again.
+        connections.lock().entries.remove("acme");
+        let mut second = state(&[("acme", 1, 2)]).entries.remove("acme").unwrap();
+        second.ready = false;
+        connections.lock().entries.insert("acme".into(), second);
+
+        // The first run finishes.
+        connections.mark_ready("acme", 1, Some("first".into()));
+        let entry = &connections.lock().entries["acme"];
+        assert!(
+            !entry.ready,
+            "the first run marked the second run's entry ready"
+        );
+        assert_eq!(entry.check.identity, None);
+    }
+
+    /// REVIEW-4 suspicion 3: a failed provisioning run forgot the connection while a concurrent
+    /// run for the same tenant was still using it. Now it leaves an entry in use alone, and a
+    /// later registration of the name too.
+    #[test]
+    fn a_failed_run_does_not_forget_an_entry_in_use_or_a_later_one() {
+        let connections = Arc::new(TenantConnections::default());
+        let mut shared = state(&[("acme", 1, 1)]).entries.remove("acme").unwrap();
+        shared.ready = false;
+        connections.lock().entries.insert("acme".into(), shared);
+        connections.forget_unready("acme", 1);
+        assert!(connections.lock().entries.contains_key("acme"));
+        connections.forget_unready("acme", 7);
+        assert!(connections.lock().entries.contains_key("acme"));
+    }
+
+    #[test]
+    fn a_failed_query_makes_the_entry_due_a_check() {
+        let connections = Arc::new(TenantConnections::default());
+        connections.lock().entries.insert(
+            "acme".into(),
+            state(&[("acme", 0, 1)]).entries.remove("acme").unwrap(),
+        );
+        connections.started("acme");
+        connections.succeeded("acme", "COMMIT");
+        assert_eq!(connections.lock().entries["acme"].check.pending, 1);
+        connections.succeeded("acme", "SELECT 1");
+        assert_eq!(connections.lock().entries["acme"].check.pending, 0);
+        connections.started("acme");
+        assert_eq!(
+            connections.lock().entries["acme"].check.pending,
+            1,
+            "failed: never succeeded"
+        );
     }
 
     #[test]
@@ -475,6 +1053,14 @@ mod tests {
         ] {
             assert!(with_database(url, "tenant_acme").is_err(), "{url}");
         }
+    }
+
+    #[test]
+    fn sqlite_file_names_are_decoded_as_sqlx_decodes_them() {
+        assert_eq!(percent_decode("a%5Fb").as_deref(), Some("a_b"));
+        assert_eq!(percent_decode("plain").as_deref(), Some("plain"));
+        assert_eq!(percent_decode("bad%5"), None);
+        assert_eq!(percent_decode("bad%zz"), None);
     }
 
     #[test]

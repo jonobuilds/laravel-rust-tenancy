@@ -1,0 +1,184 @@
+//! The database driver behind tenant connections, and the rules that depend on it.
+//!
+//! In database-per-tenant mode the tenant driver is the template connection's driver, and the
+//! central connection must use the same one: the package refuses to boot with mixed drivers.
+
+use laravel::db::{DatabaseManager, Driver};
+
+use crate::{Mode, TenancyConfig, TenancyError};
+
+/// Whether this build of the package supports `driver`. MariaDB is never supported: it shares
+/// MySQL's driver but not its SQL (it has its own executable comments, for one), and the package
+/// isn't tested against it.
+pub(crate) const fn enabled(driver: Driver) -> bool {
+    match driver {
+        Driver::Postgres => cfg!(feature = "postgres"),
+        Driver::MySql => cfg!(feature = "mysql"),
+        Driver::Sqlite => cfg!(feature = "sqlite"),
+        Driver::MariaDb => false,
+    }
+}
+
+/// The package feature that enables `driver`.
+pub(crate) const fn feature(driver: Driver) -> &'static str {
+    match driver {
+        Driver::Postgres => "postgres",
+        Driver::MySql | Driver::MariaDb => "mysql",
+        Driver::Sqlite => "sqlite",
+    }
+}
+
+/// The longest tenant database name each driver allows. PostgreSQL truncates identifiers at 63
+/// bytes and MySQL refuses database names over 64 characters (names here are ASCII, so bytes and
+/// characters agree). An SQLite database is a file, `{name}.sqlite`, whose name must leave room
+/// for the `-journal`, `-wal`, `-shm` and lock-file suffixes within the usual 255-byte limit.
+pub(crate) const fn max_database_name_len(driver: Driver) -> usize {
+    match driver {
+        Driver::Postgres => 63,
+        Driver::MySql | Driver::MariaDb => 64,
+        Driver::Sqlite => 128,
+    }
+}
+
+/// The central connection's name: `central_connection`, or the application's default.
+pub(crate) fn central_connection_name(config: &TenancyConfig) -> String {
+    config
+        .central_connection
+        .clone()
+        .unwrap_or_else(|| laravel::config().database.default.clone())
+}
+
+/// The driver tenant databases use: the template connection's.
+pub(crate) fn tenant_driver(config: &TenancyConfig) -> laravel::Result<Driver> {
+    Ok(laravel::db::manager()
+        .connection(&config.template_connection)?
+        .driver())
+}
+
+/// The name of `key`'s database, checked against the tenant driver's limit. Falls back to
+/// PostgreSQL's limit, the strictest, when the template connection isn't defined.
+pub(crate) fn database_name(
+    config: &TenancyConfig,
+    key: &crate::TenantKey,
+) -> laravel::Result<String> {
+    match tenant_driver(config) {
+        Ok(driver) => config.database_name_for(key, driver),
+        Err(_) => config.database_name(key),
+    }
+}
+
+/// Fail unless the package supports `driver` for `connection`.
+fn require_enabled(connection: &str, driver: Driver) -> laravel::Result<()> {
+    if driver == Driver::MariaDb {
+        return Err(TenancyError::UnsupportedDriver {
+            connection: connection.to_owned(),
+            driver: driver.to_string(),
+        }
+        .into_error());
+    }
+    if enabled(driver) {
+        Ok(())
+    } else {
+        Err(TenancyError::DriverNotEnabled {
+            connection: connection.to_owned(),
+            driver: driver.to_string(),
+            feature: feature(driver),
+        }
+        .into_error())
+    }
+}
+
+/// The boot check for drivers.
+///
+/// - The central connection's driver must be one the package supports and was built with.
+/// - In database-per-tenant mode, the template connection (when defined) must use the same
+///   driver as the central connection, and an SQLite template needs a valid
+///   [`sqlite_directory`](TenancyConfig::sqlite_directory).
+pub(crate) fn check_drivers(
+    manager: &DatabaseManager,
+    central: &str,
+    config: &TenancyConfig,
+) -> laravel::Result<()> {
+    let Ok(central_connection) = manager.connection(central) else {
+        // An undefined central connection fails on first use, as before.
+        return Ok(());
+    };
+    let central_driver = central_connection.driver();
+    require_enabled(central, central_driver)?;
+    if config.mode != Mode::Database {
+        return Ok(());
+    }
+
+    let Ok(template) = manager.connection(&config.template_connection) else {
+        return Ok(());
+    };
+    let tenant_driver = template.driver();
+    require_enabled(&config.template_connection, tenant_driver)?;
+    if tenant_driver != central_driver {
+        return Err(TenancyError::MixedDrivers {
+            central: central_driver.to_string(),
+            tenant: tenant_driver.to_string(),
+        }
+        .into_error());
+    }
+    #[cfg(feature = "sqlite")]
+    if tenant_driver == Driver::Sqlite {
+        crate::database::sqlite::check_template(manager, config)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limits_follow_each_server() {
+        assert_eq!(max_database_name_len(Driver::Postgres), 63);
+        assert_eq!(max_database_name_len(Driver::MySql), 64);
+        assert!(!enabled(Driver::MariaDb));
+    }
+}
+
+/// Whether a MySQL-protocol server's `VERSION()` is MariaDB's. The framework decides MySQL or
+/// MariaDB from the connection's configuration (`mysql://` or `mariadb://`), not from the server,
+/// so a MariaDB server behind a `mysql://` URL is only found by asking it.
+#[cfg_attr(not(feature = "mysql"), allow(dead_code))]
+pub(crate) fn is_mariadb_version(version: &str) -> bool {
+    version.to_ascii_lowercase().contains("mariadb")
+}
+
+/// Fail when `connection`, a MySQL connection, reaches a MariaDB server.
+///
+/// # Errors
+///
+/// [`TenancyError::UnsupportedDriver`], or the query's error.
+#[cfg(feature = "mysql")]
+pub(crate) async fn refuse_mariadb_server(
+    connection: &laravel::db::AnyConnection,
+) -> laravel::Result<()> {
+    let version = connection
+        .query("SELECT VERSION()")
+        .scalar::<String>()
+        .await?
+        .unwrap_or_default();
+    if is_mariadb_version(&version) {
+        return Err(TenancyError::UnsupportedDriver {
+            connection: connection.name().to_owned(),
+            driver: format!("MariaDB ({version})"),
+        }
+        .into_error());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod mariadb_tests {
+    #[test]
+    fn mariadb_is_told_from_its_version() {
+        assert!(super::is_mariadb_version("10.11.6-MariaDB-0+deb12u1"));
+        assert!(super::is_mariadb_version("11.4.2-MariaDB"));
+        assert!(!super::is_mariadb_version("9.7.4"));
+        assert!(!super::is_mariadb_version("8.4.3"));
+    }
+}

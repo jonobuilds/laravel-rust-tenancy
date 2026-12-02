@@ -134,7 +134,7 @@ pub struct PreventAccessFromCentralDomains;
 
 impl Middleware for PreventAccessFromCentralDomains {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
-        let host = request.host();
+        let host = crate::resolvers::request_host(&request)?;
         if with_config(|config| config.is_central_domain(&host))? {
             return Err(TenancyError::WrongDomain.into_error());
         }
@@ -164,7 +164,7 @@ pub struct EnsureCentral;
 
 impl Middleware for EnsureCentral {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
-        let host = request.host();
+        let host = crate::resolvers::request_host(&request)?;
         let (configured, central) = with_config(|config| {
             (
                 !config.central_domains.is_empty(),

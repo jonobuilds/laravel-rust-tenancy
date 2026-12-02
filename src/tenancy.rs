@@ -27,7 +27,7 @@ use laravel::context::{self, Context};
 use tokio::task::JoinHandle;
 
 use crate::config::with_config;
-use crate::connections::{Lease, TenantConnections};
+use crate::connections::{Lease, Purpose, TenantConnections};
 use crate::single_guard::WriteKind;
 use crate::{Mode, TenancyError, Tenant, TenantKey};
 
@@ -59,7 +59,7 @@ struct Current {
     mode: Option<Mode>,
     /// Keeps the tenant's connection registered for as long as anything holds this scope: the
     /// `run` itself, tasks from [`spawn`], and bodies from [`stream`].
-    _lease: Option<Lease>,
+    lease: Option<Lease>,
     /// Write tokens for the single-database write guard, at most one per task. A token
     /// authorises only the next statement its task runs, and only if that statement is the
     /// token's kind of write to the token's table. See [`authorise_write`].
@@ -202,9 +202,18 @@ pub fn current<T: Tenant>() -> laravel::Result<T> {
 /// # }).unwrap();
 /// ```
 pub async fn run<T: Tenant, F: Future>(tenant: &T, future: F) -> laravel::Result<F::Output> {
+    run_as(tenant, Purpose::Request, future).await
+}
+
+/// [`run`] for `purpose`: provisioning may enter a tenant whose database isn't ready yet.
+pub(crate) async fn run_as<T: Tenant, F: Future>(
+    tenant: &T,
+    purpose: Purpose,
+    future: F,
+) -> laravel::Result<F::Output> {
     let key = TenantKey::parse(tenant.tenant_key())?;
     let connection = match Context::current() {
-        Some(_) => tenant_connection(tenant, &key).await?,
+        Some(_) => tenant_connection(tenant, &key, purpose).await?,
         None => None,
     };
     let _mirror = Mirror::set(Some(key.as_str()));
@@ -215,7 +224,7 @@ pub async fn run<T: Tenant, F: Future>(tenant: &T, future: F) -> laravel::Result
         tenant: Arc::new(tenant.clone()),
         connection: name.clone(),
         mode,
-        _lease: lease,
+        lease,
         writes: std::sync::Mutex::default(),
     }));
     let scoped = SCOPE.scope(scope, future);
@@ -230,6 +239,7 @@ pub async fn run<T: Tenant, F: Future>(tenant: &T, future: F) -> laravel::Result
 async fn tenant_connection<T: Tenant>(
     tenant: &T,
     key: &TenantKey,
+    purpose: Purpose,
 ) -> laravel::Result<Option<(String, Lease)>> {
     let config = with_config(Clone::clone)?;
     if config.mode != Mode::Database {
@@ -242,7 +252,7 @@ async fn tenant_connection<T: Tenant>(
     }
     let connections: Arc<TenantConnections> = laravel::resolve::<TenantConnections>().await?.into();
     // Boxed: first registration runs a query, and its future is large.
-    let lease = Box::pin(connections.enter(&name, key, &config)).await?;
+    let lease = Box::pin(connections.enter(&name, key, &config, purpose)).await?;
 
     Ok(Some((name, lease)))
 }
@@ -447,6 +457,12 @@ pub(crate) fn current_connection() -> laravel::Result<Option<String>> {
 /// Whether the tenant scope active on this task is the one whose connection is `connection`.
 pub(crate) fn in_scope_of(connection: &str) -> bool {
     current_scope().is_some_and(|current| current.connection.as_deref() == Some(connection))
+}
+
+/// The registration the current tenant scope leased its connection from, on the registry's
+/// clock: `None` outside a tenant scope and in single-database mode.
+pub(crate) fn current_registration() -> Option<u64> {
+    current_scope().and_then(|current| current.lease.as_ref().map(Lease::generation))
 }
 
 /// Whether a tenant scope is active on this task, whatever the connection.

@@ -1,12 +1,16 @@
-# PostgreSQL and Redis for the integration tests.
+# PostgreSQL, MySQL and Redis for the integration tests.
 #
 #   docker compose up -d
 #   TENANCY_TEST_DATABASE_URL=postgres://tenancy:tenancy@127.0.0.1:54329/postgres \
 #   TENANCY_TEST_REDIS_URL=redis://127.0.0.1:63799/15 cargo test --all-features
 #
-# Ports 54329 and 63799 avoid clashing with a local PostgreSQL or Redis. The tests only create,
-# migrate and drop databases named `tenancy_test_*`, and only write and delete Redis keys
-# starting with `tenancy_test_`.
+#   TENANCY_TEST_DRIVER=mysql \
+#   TENANCY_TEST_DATABASE_URL=mysql://tenancy_test:tenancy@127.0.0.1:33069/information_schema \
+#   cargo test --all-features
+#
+# Ports 54329, 33069 and 63799 avoid clashing with a local PostgreSQL, MySQL or Redis. The tests
+# only create, migrate and drop databases named `tenancy_test_*` (the MySQL user can't touch any
+# other), and only write and delete Redis keys starting with `tenancy_test_`.
 services:
   postgres:
     image: postgres:18
@@ -21,6 +25,19 @@ services:
       interval: 2s
       timeout: 5s
       retries: 15
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: tenancy
+    volumes:
+      - ./compose/mysql-init.sql:/docker-entrypoint-initdb.d/tenancy.sql:ro
+    ports:
+      - "127.0.0.1:33069:3306"
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-ptenancy"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
   redis:
     image: redis:8
     ports:

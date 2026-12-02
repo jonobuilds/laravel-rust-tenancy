@@ -63,11 +63,12 @@ impl ServiceProvider for TenancyServiceProvider {
                 )?))
             });
 
-        #[cfg(feature = "postgres")]
+        #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
         app.commands()
             .add::<crate::commands::ListTenants>()
             .add::<crate::commands::MigrateTenants>()
             .add::<crate::commands::TenantMigrationStatus>()
+            .add::<crate::commands::MarkTenantsReady>()
             .add::<crate::commands::CreateTenantDatabases>()
             .add::<crate::commands::DropTenantDatabase>()
             .add::<crate::commands::Doctor>();
@@ -80,22 +81,40 @@ impl ServiceProvider for TenancyServiceProvider {
             return Ok(());
         };
         let manager = app.resolve::<laravel::db::DatabaseManager>().await?;
+        let central = tenancy
+            .central_connection
+            .clone()
+            .unwrap_or_else(|| app.config().database.default.clone());
+        crate::driver::check_drivers(&manager, &central, &tenancy)?;
         match tenancy.mode {
             Mode::SingleDatabase => {
-                manager.before_executing(|query| crate::single_guard::check(&query.sql));
+                manager
+                    .before_executing(|query| crate::single_guard::check(&query.sql, query.driver));
             }
             Mode::Database => {
-                let central = tenancy
-                    .central_connection
-                    .clone()
-                    .unwrap_or_else(|| app.config().database.default.clone());
-                let guard = crate::central_guard::CentralGuard::new(&tenancy, central);
+                let guard = crate::central_guard::CentralGuard::new(&tenancy, central.clone());
                 let connections: std::sync::Arc<TenantConnections> =
                     app.resolve::<TenantConnections>().await?;
+                let started = std::sync::Arc::clone(&connections);
+                let others = crate::tenant_guard::Others {
+                    prefix: tenancy.database_prefix.clone(),
+                    protected: [
+                        crate::connections::database_of(&central),
+                        crate::connections::database_of(&tenancy.template_connection),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect(),
+                };
                 manager.before_executing(move |query| {
-                    connections.check_query(&query.connection)?;
-                    guard.check(&query.connection, &query.sql)
+                    started.check_query(&query.connection, query.driver, &query.sql, &others)?;
+                    guard.check(&query.connection, &query.sql, query.driver)?;
+                    started.started(&query.connection);
+                    Ok(())
                 });
+                // A query that never reports success failed: the next scope entry checks the
+                // tenant's database again. See `TenancyConfig::readiness_revalidate_interval`.
+                manager.listen(move |query| connections.succeeded(&query.connection, &query.sql));
             }
         }
         Ok(())

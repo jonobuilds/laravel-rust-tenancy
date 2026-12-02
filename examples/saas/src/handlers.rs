@@ -1,25 +1,93 @@
 //! Route handlers. Central handlers run with no tenant; tenant handlers run inside the tenant
 //! that `InitializeTenancy` resolved from the subdomain.
 
-use laravel::http::Json;
+use laravel::container::Inject;
+use laravel::http::{Json, Request};
 use laravel::time::ToSpan as _;
 use laravel_rust_tenancy::models::TenantModel;
-use laravel_rust_tenancy::tenancy;
+use laravel_rust_tenancy::{TenancyError, TenantKey, Tenants, tenancy};
 use serde::Deserialize;
 
 use crate::models::{Project, Team};
 
-/// `GET http://localhost:8000/`: the central landing page, listing every team.
-pub async fn landing() -> laravel::Result<String> {
+/// `GET http://localhost:8000/`: the central landing page, listing every team. Each team's link
+/// is its subdomain of the host the request came to, such as `acme.localhost:8000` or, behind
+/// Laravel Herd, `acme.saas.test`. The scheme is `APP_URL`'s: behind a proxy that terminates
+/// HTTPS, as Herd does, the app itself only sees HTTP.
+pub async fn landing(request: Request) -> laravel::Result<String> {
+    let host = request
+        .header("host")
+        .unwrap_or("localhost:8000")
+        .to_owned();
+    let scheme = if laravel::config().app.url.starts_with("https://") {
+        "https"
+    } else {
+        "http"
+    };
     let teams = Team::query().order_by("slug").get().await?;
     let mut page = String::from("Teams:\n");
     for team in teams {
         page.push_str(&format!(
-            "- {} at http://{}.localhost:8000/projects\n",
+            "- {} at {scheme}://{}.{host}/projects\n",
             team.name, team.slug
         ));
     }
     Ok(page)
+}
+
+/// The input to [`signup`].
+#[derive(Deserialize, laravel::validation::Validate)]
+pub struct NewTeam {
+    pub slug: String,
+    pub name: String,
+}
+
+/// `POST http://localhost:8000/signup` with `{"slug": "…", "name": "…"}`: create a team's row in
+/// the central database and provision its own database in one call. Until provisioning
+/// finishes, requests for the team get `503`. If provisioning fails part-way, the row stays and
+/// the team stays unavailable; `tenants:migrate --tenant=…`, or the `ProvisionTenant` job,
+/// carries on from where it stopped.
+///
+/// `Tenants::provision` creates a new database and never adopts one that exists. When the slug's
+/// database is already there (an earlier team with the slug was deleted without deprovisioning
+/// it first), the signup is refused with `409`, the new row is removed, and the old database is
+/// left alone for an operator (`tenants:drop-database --orphan`).
+///
+/// Busy applications dispatch `ProvisionTenant` instead, and answer straight away.
+pub async fn signup(
+    tenants: Inject<Tenants>,
+    Json(input): Json<NewTeam>,
+) -> laravel::Result<String> {
+    // Validate the slug as a tenant key before it's stored. A reserved name (`www`, `admin`, …,
+    // `TenancyConfig::reserved_keys`) is a validation error, not a missing tenant.
+    let slug = TenantKey::parse(&input.slug).map_err(|error| {
+        match error.downcast_ref::<TenancyError>() {
+            Some(TenancyError::ReservedKey { key }) => {
+                laravel::abort_with(422, format!("the slug `{key}` is reserved; choose another"))
+            }
+            _ => error,
+        }
+    })?;
+    let team = Team::create()
+        .slug(slug.to_string())
+        .name(input.name)
+        .await?;
+    match tenants.provision(&team).await {
+        Ok(report) => Ok(format!("signed up {}: {report}\n", team.slug)),
+        Err(error)
+            if matches!(
+                error.downcast_ref(),
+                Some(TenancyError::DatabaseExists { .. })
+            ) =>
+        {
+            Team::query().filter(Team::id.eq(team.id)).delete().await?;
+            Err(laravel::abort_with(
+                409,
+                format!("the slug `{slug}` can't be used yet; choose another"),
+            ))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// `GET http://{team}.localhost:8000/projects`: this team's projects, from its own database.
@@ -57,4 +125,19 @@ pub async fn visits() -> laravel::Result<String> {
         .increment_or_add("visits", 1, 1.days())
         .await?;
     Ok(format!("visits to this team: {count}\n"))
+}
+
+/// `GET http://{team}.localhost:8000/share`: a link to [`shared`] signed for this team. The
+/// signature covers the scheme and host, so behind a proxy that terminates HTTPS the app must
+/// trust the proxy (`TRUSTED_PROXIES`) for the link to say `https`.
+pub async fn share() -> laravel::Result<String> {
+    let url = laravel_rust_tenancy::signed::signed_route(shared, Vec::<(&str, &str)>::new())?;
+    Ok(format!("{url}\n"))
+}
+
+/// `GET http://{team}.localhost:8000/shared?_tenant=…&signature=…`: opens only with a link
+/// [`share`] signed for this team.
+pub async fn shared() -> laravel::Result<String> {
+    let team = tenancy::current::<Team>()?;
+    Ok(format!("shared by {}\n", team.name))
 }

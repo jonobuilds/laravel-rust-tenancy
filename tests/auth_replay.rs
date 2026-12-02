@@ -68,7 +68,9 @@ impl RequestGuard for TokenGuard {
             return Ok(None);
         };
         let user_id = laravel::db::default_connection()?
-            .query("SELECT user_id FROM api_tokens WHERE token = $1")
+            .query(support::q(
+                "SELECT user_id FROM api_tokens WHERE token = $1",
+            ))
             .bind(token)
             .scalar::<i64>()
             .await?;
@@ -218,7 +220,9 @@ async fn insert_user(id: i64, tenant: &str, email: &str, password: &str) {
     let hash = laravel::hash::make(password).await.unwrap();
     laravel::db::default_connection()
         .unwrap()
-        .query("INSERT INTO users (id, tenant_id, email, password) VALUES ($1, $2, $3, $4)")
+        .query(support::q(
+            "INSERT INTO users (id, tenant_id, email, password) VALUES ($1, $2, $3, $4)",
+        ))
         .bind(id)
         .bind(tenant)
         .bind(email)
@@ -231,7 +235,9 @@ async fn insert_user(id: i64, tenant: &str, email: &str, password: &str) {
 async fn insert_token(token: &str, user_id: i64) {
     laravel::db::default_connection()
         .unwrap()
-        .query("INSERT INTO api_tokens (token, user_id) VALUES ($1, $2)")
+        .query(support::q(
+            "INSERT INTO api_tokens (token, user_id) VALUES ($1, $2)",
+        ))
         .bind(token)
         .bind(user_id)
         .statement()

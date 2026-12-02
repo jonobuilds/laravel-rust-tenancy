@@ -9,19 +9,21 @@ mod support;
 
 use laravel::Application;
 use laravel::db::AnyTransaction;
-use laravel_rust_tenancy::database::{PostgresDatabaseManager, TenantDatabaseManager as _};
+use laravel_rust_tenancy::database::{AnyDatabaseManager, TenantDatabaseManager as _};
 use laravel_rust_tenancy::migrations::TenantMigrations;
 use laravel_rust_tenancy::testing::{as_tenant, with_tenant_database};
 use laravel_rust_tenancy::{Mode, TenancyError, tenant_migration};
 use support::{
-    PREFIX, Team, UNREACHABLE_URL, database_builder, database_url, process_key, scalar,
+    PREFIX, Team, database_builder, database_url, process_key, scalar, unreachable_url,
     url_or_unreachable,
 };
 
 async fn create_notes(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
-    tx.query("CREATE TABLE notes (id BIGSERIAL PRIMARY KEY, body TEXT NOT NULL)")
-        .statement()
-        .await?;
+    tx.query(support::q(
+        "CREATE TABLE notes (id BIGSERIAL PRIMARY KEY, body TEXT NOT NULL)",
+    ))
+    .statement()
+    .await?;
     Ok(())
 }
 
@@ -37,7 +39,7 @@ fn app() -> Application {
 }
 
 async fn exists(database: &str) -> bool {
-    PostgresDatabaseManager::from_config()
+    AnyDatabaseManager::from_config()
         .unwrap()
         .exists(database)
         .await
@@ -58,7 +60,7 @@ async fn with_tenant_database_creates_migrates_and_drops_the_database(_app: Appl
             assert_eq!(scalar("SELECT current_database()::text").await, database);
             laravel::db::default_connection()
                 .unwrap()
-                .query("INSERT INTO notes (body) VALUES ('migrated')")
+                .query(support::q("INSERT INTO notes (body) VALUES ('migrated')"))
                 .statement()
                 .await
                 .unwrap();
@@ -98,7 +100,7 @@ async fn with_tenant_database_refuses_a_database_that_already_exists(_app: Appli
     }
     let team = Team(process_key("tf_exists"));
     let database = format!("{PREFIX}{}", team.0);
-    let manager = PostgresDatabaseManager::from_config().unwrap();
+    let manager = AnyDatabaseManager::from_config().unwrap();
     manager.create(&database).await.unwrap();
 
     let mut ran = false;
@@ -118,7 +120,10 @@ async fn with_tenant_database_refuses_a_database_that_already_exists(_app: Appli
 }
 
 fn single_app() -> Application {
-    database_builder(UNREACHABLE_URL, |config| config.mode = Mode::SingleDatabase).create()
+    database_builder(&unreachable_url(), |config| {
+        config.mode = Mode::SingleDatabase;
+    })
+    .create()
 }
 
 #[laravel::test(app = single_app)]

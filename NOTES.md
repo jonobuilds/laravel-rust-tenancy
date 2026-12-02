@@ -223,7 +223,7 @@ Checked against `laravel-rust` 0.1.2 on 1st December 2026, and again against 0.1
 
 | API | Status | Framework | Used in the package | Why |
 |---|---|---|---|---|
-| `laravel::db::Raw::__verbatim(SqlStr)` | `#[doc(hidden)]` | `laravel-rust-database-0.1.4/src/db/builder/expr.rs:1523-1524` | `src/models.rs:551` (`literal_predicate`, called by `scoped_predicate` for `for_tenant()`) | The only way to put runtime SQL text into a builder condition. The single-database guard can't see bound values, so `for_tenant()` writes the tenant key as a literal. The key is re-validated as a `TenantKey` immediately before |
+| `laravel::db::Raw::__verbatim(SqlStr)` | `#[doc(hidden)]` | `laravel-rust-database-0.1.4/src/db/builder/expr.rs:1523-1524` | `src/models.rs:565` (`literal_predicate`, called by `scoped_predicate` for `for_tenant()`); `src/resolvers.rs:326` (`__byte_ordered`, which the finder `tenant_finder!` generates calls to) | The only way to put runtime SQL text into a builder condition. The single-database guard can't see bound values, so `for_tenant()` writes the tenant key as a literal; the key is re-validated as a `TenantKey` immediately before. The finder macro's `chunk` orders and compares keys by their bytes (`COLLATE "C"`, `CAST(… AS BINARY)`), which the builder has no method for; the column is an identifier from the macro, not runtime input (R4-14) |
 | `UserProvider::__id_column()` | `#[doc(hidden)]` trait method with a default | `laravel-rust-http-0.1.4/src/auth/mod.rs:430-431` | `src/auth.rs:189` (`TenantUsers<P>` forwards it) | `model::Users` overrides it to return the model's key column. Without forwarding, `TenantUsers<model::Users>` would report `id` |
 | `UserProvider::__resolve(Container)` | `#[doc(hidden)]` trait method with a default | `laravel-rust-http-0.1.4/src/auth/mod.rs:437-438` | `src/auth.rs:195` (`TenantUsers<P>` forwards it) | `model::Users` builds itself rather than coming from the container. Without forwarding, resolving `TenantUsers<model::Users>` fails |
 | `laravel::axum` (re-export of the `axum` crate) | Public, but the re-export has no documentation | `laravel-rust-0.1.4/src/lib.rs:140` | `src/models.rs:54-55` (`TenantBound<M>` implements `FromRequestParts`), `src/auth.rs:31` (the `Auth` extractor, to log a mismatched user out) | The framework's route-model binding and `Auth` extractor are `axum` extractors; there's no framework-level trait to implement instead |
@@ -293,6 +293,105 @@ Everything else in the guide (default features off, provider method order, `Clon
 - **Console success and info messages go to standard error**, so a script that checks `tenants:doctor` output must capture `2>&1`.
 - `*.localhost` resolves to the loopback address in curl and browsers, so the example needs no `/etc/hosts` entries for `acme.localhost`.
 - **The spec's `testing` feature** wasn't built in milestone 7; it was added before publishing as `laravel_rust_tenancy::testing` (`as_tenant`, `with_tenant_database`), exercised by `tests/testing_feature.rs` and the example's `tests/tenants.rs`. The path is `laravel_rust_tenancy::testing::as_tenant`, not the spec's `tenancy::testing::as_tenant`, because `tenancy` is a module of the crate, and `as_tenant` takes anything awaitable so a model's create builder can be passed directly.
+
+## 0.1.0-beta.3: Postgres assumptions inventory (2nd December 2026)
+
+Taken before any change for MySQL and SQLite support. Line numbers are against commit `b79fd4d`.
+What replaced each assumption is recorded under "0.1.0-beta.3: what replaced them" below.
+
+### In `src/`
+
+| # | File and line | Assumption |
+|---|---|---|
+| S1 | `Cargo.toml` `[features]`; `src/lib.rs:43`, `:53`; `src/provider.rs:66` | `commands` and `migrations` (and so every console command) compile only with `postgres` |
+| S2 | `src/database.rs:69`–`:220` | The only `TenantDatabaseManager` is `PostgresDatabaseManager`: `CREATE DATABASE "x"` (`:192`), `DROP DATABASE "x" WITH (FORCE)` (`:202`), `pg_database` with `$1` (`:213`), and `NotPostgres` for any other admin connection (`:117`) |
+| S3 | `src/database.rs:35`; `src/config.rs:136`–`:137`; `src/error.rs:152`–`:153` | One database name limit, PostgreSQL's 63 bytes, for every driver |
+| S4 | `src/connections.rs:219`–`:245` | `database_of` understands PostgreSQL URLs and `Source::Postgres`; any other source falls back to the URL path or `None`, so a MySQL typed source or an SQLite file has no database name |
+| S5 | `src/connections.rs:253`–`:257` | `verify_database` runs `current_database()::text`, and returns `Ok` for SQLite without checking anything |
+| S6 | `src/connections.rs:325`–`:347` | `tenant_config` swaps the database in a URL path or in `Source::Postgres` only; there is no model of an SQLite tenant as a file in a directory |
+| S7 | `src/migrations.rs:189`–`:196`, `:215`, `:241`, `:294`–`:333` | `tenant_migrations` DDL uses `BIGSERIAL`, `TIMESTAMPTZ` and `now()`; bookkeeping uses `$1, $2`; `status` uses `to_regclass`; the lock is `pg_advisory_lock` on `typed::<Postgres>`; and the design assumes a failed migration's DDL rolls back with its transaction |
+| S8 | `src/commands.rs:28`, `:175`, `:299`, `:391` | `tenants:list`, `tenants:create-database` and `tenants:drop-database` build `PostgresDatabaseManager` directly |
+| S9 | `src/commands.rs:449`–`:457` | `tenants:doctor` reads `pg_catalog.pg_class`, `pg_namespace`, `current_schemas`, `quote_ident` and `string_agg` |
+| S10 | `src/testing.rs:5`, `:43`, `:69`, `:97` | `with_tenant_database` uses `PostgresDatabaseManager`; the doc comment's dependency line names `0.1.0-beta.1` |
+| S11 | `src/sql.rs:24`, `:346`–`:366` | `/* */` comments nest. They nest in PostgreSQL only; in MySQL and SQLite the first `*/` ends the comment |
+| S12 | `src/sql.rs:296`–`:300` | `--` always starts a comment. MySQL needs whitespace or a control character after it, and also has `#` comments |
+| S13 | `src/sql.rs:316`–`:318`, `:385`–`:410` | `$$ … $$` and `$tag$ … $tag$` are skipped as dollar-quoted bodies in every dialect. In MySQL `$` is an identifier character (`$$` is a name); in SQLite `$name` is a parameter |
+| S14 | `src/sql.rs:311`–`:314` | `"…"` is always an identifier. In MySQL it is a string unless `ANSI_QUOTES` is set; in SQLite it may fall back to a string |
+| S15 | `src/sql.rs:301`–`:304`, `:368`–`:383` | `'…'` has no backslash escapes. MySQL has them unless `NO_BACKSLASH_ESCAPES` is set |
+| S16 | `src/sql.rs` lexer | No backtick identifiers (MySQL, SQLite), no `[…]` identifiers (SQLite), no MySQL `/*! … */` and MariaDB `/*M! … */` executable comments, and no MySQL identifiers that start with a digit |
+| S17 | `src/sql.rs:76`–`:80` | Table keywords miss MySQL's `INSERT t …` and `REPLACE t …` without `INTO`, and modifiers between the verb and the table (`LOW_PRIORITY`, `HIGH_PRIORITY`, `DELAYED`, `IGNORE`, `QUICK`) |
+| S18 | `src/single_guard.rs:243`–`:260`, `:326` | `top_level_find` and `is_scoped` know `'` strings and `"` identifiers only, not backticks or brackets |
+| S19 | `src/single_guard.rs:188`–`:209` | `target_of` reads the first table after `DELETE FROM` and doesn't refuse MySQL's multi-table `DELETE FROM a, b USING …` |
+| S20 | `src/models.rs:561`–`:567` | The scoped predicate `table.column = 'key'` is valid in all three dialects; no change, but its meaning depends on the column's collation on MySQL |
+| S21 | `src/connections.rs:131`, `src/commands.rs:384`–`:393` | The central and template protections compare database names; an SQLite tenant is a file, so identity is a path |
+| S22 | `src/error.rs:325`–`:331` | `NotPostgres` is the only wrong-driver error |
+
+Not Postgres-specific, found while reading the guard for this inventory: `single_guard::check` returns early for any statement whose first word is `select`, so `SELECT 1; DELETE FROM posts` passes the single-database guard wherever the driver runs more than one statement per call (PostgreSQL's `.unprepared()` simple protocol, and SQLite, which runs every statement in a string).
+
+### In `tests/`
+
+| File | Lines | What |
+|---|---|---|
+| `tests/support/mod.rs` | 23, 36, 185, 230, 240, 281, 357 | `PostgresDatabaseManager`, a `postgres://` unreachable URL, and `pg_database` in `sweep` |
+| `tests/database.rs` | 16, 41, 44, 54, 102, 105, 170, 190, 204, 211, 218, 219, 240, 475, 545 | `current_database()::text`, `BIGSERIAL`, `$1`, `pg_sleep`, `to_regclass`, `pg_stat_activity`, `PostgresDatabaseManager` |
+| `tests/registry.rs` | 16, 212, 234, 254, 263, 278 | `PostgresDatabaseManager`, the 63-byte limit, the name `postgres` |
+| `tests/commands.rs` | 17, 55, 68, 78, 86, 271, 380 | `BIGSERIAL`, `to_regclass`, `PostgresDatabaseManager` |
+| `tests/testing_feature.rs` | 12, 22, 40, 58, 65, 101 | `BIGSERIAL`, `current_database()`, `count(*)::text`, `PostgresDatabaseManager` |
+| `tests/jobs.rs` | 62, 67, 129 | `current_database()::text`, `$N`, `TEXT` DDL |
+| `tests/review.rs` | 32, 174, 244, 249, 563, 637, 864, 869, 971, 1062 | `BIGSERIAL`, `TEXT` in a `UNIQUE` index, `current_database()`, `postgres://` URLs with `dbname`, `PostgresDatabaseManager` |
+| `tests/review2.rs` | 377, 383, 989, 1110, 1167, 1204 | `TEXT` DDL, `$N`, double-quoted identifiers in guard SQL |
+| `tests/review3.rs` | 148, 284, 292, 570, 581, 1146 | `BIGSERIAL`, `$N`, `current_database()` |
+| `tests/review3_suspicions.rs` | 75, 136, 181, 216 | a `postgres://` URL, a quoted mixed-case table, `BIGSERIAL`, the `$$ … $$` attack |
+| `tests/suspicions.rs` | 46, 49, 75 | `current_database()::text` |
+| `tests/single.rs` | 69 | `BIGSERIAL`, `TEXT` in a `UNIQUE` index |
+| `tests/auth_replay.rs` | 71, 210, 214, 221, 234 | `BIGSERIAL`, `TEXT PRIMARY KEY`, `$N` |
+| `tests/tenant_ref.rs` | 49, 108, 111, 135 | `TEXT` DDL, `$N` |
+| `tests/central_rule.rs` | 150, 152, 161 | `TEXT` DDL |
+
+## 0.1.0-beta.3: what replaced them
+
+Each assumption from the inventory above, and what replaced it on each driver.
+
+| # | PostgreSQL | MySQL | SQLite |
+|---|---|---|---|
+| S1 | `commands`, `migrations` and `testing` compile with any driver feature (`postgres`, `mysql`, `sqlite`); `default-tenant` adds the built-in model | same | same |
+| S2 | `PostgresDatabaseManager`, unchanged; `AnyDatabaseManager::from_config` picks it | `MySqlDatabaseManager`: `` CREATE/DROP DATABASE `x` ``, `information_schema.SCHEMATA` | `SqliteDatabaseManager`: `{name}.sqlite` in `sqlite_directory`, created with `O_CREAT|O_EXCL`, checked with `PRAGMA database_list`, dropped with its sidecars |
+| S3 | 63 bytes (`driver::max_database_name_len`, `TenancyConfig::database_name_for`) | 64 characters | 128 characters (a file name with room for suffixes) |
+| S4 | `PgConnectOptions` from the URL or typed source, defaulting to the user name | `MySqlConnectOptions` from the URL (percent-decoded) or typed source; no database means none | the file's stem, percent-decoded as `SQLx` decodes it |
+| S5 | `SELECT current_database()` | `SELECT DATABASE()` | `SELECT file FROM pragma_database_list WHERE name = 'main'` against the canonical path |
+| S6 | database swapped in the URL or `PgConnectOptions` | in the URL or `MySqlConnectOptions` | typed `SqliteConnectOptions` on the checked path, WAL, never create-on-open; the template must be a file URL (no memory, `ro`, `immutable`, `vfs`) |
+| S7 | unchanged SQL; `pg_advisory_lock` on a detached connection | `AUTO_INCREMENT` DDL with a `status` column; `GET_LOCK('tenancy_migrate:' + hash of DATABASE(), -1)`; a failed migration is recorded as partially applied (`PartiallyApplied`) | `AUTOINCREMENT` DDL; `BEGIN IMMEDIATE` on a lock table in `{name}.sqlite-lock` |
+| S8 | `AnyDatabaseManager` | same | same |
+| S9 | unchanged | `information_schema.TABLES`, names in backticks | `sqlite_master`, names in double quotes |
+| S10 | `AnyDatabaseManager`, through `provisioning::provision` and `deprovision`; the dependency line is generated from `CARGO_PKG_VERSION` | same | same |
+| S11 | nested `/* */` | unnested; `/*! */` and `/*M! */` read as SQL and flagged | unnested |
+| S12 | `--` | `--` before whitespace only; `#` | `--` |
+| S13 | `$1`, `$$ … $$` | `$` is an identifier character | `$name`, `:name`, `@name` are parameters |
+| S14 | identifier | read as an identifier for table detection and flagged opaque (string unless `ANSI_QUOTES`) | identifier |
+| S15 | only in `E'…'` | read both ways; tables collected under both readings, and flagged opaque | none |
+| S16 | — | backticks; digit-leading identifiers | backticks and `[…]` |
+| S17 | — | `INSERT`/`REPLACE` name tables; modifiers skipped for detection and refused for writes | `OR <conflict>` skipped for detection and refused for writes |
+| S18 | `'` and `"` | plus backticks | plus backticks and brackets |
+| S19 | a comma after the target is a multi-table write, refused | plus `UPDATE a JOIN b` writing elsewhere | same as PostgreSQL |
+| S20 | unchanged | unchanged; collation caveat documented (PAD SPACE) | unchanged |
+| S21 | names, as before | names, as before | stems, plus the path check, hard links refused, and the canonical-path verification |
+| S22 | `NotPostgres` kept | `WrongDriver`, `MixedDrivers`, `DriverNotEnabled`, `UnsupportedDriver` | plus `SqliteDirectory`, `OutsideDirectory` |
+
+The guard gaps found while reading (several statements in one call; `OR(`; `BETWEEN`; `XOR` and MySQL's `||`) are closed on every driver, from tokens rather than spaced text.
+
+### SQLite URL options in `laravel-rust` 0.1.4
+
+Read in `laravel-rust-database-0.1.4/src/db/backend.rs` (`impl Backend for sqlx::Sqlite`, `options`) and `sqlx-sqlite-0.9.1/src/options/parse.rs` (`from_db_and_params`). The framework parses an `sqlite:` URL with `SQLx`'s `FromStr`, then joins a relative file to the application's base path (not public). `SQLx` accepts exactly `mode` (`ro`, `rw`, `rwc`, `memory`), `cache` (`private`, `shared`), `immutable` and `vfs`, and errors on anything else; `:memory:` or an empty file is in memory. The package relies on none of them for tenants: tenant connections are typed options it builds, and the template is checked for `memory`, `ro`, `immutable` and `vfs`. Typed `SqliteConnectOptions` templates are refused because `SQLx` has no getters for `in_memory` or `vfs`.
+
+### Not-ready tenants: the design
+
+A one-row `tenant_provisioning` marker in each tenant database, written `provisioning` straight after creation and `ready` last, under the tenant's migration lock. Requests read it only when registering the tenant's connection (once per tenant per process, until eviction), alongside an existence check and the identity check that registration already ran. Alternatives considered:
+
+- **A column on the central tenant row.** Free to read (the finder loads the row on every request), but the package doesn't own the application's model, so it can't write the column for custom models.
+- **"Ready unless the marker says otherwise."** Keeps hand-made databases working, but leaves a window between `CREATE DATABASE` and the marker in which a request would register an empty database.
+- **Comparing `tenant_migrations` with the registered migrations.** A deploy with a new migration would make every tenant unready at once.
+
+Within one process, a connection registered by provisioning is flagged not ready in the registry until provisioning finishes, so a concurrent request can't reuse it. A database with `tenant_migrations` but no marker counts as ready, for tenants from before the marker.
 
 ## Other notes for later milestones
 

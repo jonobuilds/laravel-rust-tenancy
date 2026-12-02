@@ -13,11 +13,14 @@ use std::num::NonZeroUsize;
 
 use laravel::Application;
 use laravel::config::Env;
-use laravel_rust_tenancy::database::{PostgresDatabaseManager, TenantDatabaseManager};
+use laravel_rust_tenancy::database::{
+    AnyDatabaseManager, MySqlDatabaseManager, PostgresDatabaseManager, SqliteDatabaseManager,
+    TenantDatabaseManager,
+};
 use laravel_rust_tenancy::{
     Mode, TenancyConfig, TenancyError, TenancyServiceProvider, Tenant, tenancy,
 };
-use support::{CENTRAL, PREFIX, Team, UNREACHABLE_URL, database_app};
+use support::{CENTRAL, PREFIX, Team, database_app, unreachable_url};
 
 fn registered_tenants() -> Vec<String> {
     laravel::db::manager()
@@ -68,13 +71,16 @@ async fn single_database_mode_boots_with_unpinned_drivers() {
 
 #[laravel::test]
 async fn database_mode_boots_with_every_driver_pinned() {
-    database_app(UNREACHABLE_URL, |_| {}).boot().await.unwrap();
+    database_app(&unreachable_url(), |_| {})
+        .boot()
+        .await
+        .unwrap();
 }
 
 // Connection registration and the LRU.
 
 fn small_cache_app() -> Application {
-    database_app(UNREACHABLE_URL, |config| {
+    database_app(&unreachable_url(), |config| {
         config.connection_cache_size = NonZeroUsize::new(2).unwrap();
     })
 }
@@ -91,11 +97,13 @@ async fn run_registers_the_tenant_connection_and_switches_to_it(_app: Applicatio
     assert_eq!(registered_tenants(), ["tenant_acme"]);
     assert_eq!(laravel::db::manager().default_connection_name(), CENTRAL);
 
-    let config = laravel::db::manager().configuration("tenant_acme").unwrap();
-    let laravel::config::database::Source::Url(url) = config.source else {
-        panic!("expected a URL source");
+    let target = support::connection_target("tenant_acme");
+    let expected = if support::driver() == support::TestDriver::Sqlite {
+        format!("/{PREFIX}acme.sqlite")
+    } else {
+        format!("/{PREFIX}acme")
     };
-    assert!(url.ends_with(&format!("/{PREFIX}acme")), "{url}");
+    assert!(target.ends_with(&expected), "{target}");
 }
 
 #[laravel::test(app = small_cache_app)]
@@ -112,7 +120,7 @@ async fn idle_connections_beyond_the_cache_size_are_evicted(_app: Application) {
 }
 
 fn one_connection_app() -> Application {
-    database_app(UNREACHABLE_URL, |config| {
+    database_app(&unreachable_url(), |config| {
         config.connection_cache_size = NonZeroUsize::new(1).unwrap();
     })
 }
@@ -179,11 +187,15 @@ async fn a_tenant_cannot_take_over_a_configured_connection(_app: Application) {
     let laravel::config::database::Source::Url(url) = config.source else {
         panic!("expected a URL source");
     };
-    assert_eq!(url, UNREACHABLE_URL, "the central connection was replaced");
+    assert_eq!(
+        url,
+        unreachable_url(),
+        "the central connection was replaced"
+    );
 }
 
 fn missing_template_app() -> Application {
-    database_app(UNREACHABLE_URL, |config| {
+    database_app(&unreachable_url(), |config| {
         config.template_connection = "missing".into();
     })
 }
@@ -203,14 +215,15 @@ async fn a_missing_template_fails_closed(_app: Application) {
 }
 
 fn long_prefix_app() -> Application {
-    database_app(UNREACHABLE_URL, |config| {
-        config.database_prefix = "p".repeat(40);
+    database_app(&unreachable_url(), |config| {
+        // Long enough for every driver: PostgreSQL allows 63, MySQL 64 and SQLite 128.
+        config.database_prefix = "p".repeat(70);
     })
 }
 
 #[laravel::test(app = long_prefix_app)]
-async fn database_names_longer_than_postgres_allows_fail_closed(_app: Application) {
-    let key = "k".repeat(30);
+async fn database_names_longer_than_the_driver_allows_fail_closed(_app: Application) {
+    let key = "k".repeat(64);
     let error = tenancy::run(&Team(key), async {}).await.unwrap_err();
 
     assert!(matches!(
@@ -231,7 +244,7 @@ fn is_outside_prefix(error: &laravel::Error, expected: &str) -> bool {
 
 #[laravel::test(app = small_cache_app)]
 async fn the_manager_refuses_to_drop_databases_outside_its_prefix(_app: Application) {
-    let manager = PostgresDatabaseManager::from_config().unwrap();
+    let manager = AnyDatabaseManager::from_config().unwrap();
     assert_eq!(manager.prefix(), Some(PREFIX));
 
     for name in [
@@ -251,7 +264,7 @@ async fn the_manager_refuses_to_drop_databases_outside_its_prefix(_app: Applicat
 
 #[laravel::test(app = small_cache_app)]
 async fn a_prefixed_name_passes_the_guard_and_reaches_the_server(_app: Application) {
-    let manager = PostgresDatabaseManager::from_config().unwrap();
+    let manager = AnyDatabaseManager::from_config().unwrap();
 
     // Nothing listens at the admin URL, so the statement fails to connect, not at the guard.
     let error = manager.drop("tenancy_test_probe").await.unwrap_err();
@@ -260,7 +273,7 @@ async fn a_prefixed_name_passes_the_guard_and_reaches_the_server(_app: Applicati
 
 #[laravel::test(app = small_cache_app)]
 async fn the_manager_rejects_unsafe_names_before_the_guard(_app: Application) {
-    let manager = PostgresDatabaseManager::from_config().unwrap();
+    let manager = AnyDatabaseManager::from_config().unwrap();
 
     let error = manager
         .drop("tenancy_test_\"; DROP DATABASE postgres; --")
@@ -275,10 +288,21 @@ async fn the_manager_rejects_unsafe_names_before_the_guard(_app: Application) {
 #[laravel::test(app = small_cache_app)]
 async fn an_empty_prefix_restriction_is_refused(_app: Application) {
     let admin = laravel::db::connection(CENTRAL).unwrap();
-    let error = PostgresDatabaseManager::new(admin)
-        .unwrap()
-        .restrict_to_prefix("")
-        .unwrap_err();
+    let error = match support::driver() {
+        support::TestDriver::Postgres => PostgresDatabaseManager::new(admin)
+            .unwrap()
+            .restrict_to_prefix("")
+            .map(drop),
+        support::TestDriver::MySql => MySqlDatabaseManager::new(admin)
+            .unwrap()
+            .restrict_to_prefix("")
+            .map(drop),
+        support::TestDriver::Sqlite => SqliteDatabaseManager::new(support::sqlite_dir())
+            .unwrap()
+            .restrict_to_prefix("")
+            .map(drop),
+    }
+    .unwrap_err();
 
     assert!(matches!(
         error.downcast_ref(),

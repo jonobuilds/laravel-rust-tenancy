@@ -336,7 +336,7 @@ fn tokens_app() -> Application {
 async fn unchecked_update_is_refused() -> bool {
     laravel::db::default_connection()
         .unwrap()
-        .query("UPDATE posts SET title = 'taken' WHERE id = 1")
+        .query(support::q("UPDATE posts SET title = 'taken' WHERE id = 1"))
         .statement()
         .await
         .is_err_and(|error| {
