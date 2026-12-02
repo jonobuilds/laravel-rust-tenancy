@@ -149,11 +149,13 @@ pub enum TenancyError {
         prefix: String,
     },
 
-    /// A tenant database name would be longer than PostgreSQL allows.
-    #[error("tenant database name `{name}` is longer than 63 bytes")]
+    /// A tenant database name would be longer than the tenant driver allows.
+    #[error("tenant database name `{name}` is longer than {limit} bytes")]
     DatabaseNameTooLong {
         /// The name that was too long.
         name: String,
+        /// The driver's limit.
+        limit: usize,
     },
 
     /// A database manager refused to touch a database outside its prefix.
@@ -322,6 +324,79 @@ pub enum TenancyError {
     )]
     NoTenancyDecision,
 
+    /// An operation for one driver was given a connection to another.
+    #[error("connection `{connection}` isn't {expected}; {operation} needs {expected}")]
+    WrongDriver {
+        /// The connection's name.
+        connection: String,
+        /// What needed the driver.
+        operation: &'static str,
+        /// The driver it needed.
+        expected: &'static str,
+    },
+
+    /// In database-per-tenant mode, the central and template connections use different drivers.
+    #[error(
+        "the central connection uses {central} but the template connection uses {tenant}; mixed central and tenant drivers aren't supported"
+    )]
+    MixedDrivers {
+        /// The central connection's driver.
+        central: String,
+        /// The template connection's driver.
+        tenant: String,
+    },
+
+    /// A connection uses a driver this build of the package wasn't compiled for.
+    #[error(
+        "connection `{connection}` uses {driver}; enable the `{feature}` feature of laravel-rust-tenancy"
+    )]
+    DriverNotEnabled {
+        /// The connection's name.
+        connection: String,
+        /// Its driver.
+        driver: String,
+        /// The package feature that enables it.
+        feature: &'static str,
+    },
+
+    /// A connection uses a driver the package doesn't support, such as MariaDB.
+    #[error("connection `{connection}` uses {driver}, which laravel-rust-tenancy doesn't support")]
+    UnsupportedDriver {
+        /// The connection's name.
+        connection: String,
+        /// Its driver.
+        driver: String,
+    },
+
+    /// SQLite tenants need [`TenancyConfig::sqlite_directory`](crate::TenancyConfig::sqlite_directory),
+    /// and it isn't usable.
+    #[error("`TenancyConfig::sqlite_directory` {reason}")]
+    SqliteDirectory {
+        /// What's wrong with it.
+        reason: String,
+    },
+
+    /// An SQLite tenant file doesn't resolve to a regular file inside the configured directory,
+    /// such as a symlink, or a path that leaves it.
+    #[error("refusing to use `{path}`: it isn't a regular file inside `{directory}`")]
+    OutsideDirectory {
+        /// The path that was refused.
+        path: String,
+        /// The configured directory.
+        directory: String,
+    },
+
+    /// A tenant migration failed on a driver that can't roll back schema changes (MySQL), so
+    /// some of its changes may have been applied. It's reported, and later runs refuse to
+    /// continue, until it's repaired by hand and its row in `tenant_migrations` is deleted.
+    #[error(
+        "tenant migration `{migration}` is partially applied: it failed on a database that can't roll back schema changes; repair the schema by hand, then delete its row from `tenant_migrations`"
+    )]
+    PartiallyApplied {
+        /// The migration's name.
+        migration: String,
+    },
+
     /// A PostgreSQL-only operation was given a connection to another database.
     #[error("connection `{connection}` isn't PostgreSQL; {operation} needs PostgreSQL")]
     NotPostgres {
@@ -382,7 +457,14 @@ impl TenancyError {
             | Self::TenantIsCentral { .. }
             | Self::DatabaseMismatch { .. }
             | Self::ChunkOutOfOrder { .. }
-            | Self::NotPostgres { .. } => StatusCode::INTERNAL_SERVER_ERROR,
+            | Self::NotPostgres { .. }
+            | Self::WrongDriver { .. }
+            | Self::MixedDrivers { .. }
+            | Self::DriverNotEnabled { .. }
+            | Self::UnsupportedDriver { .. }
+            | Self::SqliteDirectory { .. }
+            | Self::OutsideDirectory { .. }
+            | Self::PartiallyApplied { .. } => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 

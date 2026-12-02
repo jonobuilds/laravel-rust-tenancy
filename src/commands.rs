@@ -25,7 +25,7 @@ use laravel::container::Inject;
 
 use crate::config::with_config;
 use crate::connections::TenantConnections;
-use crate::database::{PostgresDatabaseManager, TenantDatabaseManager};
+use crate::database::{AnyDatabaseManager, TenantDatabaseManager};
 use crate::migrations::{MigrationStatus, TenantMigrations};
 use crate::{TenancyError, TenantEntry, TenantKey, Tenants};
 
@@ -154,7 +154,7 @@ fn require_database_mode(command: &'static str) -> laravel::Result<()> {
 }
 
 fn database_name(key: &TenantKey) -> laravel::Result<String> {
-    with_config(|config| config.database_name(key))?
+    with_config(|config| crate::driver::database_name(config, key))?
 }
 
 async fn tenant_migrations() -> laravel::Result<Arc<TenantMigrations>> {
@@ -172,7 +172,7 @@ pub struct ListTenants {
 #[command]
 impl ListTenants {
     async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
-        let manager = PostgresDatabaseManager::from_config()?;
+        let manager = AnyDatabaseManager::from_config()?;
         let mut targets = Targets::new(&tenants, &self.selection)?;
         let mut rows = Vec::new();
         while let Some(chunk) = targets.next_chunk().await? {
@@ -296,7 +296,7 @@ pub struct CreateTenantDatabases {
 impl CreateTenantDatabases {
     async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
         require_database_mode("tenants:create-database")?;
-        let manager = PostgresDatabaseManager::from_config()?;
+        let manager = AnyDatabaseManager::from_config()?;
         let migrations = if self.migrate {
             Some(tenant_migrations().await?)
         } else {
@@ -388,7 +388,7 @@ impl DropTenantDatabase {
             }
         };
 
-        let manager = PostgresDatabaseManager::from_config()?;
+        let manager = AnyDatabaseManager::from_config()?;
         if !manager.exists(&database).await? {
             console.info(format!("{key}: database {database} doesn't exist."));
             return Ok(0);
@@ -431,10 +431,7 @@ impl Doctor {
                 .iter()
                 .map(|table| table.to_ascii_lowercase())
                 .collect();
-            let central = config
-                .central_connection
-                .clone()
-                .unwrap_or_else(|| laravel::config().database.default.clone());
+            let central = crate::driver::central_connection_name(config);
             (tables, shared, central)
         })?;
         tables.sort();
@@ -447,19 +444,7 @@ impl Doctor {
             // Match names as the guards do, ignoring case, so a central table created as
             // `"Notes"` is found for a declared `notes`. Only schemas on the search path count,
             // as for an unqualified name in a query.
-            let found = connection
-                .query(
-                    "SELECT string_agg(quote_ident(c.relname), ', ' ORDER BY c.relname) \
-                     FROM pg_catalog.pg_class c \
-                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-                     WHERE lower(c.relname) = lower($1) \
-                     AND n.nspname = ANY (current_schemas(false)) \
-                     AND c.relkind IN ('r', 'p', 'v', 'm', 'f')",
-                )
-                .bind(table.as_str())
-                .scalar::<Option<String>>()
-                .await?
-                .flatten();
+            let found = central_table_matches(&connection, table).await?;
             let Some(found) = found else {
                 continue;
             };
@@ -503,4 +488,40 @@ impl Doctor {
             Ok(1)
         }
     }
+}
+
+/// The central database's tables (and views) whose name matches `table` ignoring case, joined
+/// with `, `, or `None`. Matched as the guards match, so a central `"Notes"` is found for a
+/// declared `notes`. On PostgreSQL only schemas on the search path count, as for an unqualified
+/// name in a query; on MySQL, the connection's database; on SQLite, the `main` database.
+async fn central_table_matches(
+    connection: &laravel::db::AnyConnection,
+    table: &str,
+) -> laravel::Result<Option<String>> {
+    use laravel::db::Driver;
+    let sql = match connection.driver() {
+        Driver::Postgres => {
+            "SELECT string_agg(quote_ident(c.relname), ', ' ORDER BY c.relname) \
+             FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE lower(c.relname) = lower($1) \
+             AND n.nspname = ANY (current_schemas(false)) \
+             AND c.relkind IN ('r', 'p', 'v', 'm', 'f')"
+        }
+        Driver::MySql | Driver::MariaDb => {
+            "SELECT GROUP_CONCAT(TABLE_NAME ORDER BY TABLE_NAME SEPARATOR ', ') \
+             FROM information_schema.TABLES \
+             WHERE TABLE_SCHEMA = DATABASE() AND LOWER(TABLE_NAME) = LOWER(?)"
+        }
+        Driver::Sqlite => {
+            "SELECT group_concat(name, ', ') FROM (SELECT name FROM sqlite_master \
+             WHERE type IN ('table', 'view') AND lower(name) = lower(?) ORDER BY name)"
+        }
+    };
+    Ok(connection
+        .query(sql)
+        .bind(table)
+        .scalar::<Option<String>>()
+        .await?
+        .flatten())
 }

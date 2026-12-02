@@ -1,0 +1,142 @@
+//! Tenant databases on a MySQL server.
+
+use laravel::db::sqlx::AssertSqlSafe;
+use laravel::db::{AnyConnection, Driver};
+
+use super::{TenantDatabaseManager, check_database_name, check_prefix};
+use crate::config::{check_database_prefix, with_config};
+use crate::{TenancyConfig, TenancyError};
+
+/// Creates and drops tenant databases on a MySQL server.
+///
+/// The manager runs `CREATE DATABASE` and `DROP DATABASE` through an admin connection, and
+/// checks existence in `information_schema.SCHEMATA`. Database names are validated before any SQL
+/// is built: 1 to 64 ASCII letters, digits, `_` or `-`, which MySQL's backtick quoting can't
+/// escape from.
+///
+/// **When a prefix is set, the manager refuses to create or drop any database whose name doesn't
+/// start with it**, before running any SQL. [`from_config`](Self::from_config) sets the prefix to
+/// [`TenancyConfig::database_prefix`].
+///
+/// ```no_run
+/// use laravel_rust_tenancy::database::{MySqlDatabaseManager, TenantDatabaseManager};
+///
+/// # async fn example() -> laravel::Result<()> {
+/// let manager = MySqlDatabaseManager::from_config()?;
+///
+/// manager.create("tenant_acme").await?;
+/// assert!(manager.exists("tenant_acme").await?);
+///
+/// // Refused before any SQL runs: the name is outside the `tenant_` prefix.
+/// assert!(manager.drop("mysql").await.is_err());
+/// # Ok(()) }
+/// ```
+#[derive(Debug, Clone)]
+pub struct MySqlDatabaseManager {
+    admin: AnyConnection,
+    prefix: Option<String>,
+}
+
+impl MySqlDatabaseManager {
+    /// A manager that runs its statements on `admin`, with no prefix restriction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TenancyError::WrongDriver`] when `admin` isn't a MySQL connection. MariaDB is
+    /// refused too: the package doesn't support it.
+    pub fn new(admin: AnyConnection) -> laravel::Result<Self> {
+        if admin.driver() != Driver::MySql {
+            return Err(TenancyError::WrongDriver {
+                connection: admin.name().to_owned(),
+                operation: "`MySqlDatabaseManager`",
+                expected: "MySQL",
+            }
+            .into_error());
+        }
+
+        Ok(Self {
+            admin: admin.outside_transaction(),
+            prefix: None,
+        })
+    }
+
+    /// A manager for the application's central connection, restricted to
+    /// [`TenancyConfig::database_prefix`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the package isn't configured, the central connection isn't defined
+    /// or isn't MySQL, or the prefix is empty or invalid.
+    ///
+    /// # Panics
+    ///
+    /// Panics outside a Laravel application context.
+    pub fn from_config() -> laravel::Result<Self> {
+        let (central, prefix) = with_config(|config: &TenancyConfig| {
+            (
+                crate::driver::central_connection_name(config),
+                config.database_prefix.clone(),
+            )
+        })?;
+        Self::new(laravel::db::connection(&central)?)?.restrict_to_prefix(prefix)
+    }
+
+    /// Refuse to create or drop any database whose name doesn't start with `prefix`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TenancyError::InvalidDatabasePrefix`] when `prefix` is empty or isn't ASCII
+    /// letters, digits and `_`.
+    pub fn restrict_to_prefix(mut self, prefix: impl Into<String>) -> laravel::Result<Self> {
+        let prefix = prefix.into();
+        check_database_prefix(&prefix)?;
+        if prefix.is_empty() {
+            return Err(TenancyError::InvalidDatabasePrefix { prefix }.into_error());
+        }
+        self.prefix = Some(prefix);
+        Ok(self)
+    }
+
+    /// The prefix the manager is restricted to, if any.
+    #[must_use]
+    pub fn prefix(&self) -> Option<&str> {
+        self.prefix.as_deref()
+    }
+
+    fn check(&self, action: &'static str, database: &str) -> laravel::Result<()> {
+        check_database_name(database, Driver::MySql)?;
+        check_prefix(action, database, self.prefix.as_deref())
+    }
+}
+
+impl TenantDatabaseManager for MySqlDatabaseManager {
+    async fn create(&self, database: &str) -> laravel::Result<()> {
+        self.check("create", database)?;
+        // The name is ASCII letters, digits, `_` and `-`, so backtick quoting can't be escaped.
+        self.admin
+            .query(AssertSqlSafe(format!("CREATE DATABASE `{database}`")))
+            .unprepared()
+            .await?;
+        Ok(())
+    }
+
+    async fn drop(&self, database: &str) -> laravel::Result<()> {
+        self.check("drop", database)?;
+        self.admin
+            .query(AssertSqlSafe(format!("DROP DATABASE `{database}`")))
+            .unprepared()
+            .await?;
+        Ok(())
+    }
+
+    async fn exists(&self, database: &str) -> laravel::Result<bool> {
+        check_database_name(database, Driver::MySql)?;
+        let found = self
+            .admin
+            .query("SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ?")
+            .bind(database)
+            .scalar::<i64>()
+            .await?;
+        Ok(found.unwrap_or(0) > 0)
+    }
+}

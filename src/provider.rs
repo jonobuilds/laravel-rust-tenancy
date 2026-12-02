@@ -63,7 +63,7 @@ impl ServiceProvider for TenancyServiceProvider {
                 )?))
             });
 
-        #[cfg(feature = "postgres")]
+        #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
         app.commands()
             .add::<crate::commands::ListTenants>()
             .add::<crate::commands::MigrateTenants>()
@@ -80,16 +80,17 @@ impl ServiceProvider for TenancyServiceProvider {
             return Ok(());
         };
         let manager = app.resolve::<laravel::db::DatabaseManager>().await?;
+        let central = tenancy
+            .central_connection
+            .clone()
+            .unwrap_or_else(|| app.config().database.default.clone());
+        crate::driver::check_drivers(&manager, &central, &tenancy)?;
         match tenancy.mode {
             Mode::SingleDatabase => {
                 manager
                     .before_executing(|query| crate::single_guard::check(&query.sql, query.driver));
             }
             Mode::Database => {
-                let central = tenancy
-                    .central_connection
-                    .clone()
-                    .unwrap_or_else(|| app.config().database.default.clone());
                 let guard = crate::central_guard::CentralGuard::new(&tenancy, central);
                 let connections: std::sync::Arc<TenantConnections> =
                     app.resolve::<TenantConnections>().await?;

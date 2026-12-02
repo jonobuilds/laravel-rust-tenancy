@@ -1,0 +1,281 @@
+//! Creating and dropping tenant databases, on PostgreSQL, MySQL or SQLite.
+//!
+//! [`AnyDatabaseManager::from_config`] picks the manager for the template connection's driver,
+//! restricted to [`TenancyConfig::database_prefix`](crate::TenancyConfig::database_prefix). The
+//! package's console commands, `Tenants::provision` and the testing
+//! helpers all use it.
+
+use std::future::Future;
+
+use laravel::db::Driver;
+
+use crate::TenancyError;
+
+/// Creates, drops and checks tenant databases.
+///
+/// The shipped implementations are [`PostgresDatabaseManager`], [`MySqlDatabaseManager`] and
+/// [`SqliteDatabaseManager`], each behind its driver's feature, and [`AnyDatabaseManager`], which
+/// holds whichever one the application's template connection needs.
+pub trait TenantDatabaseManager: Send + Sync + 'static {
+    /// Create the database `database`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the name is refused or the database can't be created, including
+    /// when it already exists.
+    fn create(&self, database: &str) -> impl Future<Output = laravel::Result<()>> + Send;
+
+    /// Drop the database `database`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the name is refused or the database can't be dropped, including
+    /// when it doesn't exist.
+    fn drop(&self, database: &str) -> impl Future<Output = laravel::Result<()>> + Send;
+
+    /// Whether the database `database` exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the name is invalid or the server can't be queried.
+    fn exists(&self, database: &str) -> impl Future<Output = laravel::Result<bool>> + Send;
+}
+
+/// Check that `database` is a name the package may build SQL or a file name from: 1 to the
+/// driver's limit of ASCII letters, digits, `_` or `-`. No quote, separator, `.` or space can get
+/// through, so quoting the name can't be escaped and it can't leave a directory.
+pub(crate) fn check_database_name(database: &str, driver: Driver) -> laravel::Result<()> {
+    let valid = (1..=crate::driver::max_database_name_len(driver)).contains(&database.len())
+        && database
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
+    if valid {
+        Ok(())
+    } else {
+        Err(TenancyError::InvalidDatabaseName {
+            name: database.chars().take(128).collect(),
+        }
+        .into_error())
+    }
+}
+
+/// Check that `database` starts with `prefix`, when a prefix is set.
+pub(crate) fn check_prefix(
+    action: &'static str,
+    database: &str,
+    prefix: Option<&str>,
+) -> laravel::Result<()> {
+    match prefix {
+        Some(prefix) if !database.starts_with(prefix) => Err(TenancyError::OutsidePrefix {
+            action,
+            database: database.to_owned(),
+            prefix: prefix.to_owned(),
+        }
+        .into_error()),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(feature = "mysql")]
+mod mysql;
+#[cfg(feature = "postgres")]
+mod postgres;
+#[cfg(feature = "sqlite")]
+pub(crate) mod sqlite;
+
+#[cfg(feature = "mysql")]
+pub use self::mysql::MySqlDatabaseManager;
+#[cfg(feature = "postgres")]
+pub use self::postgres::PostgresDatabaseManager;
+#[cfg(feature = "sqlite")]
+pub use self::sqlite::SqliteDatabaseManager;
+
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
+pub use self::any::AnyDatabaseManager;
+
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
+mod any {
+    use laravel::db::Driver;
+
+    use super::TenantDatabaseManager;
+    use crate::TenancyError;
+    use crate::config::with_config;
+
+    /// The tenant database manager for the application's tenant driver: the template
+    /// connection's. Build it with [`from_config`](Self::from_config).
+    ///
+    /// ```no_run
+    /// use laravel_rust_tenancy::database::{AnyDatabaseManager, TenantDatabaseManager};
+    ///
+    /// # async fn example() -> laravel::Result<()> {
+    /// let manager = AnyDatabaseManager::from_config()?;
+    ///
+    /// if !manager.exists("tenant_acme").await? {
+    ///     manager.create("tenant_acme").await?;
+    /// }
+    /// # Ok(()) }
+    /// ```
+    #[derive(Debug, Clone)]
+    #[non_exhaustive]
+    pub enum AnyDatabaseManager {
+        /// A PostgreSQL server.
+        #[cfg(feature = "postgres")]
+        Postgres(super::PostgresDatabaseManager),
+        /// A MySQL server.
+        #[cfg(feature = "mysql")]
+        MySql(super::MySqlDatabaseManager),
+        /// SQLite files in a directory.
+        #[cfg(feature = "sqlite")]
+        Sqlite(super::SqliteDatabaseManager),
+    }
+
+    impl AnyDatabaseManager {
+        /// The manager for the template connection's driver, restricted to
+        /// [`TenancyConfig::database_prefix`](crate::TenancyConfig::database_prefix). PostgreSQL
+        /// and MySQL run their statements on the central connection; SQLite works in
+        /// [`TenancyConfig::sqlite_directory`](crate::TenancyConfig::sqlite_directory).
+        ///
+        /// # Errors
+        ///
+        /// Returns an error when the package isn't configured, the template connection isn't
+        /// defined, its driver isn't enabled in this build, or the driver's manager can't be
+        /// built from the configuration.
+        ///
+        /// # Panics
+        ///
+        /// Panics outside a Laravel application context.
+        pub fn from_config() -> laravel::Result<Self> {
+            let config = with_config(Clone::clone)?;
+            let driver = crate::driver::tenant_driver(&config)?;
+            match driver {
+                #[cfg(feature = "postgres")]
+                Driver::Postgres => Ok(Self::Postgres(
+                    super::PostgresDatabaseManager::from_config()?,
+                )),
+                #[cfg(feature = "mysql")]
+                Driver::MySql => Ok(Self::MySql(super::MySqlDatabaseManager::from_config()?)),
+                #[cfg(feature = "sqlite")]
+                Driver::Sqlite => Ok(Self::Sqlite(super::SqliteDatabaseManager::from_config()?)),
+                other => Err(TenancyError::DriverNotEnabled {
+                    connection: config.template_connection.clone(),
+                    driver: other.to_string(),
+                    feature: crate::driver::feature(other),
+                }
+                .into_error()),
+            }
+        }
+
+        /// The driver the manager is for.
+        #[must_use]
+        pub const fn driver(&self) -> Driver {
+            match self {
+                #[cfg(feature = "postgres")]
+                Self::Postgres(_) => Driver::Postgres,
+                #[cfg(feature = "mysql")]
+                Self::MySql(_) => Driver::MySql,
+                #[cfg(feature = "sqlite")]
+                Self::Sqlite(_) => Driver::Sqlite,
+            }
+        }
+
+        /// The prefix the manager is restricted to, if any.
+        #[must_use]
+        pub fn prefix(&self) -> Option<&str> {
+            match self {
+                #[cfg(feature = "postgres")]
+                Self::Postgres(manager) => manager.prefix(),
+                #[cfg(feature = "mysql")]
+                Self::MySql(manager) => manager.prefix(),
+                #[cfg(feature = "sqlite")]
+                Self::Sqlite(manager) => manager.prefix(),
+            }
+        }
+    }
+
+    impl TenantDatabaseManager for AnyDatabaseManager {
+        async fn create(&self, database: &str) -> laravel::Result<()> {
+            match self {
+                #[cfg(feature = "postgres")]
+                Self::Postgres(manager) => manager.create(database).await,
+                #[cfg(feature = "mysql")]
+                Self::MySql(manager) => manager.create(database).await,
+                #[cfg(feature = "sqlite")]
+                Self::Sqlite(manager) => manager.create(database).await,
+            }
+        }
+
+        async fn drop(&self, database: &str) -> laravel::Result<()> {
+            match self {
+                #[cfg(feature = "postgres")]
+                Self::Postgres(manager) => manager.drop(database).await,
+                #[cfg(feature = "mysql")]
+                Self::MySql(manager) => manager.drop(database).await,
+                #[cfg(feature = "sqlite")]
+                Self::Sqlite(manager) => manager.drop(database).await,
+            }
+        }
+
+        async fn exists(&self, database: &str) -> laravel::Result<bool> {
+            match self {
+                #[cfg(feature = "postgres")]
+                Self::Postgres(manager) => manager.exists(database).await,
+                #[cfg(feature = "mysql")]
+                Self::MySql(manager) => manager.exists(database).await,
+                #[cfg(feature = "sqlite")]
+                Self::Sqlite(manager) => manager.exists(database).await,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::check_database_prefix;
+
+    #[test]
+    fn names_are_validated() {
+        for driver in [Driver::Postgres, Driver::MySql, Driver::Sqlite] {
+            assert!(check_database_name("tenancy_test_acme-1", driver).is_ok());
+            for name in [
+                "",
+                "a\"b",
+                "a`b",
+                "a b",
+                "a;b",
+                "a/b",
+                "..",
+                "a.b",
+                "a\\b",
+                "ténant",
+                &"a".repeat(129),
+            ] {
+                assert!(
+                    check_database_name(name, driver).is_err(),
+                    "{name:?} passed"
+                );
+            }
+        }
+        assert!(check_database_name(&"a".repeat(64), Driver::Postgres).is_err());
+        assert!(check_database_name(&"a".repeat(64), Driver::MySql).is_ok());
+        assert!(check_database_name(&"a".repeat(65), Driver::MySql).is_err());
+    }
+
+    #[test]
+    fn the_prefix_guard_refuses_names_outside_it() {
+        let error = check_prefix("drop", "postgres", Some("tenancy_test_")).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(TenancyError::OutsidePrefix { action: "drop", .. })
+        ));
+        assert!(check_prefix("drop", "tenancy_test_a", Some("tenancy_test_")).is_ok());
+        assert!(check_prefix("drop", "anything", None).is_ok());
+    }
+
+    #[test]
+    fn prefixes_are_validated() {
+        assert!(check_database_prefix("tenancy_test_").is_ok());
+        assert!(check_database_prefix("bad-prefix").is_err());
+        assert!(check_database_prefix("bad\"").is_err());
+    }
+}

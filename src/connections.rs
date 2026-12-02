@@ -82,16 +82,18 @@ impl TenantConnections {
         let template = manager
             .configuration(&config.template_connection)
             .map_err(|_| unsupported(config, "it isn't defined"))?;
-        let database = config.database_name(key)?;
+        let driver = crate::driver::tenant_driver(config)?;
+        let database = config.database_name_for(key, driver)?;
         if central_database(config).as_deref() == Some(database.as_str()) {
             return Err(TenancyError::TenantIsCentral { database }.into_error());
         }
-        let tenant = tenant_config(template, &database, config)?;
+        let target = Target::new(driver, &database, config)?;
+        let tenant = tenant_config(template, &target, config)?;
         if config.verify_tenant_database {
             // Boxed: the query's future is large, and `tenancy::run` holds this one.
             Box::pin(verify_database(
                 &manager.connect(tenant.clone())?,
-                &database,
+                &target.expected,
             ))
             .await?;
         }
@@ -214,7 +216,10 @@ pub(crate) fn tenant_connection_in_use() -> Option<String> {
     is_tenant.then_some(name)
 }
 
-/// A connection's database name, as the driver reads it from its configuration.
+/// A connection's database name, as the driver reads it from its configuration. For SQLite it's
+/// the file's name without its extension, so `tenant_acme.sqlite` is `tenant_acme`: the central
+/// and template protections then compare it like a server's database name, which errs on the
+/// side of refusing (two files of the same name in different directories count as the same).
 pub(crate) fn database_of(connection: &str) -> Option<String> {
     let source = laravel::db::manager()
         .configuration(connection)
@@ -226,14 +231,43 @@ pub(crate) fn database_of(connection: &str) -> Option<String> {
             &url.parse::<laravel::db::sqlx::postgres::PgConnectOptions>()
                 .ok()?,
         )),
+        #[cfg(feature = "mysql")]
+        Source::Url(url) if url.starts_with("mysql:") => url
+            .parse::<laravel::db::sqlx::mysql::MySqlConnectOptions>()
+            .ok()?
+            .get_database()
+            .map(str::to_owned),
+        Source::Url(url) if url.starts_with("sqlite:") => {
+            let rest = url
+                .strip_prefix("sqlite://")
+                .or_else(|| url.strip_prefix("sqlite:"))?;
+            let file = rest.split_once('?').map_or(rest, |(file, _)| file);
+            sqlite_stem(std::path::Path::new(file))
+        }
         Source::Url(url) => {
             let url = url::Url::parse(&url).ok()?;
             Some(url.path().trim_start_matches('/').to_owned()).filter(|name| !name.is_empty())
         }
         #[cfg(feature = "postgres")]
         Source::Postgres(options) => Some(postgres_database(&options)),
+        #[cfg(feature = "mysql")]
+        Source::MySql(options) => options.get_database().map(str::to_owned),
+        #[cfg(feature = "sqlite")]
+        Source::Sqlite(options) => sqlite_stem(options.get_filename()),
+        #[allow(
+            unreachable_patterns,
+            reason = "reachable with other drivers' features"
+        )]
         _ => None,
     }
+}
+
+/// An SQLite file's name without its extension; `None` for an in-memory database.
+fn sqlite_stem(path: &std::path::Path) -> Option<String> {
+    if path.as_os_str().is_empty() || path == std::path::Path::new(":memory:") {
+        return None;
+    }
+    Some(path.file_stem()?.to_str()?.to_owned())
 }
 
 /// The database PostgreSQL connects to with `options`: the one named, or, when none is (as in
@@ -246,6 +280,60 @@ fn postgres_database(options: &laravel::db::sqlx::postgres::PgConnectOptions) ->
         .to_owned()
 }
 
+/// Where a tenant connection points, per driver.
+struct Target {
+    driver: Driver,
+    /// The tenant database's name.
+    database: String,
+    /// What the server must report for the connection: the database name, or for SQLite the
+    /// file's canonical path.
+    expected: String,
+    /// For SQLite, the checked path of the tenant's file.
+    #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+    path: Option<std::path::PathBuf>,
+}
+
+impl Target {
+    fn new(driver: Driver, database: &str, config: &TenancyConfig) -> laravel::Result<Self> {
+        match driver {
+            #[cfg(feature = "sqlite")]
+            Driver::Sqlite => {
+                use crate::database::sqlite;
+                let directory = config
+                    .sqlite_directory
+                    .as_deref()
+                    .ok_or_else(|| unsupported(config, "SQLite tenants need `sqlite_directory`"))?;
+                let directory = sqlite::canonical_directory(directory)?;
+                let path = sqlite::checked_file(&directory, &sqlite::file_name(database, ""))?;
+                let expected = path
+                    .to_str()
+                    .ok_or_else(|| unsupported(config, "the tenant path isn't valid UTF-8"))?
+                    .to_owned();
+                Ok(Self {
+                    driver,
+                    database: database.to_owned(),
+                    expected,
+                    path: Some(path),
+                })
+            }
+            _ => {
+                if !crate::driver::enabled(driver) {
+                    return Err(unsupported(
+                        config,
+                        "its driver isn't enabled in laravel-rust-tenancy",
+                    ));
+                }
+                Ok(Self {
+                    driver,
+                    database: database.to_owned(),
+                    expected: database.to_owned(),
+                    path: None,
+                })
+            }
+        }
+    }
+}
+
 /// Fail unless `connection` reaches `expected`, as the server reports it.
 async fn verify_database(
     connection: &laravel::db::AnyConnection,
@@ -254,7 +342,8 @@ async fn verify_database(
     let sql = match connection.driver() {
         Driver::Postgres => "SELECT current_database()::text",
         Driver::MySql | Driver::MariaDb => "SELECT DATABASE()",
-        Driver::Sqlite => return Ok(()),
+        // The canonical path of the file SQLite opened for `main`.
+        Driver::Sqlite => "SELECT file FROM pragma_database_list WHERE name = 'main'",
     };
     let actual = connection.query(sql).scalar::<String>().await;
     connection.close().await;
@@ -316,10 +405,11 @@ fn evict(state: &mut State, capacity: usize) -> Vec<String> {
     evicted
 }
 
-/// The template's configuration with its database swapped for `database`.
+/// The template's configuration pointed at the tenant's database: the database swapped in a
+/// server URL or typed options, or for SQLite, the tenant's checked file.
 fn tenant_config(
     mut template: ConnectionConfig,
-    database: &str,
+    target: &Target,
     config: &TenancyConfig,
 ) -> laravel::Result<ConnectionConfig> {
     // A reader or writer endpoint has its own URL, which would still point at the template's
@@ -331,16 +421,29 @@ fn tenant_config(
         ));
     }
 
-    template.source = match template.source {
-        Source::Url(url) => Source::Url(
+    let database = target.database.as_str();
+    template.source = match (target.driver, template.source) {
+        #[cfg(feature = "sqlite")]
+        (Driver::Sqlite, source) => {
+            crate::database::sqlite::check_template_source(&source)
+                .map_err(|reason| unsupported(config, reason))?;
+            let path = target.path.as_deref().expect("an SQLite target has a path");
+            crate::database::sqlite::tenant_source(path)
+        }
+        (_, Source::Url(url)) if url.starts_with("sqlite:") => {
+            return Err(unsupported(config, "its URL doesn't match its driver"));
+        }
+        (_, Source::Url(url)) => Source::Url(
             with_database(&url, database).map_err(|reason| unsupported(config, reason))?,
         ),
         #[cfg(feature = "postgres")]
-        Source::Postgres(options) => Source::Postgres(options.database(database)),
+        (_, Source::Postgres(options)) => Source::Postgres(options.database(database)),
+        #[cfg(feature = "mysql")]
+        (_, Source::MySql(options)) => Source::MySql(options.database(database)),
         _ => {
             return Err(unsupported(
                 config,
-                "only URL and PostgreSQL sources are supported",
+                "only URL and typed PostgreSQL or MySQL sources are supported",
             ));
         }
     };

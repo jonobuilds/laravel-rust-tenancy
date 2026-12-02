@@ -9,8 +9,20 @@
 //!   central migrations;
 //! - run forward only, in name order, each in its own transaction together with its row in the
 //!   tenant database's `tenant_migrations` table;
-//! - run while holding a PostgreSQL advisory lock in the tenant database, so concurrent runs
-//!   against one tenant take turns.
+//! - run while holding a per-tenant lock, so concurrent runs against one tenant take turns: a
+//!   PostgreSQL advisory lock, a MySQL `GET_LOCK` named after the database, or on SQLite a
+//!   `BEGIN IMMEDIATE` transaction on a lock table in a lock file beside the tenant's file.
+//!
+//! # MySQL can't roll back schema changes
+//!
+//! MySQL commits implicitly around `CREATE`, `ALTER` and `DROP`, so a migration that fails after
+//! its first schema change leaves that change applied. On MySQL the migrator records a
+//! migration as `running` before it starts and `applied` only when it finishes. A migration that
+//! failed stays recorded as not applied, and [`TenantMigrations::status`] reports it as
+//! [partially applied](MigrationStatus::partially_applied), never as pending or clean. Later runs
+//! refuse to go past it with [`TenancyError::PartiallyApplied`]
+//! until someone repairs the schema and deletes its row from `tenant_migrations`. On PostgreSQL
+//! and SQLite a failed migration rolls back with its record, and the next run retries it.
 //!
 //! ```
 //! use laravel::db::AnyTransaction;
@@ -39,7 +51,9 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 
-use laravel::db::{AnyConnection, AnyTransaction};
+use laravel::db::{AnyConnection, AnyTransaction, Driver};
+
+use crate::TenancyError;
 
 /// The future a tenant migration step returns.
 pub type MigrationFuture<'a> = Pin<Box<dyn Future<Output = laravel::Result<()>> + Send + 'a>>;
@@ -79,8 +93,8 @@ macro_rules! tenant_migration {
 /// The table in each tenant database that records which tenant migrations have run.
 pub const TABLE: &str = "tenant_migrations";
 
-/// The advisory lock key the migrator holds in a tenant database. Advisory locks are scoped to
-/// their database, so each tenant has its own lock.
+/// The PostgreSQL advisory lock key the migrator holds in a tenant database. Advisory locks are
+/// scoped to their database, so each tenant has its own lock.
 pub const LOCK_KEY: i64 = 0x6c61_7261_7465_6e74;
 
 /// The tenant migration set, registered explicitly by name.
@@ -103,21 +117,25 @@ impl fmt::Debug for TenantMigrations {
 pub struct MigrationStatus {
     /// The migration's name.
     pub name: &'static str,
-    /// The batch it ran in, or `None` while it's pending.
+    /// The batch it ran in, or `None` while it's pending or partially applied.
     pub batch: Option<i64>,
+    /// Whether it started and didn't finish on a database that can't roll back schema changes
+    /// (MySQL), so some of its changes may be applied. Always `false` on PostgreSQL and SQLite.
+    pub partially_applied: bool,
 }
 
 impl MigrationStatus {
-    /// Whether the migration hasn't run yet.
+    /// Whether the migration hasn't run yet. A partially applied migration isn't pending.
     ///
     /// ```
     /// use laravel_rust_tenancy::migrations::MigrationStatus;
     ///
-    /// assert!(MigrationStatus { name: "a", batch: None }.is_pending());
+    /// let status = MigrationStatus { name: "a", batch: None, partially_applied: false };
+    /// assert!(status.is_pending());
     /// ```
     #[must_use]
     pub const fn is_pending(&self) -> bool {
-        self.batch.is_none()
+        self.batch.is_none() && !self.partially_applied
     }
 }
 
@@ -154,9 +172,12 @@ impl TenantMigrations {
     ///
     /// # Errors
     ///
-    /// Returns an error when `connection` isn't PostgreSQL, the lock or the `tenant_migrations`
-    /// table can't be used, or a migration fails. A failed migration is rolled back with its
-    /// record. Migrations before it stay applied, and later ones don't run.
+    /// Returns an error when `connection`'s driver isn't one the package supports, the lock or the
+    /// `tenant_migrations` table can't be used, or a migration fails. On PostgreSQL and SQLite a
+    /// failed migration is rolled back with its record; on MySQL it's recorded as partially
+    /// applied (see the [module documentation](self)). Migrations before it stay applied, and
+    /// later ones don't run. [`TenancyError::PartiallyApplied`]
+    /// when an earlier run left a migration partially applied.
     pub async fn migrate(&self, connection: &AnyConnection) -> laravel::Result<Vec<&'static str>> {
         self.migrate_with(connection, |_| {}).await
     }
@@ -172,7 +193,7 @@ impl TenantMigrations {
         mut starting: impl FnMut(&str) + Send,
     ) -> laravel::Result<Vec<&'static str>> {
         let connection = connection.clone().outside_transaction();
-        let lock = lock::AdvisoryLock::acquire(&connection).await?;
+        let lock = lock::Lock::acquire(&connection).await?;
         let result = self.run_pending(&connection, &mut starting).await;
         let released = lock.release().await;
 
@@ -186,18 +207,17 @@ impl TenantMigrations {
         connection: &AnyConnection,
         starting: &mut (impl FnMut(&str) + Send),
     ) -> laravel::Result<Vec<&'static str>> {
-        connection
-            .query(
-                "CREATE TABLE IF NOT EXISTS tenant_migrations (\
-                 id BIGSERIAL PRIMARY KEY, \
-                 migration VARCHAR(255) NOT NULL UNIQUE, \
-                 batch INTEGER NOT NULL, \
-                 migrated_at TIMESTAMPTZ NOT NULL DEFAULT now())",
-            )
-            .statement()
-            .await?;
+        let dialect = Dialect::of(connection.driver())?;
+        connection.query(dialect.create_table()).statement().await?;
 
-        let ran = ran(connection).await?;
+        let recorded = recorded(connection, dialect).await?;
+        if let Some(partial) = recorded.partial.iter().next() {
+            return Err(TenancyError::PartiallyApplied {
+                migration: partial.clone(),
+            }
+            .into_error());
+        }
+        let ran = recorded.applied;
         let batch = ran.values().copied().max().unwrap_or(0) + 1;
         let batch = i32::try_from(batch)
             .map_err(|_| laravel::Error::msg("tenant migration batch overflow"))?;
@@ -209,18 +229,20 @@ impl TenantMigrations {
             .filter(|(name, _)| !ran.contains_key(**name))
         {
             starting(name);
-            connection
-                .transaction(async |tx| {
-                    step(tx).await?;
-                    tx.query("INSERT INTO tenant_migrations (migration, batch) VALUES ($1, $2)")
-                        .bind(name)
-                        .bind(batch)
-                        .statement()
-                        .await?;
-                    Ok(())
-                })
-                .await
-                .map_err(|error| error.context(format!("tenant migration `{name}` failed")))?;
+            let result = match dialect {
+                Dialect::MySql => run_recorded(connection, name, step, batch).await,
+                Dialect::Postgres | Dialect::Sqlite => {
+                    let insert = dialect.insert();
+                    connection
+                        .transaction(async |tx| {
+                            step(tx).await?;
+                            tx.query(insert).bind(name).bind(batch).statement().await?;
+                            Ok(())
+                        })
+                        .await
+                }
+            };
+            result.map_err(|error| error.context(format!("tenant migration `{name}` failed")))?;
             applied.push(name);
         }
 
@@ -237,15 +259,11 @@ impl TenantMigrations {
         connection: &AnyConnection,
     ) -> laravel::Result<Vec<MigrationStatus>> {
         let connection = connection.clone().outside_transaction();
-        let exists = connection
-            .query("SELECT to_regclass('tenant_migrations') IS NOT NULL")
-            .scalar::<bool>()
-            .await?
-            .unwrap_or(false);
-        let ran = if exists {
-            ran(&connection).await?
+        let dialect = Dialect::of(connection.driver())?;
+        let recorded = if table_exists(&connection, dialect).await? {
+            recorded(&connection, dialect).await?
         } else {
-            BTreeMap::new()
+            Recorded::default()
         };
 
         Ok(self
@@ -253,7 +271,8 @@ impl TenantMigrations {
             .keys()
             .map(|&name| MigrationStatus {
                 name,
-                batch: ran.get(name).copied(),
+                batch: recorded.applied.get(name).copied(),
+                partially_applied: recorded.partial.contains(name),
             })
             .collect())
     }
@@ -265,74 +284,379 @@ impl TenantMigrations {
     /// Returns an error when the `tenant_migrations` table can't be read.
     pub async fn unknown(&self, connection: &AnyConnection) -> laravel::Result<BTreeSet<String>> {
         let connection = connection.clone().outside_transaction();
-        Ok(ran(&connection)
-            .await?
+        let dialect = Dialect::of(connection.driver())?;
+        let recorded = recorded(&connection, dialect).await?;
+        Ok(recorded
+            .applied
             .into_keys()
+            .chain(recorded.partial)
             .filter(|name| !self.migrations.contains_key(name.as_str()))
             .collect())
     }
 }
 
-/// The recorded migrations and their batches.
-async fn ran(connection: &AnyConnection) -> laravel::Result<BTreeMap<String, i64>> {
-    let rows = connection
-        .query("SELECT migration, batch FROM tenant_migrations ORDER BY batch, migration")
-        .select()
+/// On MySQL, run `step` with its record written first as `running`, and marked `applied` only
+/// when it finishes. MySQL commits implicitly around schema changes, so the transaction can't
+/// undo a half-done migration; the `running` row is what says so afterwards.
+async fn run_recorded(
+    connection: &AnyConnection,
+    name: &'static str,
+    step: MigrationFn,
+    batch: i32,
+) -> laravel::Result<()> {
+    connection
+        .query("INSERT INTO tenant_migrations (migration, batch, status) VALUES (?, ?, 'running')")
+        .bind(name)
+        .bind(batch)
+        .statement()
         .await?;
-
-    rows.iter()
-        .map(|row| {
-            let name: String = row.try_get("migration")?;
-            let batch: i32 = row.try_get("batch")?;
-            Ok((name, i64::from(batch)))
+    let result = connection
+        .transaction(async |tx| {
+            step(tx).await?;
+            tx.query("UPDATE tenant_migrations SET status = 'applied' WHERE migration = ?")
+                .bind(name)
+                .statement()
+                .await?;
+            Ok(())
         })
-        .collect()
+        .await;
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            // Best effort: the row already says `running`, which is reported the same way.
+            let _ = connection
+                .query("UPDATE tenant_migrations SET status = 'failed' WHERE migration = ?")
+                .bind(name)
+                .statement()
+                .await;
+            Err(error.context(
+                TenancyError::PartiallyApplied {
+                    migration: name.to_owned(),
+                }
+                .to_string(),
+            ))
+        }
+    }
+}
+
+/// What the `tenant_migrations` table says.
+#[derive(Debug, Default)]
+struct Recorded {
+    /// Applied migrations and their batches.
+    applied: BTreeMap<String, i64>,
+    /// MySQL migrations that started and didn't finish.
+    partial: BTreeSet<String>,
+}
+
+/// The SQL each driver needs for the bookkeeping table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dialect {
+    Postgres,
+    MySql,
+    Sqlite,
+}
+
+impl Dialect {
+    fn of(driver: Driver) -> laravel::Result<Self> {
+        match driver {
+            Driver::Postgres => Ok(Self::Postgres),
+            Driver::MySql => Ok(Self::MySql),
+            Driver::Sqlite => Ok(Self::Sqlite),
+            Driver::MariaDb => Err(TenancyError::UnsupportedDriver {
+                connection: "tenant".to_owned(),
+                driver: driver.to_string(),
+            }
+            .into_error()),
+        }
+    }
+
+    const fn create_table(self) -> &'static str {
+        match self {
+            Self::Postgres => {
+                "CREATE TABLE IF NOT EXISTS tenant_migrations (\
+                 id BIGSERIAL PRIMARY KEY, \
+                 migration VARCHAR(255) NOT NULL UNIQUE, \
+                 batch INTEGER NOT NULL, \
+                 migrated_at TIMESTAMPTZ NOT NULL DEFAULT now())"
+            }
+            Self::MySql => {
+                "CREATE TABLE IF NOT EXISTS tenant_migrations (\
+                 id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, \
+                 migration VARCHAR(255) NOT NULL UNIQUE, \
+                 batch INT NOT NULL, \
+                 status VARCHAR(16) NOT NULL DEFAULT 'applied', \
+                 migrated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+            }
+            Self::Sqlite => {
+                "CREATE TABLE IF NOT EXISTS tenant_migrations (\
+                 id INTEGER PRIMARY KEY AUTOINCREMENT, \
+                 migration VARCHAR(255) NOT NULL UNIQUE, \
+                 batch INTEGER NOT NULL, \
+                 migrated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+            }
+        }
+    }
+
+    const fn insert(self) -> &'static str {
+        match self {
+            Self::Postgres => "INSERT INTO tenant_migrations (migration, batch) VALUES ($1, $2)",
+            Self::MySql | Self::Sqlite => {
+                "INSERT INTO tenant_migrations (migration, batch) VALUES (?, ?)"
+            }
+        }
+    }
+
+    const fn select(self) -> &'static str {
+        match self {
+            Self::Postgres | Self::Sqlite => {
+                "SELECT migration, CAST(batch AS BIGINT) AS batch, 'applied' AS status \
+                 FROM tenant_migrations ORDER BY batch, migration"
+            }
+            Self::MySql => {
+                "SELECT migration, CAST(batch AS SIGNED) AS batch, status \
+                 FROM tenant_migrations ORDER BY batch, migration"
+            }
+        }
+    }
+
+    const fn table_exists(self) -> &'static str {
+        match self {
+            Self::Postgres => {
+                "SELECT CAST(COUNT(*) AS BIGINT) FROM pg_catalog.pg_class \
+                 WHERE oid = to_regclass('tenant_migrations')"
+            }
+            Self::MySql => {
+                "SELECT COUNT(*) FROM information_schema.TABLES \
+                 WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'tenant_migrations'"
+            }
+            Self::Sqlite => {
+                "SELECT COUNT(*) FROM sqlite_master \
+                 WHERE type = 'table' AND name = 'tenant_migrations'"
+            }
+        }
+    }
+}
+
+async fn table_exists(connection: &AnyConnection, dialect: Dialect) -> laravel::Result<bool> {
+    Ok(connection
+        .query(dialect.table_exists())
+        .scalar::<i64>()
+        .await?
+        .unwrap_or(0)
+        > 0)
+}
+
+/// The recorded migrations: applied ones with their batches, and on MySQL, ones that started
+/// and didn't finish.
+async fn recorded(connection: &AnyConnection, dialect: Dialect) -> laravel::Result<Recorded> {
+    let rows = connection.query(dialect.select()).select().await?;
+
+    let mut recorded = Recorded::default();
+    for row in &rows {
+        let name: String = row.try_get("migration")?;
+        let batch: i64 = row.try_get("batch")?;
+        let status: String = row.try_get("status")?;
+        if status == "applied" {
+            recorded.applied.insert(name, batch);
+        } else {
+            recorded.partial.insert(name);
+        }
+    }
+    Ok(recorded)
 }
 
 mod lock {
-    use laravel::db::AnyConnection;
-    use laravel::db::sqlx::{self, Connection as _, PgConnection, Postgres};
+    use laravel::db::{AnyConnection, Driver};
 
-    use super::LOCK_KEY;
     use crate::TenancyError;
 
-    /// A session-level advisory lock held on its own connection, outside the pool.
+    /// The per-tenant lock the migrator holds, on its own connection outside the pool.
     ///
-    /// The connection is detached from the pool, so a lock that isn't released, for example
-    /// after a panic, is released when the connection is dropped and closes. It never returns to
-    /// the pool still holding the lock.
-    pub(super) struct AdvisoryLock {
-        connection: PgConnection,
+    /// The connection is detached, so a lock that isn't released, for example after a panic, is
+    /// released when the connection closes. It never returns to a pool still holding the lock.
+    pub(super) enum Lock {
+        /// `pg_advisory_lock`, scoped to the tenant's database.
+        #[cfg(feature = "postgres")]
+        Postgres(laravel::db::sqlx::PgConnection),
+        /// `GET_LOCK`, whose names are server-wide, so the name is derived from the database.
+        #[cfg(feature = "mysql")]
+        MySql(laravel::db::sqlx::MySqlConnection),
+        /// `BEGIN IMMEDIATE` on a lock table in the tenant's lock file.
+        #[cfg(feature = "sqlite")]
+        Sqlite(laravel::db::sqlx::SqliteConnection),
     }
 
-    impl AdvisoryLock {
-        pub(super) async fn acquire(connection: &AnyConnection) -> laravel::Result<Self> {
-            let typed = connection.typed::<Postgres>().map_err(|_| {
-                TenancyError::NotPostgres {
-                    connection: connection.name().to_owned(),
-                    operation: "the tenant migrator",
-                }
-                .into_error()
-            })?;
-            let mut connection = typed.acquire().await?.detach();
-            sqlx::query("SELECT pg_advisory_lock($1)")
-                .bind(LOCK_KEY)
-                .execute(&mut connection)
-                .await?;
+    /// The MySQL lock name for the connection's database: `GET_LOCK` names are limited to 64
+    /// characters and shared by every database on the server.
+    #[cfg(feature = "mysql")]
+    const MYSQL_LOCK_NAME: &str = "CONCAT('tenancy_migrate:', LEFT(SHA2(DATABASE(), 256), 40))";
 
-            Ok(Self { connection })
+    impl Lock {
+        pub(super) async fn acquire(connection: &AnyConnection) -> laravel::Result<Self> {
+            match connection.driver() {
+                #[cfg(feature = "postgres")]
+                Driver::Postgres => postgres(connection).await,
+                #[cfg(feature = "mysql")]
+                Driver::MySql => mysql(connection).await,
+                #[cfg(feature = "sqlite")]
+                Driver::Sqlite => sqlite(connection).await,
+                other => Err(TenancyError::DriverNotEnabled {
+                    connection: connection.name().to_owned(),
+                    driver: other.to_string(),
+                    feature: crate::driver::feature(other),
+                }
+                .into_error()),
+            }
         }
 
-        pub(super) async fn release(mut self) -> laravel::Result<()> {
-            let unlocked = sqlx::query("SELECT pg_advisory_unlock($1)")
-                .bind(LOCK_KEY)
-                .execute(&mut self.connection)
-                .await;
-            // Closing ends the session, which releases the lock even if unlocking failed.
-            let closed = self.connection.close().await;
-            unlocked?;
-            closed?;
+        pub(super) async fn release(self) -> laravel::Result<()> {
+            use laravel::db::sqlx::{self, Connection as _};
+            match self {
+                #[cfg(feature = "postgres")]
+                Self::Postgres(mut connection) => {
+                    let unlocked = sqlx::query("SELECT pg_advisory_unlock($1)")
+                        .bind(super::LOCK_KEY)
+                        .execute(&mut connection)
+                        .await;
+                    // Closing ends the session, which releases the lock even if unlocking failed.
+                    let closed = connection.close().await;
+                    unlocked?;
+                    closed?;
+                }
+                #[cfg(feature = "mysql")]
+                Self::MySql(mut connection) => {
+                    let unlocked = sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "SELECT RELEASE_LOCK({MYSQL_LOCK_NAME})"
+                    )))
+                    .execute(&mut connection)
+                    .await;
+                    let closed = connection.close().await;
+                    unlocked?;
+                    closed?;
+                }
+                #[cfg(feature = "sqlite")]
+                Self::Sqlite(mut connection) => {
+                    let rolled_back = sqlx::query("ROLLBACK").execute(&mut connection).await;
+                    // Closing releases the file lock even if the rollback failed.
+                    let closed = connection.close().await;
+                    rolled_back?;
+                    closed?;
+                }
+            }
             Ok(())
         }
+    }
+
+    #[cfg(feature = "postgres")]
+    async fn postgres(connection: &AnyConnection) -> laravel::Result<Lock> {
+        use laravel::db::sqlx::{self, Postgres};
+        let typed = connection.typed::<Postgres>()?;
+        let mut connection = typed.acquire().await?.detach();
+        sqlx::query("SELECT pg_advisory_lock($1)")
+            .bind(super::LOCK_KEY)
+            .execute(&mut connection)
+            .await?;
+        Ok(Lock::Postgres(connection))
+    }
+
+    #[cfg(feature = "mysql")]
+    async fn mysql(connection: &AnyConnection) -> laravel::Result<Lock> {
+        use laravel::db::sqlx::{self, MySql};
+        let typed = connection.typed::<MySql>()?;
+        let mut connection = typed.acquire().await?.detach();
+        // A negative timeout waits indefinitely, as `pg_advisory_lock` does.
+        let locked: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT GET_LOCK({MYSQL_LOCK_NAME}, -1)"
+        )))
+        .fetch_one(&mut connection)
+        .await?;
+        if locked != Some(1) {
+            return Err(laravel::Error::msg(
+                "MySQL refused the tenant migration lock (`GET_LOCK` didn't return 1)",
+            ));
+        }
+        Ok(Lock::MySql(connection))
+    }
+
+    /// The SQLite lock: a `BEGIN IMMEDIATE` transaction that has written to a lock table, held
+    /// on a connection to `{database}.sqlite-lock` beside the tenant's file.
+    ///
+    /// The lock can't live in the tenant's own file: SQLite allows one writer per file, so a
+    /// transaction held there would block the migrations' own writes from the pool. A second
+    /// file has its own writer lock. The path is checked like the tenant file's.
+    #[cfg(feature = "sqlite")]
+    async fn sqlite(connection: &AnyConnection) -> laravel::Result<Lock> {
+        use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+        use laravel::db::sqlx::{self, Connection as _};
+
+        use crate::database::sqlite;
+
+        let main: Option<String> = connection
+            .query(sqlite::MAIN_FILE_SQL)
+            .scalar::<String>()
+            .await?;
+        let main = main.filter(|file| !file.is_empty()).ok_or_else(|| {
+            laravel::Error::msg("in-memory SQLite databases can't be migrated as tenants")
+        })?;
+        let main = std::path::Path::new(&main);
+        let (Some(directory), Some(file_name)) = (
+            main.parent(),
+            main.file_name().and_then(|name| name.to_str()),
+        ) else {
+            return Err(laravel::Error::msg(
+                "the SQLite tenant file has no directory",
+            ));
+        };
+        let directory = sqlite::canonical_directory(directory)?;
+        let lock_file =
+            sqlite::checked_file(&directory, &format!("{file_name}{}", sqlite::LOCK_SUFFIX))?;
+
+        let options = SqliteConnectOptions::new()
+            .filename(&lock_file)
+            .create_if_missing(true);
+        let mut connection = SqliteConnection::connect_with(&options).await?;
+        // The file may have been swapped between the check and the open.
+        sqlite::checked_file(&directory, &format!("{file_name}{}", sqlite::LOCK_SUFFIX))?;
+        loop {
+            match sqlx::query("BEGIN IMMEDIATE")
+                .execute(&mut connection)
+                .await
+            {
+                Ok(_) => break,
+                // Another migrator holds it: SQLite already waited its busy timeout. Wait on.
+                Err(error) if is_busy(&error) => {
+                    tokio::task::yield_now().await;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        // Write, so the transaction holds the file's writer lock until it ends.
+        let locked = async {
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS tenant_migration_lock (id INTEGER PRIMARY KEY CHECK (id = 1), acquired_at TEXT NOT NULL)",
+            )
+            .execute(&mut connection)
+            .await?;
+            sqlx::query(
+                "INSERT OR REPLACE INTO tenant_migration_lock (id, acquired_at) VALUES (1, CURRENT_TIMESTAMP)",
+            )
+            .execute(&mut connection)
+            .await
+        }
+        .await;
+        if let Err(error) = locked {
+            let _ = connection.close().await;
+            return Err(error.into());
+        }
+        Ok(Lock::Sqlite(connection))
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn is_busy(error: &laravel::db::sqlx::Error) -> bool {
+        error
+            .as_database_error()
+            .and_then(laravel::db::sqlx::error::DatabaseError::code)
+            .and_then(|code| code.parse::<u32>().ok())
+            .is_some_and(|code| matches!(code & 0xff, 5 | 6))
     }
 }

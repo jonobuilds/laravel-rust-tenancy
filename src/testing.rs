@@ -40,7 +40,7 @@ use futures_util::FutureExt as _;
 
 use crate::config::with_config;
 use crate::connections::TenantConnections;
-use crate::database::{PostgresDatabaseManager, TenantDatabaseManager as _};
+use crate::database::{AnyDatabaseManager, TenantDatabaseManager as _};
 use crate::migrations::TenantMigrations;
 use crate::{Mode, TenancyError, Tenant, TenantKey, tenancy};
 
@@ -66,7 +66,7 @@ pub async fn as_tenant<T: Tenant, F: IntoFuture>(
 /// tenant key, such as one that includes `std::process::id()` and the test's name, so tests that
 /// run in parallel never share a database.
 ///
-/// The database is created and dropped with [`PostgresDatabaseManager::from_config`], so only
+/// The database is created and dropped with [`AnyDatabaseManager::from_config`], so only
 /// names that start with the configured `database_prefix` are touched. A database that already
 /// exists is refused rather than reused, so a test never runs against leftover data: drop it with
 /// `tenants:drop-database --tenant=KEY --force --orphan`.
@@ -93,8 +93,8 @@ pub async fn with_tenant_database<T: Tenant, F: Future>(
         .into_error());
     }
     let key = TenantKey::parse(tenant.tenant_key())?;
-    let database = with_config(|config| config.database_name(&key))??;
-    let manager = PostgresDatabaseManager::from_config()?;
+    let database = with_config(|config| crate::driver::database_name(config, &key))??;
+    let manager = AnyDatabaseManager::from_config()?;
     if manager.exists(&database).await? {
         return Err(TenancyError::TestDatabaseExists { database }.into_error());
     }

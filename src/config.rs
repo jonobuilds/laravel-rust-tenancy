@@ -1,4 +1,5 @@
 use std::num::NonZeroUsize;
+use std::path::PathBuf;
 
 use crate::{TenancyError, TenantKey};
 
@@ -46,6 +47,12 @@ pub struct TenancyConfig {
     /// [`TenancyError::DatabaseMismatch`] unless the server reports the tenant's database. The
     /// default is `true`. Turn it off only in tests that register connections without a server.
     pub verify_tenant_database: bool,
+    /// In database-per-tenant mode on SQLite, the directory that holds tenant databases: tenant
+    /// `acme` is the file `tenant_acme.sqlite` in it. It must be an absolute path to an existing
+    /// directory; the application refuses to boot otherwise. Every file the package creates,
+    /// opens or deletes is checked to resolve inside it, symlinks included. Not used by other
+    /// drivers. The default is `None`.
+    pub sqlite_directory: Option<PathBuf>,
     /// Tables that exist only in tenant databases, in addition to the tables of models declared
     /// with `tenant_model!` or `belongs_to_tenant!`. List tables reached only through raw SQL
     /// here. See [`central_table_rule`](Self::central_table_rule).
@@ -96,6 +103,7 @@ impl Default for TenancyConfig {
             template_connection: "tenant_template".into(),
             database_prefix: "tenant_".into(),
             verify_tenant_database: true,
+            sqlite_directory: None,
             tenant_tables: Vec::new(),
             shared_tables: Vec::new(),
             central_table_rule: CentralTableRule::WhileInTenantScope,
@@ -133,17 +141,20 @@ impl TenancyConfig {
 }
 
 impl TenancyConfig {
-    /// The longest database name PostgreSQL allows, in bytes.
+    /// The longest database name PostgreSQL allows, in bytes, which is also the strictest limit
+    /// of the supported drivers. [`database_name`](Self::database_name) uses it;
+    /// [`database_name_for`](Self::database_name_for) uses each driver's own.
     pub const MAX_DATABASE_NAME_LEN: usize = 63;
 
     /// The name of `key`'s database: the [database prefix](Self::database_prefix) followed by
-    /// the key.
+    /// the key, checked against PostgreSQL's limit of
+    /// [`MAX_DATABASE_NAME_LEN`](Self::MAX_DATABASE_NAME_LEN) bytes. The package itself uses
+    /// [`database_name_for`](Self::database_name_for) with the template connection's driver.
     ///
     /// # Errors
     ///
     /// Returns [`TenancyError::InvalidDatabasePrefix`] when the prefix isn't ASCII letters,
-    /// digits and `_`, and [`TenancyError::DatabaseNameTooLong`] when the name is longer than
-    /// [`MAX_DATABASE_NAME_LEN`](Self::MAX_DATABASE_NAME_LEN).
+    /// digits and `_`, and [`TenancyError::DatabaseNameTooLong`] when the name is too long.
     ///
     /// ```
     /// use laravel_rust_tenancy::{TenancyConfig, TenantKey};
@@ -153,10 +164,41 @@ impl TenancyConfig {
     /// # Ok::<_, laravel::Error>(())
     /// ```
     pub fn database_name(&self, key: &TenantKey) -> laravel::Result<String> {
+        self.checked_name(key, Self::MAX_DATABASE_NAME_LEN)
+    }
+
+    /// [`database_name`](Self::database_name) checked against `driver`'s limit: 63 bytes on
+    /// PostgreSQL, 64 characters on MySQL, and 128 on SQLite, where the name becomes a file name.
+    ///
+    /// # Errors
+    ///
+    /// As [`database_name`](Self::database_name).
+    ///
+    /// ```
+    /// use laravel::db::Driver;
+    /// use laravel_rust_tenancy::{TenancyConfig, TenantKey};
+    ///
+    /// let mut config = TenancyConfig::default();
+    /// config.database_prefix = "t".into();
+    /// let key = TenantKey::parse("a".repeat(63))?;
+    ///
+    /// assert!(config.database_name_for(&key, Driver::MySql).is_ok());
+    /// assert!(config.database_name_for(&key, Driver::Postgres).is_err());
+    /// # Ok::<_, laravel::Error>(())
+    /// ```
+    pub fn database_name_for(
+        &self,
+        key: &TenantKey,
+        driver: laravel::db::Driver,
+    ) -> laravel::Result<String> {
+        self.checked_name(key, crate::driver::max_database_name_len(driver))
+    }
+
+    fn checked_name(&self, key: &TenantKey, limit: usize) -> laravel::Result<String> {
         check_database_prefix(&self.database_prefix)?;
         let name = format!("{}{key}", self.database_prefix);
-        if name.len() > Self::MAX_DATABASE_NAME_LEN {
-            return Err(TenancyError::DatabaseNameTooLong { name }.into_error());
+        if name.len() > limit {
+            return Err(TenancyError::DatabaseNameTooLong { name, limit }.into_error());
         }
 
         Ok(name)
