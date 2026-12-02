@@ -189,8 +189,10 @@ async fn write_ready(connection: &AnyConnection) -> laravel::Result<()> {
 pub struct ProvisionReport {
     /// The tenant database's name.
     pub database: String,
-    /// Whether this call created the database. `false` when it already existed, including when
-    /// a concurrent call created it first.
+    /// Whether this call created the database. Always `true` from
+    /// [`Tenants::provision`](crate::Tenants::provision); from
+    /// [`Tenants::resume_provisioning`](crate::Tenants::resume_provisioning) and the commands,
+    /// `false` when it already existed, including when a concurrent call created it first.
     pub created: bool,
     /// The tenant migrations this call ran, in order.
     pub migrated: Vec<&'static str>,
@@ -237,11 +239,34 @@ impl std::fmt::Display for DeprovisionReport {
     }
 }
 
+/// What [`Tenants::resume_provisioning`](crate::Tenants::resume_provisioning) does with a
+/// database that is already marked ready.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum IfReady {
+    /// Fail with [`TenancyError::AlreadyProvisioned`]: the caller expected a tenant whose
+    /// provisioning hadn't finished, and a ready database may belong to someone else.
+    Refuse,
+    /// Run its pending migrations, as `tenants:migrate` does for known tenants.
+    Migrate,
+}
+
+/// What a provisioning run does with a database that already exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Existing {
+    /// Fail with [`TenancyError::DatabaseExists`]: a new tenant never adopts a database.
+    Refuse,
+    /// Carry on with it, unless it's already ready and `IfReady::Refuse`.
+    Continue(IfReady),
+}
+
 /// What a provisioning run does.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Steps {
     /// Create the database when it's missing. Without it, a missing database is an error.
     pub(crate) create: bool,
+    /// What to do when the database exists.
+    pub(crate) existing: Existing,
     /// Run the tenant migrations and mark the tenant ready.
     pub(crate) migrate: bool,
 }
@@ -257,6 +282,25 @@ pub(crate) fn require_database_mode(operation: &'static str) -> laravel::Result<
             mode,
         }
         .into_error())
+    }
+}
+
+/// Create `database`, which must not exist. Fails with [`TenancyError::DatabaseExists`] when it
+/// does, including when a concurrent call created it first.
+async fn create_new(manager: &AnyDatabaseManager, database: &str) -> laravel::Result<()> {
+    let exists = || {
+        TenancyError::DatabaseExists {
+            database: database.to_owned(),
+        }
+        .into_error()
+    };
+    if manager.exists(database).await? {
+        return Err(exists());
+    }
+    match manager.create(database).await {
+        Ok(()) => Ok(()),
+        Err(_) if manager.exists(database).await.unwrap_or(false) => Err(exists()),
+        Err(error) => Err(error),
     }
 }
 
@@ -288,7 +332,10 @@ pub(crate) async fn provision(
     let database = crate::driver::database_name(&config, tenant.key())?;
     Box::pin(crate::protected::refuse(&config, &database)).await?;
     let manager = AnyDatabaseManager::from_config()?;
-    let created = if steps.create {
+    let created = if steps.existing == Existing::Refuse {
+        create_new(&manager, &database).await?;
+        true
+    } else if steps.create {
         ensure_database(&manager, &database).await?
     } else {
         if !manager.exists(&database).await? {
@@ -310,11 +357,16 @@ pub(crate) async fn provision(
     let ran = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&ran);
     let migrate = steps.migrate;
+    let refuse_ready = steps.existing == Existing::Continue(IfReady::Refuse) && !created;
+    let checked = database.clone();
     let result = tenant
         .run_provisioning(Box::pin(async move {
             let connection = laravel::db::default_connection()?.outside_transaction();
             let lock = Lock::acquire(&connection).await?;
             let outcome = async {
+                if refuse_ready && readiness(&connection).await? == Readiness::Ready {
+                    return Err(TenancyError::AlreadyProvisioned { database: checked }.into_error());
+                }
                 mark_provisioning(&connection).await?;
                 if let Some(migrations) = &migrations {
                     let applied = migrations.run_pending(&connection, &mut |_| {}).await?;
@@ -387,9 +439,11 @@ pub(crate) async fn deprovision(
 /// A queued job that provisions a tenant, for applications that provision after signup.
 ///
 /// It carries only the tenant's key, runs centrally, loads the tenant with the [`Tenants`]
-/// service, and calls [`Tenants::provision`](crate::Tenants::provision). When the tenant's row is
-/// gone it **fails for good**, without retries; any other error is retried as the queue is
-/// configured. Provisioning is safe to repeat, so a retry after a partial failure carries on.
+/// service, and calls [`Tenants::resume_provisioning`](crate::Tenants::resume_provisioning) with
+/// [`IfReady::Refuse`]. When the tenant's row is gone it **fails for good**, without retries; any
+/// other error is retried as the queue is configured. A retry after a partial failure carries
+/// on; a database that is already marked ready (one left behind by an earlier tenant with the
+/// key) is refused with [`TenancyError::AlreadyProvisioned`], never adopted.
 ///
 /// ```no_run
 /// use laravel_rust_tenancy::provisioning::ProvisionTenant;
@@ -446,6 +500,7 @@ impl ProvisionTenant {
                 &tenant,
                 Steps {
                     create: true,
+                    existing: Existing::Continue(IfReady::Refuse),
                     migrate: true,
                 },
                 "ProvisionTenant",

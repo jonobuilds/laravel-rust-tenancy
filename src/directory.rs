@@ -185,20 +185,19 @@ fn check_order(after: Option<&TenantKey>, entries: &[TenantEntry]) -> laravel::R
 }
 
 impl Tenants {
-    /// Provision `tenant`: create its database if it's missing, run the tenant migrations (the
+    /// Provision a **new** tenant: create its database, run the tenant migrations (the
     /// [`TenantMigrations`](crate::migrations::TenantMigrations) service, when the application
     /// registers one), and mark it ready, so requests for it stop failing with
     /// [`TenancyError::TenantNotReady`]. Database-per-tenant mode only.
     ///
-    /// The whole run holds the tenant's migration lock, so concurrent calls for one tenant take
-    /// turns, and it's safe to call again after a partial failure on every driver: a database
-    /// that exists is kept, migrations that ran are skipped, and the tenant stays not ready until
-    /// a run finishes. (On MySQL a migration that failed part-way is reported as partially
-    /// applied and must be repaired first; see [`migrations`](crate::migrations).) Provisioning a
-    /// ready tenant again runs only its pending migrations, and never makes it unready.
+    /// The database must not exist. When it does (a previous tenant with this key whose database
+    /// wasn't dropped, or a concurrent call that created it first), this fails with
+    /// [`TenancyError::DatabaseExists`] and leaves it alone: a new tenant never adopts an
+    /// existing database, or its data. To carry on with a tenant whose provisioning stopped
+    /// part-way, use [`resume_provisioning`](Self::resume_provisioning).
     ///
-    /// The `tenants:create-database --migrate` and `tenants:migrate` commands run the same code.
-    /// See [`provisioning`](crate::provisioning) for how readiness is decided.
+    /// The run holds the tenant's migration lock, and the tenant stays not ready until it
+    /// finishes. See [`provisioning`](crate::provisioning) for how readiness is decided.
     ///
     /// ```no_run
     /// # use laravel_rust_tenancy::{Tenant, Tenants};
@@ -215,7 +214,8 @@ impl Tenants {
     ///
     /// [`TenancyError::RequiresDatabaseMode`] in single-database mode,
     /// [`TenancyError::ProtectedDatabase`] when the tenant's database is the central or template
-    /// connection's, and any error creating, migrating or marking the database.
+    /// connection's, [`TenancyError::DatabaseExists`] when it exists, and any error creating,
+    /// migrating or marking the database.
     #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
     pub async fn provision<T: Tenant>(
         &self,
@@ -240,6 +240,7 @@ impl Tenants {
             tenant,
             crate::provisioning::Steps {
                 create: true,
+                existing: crate::provisioning::Existing::Refuse,
                 migrate: true,
             },
             "Tenants::provision",
@@ -247,9 +248,82 @@ impl Tenants {
         .await
     }
 
+    /// Continue or repair an **existing** tenant's provisioning: create its database if it's
+    /// missing, run the pending tenant migrations, and mark it ready. Database-per-tenant mode
+    /// only.
+    ///
+    /// It's safe to call again after a partial failure on every driver: a database that exists
+    /// is kept, migrations that ran are skipped, and the tenant stays not ready until a run
+    /// finishes. (On MySQL a migration that failed part-way is reported as partially applied and
+    /// must be repaired first; see [`migrations`](crate::migrations).) A ready tenant is never
+    /// made unready.
+    ///
+    /// A database that is already marked ready is refused with
+    /// [`TenancyError::AlreadyProvisioned`] unless `if_ready` is [`IfReady::Migrate`]: only the
+    /// caller knows whether a ready database is this tenant's own (`tenants:migrate`) or was left
+    /// behind by an earlier owner of the key. The [`ProvisionTenant`] job refuses.
+    ///
+    /// [`IfReady::Migrate`]: crate::provisioning::IfReady::Migrate
+    /// [`ProvisionTenant`]: crate::provisioning::ProvisionTenant
+    ///
+    /// ```no_run
+    /// # use laravel_rust_tenancy::{Tenant, Tenants};
+    /// use laravel_rust_tenancy::provisioning::IfReady;
+    /// # #[derive(Clone)] struct Team(String);
+    /// # impl Tenant for Team { fn tenant_key(&self) -> String { self.0.clone() } }
+    /// # async fn example(tenants: &Tenants) -> laravel::Result<()> {
+    /// // Provisioning stopped part-way: carry on.
+    /// tenants.resume_provisioning(&Team("acme".into()), IfReady::Refuse).await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`TenancyError::RequiresDatabaseMode`] in single-database mode,
+    /// [`TenancyError::ProtectedDatabase`] when the tenant's database is the central or template
+    /// connection's, [`TenancyError::AlreadyProvisioned`] as described, and any error creating,
+    /// migrating or marking the database.
+    #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
+    pub async fn resume_provisioning<T: Tenant>(
+        &self,
+        tenant: &T,
+        if_ready: crate::provisioning::IfReady,
+    ) -> laravel::Result<crate::provisioning::ProvisionReport> {
+        let tenant = TenantEntry::new(tenant.clone())?;
+        self.resume_provisioning_entry(&tenant, if_ready).await
+    }
+
+    /// [`resume_provisioning`](Self::resume_provisioning) for a tenant from [`find`](Self::find)
+    /// or [`chunk`](Self::chunk).
+    ///
+    /// # Errors
+    ///
+    /// As [`resume_provisioning`](Self::resume_provisioning).
+    #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
+    pub async fn resume_provisioning_entry(
+        &self,
+        tenant: &TenantEntry,
+        if_ready: crate::provisioning::IfReady,
+    ) -> laravel::Result<crate::provisioning::ProvisionReport> {
+        crate::provisioning::provision(
+            tenant,
+            crate::provisioning::Steps {
+                create: true,
+                existing: crate::provisioning::Existing::Continue(if_ready),
+                migrate: true,
+            },
+            "Tenants::resume_provisioning",
+        )
+        .await
+    }
+
     /// Deprovision `tenant`: close this process's pools for it and drop its database, if it
     /// exists. Refuses the central and template connections' databases, as
     /// `tenants:drop-database` does. Database-per-tenant mode only.
+    ///
+    /// **To remove a tenant, deprovision it first, then delete its row.** Deleting the row first
+    /// leaves an orphaned database that [`provision`](Self::provision) refuses for the next
+    /// tenant with the key, until `tenants:drop-database --orphan` drops it.
     ///
     /// A request still running for the tenant loses its database: its next query fails. It never
     /// reaches the central database or another tenant's. Later requests for a tenant whose row

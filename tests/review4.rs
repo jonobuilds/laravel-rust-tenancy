@@ -1133,7 +1133,6 @@ async fn sound_sqlite_central_file_is_recognised_through_other_spellings(_app: A
 /// exists for), that hands the previous tenant's database, already marked ready, to the new
 /// one. The example's `signup` route does exactly this and reports success.
 #[laravel::test(app = lifecycle_app)]
-#[ignore = "R4-13: fails on PostgreSQL, MySQL and SQLite"]
 async fn r4_13_provisioning_a_new_tenant_adopts_an_orphaned_database(_app: Application) {
     let Some(url) = database_url("r4_13_provisioning_a_new_tenant_adopts_an_orphaned_database")
     else {
@@ -1352,8 +1351,12 @@ async fn sound_a_tenant_that_is_not_ready_never_falls_through_to_central(app: Ap
         direct.close().await;
         check("a marker that says provisioning").await;
 
-        // And once provisioned, it's served from its own database.
-        tenants().provision(&team).await.unwrap();
+        // And once provisioned, it's served from its own database. (Its database exists, so
+        // provisioning resumes rather than creates; see R4-13.)
+        tenants()
+            .resume_provisioning(&team, laravel_rust_tenancy::provisioning::IfReady::Refuse)
+            .await
+            .unwrap();
         let response = app.get("/db").header("x-tenant", &key).await;
         assert_eq!(
             (response.status().as_u16(), response.text()),

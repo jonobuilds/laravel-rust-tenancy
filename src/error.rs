@@ -414,6 +414,28 @@ pub enum TenancyError {
         database: String,
     },
 
+    /// [`Tenants::provision`](crate::Tenants::provision) creates a new tenant's database, and it
+    /// already exists: a tenant before this one used the key and its database wasn't dropped, or
+    /// a concurrent call created it first. The existing database is left alone. Renders as `409`.
+    #[error(
+        "tenant database `{database}` already exists; provisioning a new tenant never adopts an existing database"
+    )]
+    DatabaseExists {
+        /// The database.
+        database: String,
+    },
+
+    /// [`Tenants::resume_provisioning`](crate::Tenants::resume_provisioning) found the tenant's
+    /// database already marked ready, and wasn't told to adopt a ready database. Renders as
+    /// `409`.
+    #[error(
+        "tenant database `{database}` is already provisioned; pass `IfReady::Migrate` to migrate a ready tenant"
+    )]
+    AlreadyProvisioned {
+        /// The database.
+        database: String,
+    },
+
     /// A PostgreSQL-only operation was given a connection to another database.
     #[error("connection `{connection}` isn't PostgreSQL; {operation} needs PostgreSQL")]
     NotPostgres {
@@ -440,6 +462,7 @@ impl TenancyError {
             | Self::SignedUrlTenantMismatch
             | Self::InvalidSignature => StatusCode::FORBIDDEN,
             Self::TenantNotReady { .. } => StatusCode::SERVICE_UNAVAILABLE,
+            Self::DatabaseExists { .. } | Self::AlreadyProvisioned { .. } => StatusCode::CONFLICT,
             Self::InvalidKey { .. }
             | Self::TenantNotFound
             | Self::WrongDomain

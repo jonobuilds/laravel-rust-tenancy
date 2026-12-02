@@ -119,6 +119,9 @@ async fn migrate(tenant: &TenantEntry) -> laravel::Result<String> {
         tenant,
         crate::provisioning::Steps {
             create: false,
+            existing: crate::provisioning::Existing::Continue(
+                crate::provisioning::IfReady::Migrate,
+            ),
             migrate: true,
         },
         "tenants:migrate",
@@ -300,8 +303,12 @@ impl CreateTenantDatabases {
             for tenant in chunk {
                 let result = crate::provisioning::provision(
                     &tenant,
+                    // Known tenants: their databases are theirs, ready or not.
                     crate::provisioning::Steps {
                         create: true,
+                        existing: crate::provisioning::Existing::Continue(
+                            crate::provisioning::IfReady::Migrate,
+                        ),
                         migrate: self.migrate,
                     },
                     "tenants:create-database",

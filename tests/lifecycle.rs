@@ -18,7 +18,7 @@ use laravel::time::ToSpan as _;
 use laravel_rust_tenancy::database::TenantDatabaseManager as _;
 use laravel_rust_tenancy::middleware::InitializeTenancy;
 use laravel_rust_tenancy::migrations::TenantMigrations;
-use laravel_rust_tenancy::provisioning::ProvisionTenant;
+use laravel_rust_tenancy::provisioning::{IfReady, ProvisionTenant};
 use laravel_rust_tenancy::resolvers::{FindWith, HeaderResolver, find_with};
 use laravel_rust_tenancy::{Mode, TenancyError, TenantKey, Tenants, tenancy, tenant_migration};
 use support::{
@@ -205,9 +205,33 @@ async fn provision_and_deprovision_on_each_driver(app: Application) {
         );
         assert_eq!(get(&app, "/db", &team).await, (200, database(&team)));
 
-        // Again: nothing to do, and the tenant stays ready.
-        let again = tenants().provision(&team).await.unwrap();
-        assert!(!again.created && again.ready && again.migrated.is_empty());
+        // Provisioning a new tenant again is refused: its database exists. It stays ready.
+        let again = tenants().provision(&team).await.unwrap_err();
+        assert!(
+            matches!(
+                again.downcast_ref(),
+                Some(TenancyError::DatabaseExists { .. })
+            ),
+            "{again}"
+        );
+        assert_eq!(get(&app, "/db", &team).await.0, 200);
+        // Resuming refuses a ready database unless told to migrate it.
+        let resumed = tenants()
+            .resume_provisioning(&team, IfReady::Refuse)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                resumed.downcast_ref(),
+                Some(TenancyError::AlreadyProvisioned { .. })
+            ),
+            "{resumed}"
+        );
+        let migrated = tenants()
+            .resume_provisioning(&team, IfReady::Migrate)
+            .await
+            .unwrap();
+        assert!(!migrated.created && migrated.ready && migrated.migrated.is_empty());
         assert_eq!(get(&app, "/db", &team).await.0, 200);
 
         let dropped = tenants().deprovision(&team).await.unwrap();
@@ -237,14 +261,16 @@ async fn provision_can_be_rerun_after_a_forced_mid_migration_failure(app: Applic
         assert_eq!(get(&app, "/db", &team).await.0, 503, "half-provisioned");
 
         // Run again before the cause is fixed: still failing, still not ready, nothing worse.
-        assert!(tenants().provision(&team).await.is_err());
+        let resumer = tenants();
+        let resume = || resumer.resume_provisioning(&team, IfReady::Refuse);
+        assert!(resume().await.is_err());
         assert_eq!(get(&app, "/db", &team).await.0, 503);
 
         FLAKY_FIXED.store(true, Ordering::SeqCst);
         if driver() == TestDriver::MySql {
             // MySQL kept the half-done migration's table and reports it partially applied: the
             // run refuses to pass it until it's repaired.
-            let error = tenants().provision(&team).await.unwrap_err();
+            let error = resume().await.unwrap_err();
             assert!(
                 matches!(
                     error.downcast_ref(),
@@ -262,7 +288,7 @@ async fn provision_can_be_rerun_after_a_forced_mid_migration_failure(app: Applic
             connection.close().await;
         }
 
-        let report = tenants().provision(&team).await.unwrap();
+        let report = resume().await.unwrap();
         assert!(!report.created, "the database was kept");
         assert_eq!(report.migrated, ["2026_12_02_000002_second"]);
         assert_eq!(get(&app, "/db", &team).await, (200, database(&team)));
@@ -387,23 +413,24 @@ async fn two_provision_calls_for_one_tenant_at_once(app: Application) {
     with_lifecycle("twice", &url, std::slice::from_ref(&team.0), || async {
         let (one, two) = (tenants(), tenants());
         let (first, second) = tokio::join!(one.provision(&team), two.provision(&team));
-        let (first, second) = (first.unwrap(), second.unwrap());
-
+        // Exactly one call created the database; the other found it and left it alone.
+        let (won, lost) = match (first, second) {
+            (Ok(won), Err(lost)) | (Err(lost), Ok(won)) => (won, lost),
+            other => panic!("expected one success and one refusal: {other:?}"),
+        };
         assert!(
-            first.created ^ second.created,
-            "exactly one call created the database: {first:?} {second:?}"
+            matches!(
+                lost.downcast_ref(),
+                Some(TenancyError::DatabaseExists { .. })
+            ),
+            "{lost}"
         );
-        let mut migrated: Vec<_> = first.migrated.iter().chain(&second.migrated).collect();
-        migrated.sort();
+        assert!(won.created && won.ready);
         assert_eq!(
-            migrated,
-            [
-                &"2026_12_02_000001_create_notes",
-                &"2026_12_02_000002_second"
-            ],
+            won.migrated,
+            ["2026_12_02_000001_create_notes", "2026_12_02_000002_second"],
             "each migration ran once"
         );
-        assert!(first.ready && second.ready);
         assert_eq!(get(&app, "/db", &team).await, (200, database(&team)));
     })
     .await;

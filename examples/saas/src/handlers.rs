@@ -5,7 +5,7 @@ use laravel::container::Inject;
 use laravel::http::{Json, Request};
 use laravel::time::ToSpan as _;
 use laravel_rust_tenancy::models::TenantModel;
-use laravel_rust_tenancy::{TenantKey, Tenants, tenancy};
+use laravel_rust_tenancy::{TenancyError, TenantKey, Tenants, tenancy};
 use serde::Deserialize;
 
 use crate::models::{Project, Team};
@@ -44,9 +44,14 @@ pub struct NewTeam {
 
 /// `POST http://localhost:8000/signup` with `{"slug": "…", "name": "…"}`: create a team's row in
 /// the central database and provision its own database in one call. Until provisioning
-/// finishes, requests for the team get `503`. If provisioning fails, the row stays and the team
-/// stays unavailable; provisioning again (here, `tenants:create-database --migrate`, or the
-/// `ProvisionTenant` job) carries on from where it stopped.
+/// finishes, requests for the team get `503`. If provisioning fails part-way, the row stays and
+/// the team stays unavailable; `tenants:migrate --tenant=…`, or the `ProvisionTenant` job,
+/// carries on from where it stopped.
+///
+/// `Tenants::provision` creates a new database and never adopts one that exists. When the slug's
+/// database is already there (an earlier team with the slug was deleted without deprovisioning
+/// it first), the signup is refused with `409`, the new row is removed, and the old database is
+/// left alone for an operator (`tenants:drop-database --orphan`).
 ///
 /// Busy applications dispatch `ProvisionTenant` instead, and answer straight away.
 pub async fn signup(
@@ -59,8 +64,22 @@ pub async fn signup(
         .slug(slug.to_string())
         .name(input.name)
         .await?;
-    let report = tenants.provision(&team).await?;
-    Ok(format!("signed up {}: {report}\n", team.slug))
+    match tenants.provision(&team).await {
+        Ok(report) => Ok(format!("signed up {}: {report}\n", team.slug)),
+        Err(error)
+            if matches!(
+                error.downcast_ref(),
+                Some(TenancyError::DatabaseExists { .. })
+            ) =>
+        {
+            Team::query().filter(Team::id.eq(team.id)).delete().await?;
+            Err(laravel::abort_with(
+                409,
+                format!("the slug `{slug}` can't be used yet; choose another"),
+            ))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// `GET http://{team}.localhost:8000/projects`: this team's projects, from its own database.

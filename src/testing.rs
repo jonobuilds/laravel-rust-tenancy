@@ -109,6 +109,7 @@ pub async fn with_tenant_database<T: Tenant, F: Future>(
             &entry,
             crate::provisioning::Steps {
                 create: true,
+                existing: crate::provisioning::Existing::Refuse,
                 migrate: true,
             },
             "testing::with_tenant_database",
