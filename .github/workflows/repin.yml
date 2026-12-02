@@ -1,0 +1,103 @@
+# Daily early warning for the next framework re-pin.
+#
+# The package pins one exact laravel-rust version (see UPGRADE.md). This workflow relaxes that pin,
+# builds and tests against the newest laravel-rust release, and runs the UserProvider tripwire. It
+# is separate from CI, so it never blocks a push or pull request. When it fails, it opens a single
+# issue titled "Framework re-pin needed", or comments on that issue if it's already open.
+name: Framework re-pin check
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  latest-framework:
+    name: Against the latest laravel-rust
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: tenancy
+          POSTGRES_PASSWORD: tenancy
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U tenancy -d postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+      redis:
+        image: redis:8
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+
+    env:
+      TENANCY_TEST_DATABASE_URL: postgres://tenancy:tenancy@127.0.0.1:5432/postgres
+      TENANCY_TEST_REDIS_URL: redis://127.0.0.1:6379/15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Relax the pin and resolve the newest laravel-rust
+        id: resolve
+        run: |
+          pinned=$(grep -oE 'version = "=[0-9][^"]*", package = "laravel-rust"' Cargo.toml | grep -oE '=[0-9][^"]*' | tr -d '=')
+          sed -i -E 's/version = "=[0-9][^"]*", package = "laravel-rust"/version = ">='"$pinned"'", package = "laravel-rust"/' Cargo.toml
+          cargo update -p laravel-rust
+          latest=$(cargo metadata --format-version 1 | jq -r '.packages[] | select(.name == "laravel-rust") | .version')
+          echo "pinned=$pinned" >> "$GITHUB_OUTPUT"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          echo "Pinned laravel-rust $pinned; testing against $latest" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build
+        run: cargo build --all-targets --all-features
+
+      - name: UserProvider tripwire
+        run: cargo test --all-features --test tripwire
+
+      - name: Tests
+        env:
+          CI: "true"
+        run: cargo test --all-features
+
+      - name: Open or update the re-pin issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PINNED: ${{ steps.resolve.outputs.pinned }}
+          LATEST: ${{ steps.resolve.outputs.latest }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Framework re-pin needed"
+          body="The daily check against the newest laravel-rust failed.
+
+          - Pinned: \`${PINNED:-unknown}\`
+          - Tested: \`${LATEST:-unknown}\`
+          - Run: ${RUN_URL}
+
+          Work through UPGRADE.md's re-pin checklist before releasing a version that pins it."
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number,title \
+            --jq ".[] | select(.title == \"$title\") | .number" | head -n 1)
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          fi

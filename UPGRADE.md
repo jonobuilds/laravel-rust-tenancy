@@ -27,6 +27,8 @@
 
 ## Re-pinning `laravel-rust` (for maintainers)
 
+A daily workflow (`.github/workflows/repin.yml`) builds and tests against the newest `laravel-rust` with the pin relaxed, including the `UserProvider` tripwire. When it fails, it opens or updates the issue "Framework re-pin needed". That is the signal to start this checklist. It never blocks CI.
+
 Do this for every new `laravel-rust` version, before releasing a `laravel-rust-tenancy` that pins it.
 
 1. **Diff the framework source.** Compare every crate's `src/` between the old and new version in `~/.cargo/registry/src/*/`. The 0.1.2 → 0.1.3 diff was empty (0.1.3 only ships the guides); 0.1.3 → 0.1.4 changed seven files (NOTES.md). Don't assume the next one is small.
