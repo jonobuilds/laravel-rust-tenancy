@@ -31,6 +31,12 @@ PostgreSQL applications need nothing else to keep building. MySQL and SQLite are
 
 ### Possible
 
+- **Reserved keys.** `www`, `api`, `admin`, `app`, `mail`, `ftp`, `static`, `assets`, `cdn`, `status`, `docs` and `central` are no longer valid tenant keys inside the application (`ReservedKey`, `404`). If a tenant has one of them, remove it from `TenancyConfig::reserved_keys`.
+- **Hand-written `TenantFinder::chunk` must order keys by their bytes** (`ORDER BY key COLLATE "C"` on PostgreSQL), or two keys differing in `-` and `_` make every command that walks tenants fail with `ChunkOutOfOrder` under a linguistic collation. `tenant_finder!` does it for you.
+- **New `TenancyConfig` fields**: `check_tenant_readiness`, `readiness_revalidate_interval`, `migration_lock_timeout` and `reserved_keys`. `TenancyConfig` is `#[non_exhaustive]`, so code that builds it from `default()` is unaffected. Tests that turn `verify_tenant_database` off to register connections without a server must turn `check_tenant_readiness` off too.
+- **`TenancyError` has new variants**: `DatabaseExists`, `AlreadyProvisioned`, `ReservedKey`, `DomainNotAllowed`, `MigrationLockTimeout`, `CentralDatabaseUnknown` and `OutsideTenantDatabase`. It's `#[non_exhaustive]`.
+- **Single-database mode: inside a tenant scope, a statement the guard can't read reliably is refused whatever it names** (a dollar-quoted `DO` block, an `E'…'` string, a `U&` identifier, a character outside ASCII outside quotes, a control character other than tab and line breaks), and so are writes through a table alias.
+- **`TenantDomain::attach` refuses central domains and empty hosts**, and `find_domain` never resolves them.
 - **`MigrationStatus` has a new field, `partially_applied`.** Code that builds one with a struct literal needs it (`false` outside MySQL).
 - **`TenancyError::DatabaseNameTooLong` has a new field, `limit`.** Match it with `{ .. }`.
 - **The `testing` feature no longer enables `postgres`.** `postgres` is still a default feature; if you turn default features off, enable your driver's feature next to `testing`.
