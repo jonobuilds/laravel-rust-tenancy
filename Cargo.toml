@@ -52,8 +52,8 @@ thiserror = "2"
 tracing = "0.1"
 futures-util = { version = "0.3", optional = true }
 # Same range as laravel-rust 0.1.4 (`tokio = "1"`), so both resolve to one tokio. Only the
-# task-local scope is used directly.
-tokio = { version = "1", features = ["rt"] }
+# task-local scope and `time::sleep` (retrying a drop) are used directly.
+tokio = { version = "1", features = ["rt", "time"] }
 
 [dev-dependencies]
 futures-util = "0.3"

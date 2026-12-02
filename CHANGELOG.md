@@ -27,6 +27,7 @@ The database identity on the tenant row, a MySQL user per tenant, impersonation,
 
 - **V-7 (medium): an orphaned database reached the next tenant with its key**, by requests and through `tenants:create-database --migrate`. Closed for tenants that store their database identity; untracked tenants keep the old behaviour and a one-time warning.
 - **V-6 (low): within the revalidation interval, a database being provisioned again was served.** Closed for tracked tenants: the next request sees the row's identity change.
+- **Dropping a PostgreSQL tenant database retries** when another role's session blocks `DROP DATABASE … WITH (FORCE)` ("permission denied to terminate process", or the database being in use): five attempts over about 1.5 seconds.
 - Marker reads name their columns: SQLx's SQLite statement cache kept a `SELECT *` column list from before a column was added, and panicked reading it.
 
 ## [0.1.0-beta.3] - 2026-12-02

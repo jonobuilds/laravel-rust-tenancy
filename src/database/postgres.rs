@@ -143,13 +143,15 @@ impl TenantDatabaseManager for PostgresDatabaseManager {
 
     async fn drop(&self, database: &str) -> laravel::Result<()> {
         self.check("drop", database)?;
-        self.admin
-            .query(AssertSqlSafe(format!(
-                "DROP DATABASE \"{database}\" WITH (FORCE)"
-            )))
-            .unprepared()
-            .await?;
-        Ok(())
+        let sql = format!("DROP DATABASE \"{database}\" WITH (FORCE)");
+        retry_while_in_use(DROP_BACKOFF, || async {
+            self.admin
+                .query(AssertSqlSafe(sql.clone()))
+                .unprepared()
+                .await
+                .map(|_| ())
+        })
+        .await
     }
 
     async fn exists(&self, database: &str) -> laravel::Result<bool> {
@@ -161,5 +163,144 @@ impl TenantDatabaseManager for PostgresDatabaseManager {
             .scalar::<i32>()
             .await?;
         Ok(found.is_some())
+    }
+}
+
+/// The waits between attempts at a forced drop that failed because another session was
+/// connected: five attempts over about 1.5 seconds.
+const DROP_BACKOFF: [std::time::Duration; 4] = [
+    std::time::Duration::from_millis(100),
+    std::time::Duration::from_millis(200),
+    std::time::Duration::from_millis(400),
+    std::time::Duration::from_millis(800),
+];
+
+/// Run `attempt`, and again after each wait in `backoff` while it fails because another session
+/// is connected to the database: `DROP DATABASE … WITH (FORCE)` can terminate only the sessions
+/// the dropping role may signal, so another role's session (an autovacuum worker, a monitoring
+/// tool) fails it with "permission denied to terminate process" until it goes; one it can't
+/// terminate at all fails it with "being accessed by other users". Any other error, and the
+/// last attempt's, is returned as it is.
+pub(crate) async fn retry_while_in_use<F, Fut>(
+    backoff: impl IntoIterator<Item = std::time::Duration>,
+    mut attempt: F,
+) -> laravel::Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = laravel::Result<()>>,
+{
+    let mut waits = backoff.into_iter();
+    loop {
+        match attempt().await {
+            Err(error) if is_in_use(&error) => match waits.next() {
+                Some(wait) => tokio::time::sleep(wait).await,
+                None => return Err(error),
+            },
+            done => return done,
+        }
+    }
+}
+
+/// Whether `error` is PostgreSQL refusing a drop because another session is connected:
+/// SQLSTATE `55006` (object in use), or `42501` (insufficient privilege) raised for terminating
+/// another role's session.
+fn is_in_use(error: &laravel::Error) -> bool {
+    let Some(database) = error
+        .downcast_ref::<laravel::db::sqlx::Error>()
+        .and_then(laravel::db::sqlx::Error::as_database_error)
+    else {
+        return false;
+    };
+    match database.code().as_deref() {
+        Some("55006") => true,
+        Some("42501") => database.message().contains("terminate"),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration;
+
+    use super::retry_while_in_use;
+
+    #[derive(Debug)]
+    struct InUse;
+
+    impl std::fmt::Display for InUse {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("in use")
+        }
+    }
+
+    impl std::error::Error for InUse {}
+
+    impl laravel::db::sqlx::error::DatabaseError for InUse {
+        fn message(&self) -> &'static str {
+            "permission denied to terminate process"
+        }
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some("42501".into())
+        }
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+        fn kind(&self) -> laravel::db::sqlx::error::ErrorKind {
+            laravel::db::sqlx::error::ErrorKind::Other
+        }
+    }
+
+    fn in_use() -> laravel::Error {
+        laravel::Error::from(laravel::db::sqlx::Error::Database(Box::new(InUse)))
+    }
+
+    #[tokio::test]
+    async fn a_drop_blocked_by_another_session_is_retried_then_succeeds() {
+        let attempts = AtomicU32::new(0);
+        let result = retry_while_in_use([Duration::ZERO; 4], || async {
+            if attempts.fetch_add(1, Ordering::SeqCst) < 2 {
+                Err(in_use())
+            } else {
+                Ok(())
+            }
+        })
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn retries_are_bounded() {
+        let attempts = AtomicU32::new(0);
+        let result = retry_while_in_use([Duration::ZERO; 4], || async {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            Err(in_use())
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            5,
+            "one attempt, then four retries"
+        );
+    }
+
+    #[tokio::test]
+    async fn other_errors_are_not_retried() {
+        let attempts = AtomicU32::new(0);
+        let result = retry_while_in_use([Duration::ZERO; 4], || async {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            Err(laravel::Error::msg("syntax error"))
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
 }
