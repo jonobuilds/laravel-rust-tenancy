@@ -3,10 +3,22 @@
 //! # How the package knows a tenant is ready
 //!
 //! Each tenant database has a one-row `tenant_provisioning` table. [`Tenants::provision`] writes
-//! `provisioning` to it straight after creating the database, runs the tenant migrations, and
-//! writes `ready` last, all while holding the tenant's migration lock. A request reads the marker
-//! only when it registers the tenant's connection, which happens once per tenant per process
-//! (until the connection is evicted), so a ready tenant costs no query per request.
+//! `provisioning` to it straight after creating the database, with a random identity for that
+//! database, runs the tenant migrations, and writes `ready` last, all while holding the tenant's
+//! migration lock. A request reads the marker when it registers the tenant's connection, which
+//! happens once per tenant per process (until the connection is evicted), so a ready tenant
+//! costs no query per request.
+//!
+//! Readiness is therefore per process. Another process may drop the database and create it
+//! again, so a registered connection is checked again, with a fresh connection, at the first
+//! scope entry after
+//! [`readiness_revalidate_interval`](crate::TenancyConfig::readiness_revalidate_interval) (30
+//! seconds by default), and at the first entry after a query on it failed: the database must
+//! still be ready and carry the identity registered. Otherwise the connection is forgotten and
+//! registered afresh, which fails with [`TenancyError::TenantNotReady`] until the new database is
+//! provisioned. On SQLite, every scope entry also re-runs the path check and compares the file's
+//! device and inode with the ones registered, and every connection the pool opens checks it
+//! opened that file.
 //!
 //! A new registration for a request needs, in order: the database to exist (a central query, or
 //! for SQLite a file check), the connection to reach it, and the marker to say `ready`.
@@ -50,27 +62,115 @@ pub(crate) enum Readiness {
     Unprovisioned,
 }
 
+/// A tenant database's marker: its readiness, and the random identity provisioning gave it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Marker {
+    pub(crate) readiness: Readiness,
+    /// `None` for a database marked before identities existed, or with no marker.
+    pub(crate) identity: Option<String>,
+}
+
 /// What the current database's marker says.
 pub(crate) async fn readiness(connection: &AnyConnection) -> laravel::Result<Readiness> {
+    Ok(marker(connection).await?.readiness)
+}
+
+/// The current database's marker.
+pub(crate) async fn marker(connection: &AnyConnection) -> laravel::Result<Marker> {
     let driver = connection.driver();
     if table_exists(connection, driver, TABLE).await? {
-        let status = connection
-            .query("SELECT status FROM tenant_provisioning WHERE id = 1")
-            .scalar::<String>()
+        // `*`, so a marker table from before the identity column still reads.
+        let row = connection
+            .query("SELECT * FROM tenant_provisioning WHERE id = 1")
+            .select_one()
             .await?;
-        return Ok(if status.as_deref() == Some("ready") {
-            Readiness::Ready
-        } else {
-            Readiness::Provisioning
+        let status = row
+            .as_ref()
+            .and_then(|row| row.try_get::<String>("status").ok());
+        let identity = row
+            .as_ref()
+            .and_then(|row| row.try_get::<Option<String>>("identity").ok())
+            .flatten();
+        return Ok(Marker {
+            readiness: if status.as_deref() == Some("ready") {
+                Readiness::Ready
+            } else {
+                Readiness::Provisioning
+            },
+            identity,
         });
     }
-    Ok(
-        if table_exists(connection, driver, crate::migrations::TABLE).await? {
+    Ok(Marker {
+        readiness: if table_exists(connection, driver, crate::migrations::TABLE).await? {
             Readiness::Ready
         } else {
             Readiness::Unprovisioned
         },
-    )
+        identity: None,
+    })
+}
+
+/// A new random identity for a tenant database: 128 bits from the standard library's randomly
+/// seeded hasher, as hex. It isn't a secret; it tells one database from another made later
+/// under the same name.
+fn new_identity() -> String {
+    use std::hash::{BuildHasher as _, Hasher as _};
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let half = || {
+        let mut hasher = std::hash::RandomState::new().build_hasher();
+        hasher.write_u64(COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        hasher.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos()),
+        );
+        hasher.write_u32(std::process::id());
+        hasher.finish()
+    };
+    format!("{:016x}{:016x}", half(), half())
+}
+
+/// Give the marker an identity if it has none: a database marked before identities existed, or
+/// whose marker table predates the column.
+async fn ensure_identity(connection: &AnyConnection) -> laravel::Result<()> {
+    let driver = connection.driver();
+    let has_column = match driver {
+        Driver::Postgres => {
+            "SELECT CAST(count(*) AS BIGINT) FROM information_schema.columns \
+             WHERE table_schema = current_schema() AND table_name = 'tenant_provisioning' \
+             AND column_name = 'identity'"
+        }
+        Driver::MySql | Driver::MariaDb => {
+            "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() \
+             AND TABLE_NAME = 'tenant_provisioning' AND COLUMN_NAME = 'identity'"
+        }
+        Driver::Sqlite => {
+            "SELECT count(*) FROM pragma_table_info('tenant_provisioning') WHERE name = 'identity'"
+        }
+    };
+    if connection
+        .query(has_column)
+        .scalar::<i64>()
+        .await?
+        .unwrap_or(0)
+        == 0
+    {
+        connection
+            .query("ALTER TABLE tenant_provisioning ADD COLUMN identity VARCHAR(64)")
+            .statement()
+            .await?;
+    }
+    let fill = if driver == Driver::Postgres {
+        "UPDATE tenant_provisioning SET identity = $1 WHERE id = 1 AND identity IS NULL"
+    } else {
+        "UPDATE tenant_provisioning SET identity = ? WHERE id = 1 AND identity IS NULL"
+    };
+    connection
+        .query(fill)
+        .bind(new_identity())
+        .statement()
+        .await?;
+    Ok(())
 }
 
 async fn table_exists(
@@ -103,18 +203,21 @@ async fn create_table(connection: &AnyConnection) -> laravel::Result<()> {
             "CREATE TABLE IF NOT EXISTS tenant_provisioning (\
              id INTEGER PRIMARY KEY CHECK (id = 1), \
              status VARCHAR(16) NOT NULL, \
+             identity VARCHAR(64), \
              updated_at TIMESTAMPTZ NOT NULL DEFAULT now())"
         }
         Driver::MySql | Driver::MariaDb => {
             "CREATE TABLE IF NOT EXISTS tenant_provisioning (\
              id INT PRIMARY KEY CHECK (id = 1), \
              status VARCHAR(16) NOT NULL, \
+             identity VARCHAR(64), \
              updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)"
         }
         Driver::Sqlite => {
             "CREATE TABLE IF NOT EXISTS tenant_provisioning (\
              id INTEGER PRIMARY KEY CHECK (id = 1), \
              status TEXT NOT NULL, \
+             identity TEXT, \
              updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
         }
     };
@@ -139,7 +242,7 @@ async fn mark_provisioning(connection: &AnyConnection) -> laravel::Result<()> {
         }
     };
     connection.query(sql).statement().await?;
-    Ok(())
+    ensure_identity(connection).await
 }
 
 /// Mark the database `connection` reaches as provisioned, so requests may use it.
@@ -180,7 +283,7 @@ async fn write_ready(connection: &AnyConnection) -> laravel::Result<()> {
         }
     };
     connection.query(sql).statement().await?;
-    Ok(())
+    ensure_identity(connection).await
 }
 
 /// What [`Tenants::provision`](crate::Tenants::provision) did.
@@ -359,8 +462,13 @@ pub(crate) async fn provision(
     let migrate = steps.migrate;
     let refuse_ready = steps.existing == Existing::Continue(IfReady::Refuse) && !created;
     let checked = database.clone();
+    // The registration this run used, and the marker's identity once ready.
+    let registration = Arc::new(Mutex::new((None::<u64>, None::<String>)));
+    let noted = Arc::clone(&registration);
     let result = tenant
         .run_provisioning(Box::pin(async move {
+            noted.lock().unwrap_or_else(PoisonError::into_inner).0 =
+                crate::tenancy::current_registration();
             let connection = laravel::db::default_connection()?.outside_transaction();
             let lock = Lock::acquire(&connection).await?;
             let outcome = async {
@@ -377,6 +485,8 @@ pub(crate) async fn provision(
                 }
                 if migrate {
                     write_ready(&connection).await?;
+                    noted.lock().unwrap_or_else(PoisonError::into_inner).1 =
+                        marker(&connection).await?.identity;
                 }
                 Ok::<_, laravel::Error>(())
             }
@@ -388,10 +498,12 @@ pub(crate) async fn provision(
         .await;
 
     let connections: Arc<TenantConnections> = laravel::resolve::<TenantConnections>().await?.into();
+    let (generation, identity) =
+        std::mem::take(&mut *registration.lock().unwrap_or_else(PoisonError::into_inner));
     match result {
         Ok(()) => {
-            if migrate {
-                connections.mark_ready(tenant.connection_name());
+            if migrate && let Some(generation) = generation {
+                connections.mark_ready(tenant.connection_name(), generation, identity);
             }
             let migrated = std::mem::take(&mut *ran.lock().unwrap_or_else(PoisonError::into_inner));
             Ok(ProvisionReport {
@@ -402,7 +514,9 @@ pub(crate) async fn provision(
             })
         }
         Err(error) => {
-            connections.forget_unready(tenant.connection_name());
+            if let Some(generation) = generation {
+                connections.forget_unready(tenant.connection_name(), generation);
+            }
             Err(error)
         }
     }

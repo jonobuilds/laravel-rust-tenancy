@@ -360,6 +360,17 @@ fn io_error(path: &Path, error: &std::io::Error) -> laravel::Error {
 /// The file `PRAGMA database_list` reports for `main`.
 pub(crate) const MAIN_FILE_SQL: &str = "SELECT file FROM pragma_database_list WHERE name = 'main'";
 
+/// A statement that fails unless the connection's main database is the file at `expected` (a
+/// canonical path), for a pool to run on every new connection. `json()` of text that is never
+/// JSON raises the error; `CASE` evaluates it only on a mismatch.
+pub(crate) fn verify_file_sql(expected: &str) -> String {
+    format!(
+        "SELECT CASE WHEN file = '{}' THEN 1 ELSE json('not the tenant file: ' || file) END \
+         FROM pragma_database_list WHERE name = 'main'",
+        expected.replace('\'', "''")
+    )
+}
+
 /// Fail unless `connection`'s main database is the file at `expected`.
 async fn verify_file(connection: &mut SqliteConnection, expected: &Path) -> laravel::Result<()> {
     let actual: Option<String> = laravel::db::sqlx::query_scalar(MAIN_FILE_SQL)
@@ -464,6 +475,41 @@ mod tests {
         ] {
             assert!(url(refused).is_err(), "{refused} passed");
         }
+    }
+
+    /// R4-12: the statement each new pool connection runs fails unless it opened the tenant's
+    /// own file.
+    #[test]
+    fn the_per_connection_check_fails_on_another_file() {
+        let directory = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("tenancy_verify_{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let (mine, other) = (
+            directory.join("mine.sqlite"),
+            directory.join("other.sqlite"),
+        );
+        let run = |path: PathBuf, expected: PathBuf| {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    let options = SqliteConnectOptions::new()
+                        .filename(&path)
+                        .create_if_missing(true);
+                    let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
+                    let sql = verify_file_sql(expected.to_str().unwrap());
+                    laravel::db::sqlx::raw_sql(laravel::db::sqlx::AssertSqlSafe(sql))
+                        .execute(&mut connection)
+                        .await
+                        .map(drop)
+                })
+        };
+        assert!(run(mine.clone(), mine.clone()).is_ok());
+        assert!(run(other, mine.clone()).is_err());
+        // A quote in the path is escaped, not SQL.
+        assert!(run(mine.clone(), directory.join("it's.sqlite")).is_err());
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]

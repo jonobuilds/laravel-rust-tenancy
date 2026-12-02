@@ -879,7 +879,6 @@ async fn r4_10_a_half_migrated_database_without_a_marker_is_served(_app: Applica
 /// another process's `deprovision` and `provision` do to the server or the directory; this
 /// process's registry isn't told, as it wouldn't be.
 #[laravel::test(app = lifecycle_app)]
-#[ignore = "R4-11: fails on PostgreSQL, MySQL and SQLite; on SQLite the old rows are served"]
 async fn r4_11_a_database_dropped_and_recreated_by_another_process_is_still_served(
     _app: Application,
 ) {
@@ -909,20 +908,39 @@ async fn r4_11_a_database_dropped_and_recreated_by_another_process_is_still_serv
             admin.close().await;
         }
 
-        let entered = Box::pin(tenancy::run(&team, async {
-            read("SELECT body FROM notes WHERE id = 1".to_owned()).await
-        }))
-        .await;
-        assert!(
-            entered
-                .as_ref()
-                .is_err_and(|error| is(error, |error| matches!(
-                    error,
-                    TenancyError::TenantNotReady { .. }
-                ))),
-            "a database with no marker was entered as ready; reading the dropped database's \
-             row gave {entered:?}"
-        );
+        let enter = || {
+            Box::pin(tenancy::run(&team, async {
+                read("SELECT body FROM notes WHERE id = 1".to_owned()).await
+            }))
+        };
+        let not_ready = |entered: &laravel::Result<laravel::Result<Option<String>>>| {
+            entered.as_ref().is_err_and(|error| {
+                is(error, |error| {
+                    matches!(error, TenancyError::TenantNotReady { .. })
+                })
+            })
+        };
+        let entered = enter().await;
+        // Changed in the fix: on SQLite every scope entry checks the file's path and inode, so
+        // the first entry is refused. On PostgreSQL and MySQL a registered connection is checked
+        // again after `readiness_revalidate_interval` (30 seconds by default) or after a query
+        // on it fails. Within the interval the first entry's query fails on the empty database
+        // (it can't read the dropped one's rows), and that failure makes the next entry check
+        // the database and refuse it. `fixes::r4_11_with_no_interval` checks the first entry is
+        // refused when the interval has passed.
+        if driver() == TestDriver::Sqlite || !matches!(&entered, Ok(Err(_))) {
+            assert!(
+                not_ready(&entered),
+                "a database with no marker was entered as ready; reading the dropped \
+                 database's row gave {entered:?}"
+            );
+        } else {
+            let again = enter().await;
+            assert!(
+                not_ready(&again),
+                "after a failed query, the database with no marker was entered again: {again:?}"
+            );
+        }
     })
     .await;
 }
@@ -934,7 +952,6 @@ async fn r4_11_a_database_dropped_and_recreated_by_another_process_is_still_serv
 /// reads and writes a database outside `sqlite_directory`. (Both files here are in this test
 /// process's own temporary directory.)
 #[laravel::test(app = lifecycle_app)]
-#[ignore = "R4-12: fails on SQLite; not applicable to PostgreSQL and MySQL"]
 async fn r4_12_a_symlink_swapped_in_after_registration_is_followed(_app: Application) {
     if driver() != TestDriver::Sqlite {
         return;

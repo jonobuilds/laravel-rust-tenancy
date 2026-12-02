@@ -88,6 +88,13 @@ pub struct TenancyConfig {
     /// limiting, `remember`) would share entries between tenants whose user IDs repeat. Set it
     /// only when nothing tenant-specific uses the default store.
     pub allow_shared_default_cache: bool,
+    /// In database-per-tenant mode, how long a registered tenant connection is trusted before
+    /// the package checks again, at the next scope entry, that its database is still the one it
+    /// registered: still ready, with the same identity in its marker. A query that fails on the
+    /// connection also makes the next entry check. On SQLite the file's path and inode are also
+    /// checked on every entry. The default is 30 seconds. See
+    /// [`provisioning`](crate::provisioning).
+    pub readiness_revalidate_interval: std::time::Duration,
 }
 
 impl Default for TenancyConfig {
@@ -117,6 +124,7 @@ impl Default for TenancyConfig {
             not_ready_status: laravel::http::StatusCode::SERVICE_UNAVAILABLE,
             tenant_cache_drivers: Vec::new(),
             allow_shared_default_cache: false,
+            readiness_revalidate_interval: std::time::Duration::from_secs(30),
         }
     }
 }

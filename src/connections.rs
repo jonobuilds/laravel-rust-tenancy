@@ -52,6 +52,45 @@ struct Entry {
     /// Whether the tenant was ready when registered, or was marked ready by provisioning since.
     /// A connection registered for provisioning isn't, until provisioning finishes.
     ready: bool,
+    /// What the database was when last checked: its marker's identity, and on SQLite its file.
+    check: Check,
+}
+
+/// What a registered tenant connection is checked against, and when it was last checked.
+#[derive(Debug, Clone)]
+struct Check {
+    /// The connection's configuration, for checking with a fresh connection.
+    config: ConnectionConfig,
+    /// What the server must report: the database's name, or SQLite's canonical path.
+    expected: String,
+    /// The marker's identity when last checked. `None` for a database marked before identities
+    /// existed, or when checks are off.
+    identity: Option<String>,
+    /// Whether to check the database again on an interval and after failed queries: off with
+    /// [`TenancyConfig::verify_tenant_database`].
+    revalidate: bool,
+    /// When the database was last checked.
+    checked: std::time::Instant,
+    /// Queries started on the connection that haven't reported success: failed, or still
+    /// running. Read when no scope holds the connection.
+    pending: u64,
+    /// On SQLite, the tenant file's path and identity at registration, checked on every entry.
+    #[cfg(feature = "sqlite")]
+    file: Option<(
+        std::path::PathBuf,
+        Option<crate::database::sqlite::FileIdentity>,
+    )>,
+}
+
+/// The outcome of looking a registered connection up.
+enum Looked {
+    /// Leased.
+    Lease(Lease),
+    /// Due a check with a fresh connection before it's leased again.
+    Due { generation: u64, check: Box<Check> },
+    /// Its SQLite file isn't the one registered: forget it and register again.
+    #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+    Stale { generation: u64 },
 }
 
 /// Marks a tenant connection as in use until dropped.
@@ -59,6 +98,13 @@ pub(crate) struct Lease {
     connections: Arc<TenantConnections>,
     name: String,
     generation: u64,
+}
+
+impl Lease {
+    /// The registration this lease was taken on.
+    pub(crate) const fn generation(&self) -> u64 {
+        self.generation
+    }
 }
 
 impl Drop for Lease {
@@ -90,8 +136,8 @@ impl TenantConnections {
         config: &TenancyConfig,
         purpose: Purpose,
     ) -> laravel::Result<Lease> {
-        if let Some(lease) = self.lease_registered(name, key, config, purpose) {
-            return lease;
+        if let Some(lease) = self.lease_existing(name, key, config, purpose).await? {
+            return Ok(lease);
         }
 
         let manager = laravel::db::manager();
@@ -112,26 +158,33 @@ impl TenantConnections {
         }
         let target = Target::new(driver, &database, config)?;
         let tenant = tenant_config(template, &target, config)?;
+        let mut identity = None;
         if config.verify_tenant_database {
             if purpose == Purpose::Request && !Box::pin(target.exists()).await? {
                 return Err(not_ready(key, config));
             }
             // Boxed: the query's future is large, and `tenancy::run` holds this one.
-            let ready = Box::pin(verify_database(
+            let marker = Box::pin(verify_database(
                 &manager.connect(tenant.clone())?,
                 &target.expected,
                 purpose == Purpose::Request,
             ))
             .await?;
-            if !ready {
-                return Err(not_ready(key, config));
+            if let Some(marker) = marker {
+                if marker.readiness != crate::provisioning::Readiness::Ready {
+                    return Err(not_ready(key, config));
+                }
+                identity = marker.identity;
             }
         }
 
         let mut state = self.lock();
         // Another request may have registered the connection while this one verified it.
-        if let Some(lease) = self.lease_entry(&mut state, name, key, config, purpose) {
-            return lease;
+        match self.lease_entry(&mut state, name, key, config, purpose, false) {
+            Some(Ok(Looked::Lease(lease))) => return Ok(lease),
+            Some(Err(error)) => return Err(error),
+            Some(Ok(_)) => unreachable!("an entry leased without checks is leased"),
+            None => {}
         }
         if manager
             .connection_names()
@@ -147,6 +200,19 @@ impl TenantConnections {
         }
         state.clock += 1;
         let now = state.clock;
+        let check = Check {
+            config: tenant.clone(),
+            expected: target.expected.clone(),
+            identity,
+            revalidate: config.verify_tenant_database,
+            checked: std::time::Instant::now(),
+            pending: 0,
+            #[cfg(feature = "sqlite")]
+            file: target.path.clone().map(|path| {
+                let identity = crate::database::sqlite::identity(&path);
+                (path, identity)
+            }),
+        };
         manager.add_connection(name, tenant);
         state.entries.insert(
             name.to_owned(),
@@ -157,6 +223,7 @@ impl TenantConnections {
                 generation: now,
                 last_used: now,
                 ready: purpose == Purpose::Request,
+                check,
             },
         );
         Self::evict_idle(&mut state, config);
@@ -168,19 +235,45 @@ impl TenantConnections {
         })
     }
 
-    /// Lease `name` if it's registered, or fail when it's registered for another tenant.
-    fn lease_registered(
+    /// Lease `name` if it's registered and still its tenant's database; `None` when it must be
+    /// registered (again).
+    async fn lease_existing(
         self: &Arc<Self>,
         name: &str,
         key: &TenantKey,
         config: &TenancyConfig,
         purpose: Purpose,
-    ) -> Option<laravel::Result<Lease>> {
-        let mut state = self.lock();
-        self.lease_entry(&mut state, name, key, config, purpose)
+    ) -> laravel::Result<Option<Lease>> {
+        // A registered connection is leased as it is, checked again first when it's due, or
+        // forgotten and registered afresh when its database isn't the one it registered.
+        for _ in 0..2 {
+            let looked = {
+                let mut state = self.lock();
+                self.lease_entry(&mut state, name, key, config, purpose, true)
+            };
+            match looked {
+                None => break,
+                Some(Err(error)) => return Err(error),
+                Some(Ok(Looked::Lease(lease))) => return Ok(Some(lease)),
+                Some(Ok(Looked::Stale { generation })) => {
+                    self.forget_generation(name, generation);
+                    break;
+                }
+                Some(Ok(Looked::Due { generation, check })) => {
+                    if Box::pin(still_the_same(&check)).await {
+                        self.checked(name, generation);
+                    } else {
+                        self.forget_generation(name, generation);
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(None)
     }
 
-    /// [`lease_registered`](Self::lease_registered) with the lock held.
+    /// Lease the registered `name`, or say it's due a check or stale; `None` when it isn't
+    /// registered, or an error when it's registered for another tenant or isn't ready.
     fn lease_entry(
         self: &Arc<Self>,
         state: &mut State,
@@ -188,7 +281,8 @@ impl TenantConnections {
         key: &TenantKey,
         config: &TenancyConfig,
         purpose: Purpose,
-    ) -> Option<laravel::Result<Lease>> {
+        checks: bool,
+    ) -> Option<laravel::Result<Looked>> {
         state.clock += 1;
         let now = state.clock;
         let entry = state.entries.get_mut(name)?;
@@ -205,16 +299,42 @@ impl TenantConnections {
             }
             .into_error()));
         }
+        if checks && purpose == Purpose::Request {
+            let generation = entry.generation;
+            #[cfg(feature = "sqlite")]
+            if !entry.check.same_file() {
+                return Some(Ok(Looked::Stale { generation }));
+            }
+            let due = entry.check.revalidate
+                && (entry.check.checked.elapsed() >= config.readiness_revalidate_interval
+                    || (entry.active == 0 && entry.check.pending > 0));
+            if due {
+                return Some(Ok(Looked::Due {
+                    generation,
+                    check: Box::new(entry.check.clone()),
+                }));
+            }
+        }
         entry.active += 1;
         entry.last_used = now;
         let generation = entry.generation;
         Self::evict_idle(state, config);
 
-        Some(Ok(Lease {
+        Some(Ok(Looked::Lease(Lease {
             connections: Arc::clone(self),
             name: name.to_owned(),
             generation,
-        }))
+        })))
+    }
+
+    /// Record that the registration `generation` of `name` was checked just now.
+    fn checked(&self, name: &str, generation: u64) {
+        if let Some(entry) = self.lock().entries.get_mut(name)
+            && entry.generation == generation
+        {
+            entry.check.checked = std::time::Instant::now();
+            entry.check.pending = 0;
+        }
     }
 
     fn evict_idle(state: &mut State, config: &TenancyConfig) {
@@ -435,14 +555,14 @@ fn not_ready(key: &TenantKey, config: &TenancyConfig) -> laravel::Error {
     )
 }
 
-/// Fail unless `connection` reaches `expected`, as the server reports it. With
-/// `check_readiness`, also read the tenant's provisioning marker, and return whether it says
-/// ready; otherwise return `true`.
+/// Fail unless `connection` reaches `expected`, as the server reports it. With `read_marker`,
+/// also read the tenant's provisioning marker and return it; otherwise return `None`. Closes
+/// `connection`.
 async fn verify_database(
     connection: &laravel::db::AnyConnection,
     expected: &str,
-    check_readiness: bool,
-) -> laravel::Result<bool> {
+    read_marker: bool,
+) -> laravel::Result<Option<crate::provisioning::Marker>> {
     let sql = match connection.driver() {
         Driver::Postgres => "SELECT current_database()::text",
         Driver::MySql | Driver::MariaDb => "SELECT DATABASE()",
@@ -450,12 +570,12 @@ async fn verify_database(
         Driver::Sqlite => "SELECT file FROM pragma_database_list WHERE name = 'main'",
     };
     let actual = connection.query(sql).scalar::<String>().await;
-    let ready = if check_readiness
+    let marker = if read_marker
         && actual
             .as_ref()
             .is_ok_and(|actual| actual.as_deref() == Some(expected))
     {
-        Some(crate::provisioning::readiness(connection).await)
+        Some(crate::provisioning::marker(connection).await)
     } else {
         None
     };
@@ -463,16 +583,55 @@ async fn verify_database(
 
     let actual = actual?;
     if actual.as_deref() == Some(expected) {
-        match ready {
-            Some(ready) => Ok(ready? == crate::provisioning::Readiness::Ready),
-            None => Ok(true),
-        }
+        marker.transpose()
     } else {
         Err(TenancyError::DatabaseMismatch {
             expected: expected.to_owned(),
             actual,
         }
         .into_error())
+    }
+}
+
+/// Whether the database `check` describes is still the one registered: the server reports the
+/// same database, its marker says ready, and the marker's identity is the one registered. Any
+/// error counts as no.
+async fn still_the_same(check: &Check) -> bool {
+    let Ok(connection) = laravel::db::manager().connect(check.config.clone()) else {
+        return false;
+    };
+    match verify_database(&connection, &check.expected, true).await {
+        Ok(Some(marker)) => {
+            marker.readiness == crate::provisioning::Readiness::Ready
+                && marker.identity == check.identity
+        }
+        _ => false,
+    }
+}
+
+#[cfg(feature = "sqlite")]
+impl Check {
+    /// On SQLite, whether the tenant's path still passes the directory check and is the file
+    /// registered (same device and inode). Always `true` on other drivers.
+    fn same_file(&self) -> bool {
+        let Some((path, registered)) = &self.file else {
+            return true;
+        };
+        let (Some(directory), Some(file_name)) = (
+            path.parent(),
+            path.file_name().and_then(|name| name.to_str()),
+        ) else {
+            return false;
+        };
+        if crate::database::sqlite::checked_file(directory, file_name).is_err() {
+            return false;
+        }
+        match registered {
+            Some(registered) => {
+                crate::database::sqlite::identity(path).as_ref() == Some(registered)
+            }
+            None => true,
+        }
     }
 }
 
@@ -493,23 +652,75 @@ impl TenantConnections {
         Ok(())
     }
 
-    /// Mark `name` ready after provisioning finished, so requests in this process may use it.
-    pub(crate) fn mark_ready(&self, name: &str) {
-        if let Some(entry) = self.lock().entries.get_mut(name) {
+    /// Mark the registration `generation` of `name` ready after provisioning finished, so
+    /// requests in this process may use it, and record the marker's identity. A later
+    /// registration of the same name (after a deprovision and a new provision started) is left
+    /// alone: it isn't the one this provisioning run prepared.
+    pub(crate) fn mark_ready(&self, name: &str, generation: u64, identity: Option<String>) {
+        if let Some(entry) = self.lock().entries.get_mut(name)
+            && entry.generation == generation
+        {
             entry.ready = true;
+            entry.check.identity = identity;
+            entry.check.checked = std::time::Instant::now();
+            entry.check.pending = 0;
         }
     }
 
-    /// After provisioning failed: forget `name` if it was registered for provisioning and never
-    /// became ready, so the next request checks the database afresh.
-    pub(crate) fn forget_unready(&self, name: &str) {
-        let unready = self
+    /// After provisioning failed: forget the registration `generation` of `name` if it never
+    /// became ready and no other scope (a concurrent provisioning run) is using it, so the next
+    /// request checks the database afresh.
+    pub(crate) fn forget_unready(&self, name: &str, generation: u64) {
+        let unready = self.lock().entries.get(name).is_some_and(|entry| {
+            !entry.ready && entry.generation == generation && entry.active == 0
+        });
+        if unready {
+            self.forget_generation(name, generation);
+        }
+    }
+
+    /// [`forget`](Self::forget) `name` if it's still the registration `generation`.
+    fn forget_generation(&self, name: &str, generation: u64) {
+        let current = self
             .lock()
             .entries
             .get(name)
-            .is_some_and(|entry| !entry.ready);
-        if unready {
+            .is_some_and(|entry| entry.generation == generation);
+        if current {
             self.forget(name);
+        }
+    }
+
+    /// A query is about to run on `connection`: count it until it reports success.
+    pub(crate) fn started(&self, connection: &str) {
+        if let Some(entry) = self.lock().entries.get_mut(connection) {
+            entry.check.pending += 1;
+        }
+    }
+
+    /// A query on `connection` succeeded. Transaction control is reported here without having
+    /// been counted as started, so it isn't counted.
+    pub(crate) fn succeeded(&self, connection: &str, sql: &str) {
+        let first = sql
+            .trim_start()
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .next()
+            .unwrap_or_default();
+        let control = [
+            "BEGIN",
+            "START",
+            "COMMIT",
+            "ROLLBACK",
+            "SAVEPOINT",
+            "RELEASE",
+        ]
+        .iter()
+        .any(|word| word.eq_ignore_ascii_case(first));
+        if control {
+            return;
+        }
+        if let Some(entry) = self.lock().entries.get_mut(connection) {
+            entry.check.pending = entry.check.pending.saturating_sub(1);
         }
     }
 
@@ -564,6 +775,15 @@ fn tenant_config(
             crate::database::sqlite::check_template_source(&source)
                 .map_err(|reason| unsupported(config, reason))?;
             let path = target.path.as_deref().expect("an SQLite target has a path");
+            // Every connection the pool opens checks it opened this file, and fails (so the pool
+            // discards it) otherwise.
+            template
+                .init_sql
+                .push(laravel::db::sqlx::SqlSafeStr::into_sql_str(
+                    laravel::db::sqlx::AssertSqlSafe(crate::database::sqlite::verify_file_sql(
+                        &target.expected,
+                    )),
+                ));
             crate::database::sqlite::tenant_source(path)
         }
         (_, Source::Url(url)) if url.starts_with("sqlite:") => {
@@ -634,12 +854,86 @@ mod tests {
                             generation: last_used,
                             last_used,
                             ready: true,
+                            check: check(),
                         },
                     )
                 })
                 .collect(),
             clock: 0,
         }
+    }
+
+    fn check() -> Check {
+        Check {
+            config: ConnectionConfig::new("sqlite::memory:"),
+            expected: String::new(),
+            identity: None,
+            revalidate: true,
+            checked: std::time::Instant::now(),
+            pending: 0,
+            #[cfg(feature = "sqlite")]
+            file: None,
+        }
+    }
+
+    /// REVIEW-4 suspicion 2: a provisioning run that finishes after a deprovision and a second
+    /// provision of the same tenant have started marked the *second* run's registration ready,
+    /// by connection name. Now it marks only the registration it used.
+    #[test]
+    fn mark_ready_acts_on_its_own_registration_only() {
+        let connections = Arc::new(TenantConnections::default());
+        let mut first = state(&[("acme", 0, 1)]).entries.remove("acme").unwrap();
+        first.ready = false;
+        connections.lock().entries.insert("acme".into(), first);
+        // Deprovisioned, then a second provisioning run registered the name again.
+        connections.lock().entries.remove("acme");
+        let mut second = state(&[("acme", 1, 2)]).entries.remove("acme").unwrap();
+        second.ready = false;
+        connections.lock().entries.insert("acme".into(), second);
+
+        // The first run finishes.
+        connections.mark_ready("acme", 1, Some("first".into()));
+        let entry = &connections.lock().entries["acme"];
+        assert!(
+            !entry.ready,
+            "the first run marked the second run's entry ready"
+        );
+        assert_eq!(entry.check.identity, None);
+    }
+
+    /// REVIEW-4 suspicion 3: a failed provisioning run forgot the connection while a concurrent
+    /// run for the same tenant was still using it. Now it leaves an entry in use alone, and a
+    /// later registration of the name too.
+    #[test]
+    fn a_failed_run_does_not_forget_an_entry_in_use_or_a_later_one() {
+        let connections = Arc::new(TenantConnections::default());
+        let mut shared = state(&[("acme", 1, 1)]).entries.remove("acme").unwrap();
+        shared.ready = false;
+        connections.lock().entries.insert("acme".into(), shared);
+        connections.forget_unready("acme", 1);
+        assert!(connections.lock().entries.contains_key("acme"));
+        connections.forget_unready("acme", 7);
+        assert!(connections.lock().entries.contains_key("acme"));
+    }
+
+    #[test]
+    fn a_failed_query_makes_the_entry_due_a_check() {
+        let connections = Arc::new(TenantConnections::default());
+        connections.lock().entries.insert(
+            "acme".into(),
+            state(&[("acme", 0, 1)]).entries.remove("acme").unwrap(),
+        );
+        connections.started("acme");
+        connections.succeeded("acme", "COMMIT");
+        assert_eq!(connections.lock().entries["acme"].check.pending, 1);
+        connections.succeeded("acme", "SELECT 1");
+        assert_eq!(connections.lock().entries["acme"].check.pending, 0);
+        connections.started("acme");
+        assert_eq!(
+            connections.lock().entries["acme"].check.pending,
+            1,
+            "failed: never succeeded"
+        );
     }
 
     #[test]

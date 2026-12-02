@@ -94,10 +94,16 @@ impl ServiceProvider for TenancyServiceProvider {
                 let guard = crate::central_guard::CentralGuard::new(&tenancy, central);
                 let connections: std::sync::Arc<TenantConnections> =
                     app.resolve::<TenantConnections>().await?;
+                let started = std::sync::Arc::clone(&connections);
                 manager.before_executing(move |query| {
-                    connections.check_query(&query.connection)?;
-                    guard.check(&query.connection, &query.sql, query.driver)
+                    started.check_query(&query.connection)?;
+                    guard.check(&query.connection, &query.sql, query.driver)?;
+                    started.started(&query.connection);
+                    Ok(())
                 });
+                // A query that never reports success failed: the next scope entry checks the
+                // tenant's database again. See `TenancyConfig::readiness_revalidate_interval`.
+                manager.listen(move |query| connections.succeeded(&query.connection, &query.sql));
             }
         }
         Ok(())
