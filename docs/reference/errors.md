@@ -49,10 +49,10 @@ assert!(error.is::<TenancyError>());
 | `ConnectionNameConflict` | 500 | Two tenants' `connection_name()` is the same name, which is already registered for the other tenant. |
 | `UserTenantMismatch` | 403 | The signed-in user doesn't belong to the current tenant. The user was logged out and the session invalidated. See `EnsureUserBelongsToTenant`. |
 | `TenantFlush` | 500 | A tenant tried to flush a `TenantStore`, which would remove every tenant's entries. |
-| `UncheckedTenantWrite` | 500 | In single-database mode, a write to a tenant table whose values the package can't check was refused inside a tenant scope. |
+| `UncheckedTenantWrite` | 500 | In single-database mode, inside a tenant scope, a write to a tenant table the package can't recognise as tenant-checked was refused, or a statement it can't read at all, reads included. See [Statements the package can't read](/guide/how-isolation-works#statements-the-package-can-t-read). |
 | `TenantConnectionWithoutTenant` | 500 | No tenant key is in scope, but the default connection reaches a tenant's database, as in a task from `laravel::task::spawn` inside a tenant scope. |
 | `ScopeConnectionMismatch` | 500 | Tenant-scoped code ran inside a tenant scope, but the default connection isn't the tenant's, as when the framework runs a job inline in a fresh context. |
-| `TenantTableOnCentral` | 500 | In database-per-tenant mode, a query on the central connection named a tenant table. See `CentralTableRule`. |
+| `TenantTableOnCentral` | 500 | In database-per-tenant mode, a query on the central connection named a tenant table, or couldn't be read, where the central-connection rule applies. See `CentralTableRule`. |
 | `NoTenancyDecision` | 500 | `BindSessionToTenant` ran before any tenant or central decision, so it couldn't tell which tenant the session belongs to. Put `InitializeTenancy` or `EnsureCentral` before it. |
 | `TenantNotReady` | 503 | The tenant's row exists but its database isn't provisioned yet: it doesn't exist, or provisioning hasn't finished. The status is `TenancyConfig::not_ready_status`. See [Not-ready tenants](/database/creating-and-removing-tenants#not-ready-tenants). |
 | `ProtectedDatabase` | 500 | A tenant operation would have dropped or provisioned the central or template connection's database. |

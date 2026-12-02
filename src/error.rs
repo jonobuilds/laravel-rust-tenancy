@@ -289,9 +289,11 @@ pub enum TenancyError {
     #[error("a tenant can't flush the shared cache store; flush from central code")]
     TenantFlush,
 
-    /// In single-database mode, a write to a tenant table whose values the package can't check
-    /// was refused inside a tenant scope.
-    #[error("refused a write to tenant table `{table}`: {reason}")]
+    /// In single-database mode, inside a tenant scope, a write to a tenant table that the package
+    /// can't recognise as tenant-checked was refused, or a statement it can't read at all (a read
+    /// too, whatever it names). `table` is the first tenant table the statement names, or
+    /// `(none named)`.
+    #[error("refused a statement inside a tenant scope (tenant table `{table}`): {reason}")]
     UncheckedTenantWrite {
         /// The table.
         table: String,
