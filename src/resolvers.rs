@@ -142,7 +142,11 @@ pub trait TenantFinder: Send + Sync + 'static {
 ///
 /// `tenant_finder!(Teams, Team, slug)` defines a unit struct `Teams` (prefix it with `pub` or
 /// another visibility, and doc comments, as for any struct) whose finder looks `Team` up by its
-/// `slug` column, and walks teams in `slug` order. The model must implement
+/// `slug` column, and walks teams in `slug` order. The walk compares and orders keys by their
+/// bytes (`COLLATE "C"` on PostgreSQL, `CAST(… AS BINARY)` on MySQL), whatever the column's
+/// collation, so keys that differ only in `-` and `_` walk in one order. Declare the column with
+/// a binary collation too (`C` on PostgreSQL, `utf8mb4_bin` on MySQL), so the unique index agrees
+/// with the walk and can serve it. The model must implement
 /// [`Tenant`](crate::Tenant) with that column as its key. Implement the trait by hand for
 /// anything else, such as a key spread over several columns or a soft-deleted row.
 ///
@@ -196,15 +200,38 @@ macro_rules! tenant_finder {
                 let after = after.map_or_else(::std::string::String::new, |key| {
                     ::std::borrow::ToOwned::to_owned(key.as_str())
                 });
+                // Compared and ordered by bytes, as the package checks each chunk: a linguistic
+                // collation orders `-` and `_` differently from their bytes.
+                let column = $crate::resolvers::__byte_ordered(::std::stringify!($column))?;
                 <$model>::query()
-                    .filter(::laravel::db::col(::std::stringify!($column)).gt(after))
-                    .order_by(::std::stringify!($column))
+                    .filter(::laravel::db::Expr::from(::std::clone::Clone::clone(&column)).gt(after))
+                    .order_by(column)
                     .limit(::std::convert::TryFrom::try_from(limit.get()).unwrap_or(u64::MAX))
                     .get()
                     .await
             }
         }
     };
+}
+
+/// `column` compared and ordered by its bytes on the default connection's driver: `COLLATE "C"`
+/// on PostgreSQL, `CAST(… AS BINARY)` on MySQL, and as it is on SQLite, which compares bytes.
+/// For [`tenant_finder!`]; `column` is an identifier from the macro.
+#[doc(hidden)]
+pub fn __byte_ordered(column: &'static str) -> laravel::Result<laravel::db::Raw> {
+    use laravel::db::sqlx::SqlSafeStr as _;
+
+    let sql = match laravel::db::default_connection()?.driver() {
+        laravel::db::Driver::Postgres => format!("\"{column}\" COLLATE \"C\""),
+        laravel::db::Driver::MySql | laravel::db::Driver::MariaDb => {
+            format!("CAST(`{column}` AS BINARY)")
+        }
+        laravel::db::Driver::Sqlite => format!("\"{column}\""),
+    };
+    // `#[doc(hidden)]` in the framework: the only way to put runtime SQL text into a query.
+    Ok(laravel::db::Raw::__verbatim(
+        laravel::db::sqlx::AssertSqlSafe(sql).into_sql_str(),
+    ))
 }
 
 /// A [`TenantFinder`] made from async closures. See [`find_with`] and

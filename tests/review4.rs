@@ -1442,7 +1442,6 @@ mod default_tenant_model {
     /// tenant is skipped silently), so it's an availability bug, which anyone who can choose a
     /// key at signup can trigger. SQLite compares bytes by default and passes.
     #[laravel::test(app = order_app)]
-    #[ignore = "R4-14: fails on PostgreSQL (en_US.UTF-8) and MySQL; passes on SQLite"]
     async fn r4_14_the_generated_finder_walks_keys_in_the_databases_collation(app: Application) {
         let Some(url) =
             database_url("r4_14_the_generated_finder_walks_keys_in_the_databases_collation")

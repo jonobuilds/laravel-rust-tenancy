@@ -375,3 +375,69 @@ async fn a_legacy_tenant_never_becomes_unready_during_tenants_migrate(app: Appli
     })
     .await;
 }
+
+// ---------------------------------------------------------------------------------------------
+// R4-14: the generated finder walks keys in byte order, whatever the column's collation.
+// ---------------------------------------------------------------------------------------------
+
+#[laravel::model::model]
+pub struct Shop {
+    pub id: i64,
+    pub slug: String,
+}
+
+impl laravel_rust_tenancy::Tenant for Shop {
+    fn tenant_key(&self) -> String {
+        self.slug.clone()
+    }
+}
+
+laravel_rust_tenancy::tenant_finder!(Shops, Shop, slug);
+
+fn shops_central() -> String {
+    format!("{PREFIX}{}", process_key("r4_shops"))
+}
+
+fn shops_app() -> Application {
+    let url = url_or_unreachable();
+    database_builder_on(
+        &url,
+        &support::with_database_name(&url, &shops_central()),
+        |_| {},
+    )
+    .create()
+}
+
+/// A `slug` column in the database's default collation (`en_US.UTF-8` here on PostgreSQL,
+/// `utf8mb4_0900_ai_ci` on MySQL), with keys that differ only in `-` and `_`: every chunk size
+/// walks all of them once.
+#[laravel::test(app = shops_app)]
+async fn the_generated_finder_walks_a_linguistic_column_in_byte_order(_app: Application) {
+    let Some(url) =
+        support::database_url("the_generated_finder_walks_a_linguistic_column_in_byte_order")
+    else {
+        return;
+    };
+    support::with_database(&url, &shops_central(), async {
+        support::execute("CREATE TABLE shops (id BIGINT PRIMARY KEY, slug VARCHAR(64) NOT NULL)")
+            .await;
+        support::execute(
+            "INSERT INTO shops VALUES (1, 'r4ord-x'), (2, 'r4ord_x'), (3, 'r4ordax'), (4, 'r4ord-y')",
+        )
+        .await;
+        for size in [1, 2, 3, 100] {
+            let tenants = Tenants::new(Shops);
+            let mut walk = tenants.walk(std::num::NonZeroUsize::new(size).unwrap());
+            let mut keys = Vec::new();
+            while let Some(chunk) = walk.next_chunk().await.unwrap() {
+                keys.extend(chunk.iter().map(|tenant| tenant.key().to_string()));
+            }
+            assert_eq!(
+                keys,
+                ["r4ord-x", "r4ord-y", "r4ord_x", "r4ordax"],
+                "chunks of {size}"
+            );
+        }
+    })
+    .await;
+}
