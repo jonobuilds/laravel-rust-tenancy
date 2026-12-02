@@ -74,6 +74,7 @@ curl http://acme.localhost:8000/projects
 
 ```bash
 curl http://acme.localhost:8000/visits
+curl http://acme.localhost:8000/share      # a link only acme can open (needs APP_KEY)
 ```
 
 Acme sees only its own projects, and each team counts its own visits under the same cache key. `http://umbrella.localhost:8000/projects` (no such team), `http://localhost:8000/projects` (a tenant route on the central domain) and `http://acme.localhost:8000/` (a central route on a tenant's domain) are all 404s. Browsers and curl send `*.localhost` to your machine without any `/etc/hosts` entries.

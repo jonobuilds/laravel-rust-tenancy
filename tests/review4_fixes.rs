@@ -554,3 +554,118 @@ async fn reserved_keys_are_never_tenants(_app: Application) {
     }
     assert!(TenantKey::parse("wwww").is_ok());
 }
+
+// ---------------------------------------------------------------------------------------------
+// Tenant signed URLs behind a proxy that terminates TLS, as Laravel Herd's `herd secure` does.
+// ---------------------------------------------------------------------------------------------
+
+mod behind_a_proxy {
+    use laravel::config::Env;
+    use laravel::routing::Router;
+    use laravel::testing::MakesHttpRequests as _;
+    use laravel_rust_tenancy::middleware::InitializeTenancy;
+    use laravel_rust_tenancy::resolvers::SubdomainResolver;
+    use laravel_rust_tenancy::signed::{self, ValidateTenantSignature};
+
+    use super::*;
+
+    const APP_KEY: &str = "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+
+    async fn shared() -> laravel::Result<String> {
+        Ok(format!("shared by {}", tenancy::require_key()?))
+    }
+
+    fn app(trust_local_proxy: bool) -> Application {
+        support::database_builder(&support::unreachable_url(), |config| {
+            config.mode = laravel_rust_tenancy::Mode::SingleDatabase;
+            config.central_domains = vec!["saas.test".into()];
+        })
+        .replace_env(Env::from_iter([
+            ("APP_ENV", "local"),
+            ("APP_URL", "https://saas.test"),
+            ("APP_KEY", APP_KEY),
+        ]))
+        .with_middleware(move |middleware, _config| {
+            if trust_local_proxy {
+                middleware.trust_proxies(["127.0.0.1"]);
+            }
+        })
+        .with_routing(|routing, _config| {
+            routing.routes(|route: &mut Router| {
+                route
+                    .middleware(InitializeTenancy::new(
+                        SubdomainResolver::new(),
+                        find_with(|key: TenantKey| async move { Ok(Some(Team(key.into()))) }),
+                    ))
+                    .group(|route| {
+                        route.get("/share", || async {
+                            signed::signed_route(shared, Vec::<(&str, &str)>::new())
+                        });
+                        route.middleware(ValidateTenantSignature).group(|route| {
+                            route.get("/shared", shared);
+                        });
+                    });
+            });
+        })
+        .create()
+    }
+
+    fn untrusting_app() -> Application {
+        app(false)
+    }
+
+    fn trusting_app() -> Application {
+        app(true)
+    }
+
+    /// The path and query of a signed URL, and its origin.
+    fn split(url: &str) -> (&str, &str) {
+        let at = url.find("/shared").expect("a /shared URL");
+        (&url[..at], &url[at..])
+    }
+
+    /// What the proxy sends the app for a browser request to `https://acme.saas.test{path}`:
+    /// plain HTTP from 127.0.0.1, with the `Host` and `X-Forwarded-Proto: https`.
+    async fn through_the_proxy(app: &Application, path: &str) -> laravel::testing::TestResponse {
+        app.get(format!("http://acme.saas.test{path}"))
+            .header("x-forwarded-proto", "https")
+            .header("x-forwarded-host", "acme.saas.test")
+            .await
+    }
+
+    /// The proxy isn't trusted (no `trust_proxies`): the framework drops its `X-Forwarded-*`
+    /// headers, so the app sees every request as plain HTTP. A URL it signs in a request says
+    /// `http://`, and verifies, because the follow-up request is read the same way. A URL signed
+    /// for `https://` (outside a request, or by a process that did trust the proxy) is refused.
+    #[laravel::test(app = untrusting_app)]
+    async fn an_untrusted_proxy_makes_every_url_http(app: Application) {
+        let link = through_the_proxy(&app, "/share").await;
+        link.assert_status(200);
+        let url = link.text();
+        let (origin, path) = split(&url);
+        assert_eq!(origin, "http://acme.saas.test");
+        through_the_proxy(&app, path)
+            .await
+            .assert_status(200)
+            .assert_see("shared by acme");
+    }
+
+    /// Trusting the local proxy (`middleware.trust_proxies(["127.0.0.1"])`, the framework's way)
+    /// makes the app see `https`: signed URLs say `https://`, verify through the proxy, and a
+    /// copy fetched over plain HTTP (the scheme is signed) is refused.
+    #[laravel::test(app = trusting_app)]
+    async fn a_trusted_proxy_signs_and_verifies_https(app: Application) {
+        let link = through_the_proxy(&app, "/share").await;
+        link.assert_status(200);
+        let url = link.text();
+        let (origin, path) = split(&url);
+        assert_eq!(origin, "https://acme.saas.test");
+        through_the_proxy(&app, path)
+            .await
+            .assert_status(200)
+            .assert_see("shared by acme");
+        app.get(format!("http://acme.saas.test{path}"))
+            .await
+            .assert_status(403);
+    }
+}

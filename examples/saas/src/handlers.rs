@@ -62,10 +62,9 @@ pub async fn signup(
     // `TenancyConfig::reserved_keys`) is a validation error, not a missing tenant.
     let slug = TenantKey::parse(&input.slug).map_err(|error| {
         match error.downcast_ref::<TenancyError>() {
-            Some(TenancyError::ReservedKey { key }) => laravel::abort_with(
-                422,
-                format!("the slug `{key}` is reserved; choose another"),
-            ),
+            Some(TenancyError::ReservedKey { key }) => {
+                laravel::abort_with(422, format!("the slug `{key}` is reserved; choose another"))
+            }
             _ => error,
         }
     })?;
@@ -126,4 +125,19 @@ pub async fn visits() -> laravel::Result<String> {
         .increment_or_add("visits", 1, 1.days())
         .await?;
     Ok(format!("visits to this team: {count}\n"))
+}
+
+/// `GET http://{team}.localhost:8000/share`: a link to [`shared`] signed for this team. The
+/// signature covers the scheme and host, so behind a proxy that terminates HTTPS the app must
+/// trust the proxy (`TRUSTED_PROXIES`) for the link to say `https`.
+pub async fn share() -> laravel::Result<String> {
+    let url = laravel_rust_tenancy::signed::signed_route(shared, Vec::<(&str, &str)>::new())?;
+    Ok(format!("{url}\n"))
+}
+
+/// `GET http://{team}.localhost:8000/shared?_tenant=…&signature=…`: opens only with a link
+/// [`share`] signed for this team.
+pub async fn shared() -> laravel::Result<String> {
+    let team = tenancy::current::<Team>()?;
+    Ok(format!("shared by {}\n", team.name))
 }

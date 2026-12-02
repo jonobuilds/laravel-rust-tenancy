@@ -6,10 +6,15 @@ use laravel::foundation::ApplicationBuilder;
 use laravel::routing::Router;
 use laravel_rust_tenancy::middleware::{EnsureCentral, InitializeTenancy};
 use laravel_rust_tenancy::resolvers::SubdomainResolver;
+use laravel_rust_tenancy::signed::ValidateTenantSignature;
 use laravel_rust_tenancy::{Mode, TenancyConfig, TenancyServiceProvider, Tenants};
 
 use crate::handlers;
 use crate::tenants::{Teams, tenant_migrations};
+
+/// The proxies whose `X-Forwarded-*` headers the app trusts, from `TRUSTED_PROXIES`.
+#[derive(Debug, Clone, Default)]
+struct TrustedProxies(Vec<String>);
 
 /// The application, for `main` and for tests.
 pub fn configure() -> ApplicationBuilder {
@@ -51,6 +56,27 @@ pub fn configure() -> ApplicationBuilder {
             tenancy.database_prefix = env
                 .get("TENANCY_DATABASE_PREFIX")
                 .unwrap_or_else(|| "example_tenant_".into());
+
+            if let Some(proxies) = env.get::<String>("TRUSTED_PROXIES") {
+                config.set(TrustedProxies(
+                    proxies
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|proxy| !proxy.is_empty())
+                        .map(str::to_owned)
+                        .collect(),
+                ));
+            }
+        })
+        .with_middleware(|middleware, config| {
+            // Behind a proxy that terminates HTTPS, such as Laravel Herd after `herd secure`,
+            // the app only sees plain HTTP unless it trusts the proxy's `X-Forwarded-*` headers.
+            // Signed URLs cover the scheme, so trust it: `TRUSTED_PROXIES=127.0.0.1` behind Herd.
+            if let Some(TrustedProxies(proxies)) = config.get::<TrustedProxies>()
+                && let Err(error) = middleware.try_trust_proxies(proxies)
+            {
+                eprintln!("TRUSTED_PROXIES: {error}");
+            }
         })
         .with_services(|app| {
             app.instance(Tenants::new(Teams));
@@ -71,6 +97,11 @@ pub fn configure() -> ApplicationBuilder {
                         route.get("/projects", handlers::projects);
                         route.post("/projects", handlers::create_project);
                         route.get("/visits", handlers::visits);
+                        route.get("/share", handlers::share);
+                        // Only a URL signed for this team opens it.
+                        route.middleware(ValidateTenantSignature).group(|route| {
+                            route.get("/shared", handlers::shared);
+                        });
                     });
             });
         })

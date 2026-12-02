@@ -70,6 +70,8 @@ grep -qF "TPS reports" <<<"$(curl -sf "$(url acme /projects)")" && fail "acme se
 expect "the landing page lists initech" "$(curl -sf "http://localhost:$port/")" "Initech at"
 [ "$(status -X POST "http://localhost:$port/signup")" != 200 ] || fail "an empty signup succeeded"
 [ "$(status -X POST -H 'content-type: application/json' -d '{"slug":"../x","name":"Bad"}' "http://localhost:$port/signup")" = 404 ] || fail "a slug that isn't a tenant key was accepted"
+[ "$(status -X POST -H 'content-type: application/json' -d '{"slug":"www","name":"Reserved"}' "http://localhost:$port/signup")" = 422 ] || fail "a reserved slug was accepted"
+[ "$(status -X POST -H 'content-type: application/json' -d '{"slug":"initech","name":"Again"}' "http://localhost:$port/signup")" != 200 ] || fail "a taken slug was signed up again"
 [ "$(status "$(url initech /projects)")" = 200 ] || fail "initech isn't ready after signup"
 [ "$(status "http://localhost:$port/projects")" = 404 ] || fail "a tenant route answered on the central domain"
 [ "$(status "$(url acme /)")" = 404 ] || fail "a central route answered on a tenant domain"
