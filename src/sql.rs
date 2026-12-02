@@ -52,14 +52,15 @@ impl Dialect {
 pub(crate) enum Token {
     /// A bare word, in lower case: a keyword or an unquoted identifier.
     Word(String),
-    /// A quoted identifier, unquoted and in lower case. (PostgreSQL keeps the case of a quoted
-    /// identifier, so this can match more than the database would: the safe side.) On MySQL a
-    /// `"…"` token is read as one too, since `ANSI_QUOTES` makes it an identifier.
+    /// A quoted identifier, unquoted, in its original case. On MySQL a `"…"` token is read as one
+    /// too, since `ANSI_QUOTES` makes it an identifier. On MySQL a byte outside ASCII in one makes
+    /// the statement [unreadable](has_unreadable): MySQL folds such names in ways the guards
+    /// don't.
     Quoted(String),
     /// A number, parameter or dollar-quoted body. Its content is never read.
     Literal,
-    /// A `'…'` string (or PostgreSQL's `E'…'`). Its content is never read.
-    Str,
+    /// A `'…'` string (or PostgreSQL's `E'…'`), with its raw content between the quotes.
+    Str(String),
     /// Any other character, such as `,`, `(`, `)`, `.`, `*` or `;`.
     Punct(char),
 }
@@ -70,6 +71,7 @@ pub(crate) fn tokens(sql: &str, dialect: Dialect) -> Vec<Token> {
     Lexer::new(sql, dialect).collect()
 }
 
+#[cfg(test)]
 /// `sql` with every comment replaced by a space, and strings and identifiers left as they are.
 /// The markers of a MySQL executable comment are removed but its content is kept, since MySQL
 /// runs it.
@@ -125,7 +127,7 @@ fn sqlite_string_as_identifier(tokens: &[Token]) -> bool {
         _ => None,
     };
     for (index, token) in tokens.iter().enumerate() {
-        if *token != Token::Str {
+        if !matches!(token, Token::Str(_)) {
             continue;
         }
         let before = index.checked_sub(1).and_then(|index| tokens.get(index));
@@ -146,7 +148,10 @@ fn sqlite_string_as_identifier(tokens: &[Token]) -> bool {
             && tokens.get(index + 2) == Some(&Token::Punct('('))
         {
             let end = skip_parentheses(tokens, index + 2);
-            if tokens[index + 2..end].contains(&Token::Str) {
+            if tokens[index + 2..end]
+                .iter()
+                .any(|token| matches!(token, Token::Str(_)))
+            {
                 return true;
             }
         }
@@ -195,9 +200,11 @@ pub(crate) fn has_multiple_statements(sql: &str, dialect: Dialect) -> bool {
 /// the dialect. Over-matches on purpose: a column or alias of the same name counts.
 pub(crate) fn mentions(sql: &str, dialect: Dialect, name: &str) -> bool {
     let check = |tokens: Vec<Token>| {
-        tokens
-            .iter()
-            .any(|token| matches!(token, Token::Word(word) | Token::Quoted(word) if word == name))
+        tokens.iter().any(|token| match token {
+            Token::Word(word) => word == name,
+            Token::Quoted(quoted) => quoted.to_lowercase() == name,
+            _ => false,
+        })
     };
     check(tokens(sql, dialect))
         || (dialect == Dialect::MySql
@@ -208,6 +215,7 @@ pub(crate) fn mentions(sql: &str, dialect: Dialect, name: &str) -> bool {
             ))
 }
 
+#[cfg(test)]
 /// The statement in lower case, without comments, with every run of whitespace collapsed to
 /// one space.
 pub(crate) fn normalise(sql: &str, dialect: Dialect) -> String {
@@ -219,14 +227,6 @@ pub(crate) fn normalise(sql: &str, dialect: Dialect) -> String {
         normalised.push_str(&word.to_ascii_lowercase());
     }
     normalised
-}
-
-/// `identifier` without its quotes, and without any schema in front of it, so that `"public"."posts"`,
-/// `public.posts`, `` `posts` ``, `[posts]` and `posts` are all `posts`.
-pub(crate) fn bare_identifier(identifier: &str) -> String {
-    let last = identifier.rsplit('.').next().unwrap_or(identifier);
-    last.trim_matches(|c| c == '"' || c == '`' || c == '[' || c == ']')
-        .to_ascii_lowercase()
 }
 
 /// Keywords after which a list of tables follows.
@@ -301,6 +301,7 @@ const RESERVED: &[&str] = &[
     "partition",
 ];
 
+#[cfg(test)]
 /// The tables a statement names: each table after `FROM`, `JOIN`, `INTO`, `UPDATE`, `TABLE`,
 /// `TRUNCATE` and `USING` (and on MySQL, `INSERT` and `REPLACE`), including every table of a
 /// comma list, after `ONLY` or `LATERAL` or a MySQL modifier, schema-qualified, written `name*`,
@@ -322,7 +323,7 @@ pub(crate) fn referenced_tables(sql: &str, dialect: Dialect) -> Vec<String> {
     tables
 }
 
-fn collect_tables(tokens: &[Token], dialect: Dialect, tables: &mut Vec<String>) {
+pub(crate) fn collect_tables(tokens: &[Token], dialect: Dialect, tables: &mut Vec<String>) {
     for (index, token) in tokens.iter().enumerate() {
         let Token::Word(keyword) = token else {
             continue;
@@ -407,23 +408,29 @@ pub(crate) fn table_at(tokens: &[Token], index: usize) -> Option<(String, usize)
     Some(qualified_name(tokens, index))
 }
 
-/// The name a token gives, if it's an identifier rather than a reserved word.
-fn identifier(token: &Token) -> Option<&str> {
+/// The name a token gives, in lower case, if it's an identifier rather than a reserved word.
+/// (PostgreSQL keeps the case of a quoted identifier, so this can match more than the database
+/// would: the safe side for finding tables.)
+pub(crate) fn identifier(token: &Token) -> Option<String> {
     match token {
-        Token::Word(word) if !RESERVED.contains(&word.as_str()) => Some(word),
-        Token::Quoted(name) => Some(name),
+        Token::Word(word) if !RESERVED.contains(&word.as_str()) => Some(word.clone()),
+        Token::Quoted(name) => Some(name.to_lowercase()),
         _ => None,
     }
 }
 
 /// The last part of a dotted name starting at `index`, and the index after the name.
 fn qualified_name(tokens: &[Token], mut index: usize) -> (String, usize) {
-    let mut name = identifier(&tokens[index]).unwrap_or_default().to_owned();
+    let mut name = identifier(&tokens[index]).unwrap_or_default();
     index += 1;
     while tokens.get(index) == Some(&Token::Punct('.')) {
         match tokens.get(index + 1) {
-            Some(Token::Word(part) | Token::Quoted(part)) => {
+            Some(Token::Word(part)) => {
                 name.clone_from(part);
+                index += 2;
+            }
+            Some(Token::Quoted(part)) => {
+                name = part.to_lowercase();
                 index += 2;
             }
             _ => break,
@@ -454,6 +461,10 @@ fn skip_parentheses(tokens: &[Token], mut index: usize) -> usize {
 /// A lexed piece of the source: a token, or a comment's byte range.
 enum Span {
     Token(Token),
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "read by `strip_comments` in tests")
+    )]
     Comment(usize, usize),
 }
 
@@ -588,14 +599,14 @@ impl<'a> Lexer<'a> {
             }
             b'\'' => {
                 self.at += 1;
-                self.quoted(b'\'', self.backslash_escapes);
-                Span::Token(Token::Str)
+                let content = self.quoted(b'\'', self.backslash_escapes);
+                Span::Token(Token::Str(content.to_owned()))
             }
             b'e' | b'E' if dialect == Dialect::Postgres && self.peek(1) == Some(b'\'') => {
                 self.opaque = true;
                 self.at += 2;
-                self.quoted(b'\'', true);
-                Span::Token(Token::Str)
+                let content = self.quoted(b'\'', true);
+                Span::Token(Token::Str(content.to_owned()))
             }
             b'u' | b'U'
                 if dialect == Dialect::Postgres
@@ -610,7 +621,7 @@ impl<'a> Lexer<'a> {
                 Span::Token(if quote == b'"' {
                     Token::Quoted(String::new())
                 } else {
-                    Token::Str
+                    Token::Str(String::new())
                 })
             }
             b'{' | b'}' => {
@@ -625,12 +636,19 @@ impl<'a> Lexer<'a> {
                 }
                 self.at += 1;
                 let content = self.quoted(b'"', self.backslash_escapes);
-                Span::Token(Token::Quoted(content.replace("\"\"", "\"").to_lowercase()))
+                if dialect == Dialect::MySql && !content.is_ascii() {
+                    // MySQL compares column names after Unicode case folding.
+                    self.refuse();
+                }
+                Span::Token(Token::Quoted(content.replace("\"\"", "\"")))
             }
             b'`' if dialect != Dialect::Postgres => {
                 self.at += 1;
                 let content = self.quoted(b'`', false);
-                Span::Token(Token::Quoted(content.replace("``", "`").to_lowercase()))
+                if dialect == Dialect::MySql && !content.is_ascii() {
+                    self.refuse();
+                }
+                Span::Token(Token::Quoted(content.replace("``", "`")))
             }
             b'[' if dialect == Dialect::Sqlite => {
                 self.at += 1;
@@ -642,7 +660,7 @@ impl<'a> Lexer<'a> {
                 if self.peek(0).is_some() {
                     self.at += 1;
                 }
-                Span::Token(Token::Quoted(content.to_lowercase()))
+                Span::Token(Token::Quoted(content.to_owned()))
             }
             b'$' if dialect == Dialect::Postgres => {
                 self.dollar();

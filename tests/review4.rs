@@ -174,7 +174,6 @@ fn case_app() -> Application {
 /// ` and `, finds the tenant predicate between two of them, and calls the statement scoped. The
 /// database takes the `ELSE` branch for every row.
 #[laravel::test(app = case_app)]
-#[ignore = "R4-1: fails on PostgreSQL, MySQL and SQLite"]
 async fn r4_1_a_case_expression_hides_an_unscoped_where_clause(_app: Application) {
     with_shared("case", async {
         let breaches = breaches(&[
@@ -202,7 +201,6 @@ fn alias_app() -> Application {
 /// SQLite has neither form (`DELETE` has no `USING`, and an `UPDATE … FROM` alias named like
 /// the target is an ambiguous-column error), so the test passes there.
 #[laravel::test(app = alias_app)]
-#[ignore = "R4-2: fails on PostgreSQL and MySQL; passes on SQLite"]
 async fn r4_2_an_alias_makes_a_delete_look_scoped_or_look_like_a_write_elsewhere(
     _app: Application,
 ) {
@@ -243,7 +241,6 @@ fn comment_app() -> Application {
 ///
 /// SQLite ends `--` at a line feed only and has no executable comments; the test passes there.
 #[laravel::test(app = comment_app)]
-#[ignore = "R4-3: fails on PostgreSQL and MySQL; passes on SQLite"]
 async fn r4_3_comments_the_lexer_and_the_server_read_differently(_app: Application) {
     with_shared("comment", async {
         let statements: &[&str] = match driver() {
@@ -286,7 +283,6 @@ fn spelling_app() -> Application {
 ///
 /// In each case tenant A moves its rows into tenant B, or deletes B's.
 #[laravel::test(app = spelling_app)]
-#[ignore = "R4-4: fails on PostgreSQL, MySQL and SQLite"]
 async fn r4_4_identifier_spellings_the_guard_does_not_recognise(_app: Application) {
     with_shared("spelling", async {
         let statements: &[&str] = match driver() {
@@ -321,7 +317,6 @@ fn dollar_app() -> Application {
 ///
 /// MySQL and SQLite have no dollar quoting; the test passes there.
 #[laravel::test(app = dollar_app)]
-#[ignore = "R4-5: fails on PostgreSQL; passes on MySQL and SQLite"]
 async fn r4_5_dollar_quotes_the_lexer_does_not_recognise_or_look_inside(_app: Application) {
     with_shared("dollar", async {
         let statements: &[&str] = match driver() {
@@ -348,8 +343,8 @@ fn panic_app() -> Application {
 /// that isn't inside quotes or parentheses panics inside the query hook: "byte index N is not a
 /// char boundary". Here it's a column with an accented name in an otherwise ordinary scoped
 /// update. It fails closed (the statement doesn't run), but it's a panic in every such query.
+/// After the fix it's refused with an error: the guard can't classify the name.
 #[laravel::test(app = panic_app)]
-#[ignore = "R4-6: fails (panics) on PostgreSQL, MySQL and SQLite"]
 async fn r4_6_a_non_ascii_identifier_panics_the_write_guard(_app: Application) {
     with_shared("panic", async {
         // Not through `support::execute`, whose SQL translation is ASCII-only.
@@ -359,9 +354,12 @@ async fn r4_6_a_non_ascii_identifier_panics_the_write_guard(_app: Application) {
             .statement()
             .await
             .unwrap();
+        // Changed in the fix: a character outside ASCII outside quotes can't be classified (each
+        // database folds and compares such names its own way), so the guard refuses the
+        // statement with an error. It must not panic.
         let result =
             as_a("UPDATE posts SET ann\u{e9}e = 2026 WHERE posts.tenant_id = 'tenant_a'").await;
-        assert!(result.is_ok(), "a scoped update was refused: {result:?}");
+        assert!(refused(&result), "expected a refusal, not {result:?}");
     })
     .await;
 }
