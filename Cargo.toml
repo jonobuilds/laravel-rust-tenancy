@@ -18,12 +18,12 @@ postgres = ["laravel/database-postgres"]
 redis = ["laravel/redis"]
 
 [dependencies]
-laravel = { version = "=0.1.3", package = "laravel-rust", default-features = false, features = ["database"] }
+laravel = { version = "=0.1.4", package = "laravel-rust", default-features = false, features = ["database"] }
 url = "2"
 inventory = "0.3"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
-# Same range as laravel-rust 0.1.3 (`tokio = "1"`), so both resolve to one tokio. Only the
+# Same range as laravel-rust 0.1.4 (`tokio = "1"`), so both resolve to one tokio. Only the
 # task-local scope is used directly.
 tokio = { version = "1", features = ["rt"] }
 

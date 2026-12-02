@@ -4,11 +4,11 @@
 
 | `laravel-tenancy` | `laravel-rust` |
 |---|---|
-| 0.1.0 (unreleased) | `=0.1.3` |
+| 0.1.0-beta.1 | `=0.1.4` |
 
-## Upgrading to 0.1.0
+## Upgrading to 0.1.0-beta.1
 
-0.1.0 is the first release, so there's nothing to upgrade from. If you used a git checkout during development, these changes may affect you. Each says how likely it is to.
+0.1.0-beta.1 is the first release, so there's nothing to upgrade from. If you used a git checkout during development, these changes may affect you. Each says how likely it is to.
 
 ### Likely
 
@@ -29,7 +29,7 @@
 
 Do this for every new `laravel-rust` version, before releasing a `laravel-tenancy` that pins it.
 
-1. **Diff the framework source.** Compare every crate's `src/` between the old and new version in `~/.cargo/registry/src/*/`. The 0.1.2 → 0.1.3 diff was empty (0.1.3 only ships the guides); don't assume the next one is.
+1. **Diff the framework source.** Compare every crate's `src/` between the old and new version in `~/.cargo/registry/src/*/`. The 0.1.2 → 0.1.3 diff was empty (0.1.3 only ships the guides); 0.1.3 → 0.1.4 changed seven files (NOTES.md). Don't assume the next one is small.
 2. **Check the behaviour the safety model rests on.** These would fail unsafely and silently if they changed, so check them first:
    - `DatabaseManager::before_executing` is called for every builder and raw `query` statement, with its final SQL text and connection name, including any new bulk, cursor or unprepared API. Both query guards and the execution-time scope check are built on it.
    - `Context::current()` captures the database defaults and `Context::scope` restores them. `tenancy::stream` and the scope check depend on it.

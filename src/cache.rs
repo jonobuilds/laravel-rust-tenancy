@@ -313,7 +313,7 @@ impl TenantCache {
 ///
 /// With the `redis` feature, the package registers a `tenancy-redis` driver: a
 /// `TenantStore<RedisStore>` on the framework's Redis connections (see [`REDIS_DRIVER`]).
-/// Laravel Rust 0.1.3 doesn't let a package construct its built-in `database` and `redis`
+/// Laravel Rust 0.1.4 doesn't let a package construct its built-in `database` and `redis`
 /// stores, so those can't be wrapped (see `UPSTREAM_ISSUE.md`). Use [`TenantCache`] with them.
 #[derive(Debug, Clone, Default)]
 pub struct TenantStore<S> {

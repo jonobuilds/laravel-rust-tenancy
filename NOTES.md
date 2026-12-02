@@ -219,14 +219,14 @@ These connections are `None` by default, which means "use the default connection
 
 ## Hidden and undocumented framework APIs relied on
 
-Checked against `laravel-rust` 0.1.2 on 1st December 2026, and again against 0.1.3 after the re-pin (every source file is identical, so the lines are unchanged). Recheck every item on each re-pin; a hidden item can change or disappear in a patch release. Paths on the framework side are relative to each crate in `~/.cargo/registry/src/index.crates.io-*/`.
+Checked against `laravel-rust` 0.1.2 on 1st December 2026, and again against 0.1.3 and 0.1.4 after each re-pin (none of the files these lines are in changed, so the lines are unchanged). Recheck every item on each re-pin; a hidden item can change or disappear in a patch release. Paths on the framework side are relative to each crate in `~/.cargo/registry/src/index.crates.io-*/`.
 
 | API | Status | Framework | Used in the package | Why |
 |---|---|---|---|---|
-| `laravel::db::Raw::__verbatim(SqlStr)` | `#[doc(hidden)]` | `laravel-rust-database-0.1.3/src/db/builder/expr.rs:1523-1524` | `src/models.rs:551` (`literal_predicate`, called by `scoped_predicate` for `for_tenant()`) | The only way to put runtime SQL text into a builder condition. The single-database guard can't see bound values, so `for_tenant()` writes the tenant key as a literal. The key is re-validated as a `TenantKey` immediately before |
-| `UserProvider::__id_column()` | `#[doc(hidden)]` trait method with a default | `laravel-rust-http-0.1.3/src/auth/mod.rs:430-431` | `src/auth.rs:189` (`TenantUsers<P>` forwards it) | `model::Users` overrides it to return the model's key column. Without forwarding, `TenantUsers<model::Users>` would report `id` |
-| `UserProvider::__resolve(Container)` | `#[doc(hidden)]` trait method with a default | `laravel-rust-http-0.1.3/src/auth/mod.rs:437-438` | `src/auth.rs:195` (`TenantUsers<P>` forwards it) | `model::Users` builds itself rather than coming from the container. Without forwarding, resolving `TenantUsers<model::Users>` fails |
-| `laravel::axum` (re-export of the `axum` crate) | Public, but the re-export has no documentation | `laravel-rust-0.1.3/src/lib.rs:140` | `src/models.rs:54-55` (`TenantBound<M>` implements `FromRequestParts`), `src/auth.rs:31` (the `Auth` extractor, to log a mismatched user out) | The framework's route-model binding and `Auth` extractor are `axum` extractors; there's no framework-level trait to implement instead |
+| `laravel::db::Raw::__verbatim(SqlStr)` | `#[doc(hidden)]` | `laravel-rust-database-0.1.4/src/db/builder/expr.rs:1523-1524` | `src/models.rs:551` (`literal_predicate`, called by `scoped_predicate` for `for_tenant()`) | The only way to put runtime SQL text into a builder condition. The single-database guard can't see bound values, so `for_tenant()` writes the tenant key as a literal. The key is re-validated as a `TenantKey` immediately before |
+| `UserProvider::__id_column()` | `#[doc(hidden)]` trait method with a default | `laravel-rust-http-0.1.4/src/auth/mod.rs:430-431` | `src/auth.rs:189` (`TenantUsers<P>` forwards it) | `model::Users` overrides it to return the model's key column. Without forwarding, `TenantUsers<model::Users>` would report `id` |
+| `UserProvider::__resolve(Container)` | `#[doc(hidden)]` trait method with a default | `laravel-rust-http-0.1.4/src/auth/mod.rs:437-438` | `src/auth.rs:195` (`TenantUsers<P>` forwards it) | `model::Users` builds itself rather than coming from the container. Without forwarding, resolving `TenantUsers<model::Users>` fails |
+| `laravel::axum` (re-export of the `axum` crate) | Public, but the re-export has no documentation | `laravel-rust-0.1.4/src/lib.rs:140` | `src/models.rs:54-55` (`TenantBound<M>` implements `FromRequestParts`), `src/auth.rs:31` (the `Auth` extractor, to log a mismatched user out) | The framework's route-model binding and `Auth` extractor are `axum` extractors; there's no framework-level trait to implement instead |
 
 Checked and found **public and documented**, so not listed: `DatabaseManager::{before_executing, connection_names, add_connection, remove_connection, disconnect, configuration, connect, default_connection_name, using_connection}`, `QueryInfo`, `laravel::db::sqlx` (documented at `laravel-rust-database-0.1.2/src/db.rs:377-379`; hidden only in `laravel-rust-core`, which the package doesn't use directly), `Context::{current, scope}`, `task::spawn`, `Drivers::extend`, `StoreDefinition::{name, settings}`, `RedisManager::connection`, `laravel::redis::client`, `Request::{host, has_valid_signature, into_http}`, `Model::META`, `RouteHandler`, `RouteParam::to_route_param`, and `url::{signed_route, temporary_signed_route}`.
 
@@ -234,7 +234,7 @@ Checked and found **public and documented**, so not listed: `DatabaseManager::{b
 
 Not used, deliberately: `Request::validate_signature` (hidden; `ValidateTenantSignature` uses the public `has_valid_signature`), `laravel::url::__private` and `RouteParams::into_params` (hidden; the signed-URL helpers take named pairs instead), and `sign_path` (not exported).
 
-Test-only: the tests use the documented `laravel::queue::tables!` (`laravel-rust-0.1.3/src/queue.rs:117`) and nothing hidden.
+Test-only: the tests use the documented `laravel::queue::tables!` (`laravel-rust-0.1.4/src/queue.rs:117`) and nothing hidden.
 
 Undocumented framework *behaviour* the package relies on (rather than APIs) is listed under "Framework details relied on" above, and in the second-review notes.
 
@@ -251,6 +251,20 @@ fn middleware(&self) -> MiddlewareGroup {
 ```
 
 The overlap lock is a cache lock. Taken inside the tenant scope, it goes through `TenantStore` and is named `tenant:{key}:…`, so two tenants' jobs with the same overlap key don't block each other. Taken before `TenantAware`, it's in the central segment: one tenant's job would hold up another's, and a release could free another tenant's lock. Re-check the order against the merged API (and whether it releases in a `failed` path, which job middleware doesn't wrap), add a test with two tenants and the same key, and say it in the README's queued-jobs section.
+
+## Re-pin to 0.1.4
+
+Compared file by file with 0.1.3, seven source files changed. The rest of every crate's `src/` is identical.
+
+| File | Change | Effect on the package |
+|---|---|---|
+| `laravel-rust-database/src/db/pools.rs` | When acquiring a connection, a pool with no open connections probes the server directly after 3 seconds (`ConnectOptions::connect`, then close), so a refused connection fails fast instead of waiting out `acquire_timeout`. A refused connection's error now reads "couldn't connect to database `…` at `host:port`" | None on isolation. The probe uses the pool's own options, so for a tenant pool it reaches the tenant's database, and it runs no query. Tenant registration's database check (`verify_tenant_database`) is a separate on-demand connection and is unaffected. No test matched the old message |
+| `laravel-rust-database/src/model/update.rs` | The update builder applies changes to a copy of the model, writes from the copy, and copies it back only after the database confirms the write. `save` is split into `write_changes` and `dispatch_updated`; an `Updated` listener's error no longer leaves the model unwritten | None on isolation. The `updating` hook still runs on the values about to be written, immediately before the `UPDATE`, with no statement between them, so the write-token timing (R3-1) holds. The statement still filters by the instance's key only (R3-2 unchanged). After a failed hook (such as `WrongTenant`), the instance now keeps its previous values |
+| `laravel-rust-database/src/model/lifecycle.rs`, `laravel-rust/src/model/mod.rs`, `laravel-rust-model-macros/src/model.rs` | Documentation of the update change above | None |
+| `laravel-rust-database/src/pagination/mod.rs` | Page URLs keep a `#fragment` at the end | None |
+| `laravel-rust/src/foundation/connections.rs` | Accepted HTTP connections set `TCP_NODELAY` | None |
+
+Against UPGRADE.md's re-pin checklist: `before_executing` (`db/diagnostics.rs`, `db/neutral.rs`, the query paths) is unchanged; `Context::current` and `Context::scope` (`laravel-rust-core`) are unchanged; inline jobs and model-field reloading (`laravel-rust-queue`) are unchanged; every config field the boot check reads (`laravel-rust-core/src/config`) is unchanged; the hidden APIs are unchanged, and the `UserProvider` tripwire passes. The full suite passes on 0.1.4.
 
 ## Re-pin to 0.1.3, and departures from the package development guide
 
@@ -283,4 +297,4 @@ Everything else in the guide (default features off, provider method order, `Clon
 ## Other notes for later milestones
 
 - `context::*` and job payload context were listed as verified in the spec. I didn't re-check them here. I'll confirm them, along with how job middleware is registered, at the start of milestone 4.
-- `Cargo.toml` pins `laravel = { package = "laravel-rust", version = "=0.1.3" }` (from `=0.1.2` until the third review). The `rust-version`, licence and lint settings will come in milestone 1.
+- `Cargo.toml` pins `laravel = { package = "laravel-rust", version = "=0.1.4" }` (`=0.1.2` until the third review, then `=0.1.3`). The `rust-version`, licence and lint settings will come in milestone 1.
