@@ -107,7 +107,7 @@ The checks need a connection to the tenant's database. `check_tenant_readiness =
 
 ### Readiness is per process
 
-Each process (each web server, queue worker or command) keeps its own record of which tenants are ready. Another process may drop a tenant's database and create it again, so a registered connection is **checked again**, with a fresh connection, at the first scope entry after `readiness_revalidate_interval` (30 seconds by default), and at the first entry after a query on it failed: the database must still be ready, with the identity registered. If not, the connection is forgotten and registered afresh, which fails with `TenantNotReady` until the new database is provisioned. Within the interval a process can still enter a tenant whose database was just dropped; its queries fail, and never reach the central database or another tenant's. On SQLite every scope entry also re-runs the path check and compares the file's device and inode, so a dropped and recreated file is never served from an old connection; see [SQLite](/database/sqlite#more-than-one-process).
+Each process (each web server, queue worker or command) keeps its own record of which tenants are ready. Another process may drop a tenant's database and create it again, so a registered connection is **checked again**, with a fresh connection, at the first scope entry after `readiness_revalidate_interval` (30 seconds by default), and at the first entry after a query on it failed: the database must still be ready, with the identity registered. If not, the connection is forgotten and registered afresh, which fails with `TenantNotReady` until the new database is provisioned. Within the interval a process can still enter a tenant whose database was just dropped; its queries fail, and never reach the central database or another tenant's. **Within the interval, a tenant re-provisioned under the same key can be served mid-provisioning.** If another process drops the database and starts provisioning a new one, a process that has the tenant registered serves the new database as soon as it has the tables a query asks for, while its marker still says `provisioning`. On MySQL a pooled session survives the drop and keeps using the new database; on PostgreSQL this happens when the process holds no open connection to the tenant. The data is that key's new database, never another key's. If your application reuses keys, set `readiness_revalidate_interval` to zero, which checks on every entry. The database identity on the tenant row in 0.1.0-beta.4 closes this. On SQLite every scope entry also re-runs the path check and compares the file's device and inode, so a dropped and recreated file is never served from an old connection; see [SQLite](/database/sqlite#more-than-one-process).
 
 ## Removing a tenant
 
@@ -116,6 +116,16 @@ Each process (each web server, queue worker or command) keeps its own record of 
 `Tenants::deprovision(&tenant)` closes this process's pools for the tenant and drops its database. It **refuses the central and template connections' databases**, as `tenants:drop-database` does. A request still running for the tenant loses its database: its next query fails, and never reaches another database. Later requests for a tenant whose row remains get `TenantNotReady`. Then delete the row.
 
 Deleting the row first leaves an **orphaned database**. `provision` refuses it for the next tenant that takes the key (`DatabaseExists`), so nobody inherits its data, but the key can't be used until an operator drops it with `tenants:drop-database --tenant=KEY --force --orphan`.
+
+### Orphaned databases
+
+**Until 0.1.0-beta.4, a database left behind after its tenant's row is deleted is served to the next tenant created with that key.** Readiness belongs to the database, not to the row. As soon as a new row with the key exists, a request for it finds the old database, reads `ready`, and is served the previous owner's data, whether `provision` was refused or never called. `tenants:create-database --migrate` and `tenants:migrate` continue with it too.
+
+- **Deprovision before deleting the row**, every time. Never delete a tenant's row on its own.
+- **Run `tenants:doctor`** in your deploy checks or on a schedule. It lists every database under the tenant prefix whose key has no tenant row, and exits with 1 when it finds one. Check an orphan's data, then drop it with `tenants:drop-database --tenant=KEY --orphan --force`.
+- If your application lets a key be reused (a team slug, say), check that no database exists for it before inserting the new row, and refuse or clean up first, as the example's signup does.
+
+The planned fix, in 0.1.0-beta.4, is a **database identity stored on the tenant row**: `provision` records the identity of the database it made on the row, and entering a tenant refuses a database whose identity differs.
 
 ## The console commands
 
