@@ -89,6 +89,10 @@ A team whose row exists but whose database isn't provisioned yet gets `503`, nev
 
 Other commands to try: `cargo run -- tenants:list`, `cargo run -- tenants:migrate:status`, `cargo run -- tenants:doctor`, and `cargo run -- tenants:drop-database --tenant=acme --force`.
 
+## Behind Laravel Herd
+
+Herd can serve the example at `saas.test`, with tenants at `acme.saas.test` and `globex.saas.test`: link it with `herd link saas`, and set `APP_URL=http://saas.test` and `TENANCY_CENTRAL_DOMAINS=saas.test` in the `.env`. See [Local development with Herd](https://jonobuilds.github.io/laravel-rust-tenancy/guide/local-development-with-herd).
+
 ## Its tests
 
 [`tests/tenants.rs`](tests/tenants.rs) uses the package's `testing` feature: each test creates the tenant databases it needs with `with_tenant_database`, works in them with `as_tenant`, and drops them afterwards. They need the `.env` and the central migrations from steps 3 and 4:

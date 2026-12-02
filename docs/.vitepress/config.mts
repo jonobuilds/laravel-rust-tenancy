@@ -43,6 +43,7 @@ export default defineConfig({
           { text: 'Installation', link: '/guide/installation' },
           { text: 'Quick start', link: '/guide/quick-start' },
           { text: 'How isolation works', link: '/guide/how-isolation-works' },
+          { text: 'Local development with Herd', link: '/guide/local-development-with-herd' },
         ],
       },
       {
