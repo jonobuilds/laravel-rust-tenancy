@@ -391,3 +391,54 @@ async fn single_database_mode_seeds_and_refuses_fresh(app: Application) {
     .await;
     rows().remove(&key);
 }
+
+/// R5-4: a tenant that is down stays down through `tenants:migrate-fresh`, with its message and
+/// retry, in the new database's marker, which is what other processes read; and one that was up
+/// stays up.
+#[laravel::test(app = testing_app)]
+async fn migrate_fresh_keeps_the_maintenance_state(app: Application) {
+    let Some(url) = database_url("migrate_fresh_keeps_the_maintenance_state") else {
+        return;
+    };
+    let (down, up) = (process_key("trackeddown"), process_key("trackedup"));
+    rows().insert(down.clone(), None);
+    rows().insert(up.clone(), None);
+    support::with_cleanup(&url, &[down.clone(), up.clone()], async {
+        for key in [&down, &up] {
+            app.command(&format!("tenants:create-database --migrate --tenant={key}"))
+                .await
+                .assert_successful();
+        }
+        app.command(&format!(
+            "tenants:down --tenant={down} --message=restoring --retry=120"
+        ))
+        .await
+        .assert_successful();
+        for key in [&down, &up] {
+            app.command(&format!("tenants:migrate-fresh --tenant={key} --force"))
+                .await
+                .assert_successful();
+        }
+        let tenants = laravel::resolve::<Tenants>().await.unwrap();
+        let status = |key: String| {
+            let tenants = &tenants;
+            async move {
+                let entry = tenants
+                    .find(&TenantKey::parse(&key).unwrap())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                laravel_rust_tenancy::maintenance::status(&entry)
+                    .await
+                    .unwrap()
+            }
+        };
+        let kept = status(down.clone()).await.expect("still down");
+        assert_eq!(kept.message.as_deref(), Some("restoring"));
+        assert_eq!(kept.retry_after, Some(120));
+        assert_eq!(status(up.clone()).await, None);
+    })
+    .await;
+    rows().remove(&down);
+    rows().remove(&up);
+}

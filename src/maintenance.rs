@@ -214,31 +214,44 @@ pub async fn down(tenant: &crate::TenantEntry, maintenance: Maintenance) -> lara
     let since = laravel::now().timestamp().to_string();
     let mut noted = maintenance.clone();
     noted.since = Some(since.clone());
+    let written = noted.clone();
     crate::provisioning::with_tenant_database(tenant, "tenants:down", move |connection| {
-        Box::pin(async move {
-            add_columns(&connection).await?;
-            let retry = maintenance
-                .retry_after
-                .map(|seconds| i64::try_from(seconds).unwrap_or(i64::MAX));
-            let sql = if connection.driver() == laravel::db::Driver::Postgres {
-                "UPDATE tenant_provisioning SET maintenance_since = $1, maintenance_message = $2, \
-                 maintenance_retry_after = $3 WHERE id = 1"
-            } else {
-                "UPDATE tenant_provisioning SET maintenance_since = ?, maintenance_message = ?, \
-                 maintenance_retry_after = ? WHERE id = 1"
-            };
-            connection
-                .query(sql)
-                .bind(since)
-                .bind(maintenance.message)
-                .bind(retry)
-                .statement()
-                .await?;
-            Ok(())
-        })
+        Box::pin(async move { write(&connection, &written).await })
     })
     .await?;
     note_locally(tenant, Some(noted)).await
+}
+
+/// Record `maintenance` (with its `since`) in the marker `connection` reaches. Also used by
+/// `tenants:migrate-fresh` to carry a tenant's state to its new database.
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
+pub(crate) async fn write(
+    connection: &AnyConnection,
+    maintenance: &Maintenance,
+) -> laravel::Result<()> {
+    add_columns(connection).await?;
+    let since = maintenance
+        .since
+        .clone()
+        .unwrap_or_else(|| laravel::now().timestamp().to_string());
+    let retry = maintenance
+        .retry_after
+        .map(|seconds| i64::try_from(seconds).unwrap_or(i64::MAX));
+    let sql = if connection.driver() == laravel::db::Driver::Postgres {
+        "UPDATE tenant_provisioning SET maintenance_since = $1, maintenance_message = $2, \
+         maintenance_retry_after = $3 WHERE id = 1"
+    } else {
+        "UPDATE tenant_provisioning SET maintenance_since = ?, maintenance_message = ?, \
+         maintenance_retry_after = ? WHERE id = 1"
+    };
+    connection
+        .query(sql)
+        .bind(since)
+        .bind(maintenance.message.clone())
+        .bind(retry)
+        .statement()
+        .await?;
+    Ok(())
 }
 
 /// Bring `tenant` out of maintenance. Returns whether it was down.

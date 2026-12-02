@@ -49,7 +49,7 @@ It refuses:
 - **without `--force`**, doing nothing;
 - **outside the `local` and `testing` environments** (`APP_ENV`), unless `--production` is given as well;
 - **the central and template connections' databases**, by name and as the server sees them, as `tenants:drop-database` does;
-- **a database that isn't the tenant's own**: when the tenant [stores its database identity](/database/database-identity) and the database carries another (or the tenant has none and the database is ready), it's refused with `DatabaseIdentityMismatch` and left alone;
+- **a database that isn't the tenant's own**: when the tenant [stores its database identity](/database/database-identity) and the database carries another (or the tenant has none stored), it's refused with `DatabaseIdentityMismatch` and left alone;
 - **in single-database mode**, with `RequiresDatabaseMode`: there's no tenant database to recreate.
 
-The recreated database has a new identity, which is stored through the finder as provisioning always does. Files on disks are kept, whatever `delete_storage_on_deprovision` says. Each tenant is refreshed on its own: one that fails is reported, and the others carry on.
+The recreated database has a new identity, which is stored through the finder as provisioning always does. Files on disks are kept, whatever `delete_storage_on_deprovision` says. A tenant that was [down for maintenance](/features/maintenance) stays down in the new database, with its message and retry, until `tenants:up`. Each tenant is refreshed on its own: one that fails is reported, and the others carry on.

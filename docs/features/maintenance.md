@@ -30,6 +30,8 @@ If that's too slow, set `check_tenant_maintenance_per_request = true`: every req
 
 The state is read with the readiness marker, so `check_tenant_readiness = false` (for tests that never connect) turns it off too.
 
+`tenants:migrate-fresh` keeps the state: a tenant that was down is down in its new database, with the same message and retry, before it's migrated or seeded, until `tenants:up`.
+
 Markers made by 0.1.0-beta.4 have the columns from the start. An older marker gets them the first time the tenant goes down, or when `tenants:migrate` next marks it; until then it simply isn't down.
 
 ## From code

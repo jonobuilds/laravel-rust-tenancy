@@ -648,6 +648,18 @@ pub(crate) async fn provision(
     operation: &'static str,
     tenants: Option<&Tenants>,
 ) -> laravel::Result<ProvisionReport> {
+    provision_keeping(tenant, steps, operation, tenants, None).await
+}
+
+/// [`provision`], writing `maintenance` to a database this run creates before it's migrated or
+/// marked ready, so a tenant that was down stays down: `tenants:migrate-fresh`.
+pub(crate) async fn provision_keeping(
+    tenant: &TenantEntry,
+    steps: Steps,
+    operation: &'static str,
+    tenants: Option<&Tenants>,
+    maintenance: Option<crate::maintenance::Maintenance>,
+) -> laravel::Result<ProvisionReport> {
     require_database_mode(operation)?;
     let config = with_config(Clone::clone)?;
     let database = crate::driver::database_name(&config, tenant.key())?;
@@ -695,6 +707,9 @@ pub(crate) async fn provision(
                     &checked,
                 )
                 .await?;
+                if let (Some(_), Some(maintenance)) = (&fresh, &maintenance) {
+                    crate::maintenance::write(&connection, maintenance).await?;
+                }
                 let now = marker(&connection).await?;
                 noted.lock().unwrap_or_else(PoisonError::into_inner).1 = Some(now);
                 if let Some(migrations) = &migrations {

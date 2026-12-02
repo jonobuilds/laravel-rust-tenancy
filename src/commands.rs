@@ -510,11 +510,24 @@ async fn fresh(tenant: &TenantEntry, tenants: &Tenants) -> laravel::Result<Strin
     let database = database_name(tenant.key())?;
     // By name, then as the server sees it.
     crate::protected::refuse(&config, &database).await?;
+    // A tenant that is down stays down in its new database (R5-4).
+    let kept = Arc::new(std::sync::Mutex::new(None));
     if AnyDatabaseManager::from_config()?.exists(&database).await? {
         // Only the tenant's own database: an orphan isn't wiped in its name.
-        crate::provisioning::with_tenant_database(tenant, "tenants:migrate-fresh", |_| {
-            Box::pin(async { Ok(()) })
-        })
+        let noted = Arc::clone(&kept);
+        crate::provisioning::with_tenant_database(
+            tenant,
+            "tenants:migrate-fresh",
+            move |connection| {
+                Box::pin(async move {
+                    let maintenance = crate::maintenance::read(&connection).await?;
+                    *noted
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = maintenance;
+                    Ok(())
+                })
+            },
+        )
         .await?;
         crate::provisioning::drop_database(
             tenant.key(),
@@ -525,7 +538,11 @@ async fn fresh(tenant: &TenantEntry, tenants: &Tenants) -> laravel::Result<Strin
         )
         .await?;
     }
-    let report = crate::provisioning::provision(
+    let maintenance = kept
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    let report = crate::provisioning::provision_keeping(
         tenant,
         crate::provisioning::Steps {
             create: true,
@@ -534,6 +551,7 @@ async fn fresh(tenant: &TenantEntry, tenants: &Tenants) -> laravel::Result<Strin
         },
         "tenants:migrate-fresh",
         Some(tenants),
+        maintenance,
     )
     .await?;
     Ok(if report.migrated.is_empty() {

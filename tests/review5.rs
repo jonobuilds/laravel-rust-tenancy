@@ -560,7 +560,6 @@ async fn r5_3_a_tenant_makes_itself_immune_to_maintenance_with_a_trigger(app: Ap
 /// comes back up the moment its database is recreated, before `--seed` runs and before
 /// `tenants:up`.
 #[laravel::test(app = plain_app)]
-#[ignore = "R5-4: fails on PostgreSQL, MySQL and SQLite"]
 async fn r5_4_migrate_fresh_brings_a_tenant_out_of_maintenance(app: Application) {
     let Some(url) = database_url("r5_4") else {
         return;
