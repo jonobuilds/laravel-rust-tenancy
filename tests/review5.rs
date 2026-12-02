@@ -2274,10 +2274,14 @@ async fn fixed_a_run_that_stops_part_way_is_finished_only_by_its_own_tenant(app:
 
 /// `tenants:record-identity` is the one path that adopts, and it adopts whatever is ready: an
 /// orphan nobody touched, and an orphan whose marker lost its identity (R5-2's database). It
-/// asks nothing and prints the same line for both, so the operator isn't told that the second
-/// marker had no identity. It refuses a marker that says `provisioning` (R5-1's database).
+/// refuses a marker that says `provisioning` (R5-1's database).
+///
+/// Fixed after the verification: it now says which it did, recording the identity the marker
+/// carried or writing a new one (with the caution that this is expected only once, after
+/// upgrading), and `--dry-run` prints the same plan for each tenant and changes nothing: not the
+/// marker, not the row.
 #[laravel::test(app = identity_app)]
-async fn documents_record_identity_adopts_any_ready_database_without_asking(app: Application) {
+async fn fixed_record_identity_says_what_it_adopts_and_dry_run_changes_nothing(app: Application) {
     let Some(url) = database_url("documents_record_identity_adopts") else {
         return;
     };
@@ -2301,26 +2305,67 @@ async fn documents_record_identity_adopts_any_ready_database_without_asking(app:
             }
             orphan_then_take_the_key(key);
             assert!(read_note(&load(key)).await.is_err());
+
+            // The dry run changes nothing: the row stores no identity, the tenant is still
+            // refused, and (below) the real run still finds the marker as it was.
+            let planned = app
+                .command(&format!("tenants:record-identity --tenant={key} --dry-run"))
+                .await;
+            assert_eq!(rows()[key], None, "the dry run stored an identity");
+            assert!(read_note(&load(key)).await.is_err());
+
             let recorded = app
                 .command(&format!("tenants:record-identity --tenant={key}"))
                 .await;
             said.push((
+                planned.exit_code(),
+                format!("{}{}", planned.output(), planned.error_output())
+                    .replace(key.as_str(), "KEY"),
                 recorded.exit_code(),
-                recorded.output().replace(key.as_str(), "KEY"),
+                format!("{}{}", recorded.output(), recorded.error_output())
+                    .replace(key.as_str(), "KEY"),
                 read_note(&load(key)).await.ok().flatten(),
             ));
         }
-        // Adopted, both times, with the same words.
-        assert_eq!(said[0].0, 0, "{said:?}");
-        assert_eq!(said[1].0, 0, "{said:?}");
-        assert_eq!(
-            said[0].1, said[1].1,
-            "the two adoptions read differently now"
+        // An orphan whose marker carried an identity: adopted, and it says so.
+        let (planned, plan, done, did, note) = &said[0];
+        assert_eq!((*planned, *done), (0, 0), "{said:?}");
+        assert!(
+            plan.contains("would record the identity") && plan.contains("already carries"),
+            "{plan}"
         );
-        assert_eq!(said[0].2.as_deref(), Some(SECRET));
-        assert_eq!(said[1].2.as_deref(), Some(SECRET));
-        // Not adopted.
-        assert_eq!((said[2].0, said[2].2.clone()), (1, None), "{said:?}");
+        assert!(plan.contains("Nothing was changed"), "{plan}");
+        assert!(
+            did.contains("recorded the identity") && did.contains("already carried"),
+            "{did}"
+        );
+        assert_eq!(note.as_deref(), Some(SECRET));
+        // An orphan whose marker lost its identity: adopted with a new one, with the caution. The
+        // real run found no identity, so the dry run wrote none.
+        let (planned, plan, done, did, note) = &said[1];
+        assert_eq!((*planned, *done), (0, 0), "{said:?}");
+        assert!(
+            plan.contains("would write a new identity") && plan.contains("no identity"),
+            "{plan}"
+        );
+        assert!(
+            did.contains("wrote a new identity")
+                && did.contains("check the database is this tenant's"),
+            "{did}"
+        );
+        assert_eq!(note.as_deref(), Some(SECRET));
+        // A marker that says `provisioning`: refused, and the dry run says so and why.
+        let (planned, plan, done, did, note) = &said[2];
+        assert_eq!((*planned, *done), (1, 1), "{said:?}");
+        assert!(
+            plan.contains("would refuse") && plan.contains("isn't ready"),
+            "{plan}"
+        );
+        assert!(
+            did.contains("failed") && did.contains("isn't ready"),
+            "{did}"
+        );
+        assert_eq!(note, &None);
     })
     .await;
     for key in keys {

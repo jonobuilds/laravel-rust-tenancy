@@ -78,8 +78,12 @@ A finder written by hand implements `store_database_identity` itself. If it does
 Tenants that existed before you turned this on have no identity stored, so requests for them are refused with `DatabaseIdentityMismatch` until it's recorded. The error says the identity isn't recorded and names `tenants:record-identity --tenant=KEY`, and `tenants:doctor` lists every tenant whose database exists without one. Run, once, right after migrating the central database:
 
 ```bash
+cargo run -- tenants:doctor
+cargo run -- tenants:record-identity --all --dry-run
 cargo run -- tenants:record-identity --all
 ```
+
+`--dry-run` prints, for each tenant, what the command would do, and changes nothing: record the identity its database's marker already carries; write a new identity to a marker that has none, and record it; do nothing, because the identity is already recorded; or refuse, and why. It exits with 1 if any tenant would be refused. Without `--dry-run`, each line says the same as it acts. A marker without an identity is expected once, on the upgrade; at any other time it's what an orphan whose marker was tampered with looks like, so read those lines before running it for real.
 
 It **adopts** each tenant's existing database: for a tenant with no identity stored and a ready database, it stores the marker's identity on the row. A ready database whose marker has no identity, including a PostgreSQL tenant from before beta.3 with no marker at all (ready because its tenant migrations are all applied), gets one first. A database that isn't ready is refused: if it's the tenant's own unfinished provisioning, drop it and provision again. A tenant with an identity stored is only checked.
 

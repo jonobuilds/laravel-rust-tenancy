@@ -899,16 +899,29 @@ where
 /// be ready (its marker says so, or it's a PostgreSQL tenant from before 0.1.0-beta.3 whose
 /// migrations are all applied). A marker without an identity gets one first. A tenant with an
 /// identity stored is only checked. Returns what it did.
+///
+/// With `dry_run` it writes nothing, not the marker and not the row, and says what it would do.
 pub(crate) async fn record_identity(
     tenant: &TenantEntry,
     tenants: &Tenants,
+    dry_run: bool,
 ) -> laravel::Result<String> {
     require_database_mode("tenants:record-identity")?;
     let config = with_config(Clone::clone)?;
     let database = crate::driver::database_name(&config, tenant.key())?;
     let stored = tenant.database_identity().clone();
+    let would = |done: &str, planned: &str| {
+        if dry_run {
+            planned.to_owned()
+        } else {
+            done.to_owned()
+        }
+    };
     if !stored.is_tracked() {
-        return Ok("the tenant doesn't track database identities; nothing recorded".to_owned());
+        return Ok(would(
+            "the tenant doesn't track database identities; nothing recorded",
+            "would do nothing: the tenant doesn't track database identities",
+        ));
     }
     Box::pin(crate::protected::refuse(&config, &database)).await?;
     if !AnyDatabaseManager::from_config()?.exists(&database).await? {
@@ -916,7 +929,7 @@ pub(crate) async fn record_identity(
             "the database {database} doesn't exist; nothing to record"
         )));
     }
-    let found = Arc::new(Mutex::new((None::<u64>, None::<String>)));
+    let found = Arc::new(Mutex::new((None::<u64>, None::<Adoption>)));
     let noted = Arc::clone(&found);
     let owner = Owner {
         key: tenant.key().clone(),
@@ -931,39 +944,11 @@ pub(crate) async fn record_identity(
                 crate::tenancy::current_registration();
             let connection = laravel::db::default_connection()?.outside_transaction();
             let lock = Lock::acquire(&connection).await?;
-            let outcome = async {
-                let was = marker(&connection).await?;
-                if stored != StoredIdentity::NotStored {
-                    return owner.check(&was).map(|()| None);
-                }
-                if was.readiness != Readiness::Ready {
-                    return Err(laravel::Error::msg(format!(
-                        "{named} isn't ready, so it isn't adopted. If it's this tenant's own \
-                         unfinished provisioning, drop it with `tenants:drop-database --tenant=KEY \
-                         --force` and provision the tenant again"
-                    )));
-                }
-                if was.identity.is_none() {
-                    // A ready database from before identities, or whose marker's identity was
-                    // removed: give it one. One that isn't well formed is left as it is.
-                    mark_ready(&connection).await?;
-                }
-                marker(&connection)
-                    .await?
-                    .identity
-                    .map(Some)
-                    .ok_or_else(|| {
-                        laravel::Error::msg(format!(
-                            "{named}'s marker carries something that isn't an identity; \
-                             inspect it before adopting the database"
-                        ))
-                    })
-            }
-            .await;
+            let outcome = adoption(&connection, &owner, &stored, &named, dry_run).await;
             let released = lock.release().await;
             let adopted = outcome?;
             released?;
-            noted.lock().unwrap_or_else(PoisonError::into_inner).1 = adopted;
+            noted.lock().unwrap_or_else(PoisonError::into_inner).1 = Some(adopted);
             Ok(())
         }))
         .await;
@@ -977,13 +962,129 @@ pub(crate) async fn record_identity(
         connections.forget_unready(tenant.connection_name(), generation);
     }
     result?;
+    let adopted = adopted.ok_or_else(|| laravel::Error::msg("the marker wasn't read"))?;
     match adopted {
-        None => Ok(format!("{database}'s identity is already recorded")),
-        Some(identity) => {
+        Adoption::AlreadyRecorded => Ok(would(
+            &format!(
+                "{database}'s identity is already recorded, and its marker carries it; nothing changed"
+            ),
+            &format!(
+                "would do nothing: {database}'s identity is already recorded, and its marker carries it"
+            ),
+        )),
+        Adoption::Existing(identity) => {
+            if dry_run {
+                return Ok(format!(
+                    "would record the identity {database}'s marker already carries"
+                ));
+            }
             tenants.store_identity(tenant.key(), Some(identity)).await?;
-            Ok(format!("recorded {database}'s identity"))
+            Ok(format!(
+                "recorded the identity {database}'s marker already carried"
+            ))
+        }
+        Adoption::New(reason, None) => Ok(new_identity_message(&database, &reason, true)),
+        Adoption::New(reason, Some(identity)) => {
+            tenants.store_identity(tenant.key(), Some(identity)).await?;
+            Ok(new_identity_message(&database, &reason, false))
         }
     }
+}
+
+/// What `tenants:record-identity` says when `database` is given a new identity.
+fn new_identity_message(database: &str, reason: &NewIdentity, dry_run: bool) -> String {
+    let why = match reason {
+        NewIdentity::MarkerWithout => "its marker is ready but has no identity",
+        NewIdentity::NoMarker => {
+            "it has no marker, and every tenant migration is recorded as applied"
+        }
+    };
+    let done = if dry_run {
+        "would write a new identity to"
+    } else {
+        "wrote a new identity to"
+    };
+    let recorded = if dry_run { "record it" } else { "recorded it" };
+    format!(
+        "{done} {database}'s marker and {recorded}: {why} (expected once, for a database from \
+         before 0.1.0-beta.4; at any other time, check the database is this tenant's before \
+         adopting it)"
+    )
+}
+
+/// For `tenants:record-identity`, on the tenant's database under its migration lock: what its
+/// marker means for the tenant's row, writing a new identity to the marker unless `dry_run`.
+async fn adoption(
+    connection: &AnyConnection,
+    owner: &Owner,
+    stored: &StoredIdentity,
+    named: &str,
+    dry_run: bool,
+) -> laravel::Result<Adoption> {
+    let was = marker(connection).await?;
+    if *stored != StoredIdentity::NotStored {
+        return owner.check(&was).map(|()| Adoption::AlreadyRecorded);
+    }
+    if was.readiness != Readiness::Ready {
+        return Err(laravel::Error::msg(format!(
+            "{named} isn't ready, so it isn't adopted. If it's this tenant's own \
+             unfinished provisioning, drop it with `tenants:drop-database --tenant=KEY \
+             --force` and provision the tenant again"
+        )));
+    }
+    if let Some(identity) = was.identity {
+        return Ok(Adoption::Existing(identity));
+    }
+    // No identity this package could have made. Refuse a marker that carries something else,
+    // the empty string included; give one that carries nothing (NULL, or no column) a new one.
+    let driver = connection.driver();
+    let has_marker = table_exists(connection, driver, TABLE).await?;
+    if has_marker && has_column(connection, "identity").await? {
+        let raw = connection
+            .query("SELECT identity FROM tenant_provisioning WHERE id = 1")
+            .scalar::<Option<String>>()
+            .await?
+            .flatten();
+        if raw.is_some() {
+            return Err(laravel::Error::msg(format!(
+                "{named}'s marker carries something that isn't an identity; \
+                 inspect it before adopting the database"
+            )));
+        }
+    }
+    let reason = if has_marker {
+        NewIdentity::MarkerWithout
+    } else {
+        NewIdentity::NoMarker
+    };
+    if dry_run {
+        return Ok(Adoption::New(reason, None));
+    }
+    mark_ready(connection).await?;
+    let identity = marker(connection).await?.identity.ok_or_else(|| {
+        laravel::Error::msg(format!(
+            "{named}'s marker has no identity after one was written"
+        ))
+    })?;
+    Ok(Adoption::New(reason, Some(identity)))
+}
+
+/// What `tenants:record-identity` found in a tenant's database.
+enum Adoption {
+    /// The row already stores the identity the marker carries.
+    AlreadyRecorded,
+    /// The marker carries this identity, and the row stores none.
+    Existing(String),
+    /// The marker carries none, so the database gets a new one (`None` in a dry run).
+    New(NewIdentity, Option<String>),
+}
+
+/// Why a database is given a new identity.
+enum NewIdentity {
+    /// Its marker is ready, with no identity.
+    MarkerWithout,
+    /// It has no marker (a PostgreSQL database from before markers, fully migrated).
+    NoMarker,
 }
 
 /// Deprovision the tenant `key` with connection `connection`: see

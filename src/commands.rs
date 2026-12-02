@@ -11,7 +11,7 @@
 //! | `tenants:migrate [--tenant=KEY]` | Run the [`TenantMigrations`] service's pending migrations |
 //! | `tenants:migrate:status [--tenant=KEY]` | Each tenant migration's batch, or `Pending` |
 //! | `tenants:mark-ready [--tenant=KEY]` | Mark fully migrated databases ready (for upgrades from beta.1 and beta.2) |
-//! | `tenants:record-identity --tenant=KEY \| --all` | Store existing databases' identities on tenant rows (for upgrades to beta.4) |
+//! | `tenants:record-identity --tenant=KEY \| --all [--dry-run]` | Store existing databases' identities on tenant rows (for upgrades to beta.4); `--dry-run` prints what it would do |
 //! | `tenants:create-database [--tenant=KEY] [--migrate]` | Create missing tenant databases, then optionally migrate |
 //! | `tenants:drop-database --tenant=KEY --force` | Drop one tenant's database |
 //! | `tenants:down [--tenant=KEY] [--message=TEXT] [--retry=SECONDS]` | Put tenants into maintenance |
@@ -264,6 +264,11 @@ impl MarkTenantsReady {
 /// **This adopts the database for the tenant.** A tenant created after its key's previous owner
 /// left a database behind would adopt that database too, so name the tenants (`--tenant=KEY`) or
 /// pass `--all` deliberately, after checking `tenants:doctor` for orphans.
+///
+/// Each tenant's line says what was done: the identity the marker already carried was recorded,
+/// a new one was written to a marker that had none (expected once, on upgrading), the identity
+/// was already recorded, or the tenant was refused and why. `--dry-run` prints the same plan and
+/// changes nothing; it exits with 1 if any tenant would be refused.
 #[derive(Debug, clap::Parser)]
 #[command(name = "tenants:record-identity")]
 pub struct RecordTenantIdentities {
@@ -272,6 +277,9 @@ pub struct RecordTenantIdentities {
     /// Every tenant. Required unless `--tenant` names one.
     #[arg(long)]
     all: bool,
+    /// Print what would be done for each tenant, and change nothing.
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[command]
@@ -288,12 +296,37 @@ impl RecordTenantIdentities {
         }
         let mut targets = Targets::new(&tenants, &self.selection)?;
         let mut summary = Summary::default();
+        let mut refused = 0_usize;
         while let Some(chunk) = targets.next_chunk().await? {
             for tenant in chunk {
-                let result =
-                    Box::pin(crate::provisioning::record_identity(&tenant, &tenants)).await;
-                summary.record(console, tenant.key(), result);
+                let result = Box::pin(crate::provisioning::record_identity(
+                    &tenant,
+                    &tenants,
+                    self.dry_run,
+                ))
+                .await;
+                if self.dry_run {
+                    match result {
+                        Ok(plan) => console.line(format!("{}: {plan}", tenant.key())),
+                        Err(error) => {
+                            refused += 1;
+                            console.error(format!("{}: would refuse: {error}", tenant.key()));
+                        }
+                    }
+                } else {
+                    summary.record(console, tenant.key(), result);
+                }
             }
+        }
+        if self.dry_run {
+            let message =
+                format!("Dry run: {refused} tenant(s) would be refused. Nothing was changed.");
+            if refused == 0 {
+                console.success(message);
+                return Ok(0);
+            }
+            console.error(message);
+            return Ok(1);
         }
         Ok(summary.finish(console, "Checked"))
     }
