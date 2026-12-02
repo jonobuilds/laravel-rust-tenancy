@@ -69,6 +69,7 @@ mod single_guard;
 mod sql;
 pub mod tenancy;
 mod tenant;
+mod tenant_guard;
 #[cfg(all(
     feature = "testing",
     any(feature = "postgres", feature = "mysql", feature = "sqlite")

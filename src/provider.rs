@@ -92,12 +92,22 @@ impl ServiceProvider for TenancyServiceProvider {
                     .before_executing(|query| crate::single_guard::check(&query.sql, query.driver));
             }
             Mode::Database => {
-                let guard = crate::central_guard::CentralGuard::new(&tenancy, central);
+                let guard = crate::central_guard::CentralGuard::new(&tenancy, central.clone());
                 let connections: std::sync::Arc<TenantConnections> =
                     app.resolve::<TenantConnections>().await?;
                 let started = std::sync::Arc::clone(&connections);
+                let others = crate::tenant_guard::Others {
+                    prefix: tenancy.database_prefix.clone(),
+                    protected: [
+                        crate::connections::database_of(&central),
+                        crate::connections::database_of(&tenancy.template_connection),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect(),
+                };
                 manager.before_executing(move |query| {
-                    started.check_query(&query.connection)?;
+                    started.check_query(&query.connection, query.driver, &query.sql, &others)?;
                     guard.check(&query.connection, &query.sql, query.driver)?;
                     started.started(&query.connection);
                     Ok(())

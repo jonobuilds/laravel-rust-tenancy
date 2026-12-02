@@ -641,15 +641,31 @@ impl TenantConnections {
     /// query built in one scope and run after it (a `for_tenant()` builder awaited later, or a
     /// task that kept the connection but lost the scope) is refused rather than reach a database
     /// with no tenant checked.
-    pub(crate) fn check_query(&self, connection: &str) -> laravel::Result<()> {
-        let registered = self.lock().entries.contains_key(connection);
-        if registered && !crate::tenancy::in_scope_of(connection) {
+    ///
+    /// On MySQL and SQLite tenant connections it also runs the
+    /// [backstop](crate::tenant_guard), which refuses statements that name another database.
+    pub(crate) fn check_query(
+        &self,
+        connection: &str,
+        driver: Driver,
+        sql: &str,
+        others: &crate::tenant_guard::Others,
+    ) -> laravel::Result<()> {
+        let database = self
+            .lock()
+            .entries
+            .get(connection)
+            .map(|entry| entry.database.clone());
+        let Some(database) = database else {
+            return Ok(());
+        };
+        if !crate::tenancy::in_scope_of(connection) {
             return Err(TenancyError::TenantConnectionOutsideScope {
                 connection: connection.to_owned(),
             }
             .into_error());
         }
-        Ok(())
+        crate::tenant_guard::check(connection, driver, sql, &database, others)
     }
 
     /// Mark the registration `generation` of `name` ready after provisioning finished, so

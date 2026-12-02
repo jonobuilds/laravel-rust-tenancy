@@ -541,7 +541,6 @@ fn reach_app() -> Application {
 /// tenant B's file. The package's query hook checks the connection's name and nothing in the
 /// SQL, so nothing refuses either.
 #[laravel::test(app = reach_app)]
-#[ignore = "R4-7: fails on MySQL and SQLite; passes on PostgreSQL"]
 async fn r4_7_a_tenant_connection_reaches_another_tenants_database_by_name(_app: Application) {
     let Some(url) =
         database_url("r4_7_a_tenant_connection_reaches_another_tenants_database_by_name")

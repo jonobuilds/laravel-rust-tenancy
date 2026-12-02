@@ -436,6 +436,17 @@ pub enum TenancyError {
         database: String,
     },
 
+    /// On a MySQL or SQLite tenant connection, a statement that reaches, or may reach, outside
+    /// the tenant's own database was refused. This is a backstop, not a boundary: see the
+    /// database pages of the documentation.
+    #[error("refused on tenant connection `{connection}`: {reason}")]
+    OutsideTenantDatabase {
+        /// The tenant connection.
+        connection: String,
+        /// Why.
+        reason: &'static str,
+    },
+
     /// A PostgreSQL-only operation was given a connection to another database.
     #[error("connection `{connection}` isn't PostgreSQL; {operation} needs PostgreSQL")]
     NotPostgres {
@@ -489,6 +500,7 @@ impl TenancyError {
             | Self::NotEnumerable
             | Self::NoTenancyDecision
             | Self::TenantTableOnCentral { .. }
+            | Self::OutsideTenantDatabase { .. }
             | Self::ScopeConnectionMismatch { .. }
             | Self::TenantConnectionWithoutTenant { .. }
             | Self::UncheckedTenantWrite { .. }

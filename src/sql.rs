@@ -56,8 +56,10 @@ pub(crate) enum Token {
     /// identifier, so this can match more than the database would: the safe side.) On MySQL a
     /// `"…"` token is read as one too, since `ANSI_QUOTES` makes it an identifier.
     Quoted(String),
-    /// A string, number, parameter or dollar-quoted body. Its content is never read.
+    /// A number, parameter or dollar-quoted body. Its content is never read.
     Literal,
+    /// A `'…'` string (or PostgreSQL's `E'…'`). Its content is never read.
+    Str,
     /// Any other character, such as `,`, `(`, `)`, `.`, `*` or `;`.
     Punct(char),
 }
@@ -94,7 +96,76 @@ pub(crate) fn strip_comments(sql: &str, dialect: Dialect) -> String {
 pub(crate) fn has_opaque_string(sql: &str, dialect: Dialect) -> bool {
     let mut lexer = Lexer::new(sql, dialect);
     while lexer.next_span().is_some() {}
-    lexer.opaque
+    lexer.opaque || has_unreadable(sql, dialect)
+}
+
+/// Whether `sql` has something the lexer can't classify, so no reading of it can be trusted:
+/// a control character other than tab, line feed and carriage return (vertical tab and form feed
+/// included, which the databases don't agree on), DEL, a byte outside ASCII outside quotes, a
+/// PostgreSQL `U&` string or identifier, a brace (MySQL's ODBC escapes), a number run into a
+/// word (`0or`, which old PostgreSQL versions split), or on SQLite a `'…'` string where an
+/// identifier belongs (SQLite reads it as one). Implies [`has_opaque_string`].
+pub(crate) fn has_unreadable(sql: &str, dialect: Dialect) -> bool {
+    let mut lexer = Lexer::new(sql, dialect);
+    let mut tokens = Vec::new();
+    while let Some(span) = lexer.next_span() {
+        if let Span::Token(token) = span {
+            tokens.push(token);
+        }
+    }
+    lexer.unreadable || (dialect == Dialect::Sqlite && sqlite_string_as_identifier(&tokens))
+}
+
+/// On SQLite, whether a `'…'` string stands where an identifier belongs: as a table after a
+/// table keyword, next to a `.`, as the column on the left of `=` in a `SET` list, or in an
+/// `INSERT` column list. SQLite reads it as that identifier.
+fn sqlite_string_as_identifier(tokens: &[Token]) -> bool {
+    let word = |index: Option<usize>| match index.and_then(|index| tokens.get(index)) {
+        Some(Token::Word(word)) => Some(word.as_str()),
+        _ => None,
+    };
+    for (index, token) in tokens.iter().enumerate() {
+        if *token != Token::Str {
+            continue;
+        }
+        let before = index.checked_sub(1).and_then(|index| tokens.get(index));
+        let after = tokens.get(index + 1);
+        let after_table_keyword = word(index.checked_sub(1))
+            .is_some_and(|word| TABLE_KEYWORDS.contains(&word) || TABLE_PREFIXES.contains(&word));
+        let dotted = before == Some(&Token::Punct('.')) || after == Some(&Token::Punct('.'));
+        let assigned = after == Some(&Token::Punct('='))
+            && (word(index.checked_sub(1)) == Some("set") || before == Some(&Token::Punct(',')));
+        if after_table_keyword || dotted || assigned {
+            return true;
+        }
+    }
+    // `INSERT INTO t ('column', …)`.
+    for (index, token) in tokens.iter().enumerate() {
+        if *token == Token::Word("into".into())
+            && tokens.get(index + 1).and_then(identifier).is_some()
+            && tokens.get(index + 2) == Some(&Token::Punct('('))
+        {
+            let end = skip_parentheses(tokens, index + 2);
+            if tokens[index + 2..end].contains(&Token::Str) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The tokens of `sql` in every reading of the dialect: one, or on MySQL two (with and without
+/// backslash escapes, as `NO_BACKSLASH_ESCAPES` may be set either way).
+pub(crate) fn lexings(sql: &str, dialect: Dialect) -> Vec<Vec<Token>> {
+    let mut readings = vec![tokens(sql, dialect)];
+    if dialect == Dialect::MySql {
+        readings.push(
+            Lexer::new(sql, dialect)
+                .without_backslash_escapes()
+                .collect(),
+        );
+    }
+    readings
 }
 
 /// Whether `sql` holds more than one statement: a `;` with anything after it. Drivers that run
@@ -386,6 +457,10 @@ enum Span {
     Comment(usize, usize),
 }
 
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent lexer states and flags, not a state machine"
+)]
 struct Lexer<'a> {
     sql: &'a str,
     bytes: &'a [u8],
@@ -398,6 +473,8 @@ struct Lexer<'a> {
     in_executable: bool,
     /// Whether anything [opaque](has_opaque_string) has been read.
     opaque: bool,
+    /// Whether anything [unreadable](has_unreadable) has been read. Implies `opaque`.
+    unreadable: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -410,6 +487,7 @@ impl<'a> Lexer<'a> {
             backslash_escapes: dialect == Dialect::MySql,
             in_executable: false,
             opaque: false,
+            unreadable: false,
         }
     }
 
@@ -428,11 +506,23 @@ impl<'a> Lexer<'a> {
     }
 
     /// Whether `--` at the cursor starts a comment. MySQL needs whitespace or a control
-    /// character after it (`--1` is minus minus one there).
+    /// character after it, DEL included (`--1` is minus minus one there).
     fn dash_comment(&self) -> bool {
         self.peek(0) == Some(b'-')
             && self.peek(1) == Some(b'-')
-            && (self.dialect != Dialect::MySql || self.peek(2).is_none_or(|byte| byte <= b' '))
+            && (self.dialect != Dialect::MySql
+                || self.peek(2).is_none_or(|byte| byte <= b' ' || byte == 0x7f))
+    }
+
+    /// Whether `byte` ends a `--` comment: a line feed, and on PostgreSQL a carriage return too.
+    fn ends_line_comment(&self, byte: u8) -> bool {
+        byte == b'\n' || (byte == b'\r' && self.dialect == Dialect::Postgres)
+    }
+
+    /// Mark the statement unreadable (and so opaque).
+    const fn refuse(&mut self) {
+        self.unreadable = true;
+        self.opaque = true;
     }
 
     #[allow(
@@ -440,8 +530,18 @@ impl<'a> Lexer<'a> {
         reason = "one arm per lexical form, each short; splitting them hides the dialect table"
     )]
     fn next_span(&mut self) -> Option<Span> {
-        while self.peek(0).is_some_and(|byte| byte.is_ascii_whitespace()) {
-            self.at += 1;
+        // Space, tab, line feed and carriage return separate tokens everywhere. Any other control
+        // character, DEL included, can't be classified: vertical tab and form feed are whitespace
+        // to some of the databases and not to others.
+        while let Some(byte) = self.peek(0) {
+            if matches!(byte, b' ' | b'\t' | b'\n' | b'\r') {
+                self.at += 1;
+            } else if byte < b' ' || byte == 0x7f {
+                self.refuse();
+                self.at += 1;
+            } else {
+                break;
+            }
         }
         let start = self.at;
         let byte = self.peek(0)?;
@@ -453,7 +553,10 @@ impl<'a> Lexer<'a> {
         let dialect = self.dialect;
         let span = match byte {
             b'-' if self.dash_comment() => {
-                while self.peek(0).is_some_and(|byte| byte != b'\n') {
+                while self
+                    .peek(0)
+                    .is_some_and(|byte| !self.ends_line_comment(byte))
+                {
                     self.at += 1;
                 }
                 Span::Comment(start, self.at)
@@ -486,13 +589,34 @@ impl<'a> Lexer<'a> {
             b'\'' => {
                 self.at += 1;
                 self.quoted(b'\'', self.backslash_escapes);
-                Span::Token(Token::Literal)
+                Span::Token(Token::Str)
             }
             b'e' | b'E' if dialect == Dialect::Postgres && self.peek(1) == Some(b'\'') => {
                 self.opaque = true;
                 self.at += 2;
                 self.quoted(b'\'', true);
-                Span::Token(Token::Literal)
+                Span::Token(Token::Str)
+            }
+            b'u' | b'U'
+                if dialect == Dialect::Postgres
+                    && self.peek(1) == Some(b'&')
+                    && matches!(self.peek(2), Some(b'\'' | b'"')) =>
+            {
+                // A Unicode-escaped string or identifier: its text isn't what it names.
+                self.refuse();
+                self.at += 3;
+                let quote = self.bytes[self.at - 1];
+                self.quoted(quote, false);
+                Span::Token(if quote == b'"' {
+                    Token::Quoted(String::new())
+                } else {
+                    Token::Str
+                })
+            }
+            b'{' | b'}' => {
+                self.refuse();
+                self.at += 1;
+                Span::Token(Token::Punct(byte as char))
             }
             b'"' => {
                 if dialect == Dialect::MySql {
@@ -540,9 +664,13 @@ impl<'a> Lexer<'a> {
                 } else {
                     while self
                         .peek(0)
-                        .is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'.')
+                        .is_some_and(|byte| Self::is_word_byte(byte) || byte == b'.')
                     {
                         self.at += 1;
+                    }
+                    if !is_plain_number(&self.sql[start..self.at]) {
+                        // `0or`: one token to some versions, a number and a word to others.
+                        self.refuse();
                     }
                     Span::Token(Token::Literal)
                 }
@@ -555,10 +683,18 @@ impl<'a> Lexer<'a> {
                 while self.peek(0).is_some_and(Self::is_word_byte) {
                     self.at += 1;
                 }
-                Span::Token(Token::Word(self.sql[start..self.at].to_lowercase()))
+                let word = &self.sql[start..self.at];
+                if !word.is_ascii() {
+                    // Outside quotes, each database folds and compares these its own way.
+                    self.refuse();
+                }
+                Span::Token(Token::Word(word.to_ascii_lowercase()))
             }
             _ => {
                 let character = self.sql[start..].chars().next()?;
+                if !character.is_ascii() {
+                    self.refuse();
+                }
                 self.at += character.len_utf8();
                 Span::Token(Token::Punct(character))
             }
@@ -589,7 +725,10 @@ impl<'a> Lexer<'a> {
         if is_mysql_number(text) {
             Span::Token(Token::Literal)
         } else {
-            Span::Token(Token::Word(text.to_lowercase()))
+            if !text.is_ascii() {
+                self.refuse();
+            }
+            Span::Token(Token::Word(text.to_ascii_lowercase()))
         }
     }
 
@@ -674,6 +813,30 @@ impl<'a> Lexer<'a> {
             None => self.at = self.bytes.len(),
         }
     }
+}
+
+/// Whether a PostgreSQL or SQLite token that starts with a digit is one number however the
+/// server reads it: digits (with `_` separators) and an optional fraction and exponent, or a
+/// `0x`, `0o` or `0b` literal.
+fn is_plain_number(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    for (prefix, digit) in [
+        ("0x", u8::is_ascii_hexdigit as fn(&u8) -> bool),
+        ("0o", |byte: &u8| (b'0'..=b'7').contains(byte)),
+        ("0b", |byte: &u8| *byte == b'0' || *byte == b'1'),
+    ] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            return !rest.is_empty() && rest.bytes().all(|byte| digit(&byte) || byte == b'_');
+        }
+    }
+    let (mantissa, exponent) = lower.split_once('e').unwrap_or((&lower, "0"));
+    mantissa.bytes().filter(|&byte| byte == b'.').count() <= 1
+        && mantissa.bytes().any(|byte| byte.is_ascii_digit())
+        && mantissa
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.' || byte == b'_')
+        // The exponent's sign isn't part of the token, so `1e` (from `1e-5`) is a number too.
+        && exponent.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// Whether a MySQL token that starts with a digit is a number: digits with an optional fraction
