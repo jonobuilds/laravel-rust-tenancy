@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use crate::models::registered_tenant_tables;
-use crate::sql::referenced_tables;
+use crate::sql::{Dialect, referenced_tables};
 use crate::{CentralTableRule, TenancyConfig, TenancyError, tenancy};
 
 /// What the rule needs, fixed when the application boots.
@@ -36,8 +36,13 @@ impl CentralGuard {
         }
     }
 
-    /// Fail when the rule refuses `sql` on `connection`.
-    pub(crate) fn check(&self, connection: &str, sql: &str) -> laravel::Result<()> {
+    /// Fail when the rule refuses `sql` on `connection`, read in `driver`'s dialect.
+    pub(crate) fn check(
+        &self,
+        connection: &str,
+        sql: &str,
+        driver: laravel::db::Driver,
+    ) -> laravel::Result<()> {
         if connection != self.central || self.tenant_tables.is_empty() {
             return Ok(());
         }
@@ -49,7 +54,7 @@ impl CentralGuard {
             return Ok(());
         }
 
-        for table in referenced_tables(sql) {
+        for table in referenced_tables(sql, Dialect::of(driver)) {
             let exempt =
                 self.rule == CentralTableRule::Always && self.shared_tables.contains(&table);
             if self.tenant_tables.contains(&table) && !exempt {

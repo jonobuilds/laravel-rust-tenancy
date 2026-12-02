@@ -1,18 +1,60 @@
-//! A small, conservative reader for the SQL that query guards see.
+//! A small, conservative reader for the SQL that query guards see, in each supported dialect.
 //!
 //! The guards see the statement's text but not its bound values. These helpers lex the text
-//! (skipping comments, string literals and dollar-quoted bodies), find the tables a statement
-//! names, and normalise it. They only need to recognise what the query builder and ordinary
-//! hand-written SQL produce. Anything they can't read must be treated as unknown by the caller,
-//! never as safe.
+//! (skipping comments, string literals and quoted bodies), find the tables a statement names, and
+//! normalise it. They only need to recognise what the query builder and ordinary hand-written SQL
+//! produce. Anything they can't read must be treated as unknown by the caller, never as safe.
+//!
+//! The dialect is the connection's driver, which every query hook is told:
+//!
+//! | | PostgreSQL | MySQL | SQLite |
+//! |---|---|---|---|
+//! | `--` comment | always | only before whitespace, a control character or the end | always |
+//! | `#` comment | no (an operator) | yes | no |
+//! | `/* */` | nests | doesn't nest; `/*! … */` and `/*M! … */` run their content | doesn't nest |
+//! | `"…"` | identifier | string, or identifier under `ANSI_QUOTES` | identifier, or string as a fallback |
+//! | `` `…` `` | not quoting | identifier | identifier |
+//! | `[…]` | not quoting | not quoting | identifier |
+//! | backslash in `'…'` | only in `E'…'` | escapes, unless `NO_BACKSLASH_ESCAPES` | never |
+//! | `$` | `$1` parameter, `$$`/`$tag$` quoting | an identifier character | `$name` parameter |
+//!
+//! Where a dialect is ambiguous (MySQL's `sql_mode`), the reader takes every reading: tables are
+//! collected under each, and the statement is flagged [opaque](has_opaque_string) so the write
+//! guard refuses it.
+
+use laravel::db::Driver;
+
+/// The SQL dialect a statement is read in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Dialect {
+    /// PostgreSQL.
+    #[default]
+    Postgres,
+    /// MySQL (and MariaDB, which the package refuses at boot).
+    MySql,
+    /// SQLite.
+    Sqlite,
+}
+
+impl Dialect {
+    /// The dialect of a connection's driver.
+    pub(crate) const fn of(driver: Driver) -> Self {
+        match driver {
+            Driver::Postgres => Self::Postgres,
+            Driver::MySql | Driver::MariaDb => Self::MySql,
+            Driver::Sqlite => Self::Sqlite,
+        }
+    }
+}
 
 /// One lexical token of a statement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Token {
     /// A bare word, in lower case: a keyword or an unquoted identifier.
     Word(String),
-    /// A double-quoted identifier, unquoted and in lower case. (PostgreSQL keeps the case of a
-    /// quoted identifier, so this can match more than the database would: the safe side.)
+    /// A quoted identifier, unquoted and in lower case. (PostgreSQL keeps the case of a quoted
+    /// identifier, so this can match more than the database would: the safe side.) On MySQL a
+    /// `"…"` token is read as one too, since `ANSI_QUOTES` makes it an identifier.
     Quoted(String),
     /// A string, number, parameter or dollar-quoted body. Its content is never read.
     Literal,
@@ -20,16 +62,17 @@ pub(crate) enum Token {
     Punct(char),
 }
 
-/// The tokens of `sql`, without whitespace or comments. `--` comments run to the end of the line
-/// and `/* */` comments nest, as in PostgreSQL. An unterminated string, identifier or comment
-/// swallows the rest of the statement, which the database would reject anyway.
-pub(crate) fn tokens(sql: &str) -> Vec<Token> {
-    Lexer::new(sql).collect()
+/// The tokens of `sql`, without whitespace or comments. An unterminated string, identifier or
+/// comment swallows the rest of the statement, which the database would reject anyway.
+pub(crate) fn tokens(sql: &str, dialect: Dialect) -> Vec<Token> {
+    Lexer::new(sql, dialect).collect()
 }
 
 /// `sql` with every comment replaced by a space, and strings and identifiers left as they are.
-pub(crate) fn strip_comments(sql: &str) -> String {
-    let mut lexer = Lexer::new(sql);
+/// The markers of a MySQL executable comment are removed but its content is kept, since MySQL
+/// runs it.
+pub(crate) fn strip_comments(sql: &str, dialect: Dialect) -> String {
+    let mut lexer = Lexer::new(sql, dialect);
     let mut stripped = String::with_capacity(sql.len());
     let mut copied = 0;
     while let Some(next) = lexer.next_span() {
@@ -43,20 +86,62 @@ pub(crate) fn strip_comments(sql: &str) -> String {
     stripped
 }
 
-/// Whether `sql` has a dollar-quoted body (`$$ … $$`, `$tag$ … $tag$`) or an escape string
-/// (`E'…'`). The guards' text matching only understands plain `'…'` strings, so a statement with
-/// either can't be read reliably.
-pub(crate) fn has_opaque_string(sql: &str) -> bool {
-    let mut lexer = Lexer::new(sql);
+/// Whether `sql` has something the guards' text matching can't read reliably: a PostgreSQL
+/// dollar-quoted body (`$$ … $$`, `$tag$ … $tag$`) or escape string (`E'…'`); or on MySQL a
+/// `"…"` token (a string or an identifier, depending on `ANSI_QUOTES`), a backslash in a quoted
+/// token (an escape, unless `NO_BACKSLASH_ESCAPES`), or an executable comment (`/*! … */`, run
+/// or ignored depending on the server version).
+pub(crate) fn has_opaque_string(sql: &str, dialect: Dialect) -> bool {
+    let mut lexer = Lexer::new(sql, dialect);
     while lexer.next_span().is_some() {}
-    lexer.opaque_string
+    lexer.opaque
+}
+
+/// Whether `sql` holds more than one statement: a `;` with anything after it. Drivers that run
+/// several statements from one call (SQLite always; PostgreSQL's simple protocol) would run the
+/// later ones unseen by a guard that reads only the first.
+pub(crate) fn has_multiple_statements(sql: &str, dialect: Dialect) -> bool {
+    let check = |tokens: Vec<Token>| {
+        tokens
+            .iter()
+            .position(|token| *token == Token::Punct(';'))
+            .is_some_and(|end| {
+                tokens[end..]
+                    .iter()
+                    .any(|token| *token != Token::Punct(';'))
+            })
+    };
+    check(tokens(sql, dialect))
+        || (dialect == Dialect::MySql
+            && check(
+                Lexer::new(sql, dialect)
+                    .without_backslash_escapes()
+                    .collect(),
+            ))
+}
+
+/// Whether any word or quoted identifier in `sql` is `name` (in lower case), in any reading of
+/// the dialect. Over-matches on purpose: a column or alias of the same name counts.
+pub(crate) fn mentions(sql: &str, dialect: Dialect, name: &str) -> bool {
+    let check = |tokens: Vec<Token>| {
+        tokens
+            .iter()
+            .any(|token| matches!(token, Token::Word(word) | Token::Quoted(word) if word == name))
+    };
+    check(tokens(sql, dialect))
+        || (dialect == Dialect::MySql
+            && check(
+                Lexer::new(sql, dialect)
+                    .without_backslash_escapes()
+                    .collect(),
+            ))
 }
 
 /// The statement in lower case, without comments, with every run of whitespace collapsed to
 /// one space.
-pub(crate) fn normalise(sql: &str) -> String {
+pub(crate) fn normalise(sql: &str, dialect: Dialect) -> String {
     let mut normalised = String::with_capacity(sql.len());
-    for word in strip_comments(sql).split_whitespace() {
+    for word in strip_comments(sql, dialect).split_whitespace() {
         if !normalised.is_empty() {
             normalised.push(' ');
         }
@@ -66,7 +151,7 @@ pub(crate) fn normalise(sql: &str) -> String {
 }
 
 /// `identifier` without its quotes, and without any schema in front of it, so that `"public"."posts"`,
-/// `public.posts`, `"posts"` and `posts` are all `posts`.
+/// `public.posts`, `` `posts` ``, `[posts]` and `posts` are all `posts`.
 pub(crate) fn bare_identifier(identifier: &str) -> String {
     let last = identifier.rsplit('.').next().unwrap_or(identifier);
     last.trim_matches(|c| c == '"' || c == '`' || c == '[' || c == ']')
@@ -78,8 +163,17 @@ const TABLE_KEYWORDS: &[&str] = &[
     "from", "join", "into", "update", "table", "truncate", "using",
 ];
 
+/// MySQL also names a table directly after `INSERT` and `REPLACE`, whose `INTO` is optional.
+const MYSQL_TABLE_KEYWORDS: &[&str] = &["insert", "replace"];
+
 /// Words skipped before a table name: `only`, `lateral`, and `table` in `truncate table`.
 const TABLE_PREFIXES: &[&str] = &["only", "lateral", "table", "if", "exists"];
+
+/// MySQL's modifiers between a verb and its table, all reserved words there.
+pub(crate) const MYSQL_MODIFIERS: &[&str] = &["low_priority", "high_priority", "delayed", "ignore"];
+
+/// SQLite's conflict clauses, as in `UPDATE OR REPLACE t` and `INSERT OR IGNORE INTO t`.
+pub(crate) const SQLITE_CONFLICTS: &[&str] = &["rollback", "abort", "replace", "fail", "ignore"];
 
 /// Words that end a table reference or list, and are never a table or alias.
 const RESERVED: &[&str] = &[
@@ -132,41 +226,75 @@ const RESERVED: &[&str] = &[
     "skip",
     "overriding",
     "conflict",
+    "straight_join",
+    "partition",
 ];
 
 /// The tables a statement names: each table after `FROM`, `JOIN`, `INTO`, `UPDATE`, `TABLE`,
-/// `TRUNCATE` and `USING`, including every table of a comma list, after `ONLY` or `LATERAL`,
-/// schema-qualified, written `name*`, and with no space after the keyword. Names are in lower
-/// case, without schema or quotes. A function in a `FROM` list counts as a table, which is the
-/// safe side for the guards.
-pub(crate) fn referenced_tables(sql: &str) -> Vec<String> {
-    let tokens = tokens(sql);
+/// `TRUNCATE` and `USING` (and on MySQL, `INSERT` and `REPLACE`), including every table of a
+/// comma list, after `ONLY` or `LATERAL` or a MySQL modifier, schema-qualified, written `name*`,
+/// and with no space after the keyword. Names are in lower case, without schema or quotes. A
+/// function in a `FROM` list counts as a table, which is the safe side for the guards. On MySQL
+/// the statement is read both with and without backslash escapes, and the tables of both
+/// readings are returned.
+pub(crate) fn referenced_tables(sql: &str, dialect: Dialect) -> Vec<String> {
     let mut tables = Vec::new();
-    for (index, token) in tokens.iter().enumerate() {
-        let Token::Word(keyword) = token else {
-            continue;
-        };
-        if !TABLE_KEYWORDS.contains(&keyword.as_str()) {
-            continue;
-        }
-        if keyword == "using" && tokens.get(index + 1) == Some(&Token::Punct('(')) {
-            // `JOIN … USING (column)`.
-            continue;
-        }
-        read_table_list(&tokens, index + 1, &mut tables);
+    collect_tables(&tokens(sql, dialect), dialect, &mut tables);
+    if dialect == Dialect::MySql {
+        let other: Vec<Token> = Lexer::new(sql, dialect)
+            .without_backslash_escapes()
+            .collect();
+        collect_tables(&other, dialect, &mut tables);
     }
     tables.sort();
     tables.dedup();
     tables
 }
 
-/// Read a comma-separated list of table references starting at `index`, pushing each name.
-fn read_table_list(tokens: &[Token], mut index: usize, tables: &mut Vec<String>) {
-    loop {
-        while matches!(tokens.get(index), Some(Token::Word(word)) if TABLE_PREFIXES.contains(&word.as_str()))
-        {
-            index += 1;
+fn collect_tables(tokens: &[Token], dialect: Dialect, tables: &mut Vec<String>) {
+    for (index, token) in tokens.iter().enumerate() {
+        let Token::Word(keyword) = token else {
+            continue;
+        };
+        let is_keyword = TABLE_KEYWORDS.contains(&keyword.as_str())
+            || (dialect == Dialect::MySql && MYSQL_TABLE_KEYWORDS.contains(&keyword.as_str()));
+        if !is_keyword {
+            continue;
         }
+        if keyword == "using" && tokens.get(index + 1) == Some(&Token::Punct('(')) {
+            // `JOIN … USING (column)`.
+            continue;
+        }
+        read_table_list(tokens, index + 1, dialect, tables);
+    }
+}
+
+/// The index after any prefixes and modifiers at `index`.
+fn skip_prefixes(tokens: &[Token], mut index: usize, dialect: Dialect) -> usize {
+    loop {
+        match tokens.get(index) {
+            Some(Token::Word(word)) if TABLE_PREFIXES.contains(&word.as_str()) => index += 1,
+            Some(Token::Word(word))
+                if dialect == Dialect::MySql && MYSQL_MODIFIERS.contains(&word.as_str()) =>
+            {
+                index += 1;
+            }
+            Some(Token::Word(word))
+                if dialect == Dialect::Sqlite
+                    && word == "or"
+                    && matches!(tokens.get(index + 1), Some(Token::Word(conflict)) if SQLITE_CONFLICTS.contains(&conflict.as_str())) =>
+            {
+                index += 2;
+            }
+            _ => return index,
+        }
+    }
+}
+
+/// Read a comma-separated list of table references starting at `index`, pushing each name.
+fn read_table_list(tokens: &[Token], mut index: usize, dialect: Dialect, tables: &mut Vec<String>) {
+    loop {
+        index = skip_prefixes(tokens, index, dialect);
         match tokens.get(index) {
             // A subquery or parenthesised join: the outer scan reads the tables inside it.
             Some(Token::Punct('(')) => index = skip_parentheses(tokens, index),
@@ -262,74 +390,169 @@ struct Lexer<'a> {
     sql: &'a str,
     bytes: &'a [u8],
     at: usize,
-    /// Whether a dollar-quoted body or an `E'…'` string has been read.
-    opaque_string: bool,
+    dialect: Dialect,
+    /// On MySQL, whether a backslash escapes the next character in a quoted token. The guards
+    /// read MySQL both ways, as `NO_BACKSLASH_ESCAPES` may be set either way.
+    backslash_escapes: bool,
+    /// Inside a MySQL executable comment, whose `*/` ends it.
+    in_executable: bool,
+    /// Whether anything [opaque](has_opaque_string) has been read.
+    opaque: bool,
 }
 
 impl<'a> Lexer<'a> {
-    fn new(sql: &'a str) -> Self {
+    fn new(sql: &'a str, dialect: Dialect) -> Self {
         Self {
             sql,
             bytes: sql.as_bytes(),
             at: 0,
-            opaque_string: false,
+            dialect,
+            backslash_escapes: dialect == Dialect::MySql,
+            in_executable: false,
+            opaque: false,
         }
+    }
+
+    /// Read MySQL as if `NO_BACKSLASH_ESCAPES` were set.
+    const fn without_backslash_escapes(mut self) -> Self {
+        self.backslash_escapes = false;
+        self
     }
 
     fn peek(&self, offset: usize) -> Option<u8> {
         self.bytes.get(self.at + offset).copied()
     }
 
+    const fn is_word_byte(byte: u8) -> bool {
+        byte == b'_' || byte == b'$' || byte.is_ascii_alphanumeric() || byte >= 0x80
+    }
+
+    /// Whether `--` at the cursor starts a comment. MySQL needs whitespace or a control
+    /// character after it (`--1` is minus minus one there).
+    fn dash_comment(&self) -> bool {
+        self.peek(0) == Some(b'-')
+            && self.peek(1) == Some(b'-')
+            && (self.dialect != Dialect::MySql || self.peek(2).is_none_or(|byte| byte <= b' '))
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one arm per lexical form, each short; splitting them hides the dialect table"
+    )]
     fn next_span(&mut self) -> Option<Span> {
         while self.peek(0).is_some_and(|byte| byte.is_ascii_whitespace()) {
             self.at += 1;
         }
         let start = self.at;
         let byte = self.peek(0)?;
+        if self.in_executable && byte == b'*' && self.peek(1) == Some(b'/') {
+            self.at += 2;
+            self.in_executable = false;
+            return Some(Span::Comment(start, self.at));
+        }
+        let dialect = self.dialect;
         let span = match byte {
-            b'-' if self.peek(1) == Some(b'-') => {
+            b'-' if self.dash_comment() => {
+                while self.peek(0).is_some_and(|byte| byte != b'\n') {
+                    self.at += 1;
+                }
+                Span::Comment(start, self.at)
+            }
+            b'#' if dialect == Dialect::MySql => {
                 while self.peek(0).is_some_and(|byte| byte != b'\n') {
                     self.at += 1;
                 }
                 Span::Comment(start, self.at)
             }
             b'/' if self.peek(1) == Some(b'*') => {
-                self.block_comment();
+                let executable = dialect == Dialect::MySql
+                    && !self.in_executable
+                    && (self.peek(2) == Some(b'!')
+                        || (self.peek(2) == Some(b'M') && self.peek(3) == Some(b'!')));
+                if executable {
+                    // MySQL runs the content (MariaDB's `/*M!` too), subject to a version
+                    // number; read it as SQL, and flag the statement.
+                    self.opaque = true;
+                    self.in_executable = true;
+                    self.at += if self.peek(2) == Some(b'M') { 4 } else { 3 };
+                    while self.peek(0).is_some_and(|byte| byte.is_ascii_digit()) {
+                        self.at += 1;
+                    }
+                } else {
+                    self.block_comment();
+                }
                 Span::Comment(start, self.at)
             }
             b'\'' => {
                 self.at += 1;
-                self.quoted(b'\'', false);
+                self.quoted(b'\'', self.backslash_escapes);
                 Span::Token(Token::Literal)
             }
-            b'e' | b'E' if self.peek(1) == Some(b'\'') => {
-                self.opaque_string = true;
+            b'e' | b'E' if dialect == Dialect::Postgres && self.peek(1) == Some(b'\'') => {
+                self.opaque = true;
                 self.at += 2;
                 self.quoted(b'\'', true);
                 Span::Token(Token::Literal)
             }
             b'"' => {
+                if dialect == Dialect::MySql {
+                    // A string by default, an identifier under `ANSI_QUOTES`.
+                    self.opaque = true;
+                }
                 self.at += 1;
-                let content = self.quoted(b'"', false);
+                let content = self.quoted(b'"', self.backslash_escapes);
                 Span::Token(Token::Quoted(content.replace("\"\"", "\"").to_lowercase()))
             }
-            b'$' => {
+            b'`' if dialect != Dialect::Postgres => {
+                self.at += 1;
+                let content = self.quoted(b'`', false);
+                Span::Token(Token::Quoted(content.replace("``", "`").to_lowercase()))
+            }
+            b'[' if dialect == Dialect::Sqlite => {
+                self.at += 1;
+                let content_start = self.at;
+                while self.peek(0).is_some_and(|byte| byte != b']') {
+                    self.at += 1;
+                }
+                let content = &self.sql[content_start..self.at];
+                if self.peek(0).is_some() {
+                    self.at += 1;
+                }
+                Span::Token(Token::Quoted(content.to_lowercase()))
+            }
+            b'$' if dialect == Dialect::Postgres => {
                 self.dollar();
                 Span::Token(Token::Literal)
             }
-            byte if byte.is_ascii_digit() => {
-                while self
-                    .peek(0)
-                    .is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'.')
-                {
+            b'$' | b':' | b'@'
+                if dialect == Dialect::Sqlite && self.peek(1).is_some_and(Self::is_word_byte) =>
+            {
+                // A named parameter: `$name`, `:name` or `@name`.
+                self.at += 1;
+                while self.peek(0).is_some_and(Self::is_word_byte) {
                     self.at += 1;
                 }
                 Span::Token(Token::Literal)
             }
-            byte if byte == b'_' || byte.is_ascii_alphabetic() || byte >= 0x80 => {
-                while self.peek(0).is_some_and(|byte| {
-                    byte == b'_' || byte == b'$' || byte.is_ascii_alphanumeric() || byte >= 0x80
-                }) {
+            byte if byte.is_ascii_digit() => {
+                if dialect == Dialect::MySql {
+                    self.mysql_number_or_word(start)
+                } else {
+                    while self
+                        .peek(0)
+                        .is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'.')
+                    {
+                        self.at += 1;
+                    }
+                    Span::Token(Token::Literal)
+                }
+            }
+            byte if byte == b'_'
+                || byte.is_ascii_alphabetic()
+                || byte >= 0x80
+                || (byte == b'$' && dialect == Dialect::MySql) =>
+            {
+                while self.peek(0).is_some_and(Self::is_word_byte) {
                     self.at += 1;
                 }
                 Span::Token(Token::Word(self.sql[start..self.at].to_lowercase()))
@@ -343,8 +566,43 @@ impl<'a> Lexer<'a> {
         Some(span)
     }
 
-    /// Skip a nested `/* */` comment starting at the cursor.
+    /// On MySQL a token that starts with a digit is a number, or an identifier such as `1posts`
+    /// when it isn't one.
+    fn mysql_number_or_word(&mut self, start: usize) -> Span {
+        loop {
+            while self.peek(0).is_some_and(Self::is_word_byte) {
+                self.at += 1;
+            }
+            let digits_only = self.sql[start..self.at]
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b'.');
+            if digits_only
+                && self.peek(0) == Some(b'.')
+                && self.peek(1).is_some_and(|byte| byte.is_ascii_digit())
+            {
+                self.at += 1;
+                continue;
+            }
+            break;
+        }
+        let text = &self.sql[start..self.at];
+        if is_mysql_number(text) {
+            Span::Token(Token::Literal)
+        } else {
+            Span::Token(Token::Word(text.to_lowercase()))
+        }
+    }
+
+    /// Skip a `/* */` comment starting at the cursor. Only PostgreSQL nests them.
     fn block_comment(&mut self) {
+        if self.dialect != Dialect::Postgres {
+            self.at += 2;
+            match self.sql[self.at..].find("*/") {
+                Some(end) => self.at += end + 2,
+                None => self.at = self.bytes.len(),
+            }
+            return;
+        }
         let mut depth = 0_usize;
         while let Some(byte) = self.peek(0) {
             if byte == b'/' && self.peek(1) == Some(b'*') {
@@ -364,10 +622,14 @@ impl<'a> Lexer<'a> {
 
     /// Skip to the end of a quoted string or identifier whose opening quote has been read, and
     /// return its raw content. A doubled quote is part of the content, and with `backslashes` a
-    /// backslash escapes the next byte.
+    /// backslash escapes the next byte. On MySQL any backslash in a quoted token makes the
+    /// statement opaque, whichever way it's read.
     fn quoted(&mut self, quote: u8, backslashes: bool) -> &'a str {
         let start = self.at;
         while let Some(byte) = self.peek(0) {
+            if byte == b'\\' && self.dialect == Dialect::MySql && quote != b'`' {
+                self.opaque = true;
+            }
             if (backslashes && byte == b'\\') || (byte == quote && self.peek(1) == Some(quote)) {
                 self.at += 2;
             } else if byte == quote {
@@ -382,7 +644,8 @@ impl<'a> Lexer<'a> {
         &self.sql[start.min(self.bytes.len())..]
     }
 
-    /// Skip a parameter (`$1`) or a dollar-quoted body (`$$ … $$`, `$tag$ … $tag$`).
+    /// Skip a parameter (`$1`) or a dollar-quoted body (`$$ … $$`, `$tag$ … $tag$`). PostgreSQL
+    /// only.
     fn dollar(&mut self) {
         let start = self.at;
         self.at += 1;
@@ -404,13 +667,33 @@ impl<'a> Lexer<'a> {
             return;
         }
         self.at += 1;
-        self.opaque_string = true;
+        self.opaque = true;
         let tag = &self.sql[start..self.at];
         match self.sql[self.at..].find(tag) {
             Some(end) => self.at += end + tag.len(),
             None => self.at = self.bytes.len(),
         }
     }
+}
+
+/// Whether a MySQL token that starts with a digit is a number: digits with an optional fraction
+/// and exponent, or a `0x`/`0b` literal.
+fn is_mysql_number(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if let Some(hex) = lower.strip_prefix("0x") {
+        return !hex.is_empty() && hex.bytes().all(|byte| byte.is_ascii_hexdigit());
+    }
+    if let Some(binary) = lower.strip_prefix("0b") {
+        return !binary.is_empty() && binary.bytes().all(|byte| byte == b'0' || byte == b'1');
+    }
+    let (mantissa, exponent) = lower.split_once('e').unwrap_or((&lower, "0"));
+    mantissa.bytes().filter(|&byte| byte == b'.').count() <= 1
+        && mantissa.bytes().any(|byte| byte.is_ascii_digit())
+        && mantissa
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+        // The exponent's sign isn't part of the token, so `1e` (from `1e-5`) is a number too.
+        && exponent.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 impl Iterator for Lexer<'_> {
@@ -429,6 +712,26 @@ impl Iterator for Lexer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PG: Dialect = Dialect::Postgres;
+    const MY: Dialect = Dialect::MySql;
+    const LITE: Dialect = Dialect::Sqlite;
+
+    fn normalise(sql: &str) -> String {
+        super::normalise(sql, PG)
+    }
+
+    fn strip_comments(sql: &str) -> String {
+        super::strip_comments(sql, PG)
+    }
+
+    fn has_opaque_string(sql: &str) -> bool {
+        super::has_opaque_string(sql, PG)
+    }
+
+    fn referenced_tables(sql: &str) -> Vec<String> {
+        super::referenced_tables(sql, PG)
+    }
 
     #[test]
     fn normalise_collapses_whitespace_case_and_comments() {
@@ -536,5 +839,164 @@ mod tests {
         // A table named in a string or a comment isn't a reference.
         assert_eq!(tables("select 'from notes' from a"), ["a"]);
         assert_eq!(tables("select 1 from a -- , notes"), ["a"]);
+    }
+
+    #[test]
+    fn mysql_comments_follow_mysql() {
+        // `--` needs whitespace after it on MySQL; `#` is a comment there and nowhere else.
+        assert_eq!(
+            super::normalise("delete from posts --1\nor 1", MY),
+            "delete from posts --1 or 1"
+        );
+        assert_eq!(
+            super::normalise("delete from posts -- x\nor 1", MY),
+            "delete from posts or 1"
+        );
+        assert_eq!(
+            super::normalise("select 1 # x\nfrom a", MY),
+            "select 1 from a"
+        );
+        assert_eq!(super::normalise("select 1 # x", PG), "select 1 # x");
+        // `/* */` doesn't nest outside PostgreSQL: the first `*/` ends it.
+        assert_eq!(
+            super::normalise("select /* a /* b */ c */ 1", MY),
+            "select c */ 1"
+        );
+        assert_eq!(
+            super::normalise("select /* a /* b */ c */ 1", LITE),
+            "select c */ 1"
+        );
+        assert_eq!(
+            super::normalise("select /* a /* b */ c */ 1", PG),
+            "select 1"
+        );
+    }
+
+    #[test]
+    fn mysql_executable_comments_are_read_and_flagged() {
+        let sql = "select 1 /*!50000 , (select 1 from notes) */";
+        assert!(super::has_opaque_string(sql, MY));
+        assert_eq!(super::referenced_tables(sql, MY), ["notes"]);
+        assert_eq!(
+            super::referenced_tables("/*M! delete from notes */", MY),
+            ["notes"]
+        );
+        assert!(super::normalise("/*!delete from posts*/", MY).contains("delete from posts"));
+        // Elsewhere it's an ordinary comment.
+        assert_eq!(super::referenced_tables(sql, PG), Vec::<String>::new());
+    }
+
+    #[test]
+    fn quoting_follows_each_dialect() {
+        assert_eq!(
+            super::referenced_tables("select * from `notes`", MY),
+            ["notes"]
+        );
+        assert_eq!(
+            super::referenced_tables("select * from `no``tes`", MY),
+            ["no`tes"]
+        );
+        assert_eq!(
+            super::referenced_tables("select * from [notes]", LITE),
+            ["notes"]
+        );
+        assert_eq!(
+            super::referenced_tables("select * from `notes`", LITE),
+            ["notes"]
+        );
+        // `"…"` is a string or an identifier on MySQL: read as an identifier, and flagged.
+        assert_eq!(
+            super::referenced_tables("select * from \"notes\"", MY),
+            ["notes"]
+        );
+        assert!(super::has_opaque_string("select \"x\"", MY));
+        assert!(!super::has_opaque_string("select \"x\"", PG));
+        assert!(!super::has_opaque_string("select `x`, [y]", LITE));
+    }
+
+    #[test]
+    fn mysql_backslashes_are_read_both_ways() {
+        // With escapes, the string runs to the last quote; without, `notes` is a table.
+        let sql = "select 'a\\' from notes -- '";
+        assert!(super::has_opaque_string(sql, MY));
+        assert_eq!(super::referenced_tables(sql, MY), ["notes"]);
+        let sql = "select 'a\\' , (select 1 from notes) , '' from a";
+        assert_eq!(super::referenced_tables(sql, MY), ["a", "notes"]);
+        // SQLite and PostgreSQL strings have no backslash escapes.
+        assert!(!super::has_opaque_string("select 'a\\'", LITE));
+        assert!(!super::has_opaque_string("select 'a\\'", PG));
+    }
+
+    #[test]
+    fn dollars_are_quoting_only_on_postgres() {
+        let sql = "delete from posts where title <> $$ and posts.tenant_id = 'b' and $$";
+        assert!(super::has_opaque_string(sql, PG));
+        assert!(!super::has_opaque_string(sql, MY));
+        assert!(super::normalise(sql, MY).contains("posts.tenant_id = 'b'"));
+        // On SQLite `$name` is a parameter.
+        assert_eq!(
+            super::tokens("select $posts", LITE),
+            [Token::Word("select".into()), Token::Literal]
+        );
+        assert_eq!(
+            super::tokens("select $$x", MY),
+            [Token::Word("select".into()), Token::Word("$$x".into())]
+        );
+    }
+
+    #[test]
+    fn mysql_identifiers_may_start_with_a_digit() {
+        assert_eq!(
+            super::referenced_tables("select * from 1notes", MY),
+            ["1notes"]
+        );
+        for number in ["1", "1.5", "1e5", "0x1f", "0b101"] {
+            assert_eq!(
+                super::tokens(number, MY),
+                [Token::Literal],
+                "{number} isn't a number"
+            );
+        }
+    }
+
+    #[test]
+    fn mysql_insert_and_modifiers_name_tables() {
+        let tables = |sql| super::referenced_tables(sql, MY);
+        assert_eq!(tables("insert posts (a) values (1)"), ["posts"]);
+        assert_eq!(tables("replace posts values (1)"), ["posts"]);
+        assert_eq!(tables("insert ignore into posts values (1)"), ["posts"]);
+        assert_eq!(
+            tables("update low_priority ignore posts set a = 1"),
+            ["posts"]
+        );
+        assert_eq!(
+            tables("delete posts from posts join notes on 1"),
+            ["notes", "posts"]
+        );
+        // On SQLite `OR REPLACE` is a conflict clause between the verb and the table.
+        assert_eq!(
+            super::referenced_tables("update or replace posts set a = 1", LITE),
+            ["posts"]
+        );
+    }
+
+    #[test]
+    fn several_statements_are_detected() {
+        for dialect in [PG, MY, LITE] {
+            assert!(has_multiple_statements(
+                "select 1; delete from posts",
+                dialect
+            ));
+            assert!(!has_multiple_statements("select 1;", dialect));
+            assert!(!has_multiple_statements("select ';' from a", dialect));
+        }
+        assert!(has_multiple_statements(
+            "select 1 /*!; delete from posts */",
+            MY
+        ));
+        assert!(has_multiple_statements(
+            "select 'a\\'; delete from posts; '",
+            MY
+        ));
     }
 }
