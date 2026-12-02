@@ -2,7 +2,7 @@
 //! that `InitializeTenancy` resolved from the subdomain.
 
 use laravel::container::Inject;
-use laravel::http::Json;
+use laravel::http::{Json, Request};
 use laravel::time::ToSpan as _;
 use laravel_rust_tenancy::models::TenantModel;
 use laravel_rust_tenancy::{TenantKey, Tenants, tenancy};
@@ -10,13 +10,25 @@ use serde::Deserialize;
 
 use crate::models::{Project, Team};
 
-/// `GET http://localhost:8000/`: the central landing page, listing every team.
-pub async fn landing() -> laravel::Result<String> {
+/// `GET http://localhost:8000/`: the central landing page, listing every team. Each team's link
+/// is its subdomain of the host the request came to, such as `acme.localhost:8000` or, behind
+/// Laravel Herd, `acme.saas.test`. The scheme is `APP_URL`'s: behind a proxy that terminates
+/// HTTPS, as Herd does, the app itself only sees HTTP.
+pub async fn landing(request: Request) -> laravel::Result<String> {
+    let host = request
+        .header("host")
+        .unwrap_or("localhost:8000")
+        .to_owned();
+    let scheme = if laravel::config().app.url.starts_with("https://") {
+        "https"
+    } else {
+        "http"
+    };
     let teams = Team::query().order_by("slug").get().await?;
     let mut page = String::from("Teams:\n");
     for team in teams {
         page.push_str(&format!(
-            "- {} at http://{}.localhost:8000/projects\n",
+            "- {} at {scheme}://{}.{host}/projects\n",
             team.name, team.slug
         ));
     }

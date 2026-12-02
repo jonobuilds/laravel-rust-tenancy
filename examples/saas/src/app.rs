@@ -38,7 +38,16 @@ pub fn configure() -> ApplicationBuilder {
             let tenancy = config.section_mut::<TenancyConfig>();
             tenancy.mode = Mode::Database;
             tenancy.central_connection = Some(central);
-            tenancy.central_domains = vec!["localhost".into()];
+            // Hosts that serve the central application, comma-separated: `localhost` by
+            // default, or `saas.test` behind Laravel Herd. Every other host is a tenant's.
+            tenancy.central_domains = env
+                .get::<String>("TENANCY_CENTRAL_DOMAINS")
+                .unwrap_or_else(|| "localhost".into())
+                .split(',')
+                .map(str::trim)
+                .filter(|domain| !domain.is_empty())
+                .map(str::to_owned)
+                .collect();
             tenancy.database_prefix = env
                 .get("TENANCY_DATABASE_PREFIX")
                 .unwrap_or_else(|| "example_tenant_".into());
