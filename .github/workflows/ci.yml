@@ -15,6 +15,53 @@ jobs:
   quality:
     name: Quality bar
     runs-on: ubuntu-latest
+    steps:
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Each driver on its own
+        run: |
+          for driver in postgres mysql sqlite; do
+            cargo clippy --lib --no-default-features --features "$driver,testing,default-tenant" -- -D warnings
+          done
+
+      - name: Doc tests
+        run: cargo test --doc --all-features
+
+      - name: Docs
+        run: cargo doc --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  tests:
+    name: Tests (${{ matrix.driver }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        driver: [postgres, mysql, sqlite]
+        include:
+          - driver: postgres
+            database_url: postgres://tenancy:tenancy@127.0.0.1:5432/postgres
+          - driver: mysql
+            database_url: mysql://tenancy:tenancy@127.0.0.1:3306/information_schema
+          # SQLite needs no server: the tests use a fresh temporary directory.
+          - driver: sqlite
+            database_url: ""
 
     services:
       postgres:
@@ -30,6 +77,17 @@ jobs:
           --health-interval 2s
           --health-timeout 5s
           --health-retries 15
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -proot"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
       redis:
         image: redis:8
         ports:
@@ -42,37 +100,32 @@ jobs:
 
     env:
       # GitHub sets CI=true, so database and Redis tests fail rather than skip if these are missing.
-      TENANCY_TEST_DATABASE_URL: postgres://tenancy:tenancy@127.0.0.1:5432/postgres
+      TENANCY_TEST_DRIVER: ${{ matrix.driver }}
+      TENANCY_TEST_DATABASE_URL: ${{ matrix.database_url }}
       TENANCY_TEST_REDIS_URL: redis://127.0.0.1:6379/15
 
     steps:
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
 
-      - uses: actions/checkout@v4
+      - name: A MySQL user that can only touch tenancy_test_ databases
+        if: matrix.driver == 'mysql'
+        run: |
+          mysql -h 127.0.0.1 -P 3306 -uroot -proot -e "
+            CREATE USER 'tenancy'@'%' IDENTIFIED BY 'tenancy';
+            GRANT ALL PRIVILEGES ON \`tenancy\\_test\\_%\`.* TO 'tenancy'@'%';
+            SHOW GRANTS FOR 'tenancy'@'%';"
+
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
-
-      - name: Format
-        run: cargo fmt --check
-
-      - name: Clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        with:
+          key: ${{ matrix.driver }}
 
       - name: Tests
-        run: cargo test --all-features
-
-      - name: Doc tests
-        run: cargo test --doc
-
-      - name: Docs
-        run: cargo doc --no-deps --all-features
-        env:
-          RUSTDOCFLAGS: -D warnings
+        run: cargo test --all-features --tests
 
   example:
     name: Example app (fresh clone, documented steps)
@@ -94,7 +147,7 @@ jobs:
           --health-retries 15
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -127,7 +180,7 @@ jobs:
     name: Minimum Rust version (1.99)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@1.99
 
