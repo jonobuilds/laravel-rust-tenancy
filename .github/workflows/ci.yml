@@ -130,6 +130,17 @@ jobs:
       - name: Tests
         run: cargo test --all-features --tests
 
+      # V5-2: whether this MySQL mishandles one prepared `ALTER USER … RETAIN CURRENT PASSWORD`
+      # executed again. Client only; it reports and always succeeds. The package doesn't depend
+      # on the answer: it never prepares account statements.
+      - name: MySQL server behaviour (V5-2 reproduction)
+        if: always() && matrix.driver == 'mysql'
+        env:
+          ADMIN_USER: tenancy
+          ADMIN_PASSWORD: tenancy
+          PROBE_USER: tenancy_test_uprobe
+        run: scripts/mysql-retain-prepared-repro.sh
+
   example:
     name: Example app (fresh clone, documented steps)
     runs-on: ubuntu-latest

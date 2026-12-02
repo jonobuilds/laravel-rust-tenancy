@@ -3158,24 +3158,38 @@ fn rotations_app() -> Application {
     users_app_on("rotate")
 }
 
-/// **V5-2. Medium. MySQL with `mysql_tenant_users`. Introduced by the fix for R5-8.**
+fn ten_tenants_app() -> Application {
+    users_app_on("ten")
+}
+
+fn failed_rotation_app() -> Application {
+    users_app_on("rotfail")
+}
+
+/// Whether `user` logs in to `database` with `password` on a connection of its own. The password
+/// is percent-encoded as the package encodes it, so a generated one with `%` survives the URL.
+async fn logs_in(url: &str, user: &str, password: &str, database: &str) -> bool {
+    let mut parsed = url::Url::parse(&with_database_name(url, database)).unwrap();
+    parsed.set_username(user).unwrap();
+    parsed.set_password(Some(&percent(password))).unwrap();
+    let raw = laravel::db::manager()
+        .connect(ConnectionConfig::new(parsed.to_string()))
+        .unwrap();
+    let ok = raw.query("SELECT 1").scalar::<i64>().await.is_ok();
+    raw.close().await;
+    ok
+}
+
+/// **V5-2, fixed.** Account statements are sent as text on a connection of their own, so none
+/// is executed again from a cached prepared statement, and a new password is logged in with
+/// before it's stored.
 ///
-/// `rotate` now runs `ALTER USER … IDENTIFIED BY RANDOM PASSWORD RETAIN CURRENT PASSWORD` with
-/// `select()`, which prepares the statement and caches it on the connection. On the MySQL this
-/// was tested against (9.7.4), executing that one prepared statement again goes wrong: the
-/// third execution reports success and returns a password the account doesn't accept, and the
-/// fourth fails with error 1396 and leaves the account with an **empty password**. (Plain SQL
-/// shows the same: `PREPARE`, then `EXECUTE` four times. A statement prepared afresh each time,
-/// or sent as text, is fine every time.)
-///
-/// So a process that rotates one tenant's password a third time on the same central connection
-/// stores a password that doesn't work (the tenant can't open a connection once
-/// `--discard-old` runs), and a fourth time leaves the tenant's account open to anyone who can
-/// reach the server, with its grant on the tenant's database. The command reports a failure and
-/// nothing says the account is now open. `tenants:db-users --rotate` run as its own process
-/// each time prepares the statement once and isn't affected.
+/// The finding as reported (MySQL 9.7.4): rotating one tenant a third time in one process stored
+/// a password the account didn't accept, and a fourth left the account with an **empty
+/// password**. Here one tenant is rotated ten times in one process, through the command and
+/// through the function the command calls, and after each the stored password logs in, an empty
+/// one doesn't, and so does `--discard-old`.
 #[laravel::test(app = rotations_app)]
-#[ignore = "V5-2: fails on MySQL (9.7.4); nothing to test on PostgreSQL and SQLite"]
 async fn v5_2_mysql_rotating_again_in_one_process_leaves_an_account_without_a_password(
     app: Application,
 ) {
@@ -3192,17 +3206,9 @@ async fn v5_2_mysql_rotating_again_in_one_process_leaves_an_account_without_a_pa
             let team = Team(key.clone());
             tenants().await.provision(&team).await.unwrap();
             let database = tenant_database(&key);
-            let logs_in = |user: String, password: String| {
-                let (url, database) = (url.clone(), database.clone());
-                async move {
-                    let raw = connect_as(&url, &user, &password, &database);
-                    let ok = raw.query("SELECT 1").scalar::<i64>().await.is_ok();
-                    raw.close().await;
-                    ok
-                }
-            };
             let mut wrong = Vec::new();
-            for rotation in 1..=6 {
+            let mut seen = std::collections::HashSet::new();
+            for rotation in 1..=10 {
                 let rotated = app
                     .command(&format!("tenants:db-users --rotate --tenant={key}"))
                     .await;
@@ -3213,28 +3219,228 @@ async fn v5_2_mysql_rotating_again_in_one_process_leaves_an_account_without_a_pa
                         rotated.error_output().lines().next().unwrap_or_default()
                     ));
                 }
-                if !logs_in(user.clone(), stored).await {
+                if !seen.insert(stored.clone()) {
+                    wrong.push(format!("rotation {rotation} stored a password seen before"));
+                }
+                if !logs_in(&url, &user, &stored, &database).await {
                     wrong.push(format!(
                         "after rotation {rotation} the stored password doesn't log in"
                     ));
                 }
-                if logs_in(user, String::new()).await {
-                    // Nothing after this matters.
+                if logs_in(&url, &user, "", &database).await {
                     wrong.push(format!(
                         "after rotation {rotation} the account logs in with no password"
                     ));
-                }
-                if wrong
-                    .last()
-                    .is_some_and(|last| last.ends_with("no password"))
-                {
                     break;
                 }
+                if rotation % 3 == 0 {
+                    app.command(&format!("tenants:db-users --discard-old --tenant={key}"))
+                        .await
+                        .assert_successful();
+                    if !logs_in(&url, &user, &stored, &database).await {
+                        wrong.push(format!(
+                            "after rotation {rotation} and --discard-old the stored password doesn't log in"
+                        ));
+                    }
+                }
             }
-            // Drops the account whatever state it's in.
+            // The tenant itself, through the package, on the last password.
+            let _ = app
+                .command(&format!("tenants:db-users --tenant={key}"))
+                .await;
+            assert!(
+                Box::pin(tenancy::run(&team, support::current_database()))
+                    .await
+                    .unwrap()
+                    .ends_with(&key)
+            );
             let report = tenants().await.deprovision(&team).await.unwrap();
             assert!(report.mysql_user_left.is_none(), "{report}");
             assert!(wrong.is_empty(), "{}", wrong.join("; "));
+        })
+        .await;
+    })
+    .await;
+}
+
+/// V5-2: ten tenants provisioned in one process each get an account that logs in with its
+/// stored password, and not with an empty one. (`CREATE USER … IDENTIFIED BY RANDOM PASSWORD`
+/// has a different text each time, but the fix sends it as text too.)
+#[laravel::test(app = ten_tenants_app)]
+async fn fixed_v5_2_ten_tenants_provisioned_in_one_process_each_log_in(app: Application) {
+    if driver() != TestDriver::MySql {
+        return;
+    }
+    let Some(url) = database_url("v5_2_provision") else {
+        return;
+    };
+    with_database(&url, &central_name("ten"), async {
+        app.command("migrate").await.assert_successful();
+        let keys: Vec<String> = (0..10).map(|n| unique_key(&format!("v5p{n}"))).collect();
+        with_cleanup(&url, &keys, async {
+            let mut wrong = Vec::new();
+            for key in &keys {
+                tenants().await.provision(&Team(key.clone())).await.unwrap();
+            }
+            for key in &keys {
+                let (user, stored) = credentials(key).await;
+                let database = tenant_database(key);
+                if !logs_in(&url, &user, &stored, &database).await {
+                    wrong.push(format!("{key}'s stored password doesn't log in"));
+                }
+                if logs_in(&url, &user, "", &database).await {
+                    wrong.push(format!("{key}'s account logs in with no password"));
+                }
+                assert!(
+                    Box::pin(tenancy::run(
+                        &Team(key.clone()),
+                        support::current_database()
+                    ))
+                    .await
+                    .unwrap()
+                    .ends_with(key.as_str())
+                );
+            }
+            for key in &keys {
+                let report = tenants()
+                    .await
+                    .deprovision(&Team(key.clone()))
+                    .await
+                    .unwrap();
+                assert!(report.mysql_user_left.is_none(), "{report}");
+            }
+            assert!(wrong.is_empty(), "{}", wrong.join("; "));
+        })
+        .await;
+    })
+    .await;
+}
+
+/// V5-2, the failure paths.
+///
+/// - A rotation forced to fail after the server changed the password (the credentials row
+///   refuses the update) exits 1, and the tenant's stored password still logs in; an empty one
+///   doesn't.
+/// - An account left with an empty password (what V5-2 did) is reported by `tenants:doctor`,
+///   and `tenants:db-users --rotate` gives it only a new password: afterwards the stored one
+///   logs in, an empty one doesn't, and the doctor has nothing to report.
+/// - An account statement that fails outright (the account was dropped behind the package's
+///   back) is reported with the account's state, and makes no account.
+#[laravel::test(app = failed_rotation_app)]
+async fn fixed_v5_2_a_failed_rotation_leaves_the_old_password_and_no_empty_one(app: Application) {
+    if driver() != TestDriver::MySql {
+        return;
+    }
+    let Some(url) = database_url("v5_2_failure") else {
+        return;
+    };
+    with_database(&url, &central_name("rotfail"), async {
+        app.command("migrate").await.assert_successful();
+        let key = unique_key("v5fail");
+        with_cleanup(&url, std::slice::from_ref(&key), async {
+            let team = Team(key.clone());
+            let central = laravel::db::connection(CENTRAL).unwrap();
+            tenants().await.provision(&team).await.unwrap();
+            let database = tenant_database(&key);
+            let (user, before) = credentials(&key).await;
+            let account = format!("'{user}'@'%'");
+
+            // Forced failure mid-rotation, twice in a row.
+            central
+                .query(
+                    "CREATE TRIGGER v5_no_update BEFORE UPDATE ON tenant_database_users \
+                     FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'v5: not stored'",
+                )
+                .unprepared()
+                .await
+                .unwrap();
+            for _ in 0..2 {
+                app.command(&format!("tenants:db-users --rotate --tenant={key}"))
+                    .await
+                    .assert_exit_code(1);
+            }
+            central
+                .query("DROP TRIGGER v5_no_update")
+                .unprepared()
+                .await
+                .unwrap();
+            assert_eq!(
+                credentials(&key).await.1,
+                before,
+                "the row kept what it had"
+            );
+            assert!(
+                logs_in(&url, &user, &before, &database).await,
+                "a failed rotation broke the stored password"
+            );
+            assert!(!logs_in(&url, &user, "", &database).await);
+
+            // A rotation that works afterwards, then the damage V5-2 did.
+            app.command(&format!("tenants:db-users --rotate --tenant={key}"))
+                .await
+                .assert_successful();
+            central
+                .query(AssertSqlSafe(format!(
+                    "ALTER USER {account} IDENTIFIED BY ''"
+                )))
+                .unprepared()
+                .await
+                .unwrap();
+            assert!(logs_in(&url, &user, "", &database).await);
+            let doctor = app.command("tenants:doctor").await;
+            doctor.assert_exit_code(1);
+            let said = format!("{}{}", doctor.output(), doctor.error_output());
+            assert!(
+                said.lines().any(|line| line.contains(key.as_str())
+                    && line.contains("accepts an empty password")),
+                "{said}"
+            );
+            app.command(&format!("tenants:db-users --rotate --tenant={key}"))
+                .await
+                .assert_successful();
+            let (_, recovered) = credentials(&key).await;
+            assert!(logs_in(&url, &user, &recovered, &database).await);
+            assert!(
+                !logs_in(&url, &user, "", &database).await,
+                "the empty password survived the rotation"
+            );
+            // Only this tenant's rows: the test's central database is under the tenant prefix
+            // too, and this finder answers for any key.
+            let doctor = app.command("tenants:doctor").await;
+            let said = format!("{}{}", doctor.output(), doctor.error_output());
+            assert!(
+                !said.lines().any(|line| line.contains(key.as_str())
+                    && (line.contains("empty") || line.contains("no MySQL user"))),
+                "{said}"
+            );
+
+            // An account statement that fails outright.
+            central
+                .query(AssertSqlSafe(format!("DROP USER {account}")))
+                .unprepared()
+                .await
+                .unwrap();
+            let failed = app
+                .command(&format!("tenants:db-users --rotate --tenant={key}"))
+                .await;
+            failed.assert_exit_code(1);
+            assert!(
+                failed
+                    .error_output()
+                    .contains("doesn't accept an empty password")
+                    || failed.output().contains("doesn't accept an empty password"),
+                "{}",
+                failed.error_output()
+            );
+            assert!(
+                support::leftover_mysql_users(&central)
+                    .await
+                    .iter()
+                    .all(|(name, _)| *name != user),
+                "a failed rotation made an account"
+            );
+            let report = tenants().await.deprovision(&team).await.unwrap();
+            assert!(report.mysql_user_left.is_none(), "{report}");
         })
         .await;
     })

@@ -949,6 +949,8 @@ async fn report_orphans(console: &mut Console) -> laravel::Result<bool> {
     let prefix = manager.prefix().unwrap_or_default().to_owned();
     let mut orphans = Vec::new();
     let mut unrecorded = Vec::new();
+    let mut credentials = Vec::new();
+    let check_credentials = with_config(crate::provisioning::uses_mysql_users)??;
     for database in manager.prefixed_databases().await? {
         let rest = database.get(prefix.len()..).unwrap_or_default();
         let (key, owned) = match TenantKey::parse(rest) {
@@ -958,6 +960,13 @@ async fn report_orphans(console: &mut Console) -> laravel::Result<bool> {
                     *tenant.database_identity() == crate::StoredIdentity::NotStored
                 }) {
                     unrecorded.push([database.clone(), key.to_string()]);
+                }
+                if tenant.is_some()
+                    && check_credentials
+                    && let Some(problem) =
+                        Box::pin(crate::mysql_users::credential_problem(&key, &database)).await
+                {
+                    credentials.push([key.to_string(), problem]);
                 }
                 (key.to_string(), tenant.is_some())
             }
@@ -976,6 +985,7 @@ async fn report_orphans(console: &mut Console) -> laravel::Result<bool> {
     }
 
     let mut failed = report_unrecorded(console, unrecorded);
+    failed |= report_credentials(console, credentials);
     failed |= Box::pin(report_leftover_mysql_users(console, &manager)).await?;
     if orphans.is_empty() {
         console.success(format!("No orphaned database under the prefix `{prefix}`."));
@@ -987,6 +997,32 @@ async fn report_orphans(console: &mut Console) -> laravel::Result<bool> {
         "{count} database(s) under the prefix `{prefix}` belong to no tenant."
     ));
     Ok(true)
+}
+
+/// With per-tenant MySQL users: list tenants whose MySQL credential is missing or empty, or
+/// whose account accepts an empty password. Returns whether any was found.
+fn report_credentials(console: &mut Console, problems: Vec<[String; 2]>) -> bool {
+    if problems.is_empty() {
+        return false;
+    }
+    let count = problems.len();
+    let rows = problems.into_iter().map(|[key, problem]| {
+        let advice = if problem.starts_with("no MySQL user") {
+            format!("`tenants:db-users --tenant={key}` creates one")
+        } else if problem.starts_with("its stored credentials can't be read") {
+            "restore the application key they were encrypted with (`APP_PREVIOUS_KEYS`), then check again".to_owned()
+        } else {
+            format!(
+                "`tenants:db-users --rotate --tenant={key}`: with no working password to keep, the account gets only the new one"
+            )
+        };
+        [key, problem, advice]
+    });
+    console.table(["Tenant", "MySQL credential", "Advice"], rows);
+    console.error(format!(
+        "{count} tenant(s) have an empty or missing MySQL credential."
+    ));
+    true
 }
 
 /// With per-tenant MySQL users: list credentials rows whose tenant database is gone, the

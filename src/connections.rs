@@ -1025,6 +1025,34 @@ fn tenant_config(
     Ok(template)
 }
 
+/// How to log in to `database` as `credentials`' user on its own, outside every pool: the
+/// template connection's settings with the database, user and password swapped, as a tenant
+/// connection would get them. For checking a MySQL account's password before it's stored.
+#[cfg(feature = "mysql")]
+pub(crate) fn mysql_login_options(
+    database: &str,
+    credentials: &crate::mysql_users::Credentials,
+) -> laravel::Result<laravel::db::sqlx::mysql::MySqlConnectOptions> {
+    let config = with_config(Clone::clone)?;
+    let template = laravel::db::manager()
+        .configuration(&config.template_connection)
+        .map_err(|_| unsupported(&config, "it isn't defined"))?;
+    match template.source {
+        Source::Url(url) if url.starts_with("mysql:") => {
+            let url = with_database(&url, database)
+                .and_then(|url| with_credentials(&url, credentials))
+                .map_err(|reason| unsupported(&config, reason))?;
+            url.parse()
+                .map_err(|_| unsupported(&config, "its URL can't be parsed"))
+        }
+        Source::MySql(options) => Ok(options
+            .database(database)
+            .username(&credentials.username)
+            .password(&credentials.password)),
+        _ => Err(unsupported(&config, "it isn't a MySQL connection")),
+    }
+}
+
 /// `url` with its user and password replaced by `credentials`'. The user name is letters, digits
 /// and `_`; the password is the server's, generated with punctuation, so it's percent-encoded.
 fn with_credentials(

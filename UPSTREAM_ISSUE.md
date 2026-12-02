@@ -240,3 +240,79 @@ Either of these would be enough:
    ```
 
 Either should check the origin is `http` or `https` with a host, and leave verification (`ValidateSignature`, `Request::has_valid_signature`) unchanged: it already verifies against the request's own origin.
+
+---
+
+# Draft upstream issue 8 (MySQL server): not posted
+
+Target: https://bugs.mysql.com (category: MySQL Server: Security: Privileges, or Prepared statements)
+
+---
+
+**Synopsis:** A prepared `ALTER USER … IDENTIFIED BY RANDOM PASSWORD RETAIN CURRENT PASSWORD`, executed repeatedly, returns a password the account doesn't accept, then fails with 1396 and leaves the account accepting an empty password
+
+**Version:** MySQL Community Server 9.7.4 (macOS, arm64). MySQL 8.4: _see "Other versions" below_.
+
+**Severity:** S2 (serious): the account is left open to anyone who can reach the server from a host its host part allows, with whatever privileges it holds, and nothing reports it.
+
+### How to repeat
+
+Only the `mysql` client. As a user with `CREATE USER`:
+
+```sql
+DROP USER IF EXISTS 'probe'@'%';
+CREATE USER 'probe'@'%' IDENTIFIED BY 'Initial-Password-0123';
+
+PREPARE s FROM 'ALTER USER ''probe''@''%'' IDENTIFIED BY RANDOM PASSWORD RETAIN CURRENT PASSWORD';
+EXECUTE s;  -- 1: returns password P1
+EXECUTE s;  -- 2: returns password P2
+EXECUTE s;  -- 3: returns password P3
+EXECUTE s;  -- 4: ERROR 1396 (HY000): Operation ALTER USER failed for
+DEALLOCATE PREPARE s;
+```
+
+Then, from a shell:
+
+```bash
+MYSQL_PWD='<P3>' mysql -u probe -h 127.0.0.1 -e 'SELECT 1'   # Access denied
+MYSQL_PWD='<P2>' mysql -u probe -h 127.0.0.1 -e 'SELECT 1'   # Access denied
+mysql -u probe -h 127.0.0.1 --skip-password -e 'SELECT CURRENT_USER()'   # probe@% : logged in with no password
+```
+
+A script that runs both variants below and checks every login is in this repository: `scripts/mysql-retain-prepared-repro.sh`.
+
+### Expected
+
+Each execution behaves like the statement run as text: it returns a new password that the account accepts as its primary password, and the previous primary becomes the secondary. After four executions, P4 and P3 log in, and an empty password is refused.
+
+### Actual (9.7.4)
+
+| Execution | Result |
+|---|---|
+| 1st, 2nd | Correct: the returned password logs in |
+| 3rd | Reports success and returns P3, which the account doesn't accept |
+| 4th | `ERROR 1396 (HY000): Operation ALTER USER failed for ` (the message ends there: the account isn't named), and the account now **accepts a login with an empty password** |
+| Later | `Empty password can not be retained` |
+
+None of P1 to P3 logs in afterwards.
+
+### What doesn't reproduce it
+
+- The same statement prepared afresh for each execution (`PREPARE`, `EXECUTE`, `DEALLOCATE` four times): correct every time (forty in a row).
+- The statement sent as text: correct every time.
+- The prepared statement without `RETAIN CURRENT PASSWORD`: correct every time (three hundred executions of one prepared statement).
+
+So it looks like state kept in the prepared statement between executions (the retained-password handling, or the generated password's buffer) that a re-execution reuses.
+
+### Why it matters
+
+Client libraries cache prepared statements by text and re-execute them, so an application that rotates one account's password a few times in one process runs exactly this sequence without writing `PREPARE` itself. We hit it through Rust's SQLx, which prepares every query with parameters or a result set and caches it on the connection.
+
+### Other versions
+
+- 9.7.4: reproduces, as above.
+- 8.4 (the `mysql:8.4` Docker image, in GitHub Actions): _result to be filled in from CI_.
+
+### Workaround
+
+Don't execute an account statement from a prepared statement more than once: send it as text, or prepare it afresh each time.
