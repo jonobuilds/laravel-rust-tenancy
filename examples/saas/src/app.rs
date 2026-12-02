@@ -52,6 +52,7 @@ pub fn configure() -> ApplicationBuilder {
                 // Central routes: only on `localhost`, with tenancy suspended.
                 route.middleware(EnsureCentral).group(|route| {
                     route.get("/", handlers::landing);
+                    route.post("/signup", handlers::signup);
                 });
 
                 // Tenant routes: `acme.localhost` is the tenant `acme`. An unknown team is a 404.

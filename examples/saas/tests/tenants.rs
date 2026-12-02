@@ -3,13 +3,18 @@
 //! They need the example's `.env` and a migrated central database (`cargo run -- migrate`), as in
 //! the README. Each test creates the tenant databases it uses and drops them afterwards.
 
-use laravel::Application;
-use laravel::testing::MakesHttpRequests as _;
-use laravel_rust_tenancy::Tenant;
-use laravel_rust_tenancy::models::TenantModel as _;
-use laravel_rust_tenancy::testing::{as_tenant, with_tenant_database};
+use std::num::NonZeroUsize;
 
-use app::models::Project;
+use laravel::Application;
+use laravel::db::col;
+use laravel::testing::MakesHttpRequests as _;
+use laravel_rust_tenancy::models::TenantModel as _;
+use laravel_rust_tenancy::resolvers::TenantFinder;
+use laravel_rust_tenancy::testing::{as_tenant, with_tenant_database};
+use laravel_rust_tenancy::{Tenant, TenantKey};
+
+use app::models::{Project, Team};
+use app::tenants::Teams;
 
 fn create() -> Application {
     app::configure()
@@ -93,4 +98,70 @@ async fn the_projects_route_serves_the_requested_team(app: Application) {
     }))
     .await
     .unwrap();
+}
+
+/// The finder this example wrote by hand before `tenant_finder!`, kept to check the macro.
+struct HandWrittenTeams;
+
+impl TenantFinder for HandWrittenTeams {
+    type Tenant = Team;
+
+    async fn find(&self, key: &TenantKey) -> laravel::Result<Option<Team>> {
+        Team::query()
+            .filter(col("slug").eq(key.as_str().to_owned()))
+            .first()
+            .await
+    }
+
+    async fn chunk(
+        &self,
+        after: Option<&TenantKey>,
+        limit: NonZeroUsize,
+    ) -> laravel::Result<Vec<Team>> {
+        let after = after.map_or_else(String::new, |key| key.as_str().to_owned());
+        Team::query()
+            .filter(col("slug").gt(after))
+            .order_by("slug")
+            .limit(u64::try_from(limit.get()).unwrap_or(u64::MAX))
+            .get()
+            .await
+    }
+}
+
+fn slugs(teams: &[Team]) -> Vec<String> {
+    teams.iter().map(|team| team.slug.clone()).collect()
+}
+
+/// `tenant_finder!(pub Teams, Team, slug)` finds and walks exactly what the hand-written finder
+/// did, against the central database's teams.
+#[laravel::test(app = create)]
+async fn the_generated_finder_matches_the_hand_written_one(_app: Application) {
+    let key = |key: &str| TenantKey::parse(key).unwrap();
+    for slug in ["acme", "globex", "initech"] {
+        let generated = Teams.find(&key(slug)).await.unwrap();
+        let by_hand = HandWrittenTeams.find(&key(slug)).await.unwrap();
+        assert_eq!(
+            generated.map(|team| (team.id, team.slug, team.name)),
+            by_hand.map(|team| (team.id, team.slug, team.name)),
+            "{slug}"
+        );
+    }
+
+    let one = NonZeroUsize::new(1).unwrap();
+    let many = NonZeroUsize::new(100).unwrap();
+    for (after, limit) in [
+        (None, one),
+        (None, many),
+        (Some(key("acme")), one),
+        (Some(key("acme")), many),
+        (Some(key("zzz")), many),
+    ] {
+        let generated = Teams.chunk(after.as_ref(), limit).await.unwrap();
+        let by_hand = HandWrittenTeams.chunk(after.as_ref(), limit).await.unwrap();
+        assert_eq!(slugs(&generated), slugs(&by_hand), "{after:?} {limit}");
+    }
+    assert_eq!(
+        slugs(&Teams.chunk(None, many).await.unwrap())[..2],
+        ["acme", "globex"]
+    );
 }

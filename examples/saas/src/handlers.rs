@@ -1,10 +1,11 @@
 //! Route handlers. Central handlers run with no tenant; tenant handlers run inside the tenant
 //! that `InitializeTenancy` resolved from the subdomain.
 
+use laravel::container::Inject;
 use laravel::http::Json;
 use laravel::time::ToSpan as _;
 use laravel_rust_tenancy::models::TenantModel;
-use laravel_rust_tenancy::tenancy;
+use laravel_rust_tenancy::{TenantKey, Tenants, tenancy};
 use serde::Deserialize;
 
 use crate::models::{Project, Team};
@@ -20,6 +21,34 @@ pub async fn landing() -> laravel::Result<String> {
         ));
     }
     Ok(page)
+}
+
+/// The input to [`signup`].
+#[derive(Deserialize, laravel::validation::Validate)]
+pub struct NewTeam {
+    pub slug: String,
+    pub name: String,
+}
+
+/// `POST http://localhost:8000/signup` with `{"slug": "…", "name": "…"}`: create a team's row in
+/// the central database and provision its own database in one call. Until provisioning
+/// finishes, requests for the team get `503`. If provisioning fails, the row stays and the team
+/// stays unavailable; provisioning again (here, `tenants:create-database --migrate`, or the
+/// `ProvisionTenant` job) carries on from where it stopped.
+///
+/// Busy applications dispatch `ProvisionTenant` instead, and answer straight away.
+pub async fn signup(
+    tenants: Inject<Tenants>,
+    Json(input): Json<NewTeam>,
+) -> laravel::Result<String> {
+    // Validate the slug as a tenant key before it's stored.
+    let slug = TenantKey::parse(&input.slug)?;
+    let team = Team::create()
+        .slug(slug.to_string())
+        .name(input.name)
+        .await?;
+    let report = tenants.provision(&team).await?;
+    Ok(format!("signed up {}: {report}\n", team.slug))
 }
 
 /// `GET http://{team}.localhost:8000/projects`: this team's projects, from its own database.

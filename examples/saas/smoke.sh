@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Runs the example end to end and checks its responses: migrate, create and migrate the tenant
-# databases, serve, create projects in two tenants, and check that each sees only its own.
+# databases, serve, create projects in two tenants, and check that each sees only its own; then
+# sign a new team up over HTTP (its row and its provisioned database in one call), and check it.
 #
 # Expects a .env (copied from .env.example) whose DATABASE_URL names an existing, empty central
 # database, and a role that may create databases. Drops the tenant databases it created when it
@@ -21,7 +22,7 @@ cleanup() {
         kill "$server" 2>/dev/null || true
         wait "$server" 2>/dev/null || true
     fi
-    for team in acme globex; do run tenants:drop-database --tenant="$team" --force >/dev/null 2>&1 || true; done
+    for team in acme globex initech; do run tenants:drop-database --tenant="$team" --force >/dev/null 2>&1 || true; done
 }
 trap cleanup EXIT
 
@@ -56,8 +57,20 @@ curl -sf "$(url acme /visits)" >/dev/null
 expect "acme's visits" "$(curl -sf "$(url acme /visits)")" "visits to this team: 2"
 expect "globex's visits" "$(curl -sf "$(url globex /visits)")" "visits to this team: 1"
 
-status() { curl -s -o /dev/null -w "%{http_code}" "$1"; }
-[ "$(status "$(url initech /projects)")" = 404 ] || fail "an unknown team wasn't a 404"
+status() { curl -s -o /dev/null -w "%{http_code}" "$@"; }
+[ "$(status "$(url umbrella /projects)")" = 404 ] || fail "an unknown team wasn't a 404"
+
+# Sign a team up: one call creates its row and provisions its database.
+signup() { curl -s -X POST -H 'content-type: application/json' -d "{\"slug\":\"$1\",\"name\":\"$2\"}" "http://localhost:$port/signup"; }
+expect "signup" "$(signup initech Initech)" "signed up initech: created database"
+expect "initech's projects" "$(curl -sf "$(url initech /projects)")" "Initech's projects"
+post initech "TPS reports" >/dev/null
+expect "initech's new project" "$(curl -sf "$(url initech /projects)")" "TPS reports"
+grep -qF "TPS reports" <<<"$(curl -sf "$(url acme /projects)")" && fail "acme sees initech's project"
+expect "the landing page lists initech" "$(curl -sf "http://localhost:$port/")" "Initech at"
+[ "$(status -X POST "http://localhost:$port/signup")" != 200 ] || fail "an empty signup succeeded"
+[ "$(status -X POST -H 'content-type: application/json' -d '{"slug":"../x","name":"Bad"}' "http://localhost:$port/signup")" = 404 ] || fail "a slug that isn't a tenant key was accepted"
+[ "$(status "$(url initech /projects)")" = 200 ] || fail "initech isn't ready after signup"
 [ "$(status "http://localhost:$port/projects")" = 404 ] || fail "a tenant route answered on the central domain"
 [ "$(status "$(url acme /)")" = 404 ] || fail "a central route answered on a tenant domain"
 
