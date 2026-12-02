@@ -2,7 +2,7 @@
 
 Every error the package raises is a `TenancyError`, returned as a `laravel::Error` with the status below through `TenancyError::into_error()`. Check for one with `error.is::<TenancyError>()`.
 
-Most are `500`: they mean the calling code or the configuration is wrong, not that the request was bad. Errors that a client could cause on purpose are `403` or `404`, and `WrongTenant` is a `404` so that a request can't learn that another tenant's row exists. `TenantNotReady` is a `503`, as the tenant will be available once provisioned.
+Most are `500`: they mean the calling code or the configuration is wrong, not that the request was bad. Errors that a client could cause on purpose are `403` or `404`, and `WrongTenant` is a `404` so that a request can't learn that another tenant's row exists. `TenantNotReady` is a `503`, as the tenant will be available once provisioned. `DatabaseExists` and `AlreadyProvisioned` are `409`, and `DomainNotAllowed` is `422`, for signup and onboarding routes to pass on.
 
 ```rust
 let error = TenancyError::NoTenant.into_error();
@@ -15,6 +15,7 @@ assert!(error.is::<TenancyError>());
 |---|---|---|
 | `NoTenant` | 500 | Tenant-scoped work ran with no current tenant. This is a bug in the calling code rather than a bad request, so it renders as `500`. |
 | `InvalidKey` | 404 | A tenant key isn't 1 to 64 lowercase ASCII letters, digits, `_` or `-`. |
+| `ReservedKey` | 404 | A tenant key is in `TenancyConfig::reserved_keys`, such as `www`, so it never names a tenant. |
 | `TenantNotFound` | 404 | No tenant matches the request, and the application responds `404` to unknown tenants. |
 | `WrongDomain` | 404 | The route is for tenants and the request came to a central domain, or the route is central and the request came to another host. |
 | `NoCentralDomains` | 500 | A central-only route was reached, but no central domains are configured, so the package can't tell central requests apart. |
@@ -62,3 +63,9 @@ assert!(error.is::<TenancyError>());
 | `OutsideDirectory` | 500 | An SQLite tenant file doesn't resolve to a regular file inside the configured directory, such as a symlink, a hard link, or a path that leaves it. See [SQLite](/database/sqlite#the-path-check). |
 | `PartiallyApplied` | 500 | A tenant migration failed on MySQL after some of its schema changes, so it's partially applied. Later runs refuse to pass it until it's repaired. See [MySQL](/database/mysql#migrations-mysql-can-t-roll-back-schema-changes). |
 | `NotPostgres` | 500 | A PostgreSQL-only operation was given a connection to another database. |
+| `DatabaseExists` | 409 | `Tenants::provision` found the new tenant's database already there (an earlier tenant's, or a concurrent call's). It's left alone: a new tenant never adopts an existing database. |
+| `AlreadyProvisioned` | 409 | `Tenants::resume_provisioning` found the database already marked ready, and wasn't given `IfReady::Migrate`. |
+| `DomainNotAllowed` | 422 | `TenantDomain::attach` was given an empty host or a central domain. |
+| `MigrationLockTimeout` | 500 | On MySQL, tenant migrations waited `migration_lock_timeout` for the tenant's lock and didn't get it. Nothing was migrated. |
+| `CentralDatabaseUnknown` | 500 | On MySQL, the central connection names no database, so the package won't create, migrate or drop a tenant database. |
+| `OutsideTenantDatabase` | 500 | On a MySQL or SQLite tenant connection, a statement that names, or may name, another database was refused. A backstop, not a boundary: see [MySQL](/database/mysql#isolation-between-tenants) and [SQLite](/database/sqlite#isolation-between-tenants). |

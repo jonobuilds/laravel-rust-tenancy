@@ -33,35 +33,46 @@ tenant_finder!(
 
 `Teams` finds a team by `slug`, and walks teams in `slug` order with a keyset query, as the console commands need. Implement `TenantFinder` by hand for anything else, such as a soft-deleted row or a key spread over several columns.
 
-Validate a new key before you store it: `TenantKey::parse(&input.slug)?` refuses anything that isn't 1 to 64 lowercase ASCII letters, digits, `_` or `-`.
+Validate a new key before you store it: `TenantKey::parse(&input.slug)?` refuses anything that isn't 1 to 64 lowercase ASCII letters, digits, `_` or `-`, and a [reserved key](#reserved-keys).
+
+**Give the key column a binary collation** (`C` on PostgreSQL, `utf8mb4_bin` on MySQL; SQLite's default compares bytes). Keys may hold `-` and `_`, which linguistic collations order differently from their bytes. `tenant_finder!` compares and orders by bytes whatever the column's collation, and the package checks every chunk is in byte order; a hand-written finder must do the same, or `ChunkOutOfOrder` stops every command that walks tenants. The `default-tenant` feature's `tenants.key` is declared that way.
+
+### Reserved keys
+
+`TenancyConfig::reserved_keys` lists keys that are never tenants: by default `www`, `api`, `admin`, `app`, `mail`, `ftp`, `static`, `assets`, `cdn`, `status`, `docs` and `central`. Inside the application `TenantKey::parse` refuses them with `ReservedKey` (`404`), and every key the package uses passes through it, so a reserved key never resolves as a tenant, can't be entered and can't be provisioned. Add your own names, such as `billing`, to the list; a signup route should answer a reserved slug with a validation error, as the example's does.
 
 ## Provisioning
 
-`Tenants::provision(&tenant)` makes the tenant's database ready:
+There are two entry points, one for each situation:
 
-1. It creates the database if it's missing. On SQLite that's the tenant's file; see [SQLite](/database/sqlite).
-2. It marks the database `provisioning`.
-3. It runs the tenant migrations, when the application registers a `TenantMigrations` service.
-4. It marks the database `ready`.
+- **`Tenants::provision(&tenant)` provisions a new tenant.** It creates the tenant's database, marks it `provisioning` with a random identity, runs the tenant migrations (when the application registers a `TenantMigrations` service), and marks it `ready`. **The database must not exist**: when it does, `provision` fails with `TenancyError::DatabaseExists` (`409`) and leaves it alone. A new tenant never adopts an existing database, or the data in it.
+- **`Tenants::resume_provisioning(&tenant, if_ready)` continues or repairs an existing tenant's provisioning**: it creates the database if it's missing, runs the pending migrations and marks it ready. A database that's already marked `ready` is refused with `AlreadyProvisioned` unless `if_ready` is `IfReady::Migrate`: only the caller knows whether a ready database belongs to this tenant or was left behind by an earlier owner of the key.
 
-The whole run holds the tenant's migration lock, so two `provision` calls for one tenant take turns: one creates the database and runs the migrations, and the other finds nothing left to do. It returns a `ProvisionReport` with what it did.
+On SQLite the database is the tenant's file; see [SQLite](/database/sqlite). Each run holds the tenant's migration lock, so runs for one tenant take turns. Both return a `ProvisionReport` with what they did.
 
 ```rust
 use laravel::container::Inject;
-use laravel_rust_tenancy::Tenants;
+use laravel_rust_tenancy::{TenancyError, Tenants};
 
 // `Team` as above.
 async fn signup(tenants: Inject<Tenants>, slug: String, name: String) -> laravel::Result<String> {
     let slug = laravel_rust_tenancy::TenantKey::parse(&slug)?;
     let team = Team::create().slug(slug.to_string()).name(name).await?;
-    let report = tenants.provision(&team).await?;
-    Ok(report.to_string()) // "created database tenant_acme; migrated …"
+    match tenants.provision(&team).await {
+        Ok(report) => Ok(report.to_string()), // "created database tenant_acme; migrated …"
+        Err(error) if matches!(error.downcast_ref(), Some(TenancyError::DatabaseExists { .. })) => {
+            // An earlier tenant's database is still there: don't hand it to this one.
+            Team::query().filter(Team::id.eq(team.id)).delete().await?;
+            Err(laravel::abort_with(409, "that name can't be used yet"))
+        }
+        Err(error) => Err(error),
+    }
 }
 ```
 
-**Provisioning is safe to run again after a partial failure, on every driver.** A database that exists is kept, migrations that ran are skipped, and the tenant stays not ready until a run finishes. On MySQL, a migration that failed part-way is [partially applied](/database/mysql#migrations-mysql-can-t-roll-back-schema-changes) and must be repaired before a run can pass it. Provisioning a tenant that's already ready runs only its pending migrations, and never makes it unready.
+**Resuming is safe after a partial failure, on every driver.** A database that exists is kept, migrations that ran are skipped, and the tenant stays not ready until a run finishes. On MySQL, a migration that failed part-way is [partially applied](/database/mysql#migrations-mysql-can-t-roll-back-schema-changes) and must be repaired before a run can pass it. A ready tenant is never made unready, and a ready tenant whose later migration fails stays ready and is served: `tenants:migrate` reports the failure.
 
-In single-database mode there are no tenant databases, and `provision` and `deprovision` fail with `RequiresDatabaseMode`.
+In single-database mode there are no tenant databases, and `provision`, `resume_provisioning` and `deprovision` fail with `RequiresDatabaseMode`.
 
 ### From a queued job
 
@@ -77,7 +88,7 @@ async fn after_signup(key: &TenantKey) -> laravel::Result<()> {
 }
 ```
 
-The job carries only the key and runs centrally, even when dispatched inside a tenant scope. It loads the tenant with the `Tenants` service and provisions it. When the tenant's row is gone, it **fails for good**, without retries. Any other error is retried as the queue is configured, which is safe because provisioning carries on where it stopped.
+The job carries only the key and runs centrally, even when dispatched inside a tenant scope. It loads the tenant with the `Tenants` service and calls `resume_provisioning` with `IfReady::Refuse`. When the tenant's row is gone, it **fails for good**, without retries. Any other error is retried as the queue is configured, which is safe because provisioning carries on where it stopped. A database already marked ready (left behind by an earlier tenant with the key) is refused, never adopted.
 
 ## Not-ready tenants
 
@@ -85,18 +96,26 @@ Between the row being inserted and provisioning finishing, a request for the ten
 
 How the package knows, **without a query on every request**:
 
-- Each tenant database has a one-row `tenant_provisioning` table, which provisioning writes `provisioning` to first and `ready` to last.
-- A request reads it only when it **registers** the tenant's connection, which happens once per tenant per process (until the connection is evicted from the [cache](/database/connections)). Registration already connects once to check the database is the tenant's. Readiness adds a check that the database exists (a query on the central connection, or a file check on SQLite) and a read of the marker.
-- After that the connection is cached and no request for a ready tenant pays anything more. Requests for a tenant that isn't ready pay the check each time, until it's ready.
+- Each tenant database has a one-row `tenant_provisioning` table, which provisioning writes `provisioning` to first, with a random **identity** for that database, and `ready` to last.
+- A request reads it when it **registers** the tenant's connection. Registration already connects once to check the database is the tenant's. Readiness adds a check that the database exists (a query on the central connection, or a file check on SQLite) and a read of the marker; the identity is recorded.
+- After that the connection is cached, and a request for a ready tenant pays nothing more until the next [check](#readiness-is-per-process). Requests for a tenant that isn't ready pay the check each time, until it's ready.
 - In the process that's provisioning, the connection provisioning registers stays not ready until it finishes, so a request there can't slip through early either.
 
-A database with no marker but a `tenant_migrations` table counts as ready: that's a tenant provisioned before 0.1.0-beta.3. A database with neither is not ready. For a database made some other way, such as restored from a backup, call `provisioning::mark_ready` on a connection to it once it's complete.
+A database with no marker isn't ready, with one exception for upgrades: on PostgreSQL, a tenant provisioned before 0.1.0-beta.3 has no marker, and counts as ready while every registered tenant migration is recorded as applied. Run `tenants:mark-ready` once after upgrading to give those tenants a marker (see the [upgrade guide](/project/upgrade-guide)). For a database made some other way, such as restored from a backup, run `tenants:mark-ready --tenant=KEY`, which checks its migrations first, or call `provisioning::mark_ready` on a connection to it once it's complete.
 
-`verify_tenant_database = false` turns these checks off with the identity check; only tests that never connect use it.
+The checks need a connection to the tenant's database. `check_tenant_readiness = false` turns them off, and `verify_tenant_database = false` turns off the check that the server reports the tenant's database; each is independent, and only tests that never connect turn them off.
+
+### Readiness is per process
+
+Each process (each web server, queue worker or command) keeps its own record of which tenants are ready. Another process may drop a tenant's database and create it again, so a registered connection is **checked again**, with a fresh connection, at the first scope entry after `readiness_revalidate_interval` (30 seconds by default), and at the first entry after a query on it failed: the database must still be ready, with the identity registered. If not, the connection is forgotten and registered afresh, which fails with `TenantNotReady` until the new database is provisioned. Within the interval a process can still enter a tenant whose database was just dropped; its queries fail, and never reach the central database or another tenant's. On SQLite every scope entry also re-runs the path check and compares the file's device and inode, so a dropped and recreated file is never served from an old connection; see [SQLite](/database/sqlite#more-than-one-process).
 
 ## Removing a tenant
 
-`Tenants::deprovision(&tenant)` closes this process's pools for the tenant and drops its database. It **refuses the central and template connections' databases**, as `tenants:drop-database` does. A request still running for the tenant loses its database: its next query fails, and never reaches another database. Later requests for a tenant whose row remains get `TenantNotReady`. Delete the row too if the tenant is gone for good.
+**Deprovision first, then delete the row.**
+
+`Tenants::deprovision(&tenant)` closes this process's pools for the tenant and drops its database. It **refuses the central and template connections' databases**, as `tenants:drop-database` does. A request still running for the tenant loses its database: its next query fails, and never reaches another database. Later requests for a tenant whose row remains get `TenantNotReady`. Then delete the row.
+
+Deleting the row first leaves an **orphaned database**. `provision` refuses it for the next tenant that takes the key (`DatabaseExists`), so nobody inherits its data, but the key can't be used until an operator drops it with `tenants:drop-database --tenant=KEY --force --orphan`.
 
 ## The console commands
 
@@ -107,7 +126,10 @@ The commands run the same code as the API:
 | `tenants:create-database --migrate` | `provision` for each tenant |
 | `tenants:create-database` | creates and marks each database `provisioning`, but doesn't migrate: the tenants stay not ready |
 | `tenants:migrate` | migrates existing databases and marks them ready |
+| `tenants:mark-ready` | marks fully migrated databases ready, for upgrades and restored databases |
 | `tenants:drop-database --tenant=KEY --force` | `deprovision` |
+
+The commands work on tenants the finder knows, so they continue with existing databases (`IfReady::Migrate`).
 
 ## The built-in tenant model
 
@@ -159,9 +181,9 @@ use laravel_rust_tenancy::default_tenant::{TenantDomain, TenantRecord};
 async fn onboard(tenants: &Tenants) -> laravel::Result<()> {
     let acme = TenantRecord::register("acme", "Acme").await?; // validates the key
     TenantDomain::attach("acme.example.com", "acme").await?; // stored normalised
-    tenants.provision(&acme).await?;
+    tenants.provision(&acme).await?; // a new tenant: its database must not exist
     Ok(())
 }
 ```
 
-`find_domain` looks hosts up on the central connection. In production, also trust the custom domains with `middleware.trust_hosts(..)`; see [Custom domains](/features/custom-domains).
+`attach` refuses an empty host and the [central domains](/reference/configuration) (`DomainNotAllowed`), and `find_domain` never resolves them, whatever the table holds. `find_domain` looks hosts up on the central connection. In production, also trust the custom domains with `middleware.trust_hosts(..)`; see [Custom domains](/features/custom-domains).

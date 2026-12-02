@@ -2,7 +2,9 @@
 
 `tenancy::run` registers the tenant's connection on first use, copied from the `tenant_template` connection with the database name set to `database_prefix` + key (default `tenant_acme`). The future runs with that connection as its default. `tenancy::central` switches back to the central connection.
 
-Before a new tenant connection is registered, the package connects once and checks that the server reports the tenant's database (`verify_tenant_database`, on by default). A template URL with a `dbname` query parameter is refused, because it would override every tenant's database. `database_prefix` must not be empty in this mode (the app refuses to boot), and a tenant whose database would be the central connection's database is refused.
+Before a new tenant connection is registered, the package connects once and checks that the server reports the tenant's database (`verify_tenant_database`, on by default). A template URL with a `dbname` query parameter is refused, because it would override every tenant's database. `database_prefix` must not be empty in this mode (the app refuses to boot), and a tenant whose database would be the central or template connection's database is refused: by name (without regard to case on MySQL and SQLite), as the MySQL server stores it, and on SQLite by the file's device and inode.
+
+A registered connection is checked again on an interval and after a failed query; see [Readiness is per process](/database/creating-and-removing-tenants#readiness-is-per-process).
 
 ## The template connection
 
@@ -28,3 +30,7 @@ It does **not** limit the total number of open database connections:
 - Every registered tenant connection has its own pool of up to the template's `max_connections` physical connections.
 
 The worst case is roughly (registered tenant connections) × `max_connections`, plus the central connection's pool. Size `max_connections` on the template, and PostgreSQL's `max_connections`, with that in mind.
+
+## What the checks don't see
+
+Every check the package makes on a query (the scope check, the [central-connection rule](/database/tenant-tables), the single-database write guard, and the MySQL and SQLite backstops) runs in the framework's query hook. **`AnyConnection::typed()` hands out the raw `SQLx` pool, which no hook sees.** A query run on it, or on a connection or transaction taken from it, isn't checked at all: on a tenant connection outside its scope, on the central connection with a tenant table, or across databases on MySQL and SQLite. The package itself uses `typed()` only for the migration lock. Treat code that calls it as you would raw SQL on a database with no tenancy.
