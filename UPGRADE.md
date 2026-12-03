@@ -4,6 +4,7 @@
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.1.0-beta.8 | `=0.1.5` |
 | 0.1.0-beta.7 | `=0.1.5` |
 | 0.1.0-beta.6 | `=0.1.5` |
 | 0.1.0-beta.5 | `=0.1.5` |
@@ -11,6 +12,22 @@
 | 0.1.0-beta.3 | `=0.1.4` |
 | 0.1.0-beta.2 | `=0.1.4` |
 | 0.1.0-beta.1 | `=0.1.4` |
+
+## Upgrading to 0.1.0-beta.8
+
+It still pins `laravel-rust` `=0.1.5`:
+
+```toml
+laravel-rust-tenancy = "0.1.0-beta.8"
+```
+
+**Nothing changes for an existing install until it uses something new.** This release adds features and changes none of the isolation code. Check these:
+
+- **Three new console commands are registered**: `tenants:run`, `tenants:backup` and `tenants:restore`. An application command with one of those names now clashes with the package's.
+- **`tenants:restore` is experimental.** It drops and recreates the tenant's database, and has not had an independent review. It refuses while `tenant_database_users` is on. Read [Backing up and restoring tenants](https://jonobuilds.github.io/laravel-rust-tenancy/features/backups) before using it, and take the tenant down first.
+- **`tenants:backup` and `tenants:restore` run the database's client tools** (`pg_dump` and `pg_restore`, or `mysqldump` and `mysql`) from the `PATH`, or from the paths you set in `BackupTools`. On PostgreSQL, use tools from the server's major version or newer.
+- **Dependencies:** `futures-util` is now a regular dependency (the framework already used it), the `mysql` and `sqlite` features now also enable `sha2` (already used with `postgres`), and tokio's `process` feature is used.
+- **New `TenancyError` variants:** `AmbiguousTenantParameter` (`400`), `OriginHostMismatch` (`403`) and `TenantsFailed` (`500`). The enum is `#[non_exhaustive]`, so existing matches keep compiling.
 
 ## Upgrading to 0.1.0-beta.7
 

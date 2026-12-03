@@ -1,5 +1,7 @@
 //! Back up and restore tenant databases: `tenants:backup` and `tenants:restore`.
 //!
+//! **`tenants:restore` is experimental.** It drops and recreates the tenant's database, and has not had an independent review. `tenants:backup` is not.
+//!
 //! In database-per-tenant mode only. Each backup is one file, `{key}.pgdump` (PostgreSQL, from
 //! `pg_dump --format=custom`), `{key}.sql` (MySQL, from `mysqldump`) or `{key}.sqlite` (SQLite,
 //! from `VACUUM INTO`), and a manifest beside it, `{file}.manifest`: the tenant's key, the driver,
@@ -190,7 +192,8 @@ impl BackupTenants {
     }
 }
 
-/// Restore one tenant's database from a backup `tenants:backup` made.
+/// Experimental: restore one tenant's database from a backup `tenants:backup` made.
+/// It drops and recreates the tenant's database, and has not had an independent review.
 #[derive(Debug, clap::Parser)]
 #[command(name = "tenants:restore")]
 pub struct RestoreTenant {

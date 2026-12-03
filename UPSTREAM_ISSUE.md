@@ -316,3 +316,44 @@ Client libraries cache prepared statements by text and re-execute them, so an ap
 ### Workaround
 
 Don't execute an account statement from a prepared statement more than once: send it as text, or prepare it afresh each time.
+
+---
+
+# Draft upstream issue 9: not posted
+
+Target: https://github.com/laravel/rust-framework
+
+---
+
+**Title:** A per-scope configuration override, like `db::using_connection` for the default connection
+
+**Version:** `laravel-rust` 0.1.5
+
+### What I'm trying to do
+
+In a multi-tenancy package, each tenant may need a few settings of its own while its work runs: the mail sender (`mail.from`), the application name (`app.name`), and the application's own sections read with `config().section::<T>()`, such as a locale or timezone (0.1.5 has no framework setting for either). Mail and notifications should then pick them up without every caller passing them. Laravel's tenancy packages do this by changing `config()` while a tenant is initialised and restoring it after.
+
+### What stops it today
+
+- `laravel::config()` returns one `Arc<Config>` for the application, from the context (`laravel-rust-core/src/config/mod.rs:167`), and every caller shares it. There's no way to give one async task a different value, and changing the shared one would leak a tenant's settings into every other request running at the same time.
+- The framework already scopes one setting per task: the default database connection, through a task-local (`laravel-rust-core/src/db/defaults.rs`, `db::using_connection`). Nothing similar exists for configuration.
+
+### Proposal
+
+A task-local overlay that `config()` consults, with the same shape as `using_connection`:
+
+```rust
+/// Run `future` with `config` in place of the application's configuration: `laravel::config()`
+/// inside it, and in tasks the framework starts from it, returns this value.
+pub async fn using_config<F: Future>(config: Arc<Config>, future: F) -> F::Output;
+```
+
+A caller builds the override from the current value: `let mut config = (*laravel::config()).clone(); config.app.name = tenant.name.clone(); using_config(Arc::new(config), work).await`. `config()` returns the innermost override, or the application's value outside one.
+
+It should be carried the way the default connection is: into tasks spawned with `laravel::task::spawn`, and into queued jobs only when the job asks for it, never implicitly, so a job dispatched in one scope can't run with another's settings.
+
+### Nice to have
+
+- Document which settings are read once at boot (and so ignore an override), such as pool sizes and the cache store, and which are read on each use, such as `mail.from` and `app.name`.
+
+Happy to send a PR.

@@ -1,6 +1,6 @@
 # Backing up and restoring tenants
 
-`tenants:backup` writes a backup of each tenant's database to a directory. `tenants:restore` replaces one tenant's database with a backup that `tenants:backup` made. Both work in database-per-tenant mode only, on PostgreSQL, MySQL and SQLite.
+`tenants:backup` writes a backup of each tenant's database to a directory. `tenants:restore` (**experimental**) replaces one tenant's database with a backup that `tenants:backup` made. Both work in database-per-tenant mode only, on PostgreSQL, MySQL and SQLite.
 
 ```bash
 cargo run -- tenants:backup --to=/var/backups/tenants                   # every tenant
@@ -28,6 +28,10 @@ The manifest, `{file}.manifest`, records the tenant's key, the driver, and the f
 - A backup includes the tenant's provisioning marker and its [database identity](/database/database-identity), so a restored database is recognised as the tenant's own.
 
 ## What a restore checks
+
+::: danger Experimental
+`tenants:restore` is experimental. It drops and recreates the tenant's database, and has not had an independent review. `tenants:backup` is not.
+:::
 
 `tenants:restore` checks everything below before it drops anything:
 
