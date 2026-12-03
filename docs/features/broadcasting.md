@@ -83,6 +83,6 @@ The framework's `routing.channels(..)` registers `POST /broadcasting/auth` in th
 
 - A channel named by hand (`Channel::private(format!("tenant.{other}.x"))`) isn't checked when it's broadcast on: the helpers are how tenant code names channels. Subscriptions to it are still refused for every tenant but `other`.
 - Client events (`whisper`) go from browser to browser through Reverb without reaching your application, on channels the browser was authorised for.
-- The tests check names, dispatch and authorisation with the framework's broadcast fake and HTTP test client. They don't run a Reverb server.
+- The tests check names, dispatch and authorisation with the framework's broadcast fake and HTTP test client, and end to end against the framework's own Reverb server: WebSocket clients for two tenants subscribe through the authorisation route, a stolen or forged signature is refused, and each receives only its own tenant's events. The server is a test-only dependency: an application using the package never compiles it.
 
 Works in both modes and on every driver: nothing here touches a database.
