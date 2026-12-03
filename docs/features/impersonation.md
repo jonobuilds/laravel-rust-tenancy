@@ -159,7 +159,7 @@ The session stays bound to its tenant by `BindSessionToTenant`, and in single-da
 
 ## Events
 
-`ImpersonationStarted` is dispatched when a token is consumed, before the user is signed in: a listener that fails (an audit log that can't be written, say) stops the sign-in. `ImpersonationEnded` is dispatched by `end`. Both carry the `Impersonated` value, and are dispatched **centrally**, so a listener writing an audit row writes it to the central database.
+`ImpersonationStarted` is dispatched when a token is consumed, before the user is signed in: a listener that fails (an audit log that can't be written, say) stops the sign-in. `ImpersonationEnded` is dispatched by `end`. Both carry the `Impersonated` value, and are dispatched **centrally**, so a listener writing an audit row writes it to the central database. A listener that needs the tenant's own database enters its scope with `lifecycle::as_tenant`: see [Lifecycle events](./lifecycle-events).
 
 ## The central table
 

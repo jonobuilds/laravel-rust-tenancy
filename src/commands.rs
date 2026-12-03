@@ -583,7 +583,7 @@ async fn fresh(tenant: &TenantEntry, tenants: &Tenants) -> laravel::Result<Strin
             tenant.key()
         ))
     })?;
-    let report = crate::provisioning::provision_keeping(
+    let (report, _) = crate::provisioning::provision_keeping(
         &tenant,
         crate::provisioning::Steps {
             create: true,

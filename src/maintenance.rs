@@ -212,6 +212,11 @@ async fn has_columns(connection: &AnyConnection) -> laravel::Result<bool> {
 pub async fn down(tenant: &crate::TenantEntry, maintenance: Maintenance) -> laravel::Result<()> {
     crate::provisioning::require_database_mode("tenants:down")?;
     let since = laravel::now().timestamp().to_string();
+    let event = crate::lifecycle::TenantMaintenanceStarted {
+        tenant: tenant.key().to_string(),
+        message: maintenance.message.clone(),
+        retry_after: maintenance.retry_after,
+    };
     let mut noted = maintenance.clone();
     noted.since = Some(since.clone());
     let written = noted.clone();
@@ -219,7 +224,9 @@ pub async fn down(tenant: &crate::TenantEntry, maintenance: Maintenance) -> lara
         Box::pin(async move { write(&connection, &written).await })
     })
     .await?;
-    note_locally(tenant, Some(noted)).await
+    note_locally(tenant, Some(noted)).await?;
+    crate::lifecycle::announce(event).await;
+    Ok(())
 }
 
 /// Record `maintenance` (with its `since`) in the marker `connection` reaches. Also used by
@@ -278,7 +285,14 @@ pub async fn up(tenant: &crate::TenantEntry) -> laravel::Result<bool> {
     })
     .await?;
     note_locally(tenant, None).await?;
-    Ok(was.load(std::sync::atomic::Ordering::SeqCst))
+    let was = was.load(std::sync::atomic::Ordering::SeqCst);
+    if was {
+        crate::lifecycle::announce(crate::lifecycle::TenantMaintenanceEnded {
+            tenant: tenant.key().to_string(),
+        })
+        .await;
+    }
+    Ok(was)
 }
 
 /// `tenant`'s maintenance, read from its database, or `None` when it isn't down.

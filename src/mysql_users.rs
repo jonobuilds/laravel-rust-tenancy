@@ -639,6 +639,12 @@ pub(crate) async fn rotate(key: &TenantKey) -> laravel::Result<()> {
     .await;
     let Err(error) = stored else {
         admin.close().await;
+        // After the password is set and stored, and never failing the rotation.
+        crate::lifecycle::announce(crate::lifecycle::MySqlUserRotated {
+            tenant: key.to_string(),
+            user: username,
+        })
+        .await;
         return Ok(());
     };
     // The account has a password nothing stores. Give it back the stored one, so the row and

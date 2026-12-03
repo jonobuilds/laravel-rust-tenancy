@@ -637,12 +637,13 @@ async fn write_start(
     owner: &Owner,
     refuse_ready: bool,
     database: &str,
-) -> laravel::Result<()> {
+) -> laravel::Result<bool> {
     if let Some(identity) = fresh {
         // This run created the database: its marker gets the identity already stored for the
         // tenant, by compare-and-set, so no other run can have replaced it. Checked again.
         write_new_marker(connection, identity).await?;
-        return owner.verify(identity).await;
+        owner.verify(identity).await?;
+        return Ok(true);
     }
     let was = marker(connection).await?;
     owner.check(&was)?;
@@ -655,9 +656,11 @@ async fn write_start(
     if was.readiness == Readiness::Ready {
         // Provisioning never makes a ready tenant unready: a ready tenant without a marker (from
         // before 0.1.0-beta.3) gets one that says `ready`.
-        mark_ready(connection).await
+        mark_ready(connection).await?;
+        Ok(false)
     } else {
-        mark_provisioning(connection).await
+        mark_provisioning(connection).await?;
+        Ok(true)
     }
 }
 
@@ -668,18 +671,24 @@ pub(crate) async fn provision(
     operation: &'static str,
     tenants: Option<&Tenants>,
 ) -> laravel::Result<ProvisionReport> {
-    provision_keeping(tenant, steps, operation, tenants, None).await
+    let (report, made_ready) = provision_keeping(tenant, steps, operation, tenants, None).await?;
+    // After everything, and never failing the run: see `lifecycle`.
+    if made_ready {
+        announce_provisioned(tenant, &report).await;
+    }
+    Ok(report)
 }
 
 /// [`provision`], writing `maintenance` to a database this run creates before it's migrated or
-/// marked ready, so a tenant that was down stays down: `tenants:migrate-fresh`.
+/// marked ready, so a tenant that was down stays down: `tenants:migrate-fresh`. Also returns
+/// whether this run made the tenant ready (it wasn't when the run started).
 pub(crate) async fn provision_keeping(
     tenant: &TenantEntry,
     steps: Steps,
     operation: &'static str,
     tenants: Option<&Tenants>,
     maintenance: Option<crate::maintenance::Maintenance>,
-) -> laravel::Result<ProvisionReport> {
+) -> laravel::Result<(ProvisionReport, bool)> {
     require_database_mode(operation)?;
     let config = with_config(Clone::clone)?;
     let database = crate::driver::database_name(&config, tenant.key())?;
@@ -709,8 +718,9 @@ pub(crate) async fn provision_keeping(
     let migrate = steps.migrate;
     let refuse_ready = steps.existing == Existing::Continue(IfReady::Refuse) && !created;
     let checked = database.clone();
-    // The registration this run used, and the marker once it carries its identity.
-    let registration = Arc::new(Mutex::new((None::<u64>, None::<Marker>)));
+    // The registration this run used, the marker once it carries its identity, and whether the
+    // tenant wasn't ready when this run started.
+    let registration = Arc::new(Mutex::new((None::<u64>, None::<Marker>, false)));
     let noted = Arc::clone(&registration);
     let result = tenant
         .run_provisioning(Box::pin(async move {
@@ -719,7 +729,7 @@ pub(crate) async fn provision_keeping(
             let connection = laravel::db::default_connection()?.outside_transaction();
             let lock = Lock::acquire(&connection).await?;
             let outcome = async {
-                write_start(
+                let started_unready = write_start(
                     &connection,
                     fresh.as_deref(),
                     &owner,
@@ -727,6 +737,7 @@ pub(crate) async fn provision_keeping(
                     &checked,
                 )
                 .await?;
+                noted.lock().unwrap_or_else(PoisonError::into_inner).2 = started_unready;
                 if let (Some(_), Some(maintenance)) = (&fresh, &maintenance) {
                     crate::maintenance::write(&connection, maintenance).await?;
                 }
@@ -752,7 +763,7 @@ pub(crate) async fn provision_keeping(
         .await;
 
     let connections: Arc<TenantConnections> = laravel::resolve::<TenantConnections>().await?.into();
-    let (generation, now) =
+    let (generation, now, was_unready) =
         std::mem::take(&mut *registration.lock().unwrap_or_else(PoisonError::into_inner));
     let (identity, maintenance) = now.map_or((None, None), |now| (now.identity, now.maintenance));
     match result {
@@ -762,13 +773,14 @@ pub(crate) async fn provision_keeping(
                 connections.mark_ready(name, generation, identity.clone(), maintenance);
             }
             let migrated = std::mem::take(&mut *ran.lock().unwrap_or_else(PoisonError::into_inner));
-            Ok(ProvisionReport {
+            let report = ProvisionReport {
                 database,
                 created,
                 migrated,
                 ready: migrate,
                 identity,
-            })
+            };
+            Ok((report, migrate && was_unready))
         }
         Err(error) => {
             if let Some(generation) = generation {
@@ -781,6 +793,23 @@ pub(crate) async fn provision_keeping(
             Err(error)
         }
     }
+}
+
+/// Dispatch [`TenantProvisioned`](crate::lifecycle::TenantProvisioned) for a run that made
+/// `tenant` ready.
+async fn announce_provisioned(tenant: &TenantEntry, report: &ProvisionReport) {
+    crate::lifecycle::announce(crate::lifecycle::TenantProvisioned {
+        tenant: tenant.key().to_string(),
+        database: report.database.clone(),
+        created: report.created,
+        migrated: report
+            .migrated
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect(),
+        identity: report.identity.clone(),
+    })
+    .await;
 }
 
 /// Whether tenants get their own MySQL user: the setting is on and tenants are on MySQL.
@@ -1127,7 +1156,15 @@ pub(crate) async fn deprovision(
     operation: &'static str,
     tenants: Option<&Tenants>,
 ) -> laravel::Result<DeprovisionReport> {
-    drop_database(key, connection, operation, tenants, true).await
+    let report = drop_database(key, connection, operation, tenants, true).await?;
+    // After everything, and never failing the run: see `lifecycle`.
+    crate::lifecycle::announce(crate::lifecycle::TenantDeprovisioned {
+        tenant: key.to_string(),
+        database: report.database.clone(),
+        dropped: report.dropped,
+    })
+    .await;
+    Ok(report)
 }
 
 /// [`deprovision`], deleting the tenant's files on the configured disks only when

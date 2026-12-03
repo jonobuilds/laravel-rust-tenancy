@@ -94,6 +94,13 @@ fn central_for(label: &str) -> String {
     format!("{PREFIX}{}", process_key(&format!("myu_{label}")))
 }
 
+/// `MySqlUserRotated` events: tenant, user, and the scope the listener ran in.
+type Rotated = (String, String, Option<String>);
+
+/// `MySqlUserRotated` events.
+static ROTATED: std::sync::LazyLock<std::sync::Mutex<Vec<Rotated>>> =
+    std::sync::LazyLock::new(std::sync::Mutex::default);
+
 fn users_app(label: &'static str) -> Application {
     let url = url_or_unreachable();
     database_builder_on(
@@ -115,6 +122,22 @@ fn users_app(label: &'static str) -> Application {
         ),
     ]))
     .with_migrations(laravel_rust_tenancy::mysql_users::migrations())
+    .with_events(|events, _config| {
+        events.listen(
+            async |event: laravel::event::Event<
+                laravel_rust_tenancy::lifecycle::MySqlUserRotated,
+            >| {
+                ROTATED
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((
+                        event.tenant.clone(),
+                        event.user.clone(),
+                        tenancy::current_key(),
+                    ));
+            },
+        );
+    })
     .with_services(|app| {
         app.instance(Tenants::new(find_with(|key: TenantKey| async move {
             Ok(Some(Team(key.into())))
@@ -355,6 +378,17 @@ async fn tenant_users_are_created_rotated_and_dropped(app: Application) {
                 .assert_successful();
             let second = password(key.clone()).await;
             assert_ne!(first, second);
+            assert_eq!(
+                ROTATED
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .iter()
+                    .filter(|(tenant, _, _)| *tenant == key)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                vec![(key.clone(), user.clone(), None)],
+                "one MySqlUserRotated, heard centrally"
+            );
             assert!(logs_in(&url, &user, &second, &database).await);
             assert!(logs_in(&url, &user, &first, &database).await);
             assert_eq!(

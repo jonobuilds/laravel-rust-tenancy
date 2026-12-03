@@ -35,6 +35,16 @@ A template URL may now set `journal_mode`, `synchronous` and `busy_timeout` (low
 
 Provisioning can now fail with `TenancyError::IdentityConflict` (`409`) when another run for the same tenant stored its identity first. It created nothing; retry, or treat it as "already being set up".
 
+### New features, all opt-in
+
+- **Tenant broadcast channels** (`broadcast` module, `AuthorizeTenantChannels`). Nothing changes until you use them. If you already broadcast tenant data on channels you name yourself, move them to `broadcast::private(..)` and route the authorisation endpoint behind `AuthorizeTenantChannels`: see the Broadcasting page.
+- **`InitializeTenancyFromOrigin`**. Nothing reads `Origin` unless you add it to a route group.
+- **Lifecycle events** (`lifecycle` module). They are dispatched whether or not you listen; with no listeners nothing changes. If you dispatched your own event after `Tenants::provision` or `maintenance::down`, you can listen for the package's instead. A listener's error is reported, never returned, so it can't fail the operation.
+
+### New error variants
+
+`TenancyError` gains `OriginHostMismatch` (`403`) alongside `IdentityConflict`. The enum is `#[non_exhaustive]`, so a `match` with a wildcard arm keeps compiling.
+
 ## Upgrading to 0.1.0-beta.5
 
 It pins `laravel-rust` `=0.1.5`, and changes nothing else: the package's code is the same as 0.1.0-beta.4. Move both together in your `Cargo.toml`:

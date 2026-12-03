@@ -58,6 +58,8 @@ mod error;
 pub mod impersonation;
 pub mod jobs;
 mod key;
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
+pub mod lifecycle;
 pub mod maintenance;
 pub mod middleware;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
@@ -126,4 +128,7 @@ mod doc_pages {
 
     #[doc = include_str!("../docs/features/identify-by-origin.md")]
     struct IdentifyByOrigin;
+
+    #[doc = include_str!("../docs/features/lifecycle-events.md")]
+    struct LifecycleEvents;
 }
