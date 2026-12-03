@@ -128,4 +128,7 @@ mod doc_pages {
 
     #[doc = include_str!("../docs/features/broadcasting.md")]
     struct Broadcasting;
+
+    #[doc = include_str!("../docs/features/identify-by-origin.md")]
+    struct IdentifyByOrigin;
 }
