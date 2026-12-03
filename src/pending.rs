@@ -707,7 +707,7 @@ pub(crate) async fn provision(
             } else {
                 tenant.clone()
             };
-            let mut report = crate::provisioning::provision(
+            let (mut report, made_ready) = crate::provisioning::provision_quietly(
                 &continuing,
                 Steps {
                     create: false,
@@ -719,6 +719,9 @@ pub(crate) async fn provision(
             )
             .await?;
             report.from_pool = true;
+            if made_ready {
+                crate::provisioning::announce_provisioned(&continuing, &report).await;
+            }
             Ok(report)
         }
         None => fall_back(tenant, tenants).await,

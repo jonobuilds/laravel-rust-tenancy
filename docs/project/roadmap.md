@@ -14,6 +14,7 @@ Also done on the next release's branch:
 
 - **Done: pending tenant databases.** Databases made and migrated ahead of time, claimed by a rename, on PostgreSQL and SQLite. See [Pending databases](/database/pending-databases).
 - **Done: a tenant on its own database server.** `Tenant::database_server` names a server in a central registry, with an admin account per server, an account per tenant, TLS off loopback and a checked fingerprint, on PostgreSQL and MySQL. See [Database servers](/database/database-servers).
+- **Done: lifecycle events.** `TenantProvisioned`, `TenantDeprovisioned`, maintenance and `DatabaseAccountRotated`, dispatched centrally once the operation's locks are released. See [Lifecycle events](/features/lifecycle-events).
 
 Still open:
 

@@ -623,6 +623,16 @@ pub enum TenancyError {
         reason: String,
     },
 
+    /// A lifecycle event's database identity is no longer the tenant's
+    /// ([`lifecycle::as_tenant`](crate::lifecycle::as_tenant)): the tenant was deprovisioned, and
+    /// perhaps provisioned again under the same key, after the event was dispatched. The
+    /// listener's work isn't run, so it never reaches the new database. Renders as `409`.
+    #[error("tenant `{key}`'s database is no longer the one the event was about")]
+    StaleLifecycleEvent {
+        /// The tenant's key.
+        key: String,
+    },
+
     /// Pending tenant databases ([`pending`](crate::pending)) can't be used as configured, or a
     /// pending-database command or claim was refused: MySQL tenants, single-database mode,
     /// clashing prefixes, a tenant migration that needs a tenant, a tenant with an identity
@@ -806,7 +816,8 @@ impl TenancyError {
             }
             Self::DatabaseExists { .. }
             | Self::AlreadyProvisioned { .. }
-            | Self::DeletionInProgress { .. } => StatusCode::CONFLICT,
+            | Self::DeletionInProgress { .. }
+            | Self::StaleLifecycleEvent { .. } => StatusCode::CONFLICT,
             Self::DomainNotAllowed { .. }
             | Self::DomainNotAttached { .. }
             | Self::InvalidSetting { .. }

@@ -213,6 +213,28 @@ fn central_for(label: &str) -> String {
 }
 
 /// An application whose central and template connections are on `url`.
+/// Lifecycle events heard: the event, the tenant, and the server it names.
+type Heard = (&'static str, String, Option<String>);
+
+static EVENTS: LazyLock<Mutex<Vec<Heard>>> = LazyLock::new(Mutex::default);
+
+fn heard(key: &str) -> Vec<(&'static str, Option<String>)> {
+    EVENTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .filter(|(_, tenant, _)| tenant == key)
+        .map(|(event, _, server)| (*event, server.clone()))
+        .collect()
+}
+
+fn hear(event: &'static str, tenant: &str, server: Option<&String>) {
+    EVENTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((event, tenant.to_owned(), server.cloned()));
+}
+
 fn app_on(
     url: &str,
     label: &str,
@@ -242,6 +264,21 @@ fn app_on(
     })
     .with_migrations(laravel_rust_tenancy::mysql_users::migrations())
     .with_migrations(laravel_rust_tenancy::servers::migrations())
+    .with_events(|events, _config| {
+        use laravel::event::Event;
+        use laravel_rust_tenancy::lifecycle::{
+            DatabaseAccountRotated, TenantDeprovisioned, TenantProvisioned,
+        };
+        events.listen(async |event: Event<TenantProvisioned>| {
+            hear("provisioned", &event.tenant, event.server.as_ref());
+        });
+        events.listen(async |event: Event<DatabaseAccountRotated>| {
+            hear("rotated", &event.tenant, event.server.as_ref());
+        });
+        events.listen(async |event: Event<TenantDeprovisioned>| {
+            hear("deprovisioned", &event.tenant, event.server.as_ref());
+        });
+    })
     .with_services(|app| {
         app.instance(Tenants::new(Finder));
         app.instance(
@@ -436,8 +473,22 @@ async fn a_tenant_lives_on_its_server_with_its_own_account(app: Application) {
         assert_eq!(code, 1, "{out}");
         assert!(out.contains("1 tenant(s) name it"), "{out}");
 
+        // Its account's password is rotated on the second server.
+        let (code, out) = run(&app, &format!("tenants:db-users --rotate --tenant={key}")).await;
+        assert_eq!(code, 0, "{out}");
+
         tenants().await.deprovision(&placed(&key)).await.unwrap();
         rows().remove(&key);
+        // The lifecycle events name the server.
+        let second = Some("second".to_owned());
+        assert_eq!(
+            heard(&key),
+            vec![
+                ("provisioned", second.clone()),
+                ("rotated", second.clone()),
+                ("deprovisioned", second),
+            ]
+        );
         assert!(!exists_on(&server_admin, &database).await);
         assert_eq!(account_rows().await, Vec::<String>::new());
 

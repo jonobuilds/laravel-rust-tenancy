@@ -711,15 +711,26 @@ pub(crate) async fn rotate(key: &TenantKey, repair: bool) -> laravel::Result<Str
     let lock = lock(key).await?;
     let rotated = rotate_locked(key, &config, &database, repair).await;
     lock.release().await;
-    rotated
+    let (report, account, repaired) = rotated?;
+    // After the lock is released, and never failing the rotation: see `lifecycle`.
+    crate::lifecycle::announce(crate::lifecycle::DatabaseAccountRotated {
+        tenant: key.to_string(),
+        account,
+        server: crate::servers::current_name(),
+        repaired,
+    })
+    .await;
+    Ok(report)
 }
 
+/// [`rotate`] under the lock: what it did, the user's name, and whether the previous password
+/// was discarded.
 async fn rotate_locked(
     key: &TenantKey,
     config: &crate::TenancyConfig,
     database: &str,
     repair: bool,
-) -> laravel::Result<String> {
+) -> laravel::Result<(String, String, bool)> {
     let credentials = require(key)
         .await
         .map_err(|error| refusal(&format!("{error}; nothing was changed")))?;
@@ -778,7 +789,7 @@ async fn rotate_locked(
     let Err(error) = stored else {
         admin.close().await;
         prove(key, &database).await?;
-        return Ok(if retain {
+        let report = if retain {
             "rotated its password".to_owned()
         } else if open {
             "rotated its password: its account accepted an empty password, so it has only the \
@@ -788,7 +799,8 @@ async fn rotate_locked(
             "repaired: the server refused its stored password, so its account has only a new \
              one, unlocked"
                 .to_owned()
-        });
+        };
+        return Ok((report, username, !retain));
     };
     let state = restore_stored(&mut admin, &account, &database, &credentials).await;
     admin.close().await;

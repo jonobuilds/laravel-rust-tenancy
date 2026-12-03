@@ -26,6 +26,7 @@ Unreleased; this section grows as the release does.
 - **Database servers are unused** until you register one; nothing changes without it. To place tenants on other servers, see the Database servers page (`docs/database/database-servers.md`): register `servers::migrations()`, run `migrate`, add each server with `tenants:server-add`, and return its name from `Tenant::database_server`.
 - `Tenant` has a new method, `database_server`, with a default that returns `None`, so existing implementations compile unchanged. `TenantEntry` has a matching `database_server()` accessor.
 - `tenants:list` has a new column, `Server`.
+- **Lifecycle events** (`lifecycle` module) are dispatched whether or not you listen; with no listeners nothing changes. If you dispatched your own event after `Tenants::provision` or `maintenance::down`, you can listen for the package's instead. A listener's error is reported, never returned, so it can't fail the operation. `TenancyError` gains `StaleLifecycleEvent` (`409`); the enum is `#[non_exhaustive]`, so a `match` with a wildcard arm keeps compiling.
 - `ProvisionReport` has a new field, `from_pool`. It's `#[non_exhaustive]`, so nothing that reads it breaks.
 - **PostgreSQL with `tenant_database_users` on:** the next grant run (`tenants:migrate` or `tenants:db-users`) revokes `PUBLIC`'s `EXECUTE` on every routine the admin account owns whose access list is unset, in any schema, not only the tenant's own. If something other than tenant code relied on calling such a routine through `PUBLIC`, grant `EXECUTE` to that role by name.
 

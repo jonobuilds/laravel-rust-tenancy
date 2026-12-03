@@ -1789,10 +1789,25 @@ pub(crate) async fn rotate(key: &TenantKey, repair: bool) -> laravel::Result<Str
     let lock = lock(key).await?;
     let rotated = rotate_locked(key, &database, repair).await;
     lock.release().await;
-    rotated
+    let (report, account, repaired) = rotated?;
+    // After the lock is released, and never failing the rotation: see `lifecycle`.
+    crate::lifecycle::announce(crate::lifecycle::DatabaseAccountRotated {
+        tenant: key.to_string(),
+        account,
+        server: crate::servers::current_name(),
+        repaired,
+    })
+    .await;
+    Ok(report)
 }
 
-async fn rotate_locked(key: &TenantKey, database: &str, repair: bool) -> laravel::Result<String> {
+/// [`rotate`] under the lock: what it did, the login role the tenant now connects as, and
+/// whether it was a repair.
+async fn rotate_locked(
+    key: &TenantKey,
+    database: &str,
+    repair: bool,
+) -> laravel::Result<(String, String, bool)> {
     let (active, idle, group, repairing) = rotation_checks(key, database, repair).await?;
     // The large objects first, while nothing has changed: if they can't all be moved, the
     // tenant stays on `active`, which still owns the rest.
@@ -1878,7 +1893,7 @@ async fn rotate_locked(key: &TenantKey, database: &str, repair: bool) -> laravel
     .await;
     admin.close().await;
     finished?;
-    Ok(if repairing {
+    let report = if repairing {
         format!(
             "repaired: its stored password didn't log in as `{active}`, so connections now log \
              in as `{idle}` with a new one, `{active}`'s password was discarded and its \
@@ -1890,7 +1905,8 @@ async fn rotate_locked(key: &TenantKey, database: &str, repair: bool) -> laravel
             "rotated its password: connections now log in as `{idle}`; `{active}` keeps \
              working until --discard-old"
         )
-    })
+    };
+    Ok((report, idle, repairing))
 }
 
 /// What [`rotate_locked`] checks before changing anything: the tenant's stored login role, its

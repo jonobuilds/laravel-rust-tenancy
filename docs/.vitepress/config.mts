@@ -83,6 +83,7 @@ export default defineConfig({
           { text: 'Backing up and restoring tenants', link: '/features/backups' },
           { text: 'Syncing central rows into tenants (experimental)', link: '/features/resource-syncing' },
           { text: 'Commands, code and schedules for tenants', link: '/features/running-commands' },
+          { text: 'Lifecycle events', link: '/features/lifecycle-events' },
           { text: 'Custom domains', link: '/features/custom-domains' },
           { text: 'Logs, traces and reported errors', link: '/features/logs-and-errors' },
           { text: 'Testing', link: '/features/testing' },
