@@ -622,11 +622,13 @@ async fn credentials_for(
     purpose: Purpose,
 ) -> laravel::Result<Option<crate::mysql_users::Credentials>> {
     if driver == Driver::MySql && crate::mysql_users::enabled(config) {
+        crate::tenant_lock::require_table(config).await?;
         Ok(Some(crate::mysql_users::require(key).await?))
     } else if driver == Driver::Postgres
         && purpose == Purpose::Request
         && crate::postgres_roles::enabled(config)
     {
+        crate::tenant_lock::require_table(config).await?;
         Ok(Some(crate::postgres_roles::require(key).await?))
     } else {
         Ok(None)

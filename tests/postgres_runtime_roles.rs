@@ -1523,3 +1523,108 @@ async fn unpinned_security_definer_routines_fail_every_check(app: Application) {
     })
     .await;
 }
+
+fn unmigrated_app() -> Application {
+    roles_app("unmig")
+}
+
+/// An install upgraded to 0.1.0-beta.7 that hasn't run `migrate`: the central
+/// `tenant_database_user_locks` table is missing. A tenant no request has reached yet is refused
+/// with an error that says to run `migrate`, and nothing that changes roles or databases starts:
+/// not migrations, rotation, provisioning or deprovisioning. After `migrate`, all of it works.
+#[laravel::test(app = unmigrated_app)]
+async fn without_the_lock_table_tenants_are_refused_until_migrate(app: Application) {
+    let Some(url) = roles_url("without_the_lock_table_tenants_are_refused_until_migrate") else {
+        return;
+    };
+    let _serial = SERIAL.lock().await;
+    let central = central_for("unmig");
+    let (a, c, d) = (
+        process_key("pgua"),
+        process_key("pguc"),
+        process_key("pgud"),
+    );
+    support::with_database(&url, &central, async {
+        app.command("migrate").await.assert_successful();
+        support::with_cleanup(&url, &[a.clone(), c.clone(), d.clone()], async {
+            let (team_a, team_c) = (Team(a.clone()), Team(c.clone()));
+            // Provisioning registers only the admin's connection: no request has reached C.
+            tenants().await.provision(&team_a).await.unwrap();
+            tenants().await.provision(&team_c).await.unwrap();
+
+            // Before the upgrade's `migrate`: no lock table, and no record of it.
+            central_execute("DROP TABLE tenant_database_user_locks").await;
+            central_execute(
+                "DELETE FROM migrations WHERE migration LIKE '%create_tenant_database_user_locks_table'",
+            )
+            .await;
+
+            let says_migrate = |what: &str, text: &str| {
+                assert!(
+                    text.contains("tenant_database_user_locks") && text.contains("`migrate`"),
+                    "{what}: {text}"
+                );
+            };
+            let served = Box::pin(tenancy::run(&team_c, async {
+                support::scalar("SELECT current_user::text").await
+            }))
+            .await;
+            match &served {
+                Ok(role) => panic!("tenant C was served (as {role}) without the lock table"),
+                Err(error) => says_migrate("a request", &error.to_string()),
+            }
+            for command in [
+                format!("tenants:migrate --tenant={a}"),
+                format!("tenants:db-users --rotate --tenant={a}"),
+            ] {
+                let ran = app.command(&command).await;
+                assert_ne!(ran.exit_code(), 0, "`{command}` succeeded");
+                says_migrate(&command, &format!("{}{}", ran.output(), ran.error_output()));
+            }
+            let provisioned = tenants().await.provision(&Team(d.clone())).await;
+            says_migrate("provisioning", &provisioned.unwrap_err().to_string());
+            assert_eq!(stored_login(&d).await, "", "provisioning made roles");
+            let deprovisioned = tenants().await.deprovision(&team_a).await;
+            says_migrate("deprovisioning", &deprovisioned.unwrap_err().to_string());
+            assert_eq!(
+                central_text(format!(
+                    "SELECT count(*)::text FROM pg_database \
+                     WHERE datname IN ('{PREFIX}{a}', '{PREFIX}{d}')"
+                ))
+                .await,
+                "1",
+                "deprovisioning dropped A's database, or provisioning made D's"
+            );
+            assert_ne!(stored_login(&a).await, "", "deprovisioning forgot A's roles");
+
+            // After `migrate`, everything works again.
+            app.command("migrate").await.assert_successful();
+            let login = stored_login(&c).await;
+            assert_eq!(
+                Box::pin(tenancy::run(&team_c, async {
+                    support::scalar("SELECT current_user::text").await
+                }))
+                .await
+                .unwrap(),
+                login
+            );
+            app.command(&format!("tenants:db-users --rotate --tenant={a}"))
+                .await
+                .assert_successful();
+            tenants().await.deprovision(&team_c).await.unwrap();
+            tenants().await.deprovision(&team_a).await.unwrap();
+        })
+        .await;
+    })
+    .await;
+}
+
+/// Run `sql` on the central connection, as the admin account.
+async fn central_execute(sql: &str) {
+    laravel::db::connection(support::CENTRAL)
+        .unwrap()
+        .query(AssertSqlSafe(sql.to_owned()))
+        .statement()
+        .await
+        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+}

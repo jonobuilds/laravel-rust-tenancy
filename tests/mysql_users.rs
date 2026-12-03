@@ -155,15 +155,31 @@ async fn stored_user(key: &str) -> Option<String> {
 
 /// Whether `user`/`password` can log in to `database`.
 async fn logs_in(url: &str, user: &str, password: &str, database: &str) -> bool {
-    let mut parsed = url::Url::parse(&with_database_name(url, database)).unwrap();
-    parsed.set_username(user).unwrap();
-    parsed.set_password(Some(password)).unwrap();
+    login(url, user, password, database).await.is_ok()
+}
+
+/// `user`/`password` logging in to `database`: `Err` holds what failed.
+async fn login(url: &str, user: &str, password: &str, database: &str) -> Result<(), String> {
     let connection = laravel::db::manager()
-        .connect(ConnectionConfig::new(parsed.to_string()))
+        .connect(ConnectionConfig::new(support::url_logging_in(
+            url, database, user, password,
+        )))
         .unwrap();
-    let ok = connection.query("SELECT 1").scalar::<i64>().await.is_ok();
+    let result = connection
+        .query("SELECT 1")
+        .scalar::<i64>()
+        .await
+        .map(drop)
+        .map_err(|error| format!("{error:?}"));
     connection.close().await;
-    ok
+    result
+}
+
+/// Assert `user`/`password` logs in to `database`, saying why not.
+async fn assert_logs_in(url: &str, user: &str, password: &str, database: &str, what: &str) {
+    if let Err(error) = login(url, user, password, database).await {
+        panic!("{what}: `{user}` didn't log in to `{database}`: {error}");
+    }
 }
 
 /// R4-7 closed by the server: with `sql_backstop` off, tenant A's connection can't read or
@@ -343,7 +359,7 @@ async fn tenant_users_are_created_rotated_and_dropped(app: Application) {
                 laravel::crypt::decrypt_string(&encrypted).unwrap()
             };
             let first = password(key.clone()).await;
-            assert!(logs_in(&url, &user, &first, &database).await);
+            assert_logs_in(&url, &user, &first, &database, "after provisioning").await;
             assert!(
                 !logs_in(&url, &user, &first, &central()).await,
                 "the central database"
@@ -355,8 +371,22 @@ async fn tenant_users_are_created_rotated_and_dropped(app: Application) {
                 .assert_successful();
             let second = password(key.clone()).await;
             assert_ne!(first, second);
-            assert!(logs_in(&url, &user, &second, &database).await);
-            assert!(logs_in(&url, &user, &first, &database).await);
+            assert_logs_in(
+                &url,
+                &user,
+                &second,
+                &database,
+                "the new password after --rotate",
+            )
+            .await;
+            assert_logs_in(
+                &url,
+                &user,
+                &first,
+                &database,
+                "the old password after --rotate",
+            )
+            .await;
             assert_eq!(
                 Box::pin(tenancy::run(&team, async { tenancy::require_key() }))
                     .await
@@ -368,7 +398,14 @@ async fn tenant_users_are_created_rotated_and_dropped(app: Application) {
                 .await
                 .assert_successful();
             assert!(!logs_in(&url, &user, &first, &database).await);
-            assert!(logs_in(&url, &user, &second, &database).await);
+            assert_logs_in(
+                &url,
+                &user,
+                &second,
+                &database,
+                "the new password after --discard-old",
+            )
+            .await;
             assert!(
                 !HEARD
                     .lock()
@@ -550,12 +587,11 @@ async fn native(
     user: Option<(&str, &str)>,
 ) -> laravel::db::sqlx::MySqlConnection {
     use laravel::db::sqlx::Connection as _;
-    let mut parsed = url::Url::parse(&with_database_name(url, database)).unwrap();
-    if let Some((user, password)) = user {
-        parsed.set_username(user).unwrap();
-        parsed.set_password(Some(password)).unwrap();
-    }
-    laravel::db::sqlx::MySqlConnection::connect(parsed.as_str())
+    let url = match user {
+        Some((user, password)) => support::url_logging_in(url, database, user, password),
+        None => with_database_name(url, database),
+    };
+    laravel::db::sqlx::MySqlConnection::connect(&url)
         .await
         .unwrap()
 }
@@ -677,4 +713,202 @@ async fn the_central_locks_hold_against_tenant_users(app: Application) {
         .await;
     })
     .await;
+}
+
+fn unmigrated_app() -> Application {
+    let url = url_or_unreachable();
+    database_builder_on(
+        &url,
+        &with_database_name(&url, &central_for("unmig")),
+        |config| {
+            config.mysql_tenant_users = driver() == TestDriver::MySql;
+            config.mysql_tenant_user_prefix = format!("{PREFIX}u");
+            config.mysql_tenant_user_host = "%".into();
+        },
+    )
+    .replace_env(laravel::config::Env::from_iter([
+        ("APP_ENV", "testing"),
+        (
+            "APP_KEY",
+            "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+        ),
+    ]))
+    .with_migrations(laravel_rust_tenancy::mysql_users::migrations())
+    .with_services(|app| {
+        app.instance(Tenants::new(find_with(|key: TenantKey| async move {
+            Ok(Some(Team(key.into())))
+        })));
+        app.instance(
+            laravel_rust_tenancy::migrations::TenantMigrations::new().add(
+                "2026_12_05_000001_add_notes",
+                laravel_rust_tenancy::tenant_migration!(add_notes),
+            ),
+        );
+    })
+    .create()
+}
+
+/// An install upgraded to 0.1.0-beta.7 that hasn't run `migrate`: the central
+/// `tenant_database_user_locks` table is missing. Tenants are refused with an error that says to
+/// run `migrate`, and nothing that changes accounts or databases starts: not migrations,
+/// rotation, provisioning or deprovisioning. After `migrate`, all of it works.
+#[laravel::test(app = unmigrated_app)]
+async fn without_the_lock_table_tenants_are_refused_until_migrate(app: Application) {
+    if driver() != TestDriver::MySql {
+        return;
+    }
+    let Some(url) = database_url("without_the_lock_table_tenants_are_refused_until_migrate") else {
+        return;
+    };
+    let central = central_for("unmig");
+    let (a, c, d) = (
+        process_key("myuma"),
+        process_key("myumc"),
+        process_key("myumd"),
+    );
+    with_database(&url, &central, async {
+        app.command("migrate").await.assert_successful();
+        support::with_cleanup(&url, &[a.clone(), c.clone(), d.clone()], async {
+            let team_a = Team(a.clone());
+            tenants().await.provision(&team_a).await.unwrap();
+
+            // Before the upgrade's `migrate`: no lock table, and no record of it.
+            execute("DROP TABLE tenant_database_user_locks").await;
+            execute(
+                "DELETE FROM migrations WHERE migration LIKE '%create_tenant_database_user_locks_table'",
+            )
+            .await;
+            // A tenant this process hasn't connected to: its own database, account and
+            // credentials row.
+            let database_c = format!("{PREFIX}{c}");
+            let user_c = format!("{PREFIX}u{c}");
+            let password_c = "Unmigrated0Password0Unmigrated";
+            execute(&format!("CREATE DATABASE `{database_c}`")).await;
+            support::mark_ready(&url, &database_c).await;
+            execute(&format!(
+                "CREATE USER '{user_c}'@'%' IDENTIFIED BY '{password_c}'"
+            ))
+            .await;
+            // `_` escaped, as the package grants: unescaped it's a pattern.
+            execute(&format!(
+                "GRANT ALL PRIVILEGES ON `{}`.* TO '{user_c}'@'%'",
+                database_c.replace('_', "\\_")
+            ))
+            .await;
+            laravel::db::connection(support::CENTRAL)
+                .unwrap()
+                .query(
+                    "INSERT INTO tenant_database_users (tenant_key, username, password, created_at) \
+                     VALUES (?, ?, ?, CURRENT_TIMESTAMP)",
+                )
+                .bind(c.clone())
+                .bind(user_c.clone())
+                .bind(laravel::crypt::encrypt_string(password_c).unwrap())
+                .statement()
+                .await
+                .unwrap();
+
+            let says_migrate = |what: &str, text: &str| {
+                assert!(
+                    text.contains("tenant_database_user_locks") && text.contains("`migrate`"),
+                    "{what}: {text}"
+                );
+            };
+            let served = Box::pin(tenancy::run(&Team(c.clone()), async {
+                support::scalar("SELECT DATABASE()").await
+            }))
+            .await;
+            match &served {
+                Ok(database) => panic!("tenant C was served ({database}) without the lock table"),
+                Err(error) => says_migrate("a request", &error.to_string()),
+            }
+            for command in [
+                format!("tenants:migrate --tenant={a}"),
+                format!("tenants:db-users --rotate --tenant={a}"),
+            ] {
+                let ran = app.command(&command).await;
+                assert_ne!(ran.exit_code(), 0, "`{command}` succeeded");
+                says_migrate(&command, &format!("{}{}", ran.output(), ran.error_output()));
+            }
+            let provisioned = tenants().await.provision(&Team(d.clone())).await;
+            says_migrate("provisioning", &provisioned.unwrap_err().to_string());
+            assert!(stored_user(&d).await.is_none(), "provisioning made a user");
+            let deprovisioned = tenants().await.deprovision(&team_a).await;
+            says_migrate("deprovisioning", &deprovisioned.unwrap_err().to_string());
+            assert_eq!(
+                support::scalar(&format!(
+                    "SELECT CAST(COUNT(*) AS CHAR) FROM information_schema.SCHEMATA \
+                     WHERE SCHEMA_NAME IN ('{PREFIX}{a}', '{PREFIX}{d}')"
+                ))
+                .await,
+                "1",
+                "deprovisioning dropped A's database, or provisioning made D's"
+            );
+
+            // After `migrate`, everything works again.
+            app.command("migrate").await.assert_successful();
+            assert_eq!(
+                Box::pin(tenancy::run(&Team(c.clone()), async {
+                    support::scalar("SELECT DATABASE()").await
+                }))
+                .await
+                .unwrap(),
+                database_c
+            );
+            app.command(&format!("tenants:db-users --rotate --tenant={a}"))
+                .await
+                .assert_successful();
+            tenants().await.deprovision(&Team(c.clone())).await.unwrap();
+            tenants().await.deprovision(&team_a).await.unwrap();
+            assert_eq!(stored_user(&c).await, None);
+        })
+        .await;
+    })
+    .await;
+}
+
+/// The tests' own login helpers keep a generated password as it is. MySQL's generated passwords
+/// hold punctuation, `%` included; put in a URL by `Url::set_password` alone, `%41` reached the
+/// server as `A`, and about one run in forty failed a login the package had just proved. Here the
+/// password holds `%41` on purpose.
+#[laravel::test(app = lifecycle_app)]
+async fn the_login_helpers_keep_a_percent_in_a_password(_app: Application) {
+    if driver() != TestDriver::MySql {
+        return;
+    }
+    let Some(url) = database_url("the_login_helpers_keep_a_percent_in_a_password") else {
+        return;
+    };
+    // After the one-time sweep of leftover `tenancy_test_u…` accounts, which would drop this one.
+    support::sweep(&url).await;
+    let (_, admin) = support::admin_manager(&url);
+    let admin = admin.unwrap();
+    let user = format!("{PREFIX}u{}", process_key("pct"));
+    let password = "Pw%41x%zz%%9?#@:/";
+    let run = |sql: String| {
+        let admin = admin.clone();
+        async move { admin.query(AssertSqlSafe(sql)).unprepared().await.unwrap() }
+    };
+    run(format!(
+        "CREATE USER '{user}'@'%' IDENTIFIED BY '{password}'"
+    ))
+    .await;
+    // Both helpers' ways in, checked after the account is dropped, so a failure leaves none.
+    let logged_in = login(&url, &user, password, "information_schema").await;
+    let native_ok =
+        match <laravel::db::sqlx::MySqlConnection as laravel::db::sqlx::Connection>::connect(
+            &support::url_logging_in(&url, "information_schema", &user, password),
+        )
+        .await
+        {
+            Ok(connection) => {
+                let _ = laravel::db::sqlx::Connection::close(connection).await;
+                Ok(())
+            }
+            Err(error) => Err(error.to_string()),
+        };
+    run(format!("DROP USER '{user}'@'%'")).await;
+    admin.close().await;
+    logged_in.unwrap();
+    native_ok.unwrap();
 }

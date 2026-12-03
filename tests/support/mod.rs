@@ -292,6 +292,26 @@ pub fn database_builder_on(
         })
 }
 
+/// `url` for `database`, logging in as `user` with `password`. Every byte of the password but
+/// letters and digits is percent-encoded: `Url::set_password` leaves `%` as it is and the driver
+/// decodes the URL, so a server-generated MySQL password holding `%41` would arrive as another
+/// password, and be refused. The package does the same (`connections::with_credentials`).
+pub fn url_logging_in(url: &str, database: &str, user: &str, password: &str) -> String {
+    use std::fmt::Write as _;
+    let encoded = password.bytes().fold(String::new(), |mut encoded, byte| {
+        if byte.is_ascii_alphanumeric() {
+            encoded.push(char::from(byte));
+        } else {
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+        encoded
+    });
+    let mut parsed = url::Url::parse(&with_database_name(url, database)).unwrap();
+    parsed.set_username(user).unwrap();
+    parsed.set_password(Some(&encoded)).unwrap();
+    parsed.into()
+}
+
 /// `url` with its database replaced by `database`. On SQLite, the URL of `database.sqlite` in
 /// this process's directory.
 pub fn with_database_name(url: &str, database: &str) -> String {

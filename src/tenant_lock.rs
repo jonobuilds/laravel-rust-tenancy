@@ -192,6 +192,55 @@ fn missing_table(error: &laravel::Error) -> laravel::Error {
     }
 }
 
+/// With per-tenant database accounts on, fail unless the central lock table exists: an install
+/// upgraded to 0.1.0-beta.7 that hasn't run `migrate` serves no tenant, and makes or drops no
+/// tenant's database or account, rather than serve tenants while every account change fails, or
+/// drop a tenant's database and then fail to drop its account. One query on the central
+/// connection, run when a tenant connection is registered (a tenant's first request in a
+/// process, and again only after its registration is replaced: evicted while idle, forgotten
+/// after a failed check or a drop), never on the requests that reuse it or at revalidation; and
+/// once before each provisioning or deprovisioning.
+pub(crate) async fn require_table(config: &crate::TenancyConfig) -> laravel::Result<()> {
+    let mysql = crate::provisioning::uses_mysql_users(config)?;
+    let postgres = crate::postgres_roles::enabled(config);
+    if !mysql && !postgres {
+        return Ok(());
+    }
+    require_table_on(postgres).await
+}
+
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+async fn require_table_on(postgres: bool) -> laravel::Result<()> {
+    let checked = central()?
+        .query("SELECT COUNT(*) FROM tenant_database_user_locks WHERE 1 = 0")
+        .scalar::<i64>()
+        .await;
+    let Err(error) = checked else {
+        return Ok(());
+    };
+    let reason = format!(
+        "{}. Until it exists, tenants are refused, and no tenant's database or account is made \
+         or dropped",
+        missing_table(&error)
+    );
+    Err(if postgres {
+        crate::TenancyError::PostgresTenantRoles { reason }
+    } else {
+        crate::TenancyError::MySqlTenantUsers { reason }
+    }
+    .into_error())
+}
+
+/// Without PostgreSQL or MySQL, per-tenant accounts can't be on.
+#[cfg(not(any(feature = "postgres", feature = "mysql")))]
+#[allow(
+    clippy::unused_async,
+    reason = "without PostgreSQL or MySQL there's no table to check"
+)]
+async fn require_table_on(_postgres: bool) -> laravel::Result<()> {
+    Ok(())
+}
+
 /// Take the central lock `name`, waiting at most
 /// [`migration_lock_timeout`](crate::TenancyConfig::migration_lock_timeout).
 #[cfg_attr(

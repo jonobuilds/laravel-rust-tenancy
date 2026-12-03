@@ -33,7 +33,7 @@ It needs **PostgreSQL 16 or later**: below 16 the application refuses to boot wi
 
 1. **Give the template connection's role `CREATEROLE`**, as a superuser: `ALTER ROLE app CREATEROLE;`. It keeps `CREATEDB`, and needn't be a superuser. Boot checks both.
 2. **Move request-time DDL into tenant migrations.** Requests then log in as the tenant's role, which owns no table: `CREATE`, `ALTER` and `DROP TABLE` from a request fail. Tenant migrations run as the admin account, and seeders as the tenant's role. If tenant code creates temporary tables, set `tenant_temporary_tables = true`.
-3. **Register `mysql_users::migrations()`** (the central `tenant_database_users` and `tenant_database_user_locks` tables), set `tenant_database_users = true`, deploy, and run `migrate`.
+3. **Register `mysql_users::migrations()`** (the central `tenant_database_users` and `tenant_database_user_locks` tables), set `tenant_database_users = true`, deploy, and run `migrate`. Until `tenant_database_user_locks` exists, tenants are refused with `PostgresTenantRoles`, saying to run `migrate`.
 4. **Give existing tenants their roles**, straight after deploying, since until then their requests are refused with `PostgresTenantRoles`:
 
    ```bash
@@ -50,7 +50,7 @@ To turn it off again, set it to `false`: tenant connections use the template's r
 
 ### Per-tenant MySQL users
 
-- **Run `migrate`** after upgrading: `mysql_users::migrations()` adds the central `tenant_database_user_locks` table. With per-tenant users on, tenant migrations and account changes lock a row in it instead of `GET_LOCK`, which any account could take. Until it exists they fail, saying to run `migrate`.
+- **Run `migrate`** after upgrading: `mysql_users::migrations()` adds the central `tenant_database_user_locks` table. With per-tenant users on, tenant migrations and account changes lock a row in it instead of `GET_LOCK`, which any account could take. **Until it exists, tenants are refused**: a tenant connection, provisioning, deprovisioning, tenant migrations and `tenants:db-users` fail with `MySqlTenantUsers`, saying to run `migrate`, and nothing is made or dropped. Deploy and run `migrate` together.
 - **`tenants:db-users --rotate` no longer discards a password the server rejects.** It refuses, changing nothing, and names `--rotate --repair`, which does what `--rotate` did. To recover an account the package locked, use `--rotate --repair`. An account that accepts an empty password is still closed by plain `--rotate`.
 
 ## Upgrading to 0.1.0-beta.6

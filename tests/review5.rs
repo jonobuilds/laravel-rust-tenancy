@@ -1489,11 +1489,10 @@ async fn credentials(key: &str) -> (String, String) {
 
 /// A connection to `database` as `user`, outside the package.
 fn connect_as(url: &str, user: &str, password: &str, database: &str) -> laravel::db::AnyConnection {
-    let mut parsed = url::Url::parse(&with_database_name(url, database)).unwrap();
-    parsed.set_username(user).unwrap();
-    parsed.set_password(Some(password)).unwrap();
     laravel::db::manager()
-        .connect(ConnectionConfig::new(parsed.to_string()))
+        .connect(ConnectionConfig::new(support::url_logging_in(
+            url, database, user, password,
+        )))
         .unwrap()
 }
 

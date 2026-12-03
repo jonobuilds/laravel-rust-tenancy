@@ -10,6 +10,8 @@ What's planned, and the [known limits](/project/known-limits) each step closes. 
 ## 0.2: isolation the database enforces
 
 - **Row-level security on PostgreSQL**, for single-database mode. Each tenant transaction starts with `SELECT set_config('app.tenant_id', $1, true)`, with the key bound, and tenant tables carry `FORCE ROW LEVEL SECURITY` policies on it. The database then refuses another tenant's rows, whatever SQL reaches it. It replaces the single-database write guard on PostgreSQL. See [Row-level security in 0.2](/project/known-limits#row-level-security-in-0-2-postgresql-only).
+- **A per-tenant owner role on PostgreSQL**, beside row-level security, which revisits ownership too. With [a role per tenant](/database/postgresql#a-postgresql-role-per-tenant), what tenant migrations create would belong to a `NOLOGIN` role of the tenant's own instead of the admin account, so a `SECURITY DEFINER` routine runs with no more than that tenant's own privileges. The [unpinned-routine check](/database/postgresql#functions-that-run-as-the-admin-account) stays beside it. See [Known limits](/project/known-limits).
+- **Opaque tenant database names**: a database name that doesn't carry the tenant's key, so [listing the server's databases](/database/postgresql#what-every-tenant-role-can-see) doesn't list every tenant's key.
 - **`tenants:run`**, running another command for each tenant.
 
 On MySQL and SQLite in single-database mode, and on SQLite in database per tenant, no database-enforced isolation is planned.

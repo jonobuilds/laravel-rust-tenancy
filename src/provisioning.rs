@@ -672,6 +672,13 @@ async fn write_start(
     }
 }
 
+/// Before provisioning or deprovisioning `database`: refused when it's protected, or when
+/// per-tenant accounts are on and the central lock table is missing.
+async fn may_change(config: &crate::TenancyConfig, database: &str) -> laravel::Result<()> {
+    Box::pin(crate::protected::refuse(config, database)).await?;
+    crate::tenant_lock::require_table(config).await
+}
+
 /// Provision `tenant`: see [`Tenants::provision`](crate::Tenants::provision).
 pub(crate) async fn provision(
     tenant: &TenantEntry,
@@ -694,7 +701,7 @@ pub(crate) async fn provision_keeping(
     require_database_mode(operation)?;
     let config = with_config(Clone::clone)?;
     let database = crate::driver::database_name(&config, tenant.key())?;
-    Box::pin(crate::protected::refuse(&config, &database)).await?;
+    Box::pin(may_change(&config, &database)).await?;
     let owner = Owner {
         key: tenant.key().clone(),
         database: database.clone(),
@@ -1268,7 +1275,7 @@ pub(crate) async fn drop_database(
     require_database_mode(operation)?;
     let config = with_config(Clone::clone)?;
     let database = crate::driver::database_name(&config, key)?;
-    Box::pin(crate::protected::refuse(&config, &database)).await?;
+    Box::pin(may_change(&config, &database)).await?;
     let manager = AnyDatabaseManager::from_config()?;
 
     // Clear the stored identity before anything is dropped: every process refuses the tenant
