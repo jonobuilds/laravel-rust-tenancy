@@ -1,4 +1,4 @@
-# Running commands and code for tenants
+# Running commands, code and scheduled tasks for tenants
 
 `tenants:run` runs one of your application's own console commands as each selected tenant, inside the same tenant scope a request for that tenant gets: in database-per-tenant mode the tenant's connection is the default, and in single-database mode tenant-scoped models and helpers see the tenant's key.
 
@@ -76,17 +76,53 @@ async fn prune_every_tenant(tenants: Inject<Tenants>) -> laravel::Result<()> {
             Ok(())
         })
         .await?;
-    for (key, result) in results {
-        if let Err(error) = result {
-            tracing::error!("{key}: {error}");
-        }
+    for (key, error) in results.failed() {
+        tracing::error!("{key}: {error}");
     }
     Ok(())
 }
 ```
 
 - **Every tenant, in key order**, read `chunk` at a time. The closure gets the tenant's key and runs inside `TenantEntry::run`: in database-per-tenant mode the tenant's connection is the default; in single-database mode tenant models and helpers see the tenant.
-- **Results**: a `(TenantKey, Result)` for every tenant, in key order. A tenant whose scope can't be entered (one that isn't ready, or whose database doesn't carry its stored identity) gets that error and its closure doesn't run. One tenant's error never stops the others.
+- **Results**: `TenantResults`, a `(TenantKey, Result)` for every tenant in key order, with `succeeded()`, `failed()` and `into_result()`, which logs each failure with its tenant and returns `TenantsFailed` naming the tenants that failed. A tenant whose scope can't be entered (one that isn't ready, or whose database doesn't carry its stored identity) gets that error and its closure doesn't run. One tenant's error never stops the others.
 - **Errors reading tenants** stop the walk: the call returns the error (for example `NotEnumerable`, when the finder has no `chunk`). With `run_each_concurrent`, no further tenant starts, and the error is returned once the running ones finish.
 - **`run_each_concurrent` runs up to its limit at once, in the calling task**, not on other threads, so each tenant's scope stays its own. In database-per-tenant mode, the limit is also how many tenant databases are open at once. While several tenants run, the `tenant` log context value shows whichever scope wrote it last: it's a log label only.
 - **All three drivers and both modes.** Tested on PostgreSQL, MySQL and SQLite, in database-per-tenant and single-database mode.
+
+## Scheduled tasks for tenants
+
+The framework's scheduler runs tasks centrally. Two ways to run one for every tenant:
+
+```rust
+use std::num::NonZeroUsize;
+
+use laravel::container::Inject;
+use laravel_rust_tenancy::Tenants;
+
+// In `Application::configure()`:
+// .with_schedule(|schedule, _config| {
+//     // A registered tenant command, through tenants:run:
+//     schedule.command("tenants:run digest:send").weekly();
+//
+//     // Or a callback, four tenants at a time:
+//     schedule
+//         .call(|tenants: Inject<Tenants>| async move {
+//             tenants
+//                 .run_each_concurrent(
+//                     NonZeroUsize::new(100).unwrap(),
+//                     NonZeroUsize::new(4).unwrap(),
+//                     |_key| prune_old_rows(),
+//                 )
+//                 .await?
+//                 .into_result()
+//         })
+//         .name("prune every tenant")
+//         .daily()
+//         .on_one_runner();
+// })
+```
+
+- **Each tenant's work runs in its scope**, exactly as `tenants:run` and `run_each_concurrent` do above: its own database in database-per-tenant mode, its key in single-database mode.
+- **A failing tenant fails the task, and the others still run.** `tenants:run` exits with 1, and `into_result()` returns `TenantsFailed` after logging each tenant's error, so `schedule:run` reports the task as failed and exits with 1. Without `into_result()`, a callback that returns `Ok(())` hides tenants' failures.
+- **One task for all tenants, not one per tenant.** Overlap and single-runner locks (`without_overlapping`, `on_one_runner`) apply to the whole task. The scheduler's own locks live in the default cache store; with the package's `TenantStore` they're stored under the central segment, because the scheduler runs centrally.
+- Tested on PostgreSQL, MySQL and SQLite, with `schedule:run`.

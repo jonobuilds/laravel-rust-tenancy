@@ -491,7 +491,84 @@ impl Tenants {
 
 /// What [`Tenants::run_each`] and [`Tenants::run_each_concurrent`] report: each tenant's key and
 /// what its work returned, in key order.
-pub type TenantResults = Vec<(TenantKey, laravel::Result<()>)>;
+///
+/// Iterate it for each `(key, result)`, or call [`into_result`](Self::into_result) to fail when
+/// any tenant failed, as a scheduled task should.
+#[derive(Debug, Default)]
+pub struct TenantResults {
+    results: Vec<(TenantKey, laravel::Result<()>)>,
+}
+
+impl TenantResults {
+    /// Each tenant's key and result, in key order.
+    pub fn iter(&self) -> impl Iterator<Item = &(TenantKey, laravel::Result<()>)> {
+        self.results.iter()
+    }
+
+    /// How many tenants ran or were tried.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.results.len()
+    }
+
+    /// Whether there were no tenants.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.results.is_empty()
+    }
+
+    /// The tenants whose work succeeded, in key order.
+    pub fn succeeded(&self) -> impl Iterator<Item = &TenantKey> {
+        self.results
+            .iter()
+            .filter(|(_, result)| result.is_ok())
+            .map(|(key, _)| key)
+    }
+
+    /// The tenants that failed, with their errors, in key order.
+    pub fn failed(&self) -> impl Iterator<Item = (&TenantKey, &laravel::Error)> {
+        self.results
+            .iter()
+            .filter_map(|(key, result)| result.as_ref().err().map(|error| (key, error)))
+    }
+
+    /// `Ok(())` when every tenant succeeded. Otherwise logs each failure, with its tenant, and
+    /// returns [`TenancyError::TenantsFailed`] naming the tenants that failed.
+    ///
+    /// # Errors
+    ///
+    /// [`TenancyError::TenantsFailed`] when any tenant failed.
+    pub fn into_result(self) -> laravel::Result<()> {
+        let mut keys = Vec::new();
+        for (key, error) in self.failed() {
+            tracing::error!(target: "laravel_rust_tenancy", tenant = %key, "{error}");
+            keys.push(key.to_string());
+        }
+        if keys.is_empty() {
+            Ok(())
+        } else {
+            Err(TenancyError::TenantsFailed { keys }.into_error())
+        }
+    }
+}
+
+impl IntoIterator for TenantResults {
+    type Item = (TenantKey, laravel::Result<()>);
+    type IntoIter = std::vec::IntoIter<Self::Item>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.results.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a TenantResults {
+    type Item = &'a (TenantKey, laravel::Result<()>);
+    type IntoIter = std::slice::Iter<'a, (TenantKey, laravel::Result<()>)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.results.iter()
+    }
+}
 
 impl Tenants {
     /// Run `work` as every tenant, one at a time in key order, inside each tenant's scope, and
@@ -542,7 +619,7 @@ impl Tenants {
                 results.push((key, result));
             }
         }
-        Ok(results)
+        Ok(TenantResults { results })
     }
 
     /// [`run_each`](Self::run_each), running up to `limit` tenants' work at once.
@@ -605,7 +682,7 @@ impl Tenants {
             return Err(error);
         }
         results.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
-        Ok(results)
+        Ok(TenantResults { results })
     }
 }
 

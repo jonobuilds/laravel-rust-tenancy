@@ -87,6 +87,13 @@ pub fn configure() -> ApplicationBuilder {
             // Commands `tenants:run` may run for each team.
             app.instance(tenant_commands());
         })
+        .with_schedule(|schedule, _config| {
+            // Every team's project count each morning, run as each team by `tenants:run`.
+            schedule
+                .command("tenants:run projects:count")
+                .name("count every team's projects")
+                .daily_at("06:00");
+        })
         .with_routing(|routing, _config| {
             routing.routes(|route: &mut Router| {
                 // Central routes: only on `localhost`, with tenancy suspended.

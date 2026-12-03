@@ -63,12 +63,8 @@ async fn report(tenants: Inject<Tenants>, console: &mut Console) -> laravel::Res
     for line in lines {
         console.line(line);
     }
-    let mut failed = 0;
-    for (key, result) in results {
-        if let Err(error) = result {
-            failed += 1;
-            console.error(format!("{key}: {error}"));
-        }
+    for (key, error) in results.failed() {
+        console.error(format!("{key}: {error}"));
     }
-    Ok(u8::from(failed > 0))
+    Ok(u8::from(results.failed().next().is_some()))
 }

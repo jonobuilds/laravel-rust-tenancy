@@ -59,6 +59,16 @@ pub enum TenancyError {
         header: &'static str,
     },
 
+    /// Work run for several tenants ([`TenantResults::into_result`]) failed for these tenants.
+    /// Each failure was logged with its tenant. Renders as `500`.
+    ///
+    /// [`TenantResults::into_result`]: crate::TenantResults::into_result
+    #[error("{} tenants failed: {}", keys.len(), keys.join(", "))]
+    TenantsFailed {
+        /// The keys of the tenants that failed, in key order.
+        keys: Vec<String>,
+    },
+
     /// [`QueryResolver`](crate::resolvers::QueryResolver) found its query parameter more than
     /// once in the request's URL, so the package won't choose a tenant. Renders as `400`.
     #[error("the request's URL carries the `{name}` query parameter more than once")]
@@ -702,6 +712,7 @@ impl TenancyError {
             | Self::WrongTenant
             | Self::TenantRowNotFound => StatusCode::NOT_FOUND,
             Self::NoTenant
+            | Self::TenantsFailed { .. }
             | Self::WrongTenantType { .. }
             | Self::NoCentralDomains
             | Self::NotConfigured

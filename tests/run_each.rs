@@ -14,7 +14,9 @@ use std::time::Duration;
 
 use laravel::Application;
 use laravel_rust_tenancy::resolvers::find_with;
-use laravel_rust_tenancy::{Mode, TenancyConfig, TenancyError, TenantKey, Tenants, tenancy};
+use laravel_rust_tenancy::{
+    Mode, TenancyConfig, TenancyError, TenantKey, TenantResults, Tenants, tenancy,
+};
 use support::{
     PREFIX, Team, database_builder, database_builder_on, database_url, process_key,
     unreachable_url, url_or_unreachable, with_database_name, with_keys,
@@ -75,7 +77,7 @@ fn offline_app() -> Application {
     app_with(directory(offline_keys(), None))
 }
 
-fn keys_of(results: &[(TenantKey, laravel::Result<()>)]) -> Vec<String> {
+fn keys_of(results: &TenantResults) -> Vec<String> {
     results.iter().map(|(key, _)| key.to_string()).collect()
 }
 
@@ -123,7 +125,19 @@ async fn one_tenants_error_doesnt_stop_the_others(_app: Application) {
             .map(|(key, _)| key.to_string())
             .collect();
         assert_eq!(failed, ["tenant_02"]);
+        assert_eq!(results.succeeded().count(), 6);
+        let error = results.into_result().unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref(),
+                Some(TenancyError::TenantsFailed { keys }) if keys == &["tenant_02"]
+            ),
+            "{error}"
+        );
     }
+    let all_ok = tenants.run_each(n(2), |_| async { Ok(()) }).await.unwrap();
+    assert_eq!(all_ok.len(), 7);
+    all_ok.into_result().unwrap();
 }
 
 #[laravel::test(app = offline_app)]
