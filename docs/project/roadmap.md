@@ -1,16 +1,11 @@
 # Roadmap
 
-What's planned, and the [known limits](/project/known-limits) each step closes. Nothing here is in a released version yet.
+What's planned, and the [known limits](/project/known-limits) each step closes. Nothing here is in a released version yet. Planned work isn't given a version number until it's released: a release that only re-pins `laravel-rust` can come first and take the next number. See the [changelog](/project/changelog) for what each release contains.
 
-## 0.1.0-beta.4 (in preparation)
-
-- **The database identity on the tenant row**, closing [orphaned databases](/database/creating-and-removing-tenants#orphaned-databases) and the [revalidation window](/database/creating-and-removing-tenants#readiness-is-per-process) for tenants that store it. See [Database identity](/database/database-identity).
-- **A MySQL user per tenant**, making MySQL database-per-tenant mode supported. See [MySQL](/database/mysql#a-mysql-user-per-tenant).
-- [Impersonation](/features/impersonation), [tenant storage](/features/storage), [maintenance mode](/features/maintenance), [seeding and `tenants:migrate-fresh`](/database/seeding-and-fresh), and [tenant URLs](/features/tenant-urls).
-
-## 0.1.0-beta.5
+## Next feature release
 
 - **A compare-and-set identity store**: provisioning stores a new identity on the row only if the row still holds what the run read, so two runs for one tenant can't leave it refused by its own identity (V5-1). See [Two runs for one tenant at once](/database/creating-and-removing-tenants#two-runs-for-one-tenant-at-once).
+- **Accept the new SQLite URL options in the template check**: `journal_mode`, `synchronous` and `busy_timeout`, which `laravel-rust` 0.1.5 applies and which don't change where a connection goes. The check refuses them today, so a template that sets one doesn't boot (see [SQLite](/database/sqlite)).
 
 ## 0.2: isolation the database enforces
 

@@ -2444,7 +2444,7 @@ fn slow_app() -> Application {
 /// make the order certain. The known-limits page says this can happen; it doesn't say how to
 /// recover.
 #[laravel::test(app = slow_app)]
-#[ignore = "V5-1: documented with recovery steps (known limits, lifecycle page); a compare-and-set identity store is planned for 0.1.0-beta.5. Fails on PostgreSQL, MySQL and SQLite"]
+#[ignore = "V5-1: documented with recovery steps (known limits, lifecycle page); a compare-and-set identity store is planned for the next feature release. Fails on PostgreSQL, MySQL and SQLite"]
 async fn v5_1_two_provisioning_runs_leave_a_tenant_refused_by_its_own_identity(app: Application) {
     let Some(url) = database_url("v5_1") else {
         return;

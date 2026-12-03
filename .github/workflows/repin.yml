@@ -82,12 +82,19 @@ jobs:
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
 
+      # Keep this step identical to the one in ci.yml. It drifted once: per-tenant MySQL users
+      # (`mysql_tenant_users`) need `CREATE USER` and `WITH GRANT OPTION`, and the image's binary
+      # logging needs `log_bin_trust_function_creators` for the tests' triggers. Without them the
+      # MySQL job failed on every framework version and opened the re-pin issue for the wrong reason.
       - name: A MySQL user that can only touch tenancy_test_ databases
         if: matrix.driver == 'mysql'
         run: |
           mysql -h 127.0.0.1 -P 3306 -uroot -proot -e "
             CREATE USER 'tenancy'@'%' IDENTIFIED BY 'tenancy';
-            GRANT ALL PRIVILEGES ON \`tenancy\\_test\\_%\`.* TO 'tenancy'@'%';"
+            GRANT ALL PRIVILEGES ON \`tenancy\\_test\\_%\`.* TO 'tenancy'@'%' WITH GRANT OPTION;
+            GRANT CREATE USER ON *.* TO 'tenancy'@'%';
+            SET PERSIST log_bin_trust_function_creators = 1;
+            SHOW GRANTS FOR 'tenancy'@'%';"
 
       - uses: actions/checkout@v7
 

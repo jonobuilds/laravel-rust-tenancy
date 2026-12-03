@@ -12,7 +12,7 @@
 [![CI](https://github.com/jonobuilds/laravel-rust-tenancy/actions/workflows/ci.yml/badge.svg)](https://github.com/jonobuilds/laravel-rust-tenancy/actions/workflows/ci.yml)
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](LICENSE)
 
-An **unofficial** package for [Laravel Rust](https://laravel.com/rust/docs) (`laravel-rust` 0.1.4, beta), not affiliated with or endorsed by Laravel. Each tenant gets its own database, on PostgreSQL, MySQL or SQLite, and everything a request, job or command does for a tenant runs against that database. The package **fails closed**: when no tenant is set, or the tenant and the connection disagree, tenant work errors instead of running unscoped or against the central database.
+An **unofficial** package for [Laravel Rust](https://laravel.com/rust/docs) (`laravel-rust` 0.1.5, beta), not affiliated with or endorsed by Laravel. Each tenant gets its own database, on PostgreSQL, MySQL or SQLite, and everything a request, job or command does for a tenant runs against that database. The package **fails closed**: when no tenant is set, or the tenant and the connection disagree, tenant work errors instead of running unscoped or against the central database.
 
 **Documentation: [jonobuilds.github.io/laravel-rust-tenancy](https://jonobuilds.github.io/laravel-rust-tenancy/)**
 
@@ -28,13 +28,14 @@ An **unofficial** package for [Laravel Rust](https://laravel.com/rust/docs) (`la
 ## Requirements
 
 - Rust 1.99 or newer
-- `laravel-rust` `=0.1.4`
+- `laravel-rust` `=0.1.5`
 - PostgreSQL, MySQL (8.4 is tested; not MariaDB) or SQLite, through the `postgres` (default), `mysql` or `sqlite` feature
 
 Each release of `laravel-rust-tenancy` supports exactly one `laravel-rust` version, and pins it with `=`. The package relies on a few hidden framework APIs and on framework behaviour that can change in a patch release while Laravel Rust is in beta, so a version it hasn't been checked against isn't allowed to build.
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.1.0-beta.5 | 0.1.5 |
 | 0.1.0-beta.4 | 0.1.4 |
 | 0.1.0-beta.3 | 0.1.4 |
 | 0.1.0-beta.2 | 0.1.4 |
@@ -46,8 +47,8 @@ Each release of `laravel-rust-tenancy` supports exactly one `laravel-rust` versi
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "=0.1.4", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.1.0-beta.4"
+laravel = { package = "laravel-rust", version = "=0.1.5", default-features = false, features = ["database-postgres"] }
+laravel-rust-tenancy = "0.1.0-beta.5"
 ```
 
 For MySQL or SQLite, use the framework's `database-mysql` or `database-sqlite` feature, and this package's `mysql` or `sqlite` feature with `default-features = false`.

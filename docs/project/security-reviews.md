@@ -4,6 +4,8 @@ The package was reviewed three times before its first release, a fourth time bef
 
 **0.1.0-beta.4 was reviewed by REVIEW-5**, which covered its seven features: the database identity, per-tenant MySQL users, impersonation, tenant storage, maintenance mode, `tenants:seed` and `tenants:migrate-fresh`, and tenant URLs. Its findings were fixed or documented before release, and the fixes verified: see [Fifth review](#fifth-review) and [its verification](#verification-of-the-fifth-review-s-fixes).
 
+**0.1.0-beta.5 wasn't reviewed again.** It changes no package code: it pins `laravel-rust` 0.1.5, whose changes were compared file by file against what the package relies on (NOTES.md, "Re-pin to 0.1.5").
+
 The full reviews, with every finding, its evidence and the author's record of each fix, are in the repository:
 
 | Review | Reviewed | Reviewer | Evidence |
@@ -29,6 +31,8 @@ Eight findings (R2-1 to R2-8), two high, both in database-per-tenant mode. **The
 The reviewer's verdict was not to publish as it stood, and to keep single-database mode behind its experimental warning.
 
 **Outcome:** the scope became one value, the key with its connection, and every tenant helper checks it through `tenancy::checked_key()` (fails closed with `ScopeConnectionMismatch`). `tenancy::stream` re-enters the scope for streamed bodies. The single-database write guard became an allowlist. The central-connection rule and `tenants:doctor` were added. Host normalisation, tenant-bound signed URLs, lowercase-only keys and the default-cache boot check followed from its other findings and suspicions.
+
+**Fixed upstream in `laravel-rust` 0.1.5:** the framework itself now refuses a `truncate` on a query with a filter, join, `having`, order, limit or offset ([laravel/rust-framework#423](https://github.com/laravel/rust-framework/pull/423)), so a scoped `truncate` no longer empties the whole table in any application. The package keeps its own refusal as a second layer: in single-database mode it still refuses `truncate` and raw `TRUNCATE` on a tenant table inside a tenant scope, which the framework allows for an unfiltered query. R2-4's test passes either way.
 
 ## Third review
 
@@ -97,7 +101,7 @@ A check of the fixes, not a new review. Of the nine findings, eight were closed 
 | Finding | Severity | Status in 0.1.0-beta.4 |
 |---|---|---|
 | **V5-2**: rotating one tenant's MySQL password three or more times in one process stored a password that didn't work, then left the account accepting an **empty password** (MySQL with `mysql_tenant_users`; introduced by the fix for R5-8) | Medium | **Fixed.** The rotation ran through a cached prepared statement, and MySQL 9.7.4 mishandles a re-executed prepared `ALTER USER … IDENTIFIED BY RANDOM PASSWORD RETAIN CURRENT PASSWORD`, as the `mysql` client alone shows (9.7.4 and 8.4.13 alike). Account statements are now sent as text and never prepared; a new password is logged in with, and an empty one tried, before it's stored, and the account is locked if either check fails; a rotation whose password can't be stored gives the account back the stored one; after any failed account statement the account is checked for an empty password and locked if it accepts one; and `tenants:doctor` lists tenants with a missing or empty credential. See [MySQL](/database/mysql#a-mysql-user-per-tenant). Its test rotates one tenant ten times in one process |
-| V5-1: two provisioning runs for one tenant at once can leave it refused by its own identity | Low | **Documented**, with recovery steps, in [Two runs for one tenant at once](/database/creating-and-removing-tenants#two-runs-for-one-tenant-at-once) and [Known limits](/project/known-limits). It fails closed. A compare-and-set identity store is planned for 0.1.0-beta.5 |
+| V5-1: two provisioning runs for one tenant at once can leave it refused by its own identity | Low | **Documented**, with recovery steps, in [Two runs for one tenant at once](/database/creating-and-removing-tenants#two-runs-for-one-tenant-at-once) and [Known limits](/project/known-limits). It fails closed. A compare-and-set identity store is planned for the next feature release |
 
 It also asked for three changes, all made: `tenants:record-identity` gained `--dry-run` and now says whether it recorded the identity a marker carried or wrote a new one; new identities come from `laravel::str::random`, the operating system's secure generator, rather than the standard library's hasher; and the [impersonation page](/features/impersonation#the-tenant-scope-refusal-catches-mistakes-not-deliberate-code) now says that tenant-scoped code can still create a token through `tenancy::central`, because the refusal exists to catch mistakes, not to stop deliberate code.
 

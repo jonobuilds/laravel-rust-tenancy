@@ -76,7 +76,7 @@ In single-database mode there are no tenant databases, and `provision`, `resume_
 
 ### Two runs for one tenant at once
 
-Runs for one tenant take turns on its migration lock, but a tenant that [stores its database identity](/database/database-identity) stores a new identity on its row **before** it creates the database, outside the lock. Two runs started together for a tenant with no database (a signup route and a `ProvisionTenant` job, say) can, rarely, leave the row holding the losing run's identity: the loser's write lands after the winner has created the database, written its marker and stored its own identity. The tenant is ready, and refused on every path with `DatabaseIdentityMismatch`, `tenants:record-identity` included, which reports that a different identity is stored. It fails closed: no other tenant is served anything. A compare-and-set store is planned for 0.1.0-beta.5 (V5-1 on [Security reviews](/project/security-reviews)).
+Runs for one tenant take turns on its migration lock, but a tenant that [stores its database identity](/database/database-identity) stores a new identity on its row **before** it creates the database, outside the lock. Two runs started together for a tenant with no database (a signup route and a `ProvisionTenant` job, say) can, rarely, leave the row holding the losing run's identity: the loser's write lands after the winner has created the database, written its marker and stored its own identity. The tenant is ready, and refused on every path with `DatabaseIdentityMismatch`, `tenants:record-identity` included, which reports that a different identity is stored. It fails closed: no other tenant is served anything. A compare-and-set store is planned for the next feature release (V5-1 on [Security reviews](/project/security-reviews)).
 
 To recover, either:
 
@@ -179,7 +179,7 @@ The commands work on tenants the finder knows, so they continue with existing da
 Applications that don't want their own tenant model can enable the **`default-tenant`** feature. It adds a central `tenants` table (`id`, a unique `key`, `name`, timestamps), its migration, the `TenantRecord` model and the `TenantRecords` finder. Optionally, a `tenant_domains` table plugs into `DomainResolver`. Both tables are central, and work on every driver and in both modes.
 
 ```toml
-laravel-rust-tenancy = { version = "0.1.0-beta.4", features = ["default-tenant"] }
+laravel-rust-tenancy = { version = "0.1.0-beta.5", features = ["default-tenant"] }
 ```
 
 ```rust

@@ -1162,6 +1162,45 @@ async fn r2_4_truncating_a_tenant_scoped_query_leaves_other_tenants_rows(_app: A
     .await;
 }
 
+fn truncate_layers_app() -> Application {
+    single_app_for("trunc2")
+}
+
+/// Since `laravel-rust` 0.1.5 the framework refuses a `truncate` that chooses rows
+/// (laravel/rust-framework#423), so R2-4's scoped `truncate` stops there, before the package's
+/// guard sees it. The guard stays as the second layer: an unfiltered `truncate` passes the
+/// framework, and the guard refuses it.
+#[laravel::test(app = truncate_layers_app)]
+async fn r2_4_the_guard_still_refuses_a_truncate_the_framework_allows(_app: Application) {
+    with_posts("trunc2", async {
+        let filtered = Box::pin(tenancy::run(&team(B), async {
+            Post::for_tenant()?.truncate().await
+        }))
+        .await
+        .unwrap();
+        assert!(
+            outcome(&filtered).contains("`truncate` deletes every row"),
+            "a filtered truncate wasn't refused by the framework: {}",
+            outcome(&filtered)
+        );
+
+        let unfiltered = Box::pin(tenancy::run(&team(B), async {
+            laravel::db::table("posts").truncate().await
+        }))
+        .await
+        .unwrap();
+        assert!(
+            is_refused(&unfiltered),
+            "an unfiltered truncate in tenant B's scope returned {}",
+            outcome(&unfiltered)
+        );
+
+        let left = posts().await;
+        assert_eq!(left.len(), 2, "rows were removed: {left:?}");
+    })
+    .await;
+}
+
 fn multiline_app() -> Application {
     single_app_for("multi")
 }
