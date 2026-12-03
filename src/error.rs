@@ -648,6 +648,33 @@ pub enum TenancyError {
         key: String,
     },
 
+    /// A resource-syncing function ([`syncing`](crate::syncing)) was called inside a tenant scope.
+    /// They choose their tenants themselves, so tenant code can't write into other tenants by
+    /// mistake. Renders as `500`: it's a mistake in the application.
+    #[error(
+        "resource syncing runs from central code only; this call ran inside tenant `{scope}`'s scope"
+    )]
+    SyncInTenantScope {
+        /// The tenant whose scope the call ran in.
+        scope: String,
+    },
+
+    /// A synced resource has no central row with this global id, so there's nothing to copy.
+    #[error("synced resource `{resource}` has no central row `{global_id}`")]
+    SyncedResourceNotFound {
+        /// The resource's name.
+        resource: String,
+        /// The global id looked for.
+        global_id: String,
+    },
+
+    /// The tenant directory doesn't know this tenant.
+    #[error("no such tenant `{key}`")]
+    NoSuchTenant {
+        /// The key looked for.
+        key: String,
+    },
+
     /// Tenant migrations waited
     /// [`migration_lock_timeout`](crate::TenancyConfig::migration_lock_timeout) for the tenant's
     /// migration lock and didn't get it: another migration of the tenant is still running, or
@@ -717,6 +744,8 @@ impl TenancyError {
             }
             Self::InvalidKey { .. }
             | Self::ReservedKey { .. }
+            | Self::SyncedResourceNotFound { .. }
+            | Self::NoSuchTenant { .. }
             | Self::TenantNotFound
             | Self::WrongDomain
             | Self::WrongTenant
@@ -757,6 +786,7 @@ impl TenancyError {
             | Self::ChunkOutOfOrder { .. }
             | Self::FinderReturnedOtherTenant { .. }
             | Self::ImpersonationInTenantScope { .. }
+            | Self::SyncInTenantScope { .. }
             | Self::NotPostgres { .. }
             | Self::WrongDriver { .. }
             | Self::MixedDrivers { .. }

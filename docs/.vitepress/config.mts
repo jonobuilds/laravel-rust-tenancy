@@ -76,6 +76,7 @@ export default defineConfig({
           { text: 'Tenant storage', link: '/features/storage' },
           { text: 'Maintenance mode', link: '/features/maintenance' },
           { text: 'Backing up and restoring tenants', link: '/features/backups' },
+          { text: 'Syncing central rows into tenants', link: '/features/resource-syncing' },
           { text: 'Commands, code and schedules for tenants', link: '/features/running-commands' },
           { text: 'Custom domains', link: '/features/custom-domains' },
           { text: 'Testing', link: '/features/testing' },

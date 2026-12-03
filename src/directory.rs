@@ -500,6 +500,12 @@ pub struct TenantResults {
 }
 
 impl TenantResults {
+    /// Results gathered elsewhere in the crate, put in key order.
+    pub(crate) fn from_results(mut results: Vec<(TenantKey, laravel::Result<()>)>) -> Self {
+        results.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
+        Self { results }
+    }
+
     /// Each tenant's key and result, in key order.
     pub fn iter(&self) -> impl Iterator<Item = &(TenantKey, laravel::Result<()>)> {
         self.results.iter()
