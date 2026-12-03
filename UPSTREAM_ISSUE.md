@@ -6,7 +6,7 @@ Target: https://github.com/laravel/rust-framework (the `repository` in `laravel-
 
 **Title:** Export `Migrator` so packages can run their own migration set on a named connection
 
-**Version:** `laravel-rust` 0.1.2 to 0.1.5 (the code this concerns is unchanged)
+**Version:** `laravel-rust` 0.1.2 to 0.1.6 (the code this concerns is unchanged)
 
 ### What I'm trying to do
 
@@ -53,7 +53,7 @@ Target: https://github.com/laravel/rust-framework
 
 **Title:** Let job middleware run before model fields are restored, or let a job opt out of model restoring
 
-**Version:** `laravel-rust` 0.1.2 to 0.1.5 (the code this concerns is unchanged)
+**Version:** `laravel-rust` 0.1.2 to 0.1.6 (the code this concerns is unchanged)
 
 ### What I'm trying to do
 
@@ -91,7 +91,7 @@ Target: https://github.com/laravel/rust-framework
 
 **Title:** Let a cache driver wrap a configured store (for per-tenant key segments)
 
-**Version:** `laravel-rust` 0.1.2 to 0.1.5 (the code this concerns is unchanged)
+**Version:** `laravel-rust` 0.1.2 to 0.1.6 (the code this concerns is unchanged)
 
 ### What I'm trying to do
 
@@ -118,7 +118,7 @@ Target: https://github.com/laravel/rust-framework
 
 **Title:** Run job middleware around `failed` hooks and batch/chain callbacks, or give them a hook
 
-**Version:** `laravel-rust` 0.1.2 to 0.1.5 (the code this concerns is unchanged)
+**Version:** `laravel-rust` 0.1.2 to 0.1.6 (the code this concerns is unchanged)
 
 ### What I'm trying to do
 
@@ -147,7 +147,7 @@ Target: https://github.com/laravel/rust-framework
 
 **Title:** Let queued mail and notifications carry job middleware (or a payload extension)
 
-**Version:** `laravel-rust` 0.1.2 to 0.1.5 (the code this concerns is unchanged)
+**Version:** `laravel-rust` 0.1.2 to 0.1.6 (the code this concerns is unchanged)
 
 ### What I'm trying to do
 
@@ -208,7 +208,7 @@ Target: https://github.com/laravel/rust-framework
 
 **Title:** Sign a URL for a host other than the request's or `APP_URL`'s
 
-**Version:** `laravel-rust` 0.1.4 and 0.1.5 (`laravel-rust-http`, `src/routing/signed.rs`: `sign_route`, `sign_path`)
+**Version:** `laravel-rust` 0.1.4 to 0.1.6 (`laravel-rust-http`, `src/routing/signed.rs`: `sign_route`, `sign_path`)
 
 ### What I'm trying to do
 
@@ -327,7 +327,7 @@ Target: https://github.com/laravel/rust-framework
 
 **Title:** A per-scope configuration override, like `db::using_connection` for the default connection
 
-**Version:** `laravel-rust` 0.1.5
+**Version:** `laravel-rust` 0.1.5 and 0.1.6
 
 ### What I'm trying to do
 

@@ -4,6 +4,20 @@ All notable changes to `laravel-rust-tenancy` are recorded here. The format foll
 
 ## [Unreleased]
 
+## [0.1.0-beta.10] - 2026-12-03
+
+Pins `laravel-rust` `=0.1.6` ([crate](https://crates.io/crates/laravel-rust/0.1.6)). **No package code changed**: the library is built and tested against the new framework version unchanged. Besides the pin, the version and the version tables, only comments and docs that name the current framework version changed. Requires `laravel-rust` `=0.1.6`.
+
+### Changed
+
+- **Requires `laravel-rust` `=0.1.6`** (was `=0.1.5`).
+
+### Repository
+
+- **The re-pin script bumps every pin.** `scripts/repin_bump.py` bumped only the first `laravel-rust` pin in `Cargo.toml`, missing the dev-dependency added in 0.1.0-beta.8, so the daily workflow's pull request wouldn't have built. It now bumps every pin and refuses if one is left, also updates the database and testing pages' install snippets, and links the crate rather than guessing a GitHub release page when none is given.
+- NOTES.md records the file-by-file comparison of 0.1.5 and 0.1.6: nothing the package relies on changed, and nothing the upstream drafts ask for landed.
+
+
 ## [0.1.0-beta.9] - 2026-12-03
 
 New features, outside the database and isolation code: a primary domain for the default tenant model, a session cookie per tenant, and resource syncing, which is experimental. **Run `migrate`** for the `primary_domain` column and, if you use syncing, the `tenant_resources` table. Still requires `laravel-rust` `=0.1.5` and Rust 1.99. See the upgrade guide (`UPGRADE.md`).

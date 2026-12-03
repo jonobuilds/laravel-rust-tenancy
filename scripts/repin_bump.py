@@ -107,17 +107,26 @@ def main() -> int:
     has_unreleased = pending is not None and pending.strip() != ""
     version = current if has_unreleased else next_version(current)
 
-    release = args.release_url or f"https://github.com/laravel/rust-framework/releases/tag/v{new}"
     crate = f"https://crates.io/crates/laravel-rust/{new}"
+    # Without a release URL, link the crate only: a guessed release page may not exist.
+    links = f"[release]({args.release_url}), [crate]({crate})" if args.release_url else f"[crate]({crate})"
 
     # The pin, wherever the current one is written.
-    files["Cargo.toml"] = PIN.sub(f'version = "={new}", package = "laravel-rust"', cargo, count=1)
+    # Every pin in Cargo.toml: the dependency, and the dev-dependency that writes `package` first.
+    cargo = PIN.sub(f'version = "={new}", package = "laravel-rust"', cargo)
+    cargo = PIN_SNIPPET.sub(lambda m: f"{m.group(1)}={new}{m.group(3)}", cargo)
+    if f'"={old}"' in cargo:
+        raise Refused(f"Cargo.toml: a laravel-rust pin `={old}` is written in a form this script doesn't know")
+    files["Cargo.toml"] = cargo
     for name in [
         "examples/saas/Cargo.toml",
         "README.md",
         "docs/guide/installation.md",
         "docs/guide/quick-start.md",
         "docs/reference/version-pairing.md",
+        "docs/database/mysql.md",
+        "docs/database/postgresql.md",
+        "docs/database/sqlite.md",
     ]:
         text = read(name)
         changed = PIN_SNIPPET.sub(lambda m: f"{m.group(1)}={new}{m.group(3)}", text)
@@ -128,7 +137,16 @@ def main() -> int:
     # The package's own version.
     if version != current:
         files["Cargo.toml"] = PACKAGE_VERSION.sub(f'version = "{version}"', files["Cargo.toml"], count=1)
-        for name in ["README.md", "docs/guide/installation.md", "docs/guide/quick-start.md"]:
+        for name in [
+            "README.md",
+            "docs/guide/installation.md",
+            "docs/guide/quick-start.md",
+            "docs/database/mysql.md",
+            "docs/database/postgresql.md",
+            "docs/database/sqlite.md",
+            "docs/database/creating-and-removing-tenants.md",
+            "docs/features/testing.md",
+        ]:
             files[name] = read(name).replace(f'"{current}"', f'"{version}"')
         config = read("docs/.vitepress/config.mts")
         if f"'{current}'" not in config:
@@ -145,7 +163,7 @@ def main() -> int:
         files[name] = insert_table_row(read(name), row, name)
 
     note = (
-        f"Pins `laravel-rust` `={new}` ([release]({release}), [crate]({crate})). "
+        f"Pins `laravel-rust` `={new}` ({links}). "
         "**No package code changed**: the library is built and tested against the new framework "
         "version unchanged. The only edits are the pin, the version and the version tables."
     )
@@ -159,7 +177,7 @@ def main() -> int:
         )
         upgrade_section = None
     else:
-        first_release = re.search(r"^## \[", changelog, re.M)
+        first_release = re.search(r"^## \[(?!Unreleased\])", changelog, re.M)
         if not first_release:
             raise Refused("CHANGELOG.md: no release heading")
         entry = (
@@ -190,7 +208,7 @@ def main() -> int:
     print(f"new={new}")
     print(f"version={version}")
     print(f"version_bumped={'false' if version == current else 'true'}")
-    print(f"release_url={release}")
+    print(f"release_url={args.release_url}")
     return 0
 
 
