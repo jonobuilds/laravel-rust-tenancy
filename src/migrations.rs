@@ -193,8 +193,10 @@ impl TenantMigrations {
         mut starting: impl FnMut(&str) + Send,
     ) -> laravel::Result<Vec<&'static str>> {
         let connection = connection.clone().outside_transaction();
-        let lock = lock::Lock::acquire(&connection).await?;
-        let result = self.run_pending(&connection, &mut starting).await;
+        let mut lock = lock::Lock::acquire(&connection).await?;
+        let result = self
+            .run_pending(&connection, &mut lock, &mut starting)
+            .await;
         let released = lock.release().await;
 
         let ran = result?;
@@ -202,9 +204,13 @@ impl TenantMigrations {
         Ok(ran)
     }
 
+    /// Run the pending migrations under `lock`, which is checked before each one and after the
+    /// last: a run whose lock was lost (its session ended, by `idle_session_timeout` or an
+    /// administrator, say) stops there and says so, since another run may then be running too.
     pub(crate) async fn run_pending(
         &self,
         connection: &AnyConnection,
+        lock: &mut lock::Lock,
         starting: &mut (impl FnMut(&str) + Send),
     ) -> laravel::Result<Vec<&'static str>> {
         let dialect = Dialect::of(connection.driver())?;
@@ -228,6 +234,7 @@ impl TenantMigrations {
             .iter()
             .filter(|(name, _)| !ran.contains_key(**name))
         {
+            lock.check(Some(name)).await?;
             starting(name);
             let result = match dialect {
                 Dialect::MySql => run_recorded(connection, name, step, batch).await,
@@ -244,6 +251,9 @@ impl TenantMigrations {
             };
             result.map_err(|error| error.context(format!("tenant migration `{name}` failed")))?;
             applied.push(name);
+        }
+        if !applied.is_empty() {
+            lock.check(None).await?;
         }
 
         Ok(applied)
@@ -550,6 +560,77 @@ pub(crate) mod lock {
             }
         }
 
+        /// Fail unless the lock is still held: its session is alive, and on PostgreSQL with
+        /// per-tenant roles its transaction too. `next` is the migration about to run, or `None`
+        /// after the last.
+        #[cfg_attr(
+            not(any(feature = "postgres", feature = "mysql")),
+            allow(
+                clippy::unused_async,
+                clippy::unused_async_trait_impl,
+                reason = "SQLite's lock lasts as long as its connection, which nothing else ends"
+            )
+        )]
+        pub(crate) async fn check(&mut self, next: Option<&str>) -> laravel::Result<()> {
+            #[cfg(any(feature = "postgres", feature = "mysql"))]
+            use laravel::db::sqlx;
+            let held: Result<(), String> = match self {
+                #[cfg(feature = "postgres")]
+                Self::Postgres(connection) => sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_locks WHERE locktype = 'advisory' \
+                     AND pid = pg_catalog.pg_backend_pid() AND granted \
+                     AND database = (SELECT oid FROM pg_catalog.pg_database \
+                       WHERE datname = current_database()) \
+                     AND ((classid::bigint << 32) | objid::bigint) = $1)",
+                )
+                .bind(super::LOCK_KEY)
+                .persistent(false)
+                .fetch_one(connection)
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|held| held.then_some(()).ok_or_else(|| "it isn't held".to_owned())),
+                #[cfg(feature = "postgres")]
+                Self::PostgresTable(connection) => sqlx::query("SELECT 1")
+                    .persistent(false)
+                    .execute(connection)
+                    .await
+                    .map(drop)
+                    .map_err(|error| error.to_string()),
+                #[cfg(feature = "mysql")]
+                Self::MySql(connection) => {
+                    sqlx::query_scalar::<_, Option<i64>>(sqlx::AssertSqlSafe(format!(
+                        "SELECT IS_USED_LOCK({MYSQL_LOCK_NAME}) = CONNECTION_ID()"
+                    )))
+                    .fetch_one(connection)
+                    .await
+                    .map_err(|error| error.to_string())
+                    .and_then(|held| {
+                        (held == Some(1))
+                            .then_some(())
+                            .ok_or_else(|| "it isn't held".to_owned())
+                    })
+                }
+                #[cfg(feature = "mysql")]
+                Self::Central(lock) => lock.check().await.map_err(|error| error.to_string()),
+                #[cfg(feature = "sqlite")]
+                Self::Sqlite(_) => Ok(()),
+            };
+            held.map_err(|why| {
+                laravel::Error::msg(match next {
+                    Some(name) => format!(
+                        "the tenant migration lock was lost before `{name}` ({why}), so another \
+                         run may be migrating this tenant too; this run stopped, and `{name}` \
+                         and the migrations after it didn't run"
+                    ),
+                    None => format!(
+                        "the tenant migration lock was lost while the last migration ran \
+                         ({why}); its changes are committed, but another run may have been \
+                         migrating this tenant at the same time"
+                    ),
+                })
+            })
+        }
+
         pub(crate) async fn release(self) -> laravel::Result<()> {
             use laravel::db::sqlx::{self, Connection as _};
             match self {
@@ -628,6 +709,7 @@ pub(crate) mod lock {
             if roles {
                 sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
                     "BEGIN; SET LOCAL lock_timeout = {wait}; \
+                     SET LOCAL idle_in_transaction_session_timeout = 0; \
                      LOCK TABLE {POSTGRES_TABLE} IN EXCLUSIVE MODE"
                 )))
                 .execute(&mut held)
@@ -637,6 +719,12 @@ pub(crate) mod lock {
                 sqlx::raw_sql(sqlx::AssertSqlSafe(format!("SET lock_timeout = {wait}")))
                     .execute(&mut held)
                     .await?;
+                // The session sits idle while the migrations run on another; PostgreSQL 14 and
+                // later would end it after `idle_session_timeout`. Older servers lack the
+                // setting, and end no idle session.
+                let _ = sqlx::raw_sql("SET idle_session_timeout = 0")
+                    .execute(&mut held)
+                    .await;
                 sqlx::query("SELECT pg_advisory_lock($1)")
                     .bind(super::LOCK_KEY)
                     .execute(&mut held)

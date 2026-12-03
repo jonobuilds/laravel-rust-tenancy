@@ -86,6 +86,7 @@ impl ServiceProvider for TenancyServiceProvider {
         let Some(tenancy) = app.config().get::<TenancyConfig>().cloned() else {
             return Ok(());
         };
+        crate::postgres_roles::refuse_withdrawn(&tenancy)?;
         let manager = app.resolve::<laravel::db::DatabaseManager>().await?;
         let central = tenancy
             .central_connection

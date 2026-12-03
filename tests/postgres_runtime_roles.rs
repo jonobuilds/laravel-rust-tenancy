@@ -1351,15 +1351,13 @@ async fn rotate_changes_nothing_unless_the_password_is_rejected(app: Application
 }
 
 fn objects_app() -> Application {
-    roles_app_with("objects", &[], |config| {
-        config.tenant_temporary_tables = true;
-    })
+    roles_app_with("objects", &[], |_| {})
 }
 
-/// R7-6, with `tenant_temporary_tables` on: large objects a tenant session makes survive a
-/// rotation and `--discard-old`, whichever login role made them, and the tenant can still remove
-/// them. Nothing else a login role can make outlives its session: afterwards neither login role
-/// owns anything in the tenant's database.
+/// R7-6: large objects a tenant session makes survive a rotation and `--discard-old`, whichever
+/// login role made them, and the tenant can still remove them. A login role can't make a
+/// temporary object (V7-1: no tenant role is given `TEMPORARY`), and afterwards neither login
+/// role owns anything in the tenant's database.
 #[laravel::test(app = objects_app)]
 async fn large_objects_survive_rotation_and_nothing_else_is_owned(app: Application) {
     let Some(url) = roles_url("large_objects_survive_rotation_and_nothing_else_is_owned") else {
@@ -1376,18 +1374,21 @@ async fn large_objects_survive_rotation_and_nothing_else_is_owned(app: Applicati
             let database = format!("{PREFIX}{a}");
             let first = stored_login(&a).await;
             let mut old = tenant_session(&url, &a).await;
-            // Everything a login role may make with temporary tables on, and a large object.
             for sql in [
                 "CREATE TEMPORARY TABLE scratch (x integer)",
                 "CREATE TEMPORARY SEQUENCE scratch_numbers",
-                "CREATE TEMPORARY VIEW scratch_view AS SELECT 1 AS x",
                 "CREATE FUNCTION pg_temp.scratch_fn() RETURNS integer LANGUAGE sql AS 'SELECT 1'",
-                "SELECT lo_from_bytea(424242, 'before the rotation')",
             ] {
-                raw_on(&mut old, sql)
-                    .await
-                    .unwrap_or_else(|error| panic!("`{sql}`: {error}"));
+                let refused = raw_on(&mut old, sql).await;
+                assert!(
+                    refused.as_ref().is_err_and(|error| error
+                        .contains("permission denied to create temporary tables")),
+                    "`{sql}`: {refused:?}"
+                );
             }
+            raw_on(&mut old, "SELECT lo_from_bytea(424242, 'before the rotation')")
+                .await
+                .unwrap();
             app.command(&format!("tenants:db-users --rotate --tenant={a}"))
                 .await
                 .assert_successful();
@@ -1443,8 +1444,8 @@ fn definers_app() -> Application {
 
 /// R7-1: a `SECURITY DEFINER` routine of the admin account's whose `search_path` doesn't end with
 /// `pg_temp` fails `tenants:migrate`, `tenants:db-users` and `tenants:doctor`, naming it and the
-/// fix, with `tenant_temporary_tables` off too; the tenant's role can't run it until it's pinned.
-/// A pinned one is fine.
+/// fix; the tenant's role can't run it until it's pinned. A pinned one is granted by the next
+/// sweep that succeeds.
 #[laravel::test(app = definers_app)]
 async fn unpinned_security_definer_routines_fail_every_check(app: Application) {
     let Some(url) = roles_url("unpinned_security_definer_routines_fail_every_check") else {
@@ -1500,8 +1501,14 @@ async fn unpinned_security_definer_routines_fail_every_check(app: Application) {
                 bare.as_ref().is_err_and(|error| error.contains("permission denied")),
                 "the tenant's role ran the unpinned routine: {bare:?}"
             );
-            raw_on(&mut tenant, "SELECT public.pinned_definer()").await.unwrap();
-            // Pinned, it's granted again by the next run.
+            // EXECUTE is default-deny: the refused sweep took `PUBLIC`'s away and granted
+            // nothing, so the pinned one waits for a sweep that succeeds too.
+            let pinned = raw_on(&mut tenant, "SELECT public.pinned_definer()").await;
+            assert!(
+                pinned.as_ref().is_err_and(|error| error.contains("permission denied")),
+                "{pinned:?}"
+            );
+            // Pinned, it's granted by the next run, with the other.
             raw_on(
                 &mut admin,
                 "ALTER FUNCTION public.bare_definer() SET search_path = public, pg_temp",
@@ -1512,6 +1519,7 @@ async fn unpinned_security_definer_routines_fail_every_check(app: Application) {
                 .await
                 .assert_successful();
             raw_on(&mut tenant, "SELECT public.bare_definer()").await.unwrap();
+            raw_on(&mut tenant, "SELECT public.pinned_definer()").await.unwrap();
             app.command("tenants:doctor")
                 .await
                 .assert_output_missing("bare_definer()");
@@ -1627,4 +1635,133 @@ async fn central_execute(sql: &str) {
         .statement()
         .await
         .unwrap_or_else(|error| panic!("{sql}: {error}"));
+}
+
+/// V7-1: `tenant_temporary_tables` is withdrawn. Setting it stops the application booting, on
+/// every driver, with an error that says when temporary tables arrive.
+#[laravel::test]
+async fn the_temporary_tables_option_refuses_to_boot() {
+    let error = roles_app_with("tempopt", &[], |config| {
+        config.tenant_temporary_tables = true;
+    })
+    .boot()
+    .await
+    .unwrap_err();
+    let said = format!("{error:#}");
+    assert!(said.contains("tenant_temporary_tables"), "{said}");
+    assert!(said.contains("per-tenant owner role"), "{said}");
+}
+
+fn deny_app() -> Application {
+    roles_app("deny")
+}
+
+/// V7-1 and V7-2: `EXECUTE` is default-deny in a tenant database. `PUBLIC` may run none of the
+/// admin account's routines, now or by default, and a routine a later migration makes isn't
+/// the tenant's until a sweep grants it: one that isn't `SECURITY DEFINER`, or that pins
+/// `pg_temp` last as its own element, is granted; one that doesn't isn't. A trusted
+/// extension's routines (owned by the bootstrap superuser) are left alone. A tenant role given
+/// `TEMPORARY` by hand is reported by `tenants:doctor`, and `tenants:db-users` revokes it.
+#[laravel::test(app = deny_app)]
+async fn execute_is_default_deny_and_temporary_is_reported(app: Application) {
+    let Some(url) = roles_url("execute_is_default_deny_and_temporary_is_reported") else {
+        return;
+    };
+    let _serial = SERIAL.lock().await;
+    let central = central_for("deny");
+    support::with_database(&url, &central, async {
+        app.command("migrate").await.assert_successful();
+        let a = process_key("pgdn");
+        support::with_cleanup(&url, std::slice::from_ref(&a), async {
+            let team = Team(a.clone());
+            tenants().await.provision(&team).await.unwrap();
+            let database = format!("{PREFIX}{a}");
+            let login = stored_login(&a).await;
+            let group = login
+                .trim_end_matches("_1")
+                .trim_end_matches("_2")
+                .to_owned();
+            let mut admin = admin_session(&url, &database, "tenancy-test-deny").await;
+            // As a later migration would: a plain function, a definer pinned with each schema
+            // quoted on its own, one pinned in one quoted string, and a trusted extension.
+            raw_on(
+                &mut admin,
+                "CREATE FUNCTION public.plain() RETURNS integer LANGUAGE sql AS 'SELECT 1'; \
+                 CREATE FUNCTION public.pinned() RETURNS integer LANGUAGE sql SECURITY DEFINER \
+                 SET search_path = \"public\", \"pg_temp\" AS 'SELECT 2'; \
+                 CREATE FUNCTION public.quoted() RETURNS integer LANGUAGE sql SECURITY DEFINER \
+                 SET search_path = 'public, pg_temp' AS 'SELECT 3'; \
+                 CREATE EXTENSION IF NOT EXISTS pgcrypto",
+            )
+            .await
+            .unwrap();
+            let mut tenant = tenant_session(&url, &a).await;
+            for routine in ["plain", "pinned", "quoted"] {
+                let ran = raw_on(&mut tenant, &format!("SELECT public.{routine}()")).await;
+                assert!(
+                    ran.as_ref()
+                        .is_err_and(|error| error.contains("permission denied")),
+                    "`{routine}` ran before a sweep: {ran:?}"
+                );
+            }
+            raw_on(&mut tenant, "SELECT gen_random_bytes(4)")
+                .await
+                .unwrap();
+            // The sweep refuses the quoted one, and grants nothing; pinned properly, it grants.
+            let refused = app.command(&format!("tenants:db-users --tenant={a}")).await;
+            let said = format!("{}{}", refused.output(), refused.error_output());
+            assert_ne!(refused.exit_code(), 0, "{said}");
+            assert!(said.contains("quoted()"), "{said}");
+            assert!(!said.contains("pinned()"), "{said}");
+            raw_on(
+                &mut admin,
+                "ALTER FUNCTION public.quoted() SET search_path = public, pg_temp",
+            )
+            .await
+            .unwrap();
+            app.command(&format!("tenants:db-users --tenant={a}"))
+                .await
+                .assert_successful();
+            for routine in ["plain", "pinned", "quoted"] {
+                raw_on(&mut tenant, &format!("SELECT public.{routine}()"))
+                    .await
+                    .unwrap_or_else(|error| panic!("`{routine}`: {error}"));
+            }
+            let direct = support::direct_connection(&url, &database);
+            let public = direct
+                .query(support::q(
+                    "SELECT bool_or(has_function_privilege('public', p.oid, 'EXECUTE'))::text \
+                     FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace \
+                     AND p.proowner = (SELECT oid FROM pg_roles WHERE rolname = current_user)",
+                ))
+                .scalar::<String>()
+                .await
+                .unwrap()
+                .unwrap_or_default();
+            direct.close().await;
+            assert_eq!(public, "false", "PUBLIC may execute an admin routine");
+            // TEMPORARY by hand: reported, then revoked.
+            raw_on(
+                &mut admin,
+                &format!("GRANT TEMPORARY ON DATABASE \"{database}\" TO \"{group}\""),
+            )
+            .await
+            .unwrap();
+            let doctor = app.command("tenants:doctor").await;
+            let said = format!("{}{}", doctor.output(), doctor.error_output());
+            assert_eq!(doctor.exit_code(), 1, "{said}");
+            assert!(said.contains("may make temporary objects"), "{said}");
+            app.command(&format!("tenants:db-users --tenant={a}"))
+                .await
+                .assert_successful();
+            app.command("tenants:doctor")
+                .await
+                .assert_output_missing("temporary objects");
+            let _ = laravel::db::sqlx::Connection::close(tenant).await;
+            let _ = laravel::db::sqlx::Connection::close(admin).await;
+            tenants().await.deprovision(&team).await.unwrap();
+        })
+        .await;
+    })
+    .await;
 }

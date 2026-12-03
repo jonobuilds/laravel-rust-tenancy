@@ -814,8 +814,7 @@ impl TenantDatabaseUsers {
             .iter()
             .any(|(stored, _)| stored == key.as_str());
         let database = database_name(key)?;
-        let temporary = with_config(|config| config.tenant_temporary_tables)?;
-        let grants = crate::postgres_roles::planned_database_grants(&database, temporary);
+        let grants = crate::postgres_roles::planned_database_grants(&database);
         if !has {
             if self.rotation.rotate || self.discard_old {
                 return Ok("has no roles: would fail".to_owned());

@@ -103,9 +103,11 @@ pub fn sqlite_dir() -> std::path::PathBuf {
     .clone()
 }
 
-/// Remove the SQLite test directories of finished processes: their lock file is free (or, from
-/// before the lock, missing), and they're at least a minute old, so a directory another process
-/// is still setting up is left alone.
+/// Remove the SQLite test directories of finished processes, and nothing else: a directory (not
+/// a link) named as [`sqlite_dir`] names them (`laravel_rust_tenancy_{pid}_{nanos}`), holding
+/// the suite's lock file (a plain file) whose lock is free, at least a minute old, so a
+/// directory another process is still setting up is left alone. A directory with no lock file
+/// is never removed, whoever made it.
 fn sweep_finished_sqlite_dirs() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
         return;
@@ -113,10 +115,7 @@ fn sweep_finished_sqlite_dirs() {
     let minute = std::time::Duration::from_secs(60);
     for entry in entries.flatten() {
         let path = entry.path();
-        let ours = entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name.starts_with(SQLITE_DIR_PREFIX));
+        let ours = entry.file_name().to_str().is_some_and(is_suite_dir_name);
         let old = entry
             .metadata()
             .ok()
@@ -127,14 +126,25 @@ fn sweep_finished_sqlite_dirs() {
         if !ours || !old {
             continue;
         }
-        let finished = match std::fs::File::open(path.join(SQLITE_DIR_LOCK)) {
-            Ok(lock) => lock.try_lock().is_ok(),
-            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
-        };
+        let lock_file = path.join(SQLITE_DIR_LOCK);
+        let finished = std::fs::symlink_metadata(&lock_file)
+            .is_ok_and(|metadata| metadata.is_file())
+            && std::fs::File::open(&lock_file).is_ok_and(|lock| lock.try_lock().is_ok());
         if finished {
             let _ = std::fs::remove_dir_all(&path);
         }
     }
+}
+
+/// Whether `name` is one [`sqlite_dir`] makes: the prefix, a process id, `_`, and nanoseconds.
+fn is_suite_dir_name(name: &str) -> bool {
+    name.strip_prefix(SQLITE_DIR_PREFIX)
+        .and_then(|rest| rest.split_once('_'))
+        .is_some_and(|(pid, nanos)| {
+            [pid, nanos]
+                .iter()
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        })
 }
 
 /// The URL of the SQLite file `stem.sqlite` in [`sqlite_dir`].

@@ -269,16 +269,18 @@ async fn with_tenants<Fut: Future<Output = ()>>(
 // R7-1 ------------------------------------------------------------------------------------------
 
 fn r7_1_app() -> Application {
-    roles_app("one", false, |config| config.tenant_temporary_tables = true)
+    roles_app("one", false, |_| {})
 }
 
-/// **R7-1 (high, with `tenant_temporary_tables` on).** A tenant's role runs statements as the
+/// **R7-1 (high, with `tenant_temporary_tables` on).** A tenant's role ran statements as the
 /// admin account through any `SECURITY DEFINER` function a tenant migration made without `SET
 /// search_path`: it shadows the function's table with a temporary one that carries a trigger.
 /// Here tenant A changes tenant B's login password. Safe: B's stored password still logs in.
 ///
 /// Since the fix a migration run that leaves such a function fails, so provisioning can't make
-/// one. As a migration would, the admin account unpins A's `add_note` after provisioning; the
+/// one, and since V7-1 no tenant role is given `TEMPORARY` (`tenant_temporary_tables` is
+/// withdrawn), so the attack's first temporary object is refused too;
+/// `tests/review7_verify.rs` runs the same class of attack with `TEMPORARY` granted by hand. As a migration would, the admin account unpins A's `add_note` after provisioning; the
 /// next migration run must fail naming it, and the attack then runs as before.
 #[laravel::test(app = r7_1_app)]
 async fn r7_1_temporary_tables_let_a_tenant_act_as_the_admin_account(app: Application) {

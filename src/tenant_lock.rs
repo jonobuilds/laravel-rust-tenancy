@@ -178,11 +178,25 @@ fn central() -> laravel::Result<AnyConnection> {
     Ok(laravel::db::connection(&name)?.outside_transaction())
 }
 
-/// What a missing lock table means.
+/// Whether `error` is the server saying the lock table doesn't exist: SQLSTATE `42P01`
+/// (PostgreSQL) or `42S02` (MySQL), naming it. Not any error whose text holds its name, such as
+/// one quoting a statement that uses it.
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+fn is_missing_table(error: &laravel::Error) -> bool {
+    error
+        .downcast_ref::<laravel::db::sqlx::Error>()
+        .and_then(laravel::db::sqlx::Error::as_database_error)
+        .is_some_and(|database| {
+            matches!(database.code().as_deref(), Some("42P01" | "42S02"))
+                && database.message().contains(TABLE)
+        })
+}
+
+/// What a missing lock table means; any other error as it is.
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 fn missing_table(error: &laravel::Error) -> laravel::Error {
     let text = error.to_string();
-    if text.contains(TABLE) || text.contains("doesn't exist") || text.contains("does not exist") {
+    if is_missing_table(error) {
         laravel::Error::msg(format!(
             "the central table `{TABLE}` can't be used ({text}): 0.1.0-beta.7 adds it to \
              `mysql_users::migrations()`; run `migrate`"
@@ -218,11 +232,18 @@ async fn require_table_on(postgres: bool) -> laravel::Result<()> {
     let Err(error) = checked else {
         return Ok(());
     };
-    let reason = format!(
-        "{}. Until it exists, tenants are refused, and no tenant's database or account is made \
-         or dropped",
-        missing_table(&error)
-    );
+    let reason = if is_missing_table(&error) {
+        format!(
+            "{}. Until it exists, tenants are refused, and no tenant's database or account is \
+             made or dropped",
+            missing_table(&error)
+        )
+    } else {
+        format!(
+            "the central table `{TABLE}` couldn't be checked ({error}). Until it can be, tenants \
+             are refused, and no tenant's database or account is made or dropped"
+        )
+    };
     Err(if postgres {
         crate::TenancyError::PostgresTenantRoles { reason }
     } else {
@@ -271,6 +292,29 @@ impl CentralLock {
     /// Release the lock.
     pub(crate) async fn release(self) {
         self.end(&[]).await;
+    }
+
+    /// Fail unless the lock's session and transaction are still alive: for the MySQL migration
+    /// lock with per-tenant users, which is a central lock.
+    #[cfg(feature = "mysql")]
+    pub(crate) async fn check(&mut self) -> laravel::Result<()> {
+        use laravel::db::sqlx;
+        match self.connection {
+            #[cfg(feature = "postgres")]
+            Held::Postgres(ref mut connection) => sqlx::query("SELECT 1")
+                .persistent(false)
+                .execute(connection)
+                .await
+                .map(|_| ())
+                .map_err(Into::into),
+            #[cfg(feature = "mysql")]
+            Held::MySql(ref mut connection) => sqlx::query("SELECT 1")
+                .persistent(false)
+                .execute(connection)
+                .await
+                .map(|_| ())
+                .map_err(Into::into),
+        }
     }
 
     /// Delete the rows `also` names and this lock's own, then release it: the tenant is gone.
@@ -401,7 +445,11 @@ mod postgres {
         name: &str,
         deadline: Instant,
     ) -> Result<(), Waited> {
-        sqlx::raw_sql("BEGIN").execute(&mut *connection).await?;
+        // The transaction sits idle while the change runs on other connections: a server
+        // setting must not end it, and the lock with it.
+        sqlx::raw_sql("BEGIN; SET LOCAL idle_in_transaction_session_timeout = 0")
+            .execute(&mut *connection)
+            .await?;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {

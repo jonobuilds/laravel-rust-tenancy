@@ -163,10 +163,12 @@ pub struct TenancyConfig {
     ///
     /// Not available on SQLite, which has no accounts.
     pub tenant_database_users: bool,
-    /// With [`tenant_database_users`](Self::tenant_database_users) on PostgreSQL, also grant
-    /// tenant roles `TEMPORARY` on their database, so tenant code can create temporary tables.
-    /// Off by default: a temporary table is searched before the schema-qualified marker's
-    /// schema by unqualified names, and nothing in the package needs one.
+    /// Not available in this release: the application refuses to boot with it on. Tenant
+    /// roles are never granted `TEMPORARY`, because a temporary object can shadow what a
+    /// `SECURITY DEFINER` routine owned by the admin account looks up. Temporary tables are
+    /// planned with a per-tenant owner role, which takes the admin account out of what tenant
+    /// migrations make.
+    #[doc(hidden)]
     pub tenant_temporary_tables: bool,
     /// The host part of tenants' MySQL accounts, such as `%`, `10.0.%` or `localhost`. The
     /// default is `%`.

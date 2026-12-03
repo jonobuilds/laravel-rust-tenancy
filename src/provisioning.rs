@@ -727,7 +727,7 @@ pub(crate) async fn provision_keeping(
             noted.lock().unwrap_or_else(PoisonError::into_inner).0 =
                 crate::tenancy::current_registration();
             let connection = laravel::db::default_connection()?.outside_transaction();
-            let lock = Lock::acquire(&connection).await?;
+            let mut lock = Lock::acquire(&connection).await?;
             let outcome = async {
                 write_start(
                     &connection,
@@ -742,18 +742,15 @@ pub(crate) async fn provision_keeping(
                 }
                 let now = marker(&connection).await?;
                 noted.lock().unwrap_or_else(PoisonError::into_inner).1 = Some(now);
-                if let Some(migrations) = &migrations {
-                    let applied = migrations.run_pending(&connection, &mut |_| {}).await?;
-                    recorded
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .extend(applied);
-                }
-                if roles {
-                    // What the migrations made, granted to the tenant's role before it's ready;
-                    // the marker read-only to it.
-                    Box::pin(crate::postgres_roles::grant(&granted_key, &checked)).await?;
-                }
+                Box::pin(migrate_and_grant(
+                    migrations.as_deref(),
+                    &connection,
+                    &mut lock,
+                    roles,
+                    &granted_key,
+                    &recorded,
+                ))
+                .await?;
                 if migrate {
                     write_ready(&connection).await?;
                 }
@@ -834,6 +831,47 @@ async fn drop_accounts(key: &TenantKey, made: Made) {
 }
 
 /// The registered tenant migrations, when the run migrates.
+/// Run `migrations`' pending ones on `connection`, if there are any to run, then with
+/// per-tenant PostgreSQL roles grant what they made to the tenant's role before it's ready (the
+/// marker read-only to it). A run that fails, with roles, takes `EXECUTE` away from what the
+/// migrations before the failing one made unless the sweep would grant it, since the sweep that
+/// would check them doesn't run.
+async fn migrate_and_grant(
+    migrations: Option<&TenantMigrations>,
+    connection: &AnyConnection,
+    lock: &mut Lock,
+    roles: bool,
+    key: &TenantKey,
+    ran: &Mutex<Vec<&'static str>>,
+) -> laravel::Result<()> {
+    let database = &with_config(|config| crate::driver::database_name(config, key))??;
+    let applied = match migrations {
+        None => Vec::new(),
+        Some(migrations) => match migrations.run_pending(connection, lock, &mut |_| {}).await {
+            Ok(applied) => applied,
+            Err(error) if roles => {
+                return Err(
+                    match Box::pin(crate::postgres_roles::deny_after_failure(key, database)).await {
+                        Ok(()) => error,
+                        Err(denied) => error.context(format!(
+                            "and EXECUTE on its routines COULDN'T BE REVOKED from PUBLIC and the \
+                             tenant's role ({denied}); run `tenants:db-users --tenant={key}`"
+                        )),
+                    },
+                );
+            }
+            Err(error) => return Err(error),
+        },
+    };
+    ran.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .extend(applied);
+    if roles {
+        Box::pin(crate::postgres_roles::grant(key, database)).await?;
+    }
+    Ok(())
+}
+
 async fn registered_migrations(migrate: bool) -> Option<Arc<TenantMigrations>> {
     if migrate {
         laravel::resolve::<TenantMigrations>()
