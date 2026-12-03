@@ -10,7 +10,7 @@ Each release of `laravel-rust-tenancy` supports exactly one `laravel-rust` versi
 | 0.1.0-beta.2 | 0.1.4 |
 | 0.1.0-beta.1 | 0.1.4 |
 
-**A new `laravel-rust` release needs a new `laravel-rust-tenancy` release**, made by working through the [re-pin checklist](/project/upgrade-guide#re-pinning-laravel-rust-for-maintainers). Upgrade the two together. A daily workflow tests the package against the newest framework release and opens a "Framework re-pin needed" issue when it breaks.
+**A new `laravel-rust` release needs a new `laravel-rust-tenancy` release**, made by working through the [re-pin checklist](/project/upgrade-guide#re-pinning-laravel-rust-for-maintainers). Upgrade the two together. A daily workflow tests the package against the newest framework release. When it breaks, it opens a "Framework re-pin needed" issue; when everything passes against a newer release, it opens a pull request that bumps the pin, the version, these tables and the changelog. A maintainer reviews and merges it; nothing is merged or published automatically.
 
 ## Hidden and undocumented framework APIs relied on
 

@@ -5,6 +5,17 @@
 # runs the UserProvider tripwire. It
 # is separate from CI, so it never blocks a push or pull request. When it fails, it opens a single
 # issue titled "Framework re-pin needed", or comments on that issue if it's already open.
+#
+# When every driver passes against a laravel-rust newer than the pin, it opens (or updates) a pull
+# request that bumps the pin, the version, the pairing tables and the CHANGELOG
+# (scripts/repin_bump.py), and closes the re-pin issue when merged. It never merges, tags or
+# publishes anything: a maintainer reviews the pull request against UPGRADE.md's checklist.
+#
+# A pull request opened with the workflow's own GITHUB_TOKEN doesn't start CI (GitHub's rule
+# against recursive runs). Add a repository secret REPIN_TOKEN (a fine-grained token with
+# contents and pull-requests write on this repository only) and the pull request is opened with
+# it, so CI runs on it; without it, close and reopen the pull request to start CI. The repository
+# setting "Allow GitHub Actions to create and approve pull requests" must be on.
 name: Framework re-pin check
 
 on:
@@ -161,4 +172,103 @@ jobs:
             gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
           else
             gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          fi
+
+  # Every driver passed: propose the re-pin. Never merges, tags or publishes.
+  pull-request:
+    name: Open or update the re-pin pull request
+    needs: latest-framework
+    if: success()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: read
+    concurrency:
+      group: repin-pull-request
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          token: ${{ secrets.REPIN_TOKEN || github.token }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Resolve the newest laravel-rust
+        id: resolve
+        run: |
+          pinned=$(grep -oE 'version = "=[0-9][^"]*", package = "laravel-rust"' Cargo.toml | grep -oE '=[0-9][^"]*' | tr -d '=')
+          cp Cargo.toml "$RUNNER_TEMP/Cargo.toml.pinned"
+          sed -i -E 's/version = "=[0-9][^"]*", package = "laravel-rust"/version = ">='"$pinned"'", package = "laravel-rust"/' Cargo.toml
+          cargo update -p laravel-rust
+          latest=$(cargo metadata --format-version 1 | jq -r '.packages[] | select(.name == "laravel-rust") | .version')
+          cp "$RUNNER_TEMP/Cargo.toml.pinned" Cargo.toml
+          git checkout -- Cargo.lock
+          echo "pinned=$pinned" >> "$GITHUB_OUTPUT"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          if [ "$pinned" = "$latest" ]; then
+            echo "Already pinned to the newest laravel-rust ($latest): no pull request." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Bump the pin, version, tables and CHANGELOG
+        if: steps.resolve.outputs.pinned != steps.resolve.outputs.latest
+        id: bump
+        env:
+          LATEST: ${{ steps.resolve.outputs.latest }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A GitHub release if the framework published one, otherwise its tag.
+          release=$(gh api "repos/laravel/rust-framework/releases/tags/v$LATEST" --jq .html_url 2>/dev/null || true)
+          python3 -I scripts/repin_bump.py "$LATEST" ${release:+--release-url "$release"} >> "$GITHUB_OUTPUT"
+          cargo update -p laravel-rust --precise "$LATEST"
+          (cd examples/saas && cargo update -p laravel-rust --precise "$LATEST")
+          cargo build --all-features
+
+      - name: Commit, push and open or update the pull request
+        if: steps.resolve.outputs.pinned != steps.resolve.outputs.latest
+        env:
+          GH_TOKEN: ${{ secrets.REPIN_TOKEN || github.token }}
+          PINNED: ${{ steps.resolve.outputs.pinned }}
+          LATEST: ${{ steps.resolve.outputs.latest }}
+          VERSION: ${{ steps.bump.outputs.version }}
+          BUMPED: ${{ steps.bump.outputs.version_bumped }}
+          RELEASE_URL: ${{ steps.bump.outputs.release_url }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          branch="repin/laravel-rust-$LATEST"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
+          git add -A
+          git commit -m "Pin laravel-rust =$LATEST" -m "Opened by the scheduled re-pin check, which passed on PostgreSQL, MySQL and SQLite: $RUN_URL"
+          git push --force-with-lease origin "$branch"
+
+          issue=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search '"Framework re-pin needed" in:title' --json number,title \
+            --jq '.[] | select(.title == "Framework re-pin needed") | .number' | head -n 1)
+          if [ "$BUMPED" = "true" ]; then
+            versioning="Bumps the package to \`$VERSION\`."
+          else
+            versioning="Leaves the package version alone: the CHANGELOG has unreleased changes, so the re-pin is recorded under Unreleased for the release that ships them."
+          fi
+          body_file="$RUNNER_TEMP/body.md"
+          {
+            echo "Pins \`laravel-rust\` \`=$LATEST\` (was \`=$PINNED\`). Framework release: $RELEASE_URL ([crate](https://crates.io/crates/laravel-rust/$LATEST))."
+            echo
+            echo "The scheduled re-pin check passed against it on PostgreSQL, MySQL and SQLite, with the tripwire: $RUN_URL"
+            echo
+            echo "$versioning The CHANGELOG entry says no package code changed; the pairing tables in UPGRADE.md, README.md and docs/reference/version-pairing.md and the install snippets follow."
+            echo
+            echo "**Not done by the workflow**: UPGRADE.md's re-pin checklist steps 2 to 5, 8 and 9 (the source and manifest diff, the safety-model behaviour, the hidden-API table and its line numbers, the upstream drafts, the new guides, NOTES.md). Review them before merging. This pull request is never merged, tagged or published automatically."
+            if [ -n "$issue" ]; then
+              echo
+              echo "Closes #$issue"
+            fi
+          } > "$body_file"
+          existing=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --head "$branch" --json number --jq '.[0].number')
+          if [ -n "$existing" ]; then
+            gh pr edit "$existing" --repo "$GITHUB_REPOSITORY" --body-file "$body_file"
+          else
+            base=$(gh repo view "$GITHUB_REPOSITORY" --json defaultBranchRef --jq .defaultBranchRef.name)
+            gh pr create --repo "$GITHUB_REPOSITORY" --base "$base" --head "$branch" \
+              --title "Pin laravel-rust =$LATEST" --body-file "$body_file"
           fi

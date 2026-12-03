@@ -12,6 +12,10 @@ All notable changes to `laravel-rust-tenancy` are recorded here. The format foll
 
 - **The SQLite template accepts `journal_mode`, `synchronous` and `busy_timeout`**, the options `laravel-rust` 0.1.5 applies itself, with exactly the values the framework accepts, in lowercase. Anything else is still refused with `UnsupportedTemplate`. Tenant connections still open their own files in WAL mode.
 
+### Repository
+
+- **The daily re-pin check opens a pull request when it passes.** Against a `laravel-rust` newer than the pin, with every driver passing, it opens or updates a pull request that bumps the pin, the version, the pairing tables and the CHANGELOG (saying no package code changed, with a link to the framework's release), and closes the "Framework re-pin needed" issue when merged. It never merges, tags or publishes. A failure still opens or updates the issue. `scripts/repin_bump.py` does the edits.
+
 ### Security
 
 - **V5-1 fixed: two provisioning runs for one tenant can no longer leave it refused by its own identity.** The run that stores its identity second finds the row changed, creates nothing, and fails with the new `TenancyError::IdentityConflict` (`409`), which is safe to retry. A run whose `CREATE DATABASE` fails puts the row back by compare-and-set too, and deprovisioning clears the identity only if it is still the one it read. The V5-1 test is no longer ignored, and passes on PostgreSQL, MySQL and SQLite.
