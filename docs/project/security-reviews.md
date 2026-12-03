@@ -1,8 +1,8 @@
 # Security reviews
 
-The package was reviewed three times before its first release, a fourth time before 0.1.0-beta.3, which added MySQL, SQLite and the tenant lifecycle (whose fixes were then verified), and a fifth time before 0.1.0-beta.4. Each review had one question: **can one tenant read, write or affect another tenant's data, or can tenant-scoped code run with no tenant or the wrong one?** Each finding came with a test that asserts the safe behaviour, so it failed until the finding was fixed. Nothing under `src/` was changed by a reviewer.
+The package was reviewed three times before its first release, a fourth time before 0.1.0-beta.3, which added MySQL, SQLite and the tenant lifecycle (whose fixes were then verified), and a fifth time before 0.1.0-beta.4 (whose fixes were also verified). Each review had one question: **can one tenant read, write or affect another tenant's data, or can tenant-scoped code run with no tenant or the wrong one?** Each finding came with a test that asserts the safe behaviour, so it failed until the finding was fixed. Nothing under `src/` was changed by a reviewer.
 
-**0.1.0-beta.4 was reviewed by REVIEW-5**, which covered its seven features: the database identity, per-tenant MySQL users, impersonation, tenant storage, maintenance mode, `tenants:seed` and `tenants:migrate-fresh`, and tenant URLs. Its findings were fixed or documented before release: see [Fifth review](#fifth-review).
+**0.1.0-beta.4 was reviewed by REVIEW-5**, which covered its seven features: the database identity, per-tenant MySQL users, impersonation, tenant storage, maintenance mode, `tenants:seed` and `tenants:migrate-fresh`, and tenant URLs. Its findings were fixed or documented before release, and the fixes verified: see [Fifth review](#fifth-review) and [its verification](#verification-of-the-fifth-review-s-fixes).
 
 The full reviews, with every finding, its evidence and the author's record of each fix, are in the repository:
 
@@ -13,6 +13,7 @@ The full reviews, with every finding, its evidence and the author's record of ea
 | [REVIEW-3.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/REVIEW-3.md) | 1st December 2026, commit `74cf7e9`, `laravel-rust` 0.1.2 | A reviewer who did not write the package; scope: the fixes for the first two reviews | [`tests/review3.rs`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/tests/review3.rs) |
 | [REVIEW-4.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/REVIEW-4.md) | 2nd December 2026, branch `beta-3` at `2bdafeb`, `laravel-rust` 0.1.4 | A reviewer who did not write the package; scope: 0.1.0-beta.2 to beta.3 (MySQL, SQLite, both modes on every driver, the tenant lifecycle) | [`tests/review4.rs`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/tests/review4.rs), and the fixes' own tests in [`tests/review4_fixes.rs`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/tests/review4_fixes.rs) |
 | [REVIEW-5.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/REVIEW-5.md) | 2nd December 2026, branch `beta-4` at `93efa14`, `laravel-rust` 0.1.4 | A reviewer who did not write the package; scope: the seven features of 0.1.0-beta.4 | [`tests/review5.rs`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/tests/review5.rs) |
+| [REVIEW-5-VERIFY.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/REVIEW-5-VERIFY.md) | 2nd December 2026, branch `beta-4` at `1db0e58`, `laravel-rust` 0.1.4 | A reviewer who did not write the package; scope: the fixes for REVIEW-5 | The end of [`tests/review5.rs`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/tests/review5.rs), under "Verification of the fixes" |
 | [REVIEW-4-VERIFY.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/REVIEW-4-VERIFY.md) | 2nd December 2026, branch `beta-3` at `5f89263`, `laravel-rust` 0.1.4 | A reviewer who did not write the package; scope: the fixes for REVIEW-4 | [`tests/review4_verify.rs`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/tests/review4_verify.rs) |
 
 ## First review
@@ -84,10 +85,23 @@ Nine findings (R5-1 to R5-9), three medium and six low, none critical or high: n
 | R5-4: `tenants:migrate-fresh` brought a tenant out of maintenance | Low | Fixed: the state is carried to the new database |
 | R5-5: tenant URLs were built on a central domain, or on another tenant's subdomain | Low | Fixed: `urls` refuses both, and `TenantDomain::attach` refuses another tenant's subdomain |
 | R5-6: code in one tenant's scope could create an impersonation token for any tenant | Low | Fixed: `Impersonation::create` is refused inside any tenant scope. The [impersonation page](/features/impersonation) now opens with who authorises impersonation: the application, not the package |
-| R5-8: a tenant's MySQL password reached query listeners in clear text | Low | Fixed: the server generates the password, which never appears in a statement |
+| R5-8: a tenant's MySQL password reached query listeners in clear text | Low | Fixed: the server generates the password, which never appears in a statement. The fix introduced V5-2, below, also fixed |
 | R5-9: a tenant whose stored password couldn't be decrypted kept its MySQL account after deprovisioning | Low | Fixed: the account is dropped by name; a failed drop is reported and listed by `tenants:doctor` |
 
 The review's string-equality audit then found two more places a security-relevant value was matched by a collation, both fixed: `Tenants::find` (and every lookup by key) now refuses a tenant whose key isn't exactly the one asked for (`FinderReturnedOtherTenant`), and the `tenant_database_users` key and user name columns compare bytes. Its test for R5-3 stays ignored, as a documented limit; every other finding's test passes on PostgreSQL, MySQL and SQLite.
+
+## Verification of the fifth review's fixes
+
+A check of the fixes, not a new review. Of the nine findings, eight were closed and one (R5-3) is open by design and documented. It found one new finding, medium, and confirmed one documented limit with a test. **Its verdict: publish every mode as labelled, except MySQL with `mysql_tenant_users`, until V5-2 was fixed.** It was fixed before release, so MySQL database per tenant with per-tenant users is supported in 0.1.0-beta.4.
+
+| Finding | Severity | Status in 0.1.0-beta.4 |
+|---|---|---|
+| **V5-2**: rotating one tenant's MySQL password three or more times in one process stored a password that didn't work, then left the account accepting an **empty password** (MySQL with `mysql_tenant_users`; introduced by the fix for R5-8) | Medium | **Fixed.** The rotation ran through a cached prepared statement, and MySQL 9.7.4 mishandles a re-executed prepared `ALTER USER … IDENTIFIED BY RANDOM PASSWORD RETAIN CURRENT PASSWORD`, as the `mysql` client alone shows (9.7.4 and 8.4.13 alike). Account statements are now sent as text and never prepared; a new password is logged in with, and an empty one tried, before it's stored, and the account is locked if either check fails; a rotation whose password can't be stored gives the account back the stored one; after any failed account statement the account is checked for an empty password and locked if it accepts one; and `tenants:doctor` lists tenants with a missing or empty credential. See [MySQL](/database/mysql#a-mysql-user-per-tenant). Its test rotates one tenant ten times in one process |
+| V5-1: two provisioning runs for one tenant at once can leave it refused by its own identity | Low | **Documented**, with recovery steps, in [Two runs for one tenant at once](/database/creating-and-removing-tenants#two-runs-for-one-tenant-at-once) and [Known limits](/project/known-limits). It fails closed. A compare-and-set identity store is planned for 0.1.0-beta.5 |
+
+It also asked for three changes, all made: `tenants:record-identity` gained `--dry-run` and now says whether it recorded the identity a marker carried or wrote a new one; new identities come from `laravel::str::random`, the operating system's secure generator, rather than the standard library's hasher; and the [impersonation page](/features/impersonation#the-tenant-scope-refusal-catches-mistakes-not-deliberate-code) now says that tenant-scoped code can still create a token through `tenancy::central`, because the refusal exists to catch mistakes, not to stop deliberate code.
+
+The tests for R5-3 and V5-1 stay ignored, as documented limits; every other finding's test, V5-2's included, passes on PostgreSQL, MySQL and SQLite.
 
 ## Running the review tests
 

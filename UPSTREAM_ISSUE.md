@@ -251,7 +251,7 @@ Target: https://bugs.mysql.com (category: MySQL Server: Security: Privileges, or
 
 **Synopsis:** A prepared `ALTER USER … IDENTIFIED BY RANDOM PASSWORD RETAIN CURRENT PASSWORD`, executed repeatedly, returns a password the account doesn't accept, then fails with 1396 and leaves the account accepting an empty password
 
-**Version:** MySQL Community Server 9.7.4 (macOS, arm64). MySQL 8.4: _see "Other versions" below_.
+**Version:** MySQL Community Server 9.7.4 (macOS, arm64) and 8.4.13 (the `mysql:8.4` Docker image, Linux x86-64).
 
 **Severity:** S2 (serious): the account is left open to anyone who can reach the server from a host its host part allows, with whatever privileges it holds, and nothing reports it.
 
@@ -285,7 +285,7 @@ A script that runs both variants below and checks every login is in this reposit
 
 Each execution behaves like the statement run as text: it returns a new password that the account accepts as its primary password, and the previous primary becomes the secondary. After four executions, P4 and P3 log in, and an empty password is refused.
 
-### Actual (9.7.4)
+### Actual (9.7.4 and 8.4.13)
 
 | Execution | Result |
 |---|---|
@@ -311,7 +311,7 @@ Client libraries cache prepared statements by text and re-execute them, so an ap
 ### Other versions
 
 - 9.7.4: reproduces, as above.
-- 8.4 (the `mysql:8.4` Docker image, in GitHub Actions): _result to be filled in from CI_.
+- 8.4.13 (the `mysql:8.4` Docker image, in GitHub Actions): reproduces identically. Three passwords returned, the fourth execution fails with the same truncated 1396 message, none of the three passwords logs in, and an empty password does. Prepared afresh each time, the same server is correct.
 
 ### Workaround
 

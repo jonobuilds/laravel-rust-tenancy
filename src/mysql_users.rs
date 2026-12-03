@@ -219,7 +219,7 @@ const MIN_GENERATED_PASSWORD: usize = 20;
 /// The central connection's account statements (`CREATE USER`, `ALTER USER`, `DROP USER`,
 /// `GRANT`), on a connection of their own, sent as text.
 ///
-/// They're never prepared: MySQL 9.7 mishandles `ALTER USER … IDENTIFIED BY RANDOM PASSWORD
+/// They're never prepared: MySQL 8.4 and 9.7 mishandle `ALTER USER … IDENTIFIED BY RANDOM PASSWORD
 /// RETAIN CURRENT PASSWORD` executed again from one prepared statement (V5-2: the third
 /// execution returns a password the account doesn't accept, the fourth leaves it with an empty
 /// one), and a prepared statement the driver caches is executed again whenever the same text
