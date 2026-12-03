@@ -38,6 +38,7 @@
 
 pub mod auth;
 mod boot_check;
+pub mod broadcast;
 pub mod cache;
 mod central_guard;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
@@ -124,4 +125,7 @@ mod doc_pages {
 
     #[doc = include_str!("../docs/database/postgresql.md")]
     struct Postgres;
+
+    #[doc = include_str!("../docs/features/broadcasting.md")]
+    struct Broadcasting;
 }

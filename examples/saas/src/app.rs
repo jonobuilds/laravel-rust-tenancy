@@ -4,6 +4,7 @@ use laravel::Application;
 use laravel::config::cache::StoreConfig;
 use laravel::foundation::ApplicationBuilder;
 use laravel::routing::Router;
+use laravel_rust_tenancy::broadcast::AuthorizeTenantChannels;
 use laravel_rust_tenancy::middleware::{EnsureCentral, InitializeTenancy};
 use laravel_rust_tenancy::resolvers::SubdomainResolver;
 use laravel_rust_tenancy::signed::ValidateTenantSignature;
@@ -100,6 +101,10 @@ pub fn configure() -> ApplicationBuilder {
                         route.get("/visits", handlers::visits);
                         route.get("/export", handlers::export);
                         route.get("/share", handlers::share);
+                        // Echo's subscription check for this team's channels only.
+                        route.middleware(AuthorizeTenantChannels).group(|route| {
+                            route.post("/tenant/broadcasting/auth", handlers::tenant_channels());
+                        });
                         // Only a URL signed for this team opens it.
                         route.middleware(ValidateTenantSignature).group(|route| {
                             route.get("/shared", handlers::shared);

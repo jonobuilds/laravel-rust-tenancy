@@ -2,6 +2,16 @@
 
 All notable changes to `laravel-rust-tenancy` are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/). Until 1.0, a minor version may change the public API. [UPGRADE.md](UPGRADE.md) says what to change when you upgrade.
 
+## [Unreleased]
+
+### Added
+
+- **Tenant broadcast channels** (`broadcast` module). `broadcast::private(name)` and `broadcast::presence(name)` build `tenant.{key}.{name}` from the current tenant's validated key, and fail with `NoTenant` outside a tenant scope, so an event whose `broadcast_on` uses them, dispatched in a tenant scope, goes to that tenant's channels only. `broadcast::pattern` gives the matching authorisation pattern, and `AuthorizeTenantChannels` middleware refuses (`403`) a subscription to any channel that isn't the current tenant's before the framework's handler runs. No tenant public channels. Tested with the framework's broadcast fake and HTTP client in both modes; the example app broadcasts `ProjectCreated` on its team's channel.
+
+### Repository
+
+- **The daily re-pin check opens a pull request when it passes.** Against a `laravel-rust` newer than the pin, with every driver passing, it opens or updates a pull request that bumps the pin, the version, the pairing tables and the CHANGELOG (saying no package code changed, with a link to the framework's release), and closes the "Framework re-pin needed" issue when merged. It never merges, tags or publishes. A failure still opens or updates the issue. `scripts/repin_bump.py` does the edits.
+
 ## [0.1.0-beta.7] - 2026-12-03
 
 A PostgreSQL role per tenant, so the server refuses what 0.1.0-beta.6 refused only as text. Off by default: an existing install sees no change until `tenant_database_users` is turned on. Still requires `laravel-rust` `=0.1.5` and Rust 1.99. See the upgrade guide (`UPGRADE.md`).
@@ -45,10 +55,6 @@ A PostgreSQL role per tenant, so the server refuses what 0.1.0-beta.6 refused on
 ## [0.1.0-beta.6] - 2026-12-03
 
 A security fix for PostgreSQL in database-per-tenant mode, and nothing else. Still requires `laravel-rust` `=0.1.5` and Rust 1.99. See the upgrade guide (`UPGRADE.md`).
-
-### Repository
-
-- **The daily re-pin check opens a pull request when it passes.** Against a `laravel-rust` newer than the pin, with every driver passing, it opens or updates a pull request that bumps the pin, the version, the pairing tables and the CHANGELOG (saying no package code changed, with a link to the framework's release), and closes the "Framework re-pin needed" issue when merged. It never merges, tags or publishes. A failure still opens or updates the issue. `scripts/repin_bump.py` does the edits.
 
 ### Security
 
