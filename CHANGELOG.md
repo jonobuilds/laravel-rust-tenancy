@@ -6,6 +6,8 @@ All notable changes to `laravel-rust-tenancy` are recorded here. The format foll
 
 ### Added
 
+- **`ScopeSessionCookies`**: a session cookie per tenant. Added at the start of the `web` group with the tenant routes' resolver and finder, it passes `{cookie}_{key}` on under the configured name and sends the response's cookie back as `{cookie}_{key}`, for the session cookie, `XSRF-TOKEN` and any `.also(..)` name. One browser then keeps a separate session for each tenant under one host (path, header or query tenancy, or a shared `SESSION_DOMAIN`), instead of the binding refusing the second tenant's sign-in and ending the first session. An unscoped session cookie is dropped on tenant routes, and a key no tenant has keeps the configured names, so central paths stay central with `PathResolver`. Cookies stay encrypted under the configured name. It doesn't replace `BindSessionToTenant`. Tested through HTTP with path tenancy.
+
 - **A primary domain for the default tenant model.** `tenants.primary_domain`, added by a new migration in `default_tenant::migrations()` (**run `migrate`**: `TenantRecord` reads it), is the host `TenantRecord`'s URLs are built on, through `Tenant::primary_domain`. `TenantDomain::make_primary` sets it to one of the tenant's own domains, or fails with the new `DomainNotAttached` (`422`). `TenantDomain::detach` removes a domain and clears it in the same transaction, and `default_tenant::clear_primary_domain` and `default_tenant::domains_of` round it out. The column is unique, and `attach` refuses a domain that is still another tenant's primary domain, so a primary domain left stale by a row deleted directly can't send one tenant's links to another. Tested on PostgreSQL, MySQL and SQLite.
 
 ## [0.1.0-beta.8] - 2026-12-03
