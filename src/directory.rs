@@ -55,10 +55,24 @@ pub struct TenantEntry {
 }
 
 /// Runs a future as one tenant, for a purpose.
-type RunAs = Arc<dyn Fn(Work, Purpose) -> Work + Send + Sync>;
+type RunAs = Arc<dyn Enter>;
 
-/// Work run as a tenant.
-type Work = BoxFuture<'static, laravel::Result<()>>;
+/// Work run as a tenant. It may borrow from its caller, such as a command's console.
+type Work<'a> = BoxFuture<'a, laravel::Result<()>>;
+
+/// Enters one tenant's scope around work, with the tenant's own type erased.
+trait Enter: Send + Sync {
+    fn enter<'a>(&'a self, work: Work<'a>, purpose: Purpose) -> Work<'a>;
+}
+
+/// The application's tenant value, behind [`Enter`].
+struct EnterAs<T>(T);
+
+impl<T: Tenant> Enter for EnterAs<T> {
+    fn enter<'a>(&'a self, work: Work<'a>, purpose: Purpose) -> Work<'a> {
+        Box::pin(async move { tenancy::run_as(&self.0, purpose, work).await? })
+    }
+}
 
 impl std::fmt::Debug for TenantEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -75,13 +89,7 @@ impl TenantEntry {
         let key = TenantKey::parse(tenant.tenant_key())?;
         let connection_name = tenant.connection_name();
         let identity = tenant.database_identity();
-        let run = Arc::new(
-            move |work: BoxFuture<'static, laravel::Result<()>>, purpose: Purpose| {
-                let tenant = tenant.clone();
-                Box::pin(async move { tenancy::run_as(&tenant, purpose, work).await? })
-                    as BoxFuture<'static, _>
-            },
-        );
+        let run: RunAs = Arc::new(EnterAs(tenant));
 
         Ok(Self {
             key,
@@ -118,17 +126,17 @@ impl TenantEntry {
     /// Returns `work`'s error, or an error when the tenant scope can't be entered.
     pub async fn run(
         &self,
-        work: impl Future<Output = laravel::Result<()>> + Send + 'static,
+        work: impl Future<Output = laravel::Result<()>> + Send,
     ) -> laravel::Result<()> {
-        (self.run)(Box::pin(work), Purpose::Request).await
+        self.run.enter(Box::pin(work), Purpose::Request).await
     }
 
     /// [`run`](Self::run) for provisioning, which may enter a tenant that isn't ready yet.
     pub(crate) async fn run_provisioning(
         &self,
-        work: impl Future<Output = laravel::Result<()>> + Send + 'static,
+        work: impl Future<Output = laravel::Result<()>> + Send,
     ) -> laravel::Result<()> {
-        (self.run)(Box::pin(work), Purpose::Provisioning).await
+        self.run.enter(Box::pin(work), Purpose::Provisioning).await
     }
 }
 

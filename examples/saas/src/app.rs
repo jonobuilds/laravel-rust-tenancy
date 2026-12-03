@@ -10,6 +10,7 @@ use laravel_rust_tenancy::resolvers::SubdomainResolver;
 use laravel_rust_tenancy::signed::ValidateTenantSignature;
 use laravel_rust_tenancy::{Mode, TenancyConfig, TenancyServiceProvider, Tenants};
 
+use crate::commands::tenant_commands;
 use crate::handlers;
 use crate::tenants::{Teams, tenant_migrations, tenant_seeders};
 
@@ -83,6 +84,8 @@ pub fn configure() -> ApplicationBuilder {
             app.instance(Tenants::new(Teams));
             app.instance(tenant_migrations());
             app.instance(tenant_seeders());
+            // Commands `tenants:run` may run for each team.
+            app.instance(tenant_commands());
         })
         .with_routing(|routing, _config| {
             routing.routes(|route: &mut Router| {

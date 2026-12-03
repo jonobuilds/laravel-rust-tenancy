@@ -77,6 +77,7 @@ mod sql;
 pub mod storage;
 pub mod tenancy;
 mod tenant;
+pub mod tenant_commands;
 mod tenant_guard;
 mod tenant_lock;
 #[cfg(all(

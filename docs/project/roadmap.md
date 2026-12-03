@@ -17,7 +17,6 @@ What's planned, and the [known limits](/project/known-limits) each step closes. 
 - **A per-tenant owner role on PostgreSQL**, beside row-level security, which revisits ownership too. With [a role per tenant](/database/postgresql#a-postgresql-role-per-tenant), what tenant migrations create would belong to a `NOLOGIN` role of the tenant's own instead of the admin account, so a `SECURITY DEFINER` routine runs with no more than that tenant's own privileges. The [unpinned-routine check](/database/postgresql#functions-that-run-as-the-admin-account) and default-deny `EXECUTE` stay beside it. See [Known limits](/project/known-limits).
 - **Temporary tables for tenant roles on PostgreSQL**, with the owner role. 0.1.0-beta.7 grants tenant roles no `TEMPORARY`, because a temporary object can shadow what a routine owned by the admin account looks up; once migrations no longer create such routines as the admin account, `TEMPORARY` can be granted again.
 - **Opaque tenant database names**: a database name that doesn't carry the tenant's key, so [listing the server's databases](/database/postgresql#what-every-tenant-role-can-see) doesn't list every tenant's key.
-- **`tenants:run`**, running another command for each tenant.
 
 On MySQL and SQLite in single-database mode, and on SQLite in database per tenant, no database-enforced isolation is planned.
 

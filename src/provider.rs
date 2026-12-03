@@ -63,6 +63,8 @@ impl ServiceProvider for TenancyServiceProvider {
                 )?))
             });
 
+        app.commands()
+            .add::<crate::tenant_commands::RunForTenants>();
         #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
         app.commands()
             .add::<crate::commands::ListTenants>()
