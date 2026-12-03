@@ -2,8 +2,11 @@
 //!
 //! Applications that keep their own tenant model ignore this module. Others get:
 //!
-//! - a central `tenants` table (`id`, a unique `key`, `name`, timestamps), its migration
-//!   ([`migrations`]), the [`TenantRecord`] model and the [`TenantRecords`] finder;
+//! - a central `tenants` table (`id`, a unique `key`, `name`, the tenant's
+//!   `database_identity`, timestamps), its migrations ([`migrations`]), the [`TenantRecord`]
+//!   model and the [`TenantRecords`] finder. The finder stores each tenant's database identity
+//!   when it's provisioned and clears it when it's deprovisioned, so an orphaned database never
+//!   reaches the next tenant with its key (see [`Tenant::database_identity`]);
 //! - optionally, a `tenant_domains` table ([`domain_migrations`]) and [`find_domain`], which
 //!   plugs into [`DomainResolver`](crate::resolvers::DomainResolver).
 //!
@@ -44,7 +47,7 @@
 use laravel::model::model;
 use laravel::time::Timestamp;
 
-use crate::{Tenant, TenantKey, tenancy};
+use crate::{StoredIdentity, Tenant, TenantKey, tenancy};
 
 /// A tenant: a row of the central `tenants` table.
 #[model(table = "tenants")]
@@ -55,6 +58,9 @@ pub struct TenantRecord {
     pub key: String,
     /// A display name.
     pub name: String,
+    /// The identity of the tenant's database: see [`Tenant::database_identity`]. `None` until
+    /// the tenant is provisioned, and again after it's deprovisioned.
+    pub database_identity: Option<String>,
     /// When the row was created.
     pub created_at: Option<Timestamp>,
     /// When the row was last updated.
@@ -64,6 +70,10 @@ pub struct TenantRecord {
 impl Tenant for TenantRecord {
     fn tenant_key(&self) -> String {
         self.key.clone()
+    }
+
+    fn database_identity(&self) -> StoredIdentity {
+        StoredIdentity::from_column(self.database_identity.clone())
     }
 }
 
@@ -88,8 +98,8 @@ impl TenantRecord {
 }
 
 crate::tenant_finder!(
-    /// Finds [`TenantRecord`]s by key, centrally.
-    pub TenantRecords, TenantRecord, key
+    /// Finds [`TenantRecord`]s by key, centrally, and stores their database identities.
+    pub TenantRecords, TenantRecord, key, identity = database_identity
 );
 
 /// A custom domain: a row of the central `tenant_domains` table.
@@ -98,7 +108,8 @@ pub struct TenantDomain {
     /// The row's id.
     pub id: i64,
     /// The host, as [`normalize_host`](crate::resolvers::normalize_host) gives it: lower case,
-    /// without a port or trailing dot.
+    /// without a port or trailing dot, and only ASCII letters, digits, `.` and `-` (an
+    /// internationalised domain in its punycode form).
     pub domain: String,
     /// The key of the tenant it belongs to.
     pub tenant_key: String,
@@ -116,13 +127,23 @@ impl TenantDomain {
     ///
     /// [`TenancyError::InvalidKey`](crate::TenancyError::InvalidKey) for an invalid key,
     /// [`TenancyError::DomainNotAllowed`](crate::TenancyError::DomainNotAllowed) for an empty
-    /// host or one of the [central domains](crate::TenancyConfig::central_domains) (compared
-    /// after normalising), or the insert's error, such as a domain that's taken.
+    /// host, one with anything but ASCII letters, digits, `.` and `-` (attach an
+    /// internationalised domain in its punycode form, `xn--…`), one of the
+    /// [central domains](crate::TenancyConfig::central_domains) (compared after normalising), or
+    /// another tenant's subdomain of a central domain or the tenant URL domain,
+    /// or the insert's error, such as a domain that's taken.
     pub async fn attach(domain: &str, key: &str) -> laravel::Result<Self> {
         let key = TenantKey::parse(key)?;
         let domain = crate::resolvers::normalize_host(domain);
         if let Some(reason) = refused(&domain)? {
             return Err(crate::TenancyError::DomainNotAllowed { domain, reason }.into_error());
+        }
+        if crate::urls::subdomain_of_another(&key, &domain)? {
+            return Err(crate::TenancyError::DomainNotAllowed {
+                domain,
+                reason: "it's another tenant's subdomain of the tenant URL domain or a central domain",
+            }
+            .into_error());
         }
         Box::pin(tenancy::central(async move {
             Self::create()
@@ -140,22 +161,28 @@ impl TenantDomain {
 ///
 /// # Errors
 ///
-/// Returns the query's error. An empty host and the
+/// Returns the query's error. An empty host, a host that [`TenantDomain::attach`] would refuse
+/// (such as one that isn't ASCII) and the
 /// [central domains](crate::TenancyConfig::central_domains) never resolve to a tenant, whatever
-/// the table holds.
+/// the table holds. The row the database returns must hold exactly the host, byte for byte,
+/// whatever the column's collation.
 pub async fn find_domain(host: String) -> laravel::Result<Option<String>> {
     let host = crate::resolvers::normalize_host(&host);
     if refused(&host)?.is_some() {
         return Ok(None);
     }
-    let row = Box::pin(tenancy::central(async move {
+    let wanted = host.clone();
+    let rows = Box::pin(tenancy::central(async move {
         TenantDomain::query()
-            .filter(TenantDomain::domain.eq(host))
-            .first()
+            .filter(TenantDomain::domain.eq(wanted))
+            .get()
             .await
     }))
     .await?;
-    Ok(row.map(|row| row.tenant_key))
+    Ok(rows
+        .into_iter()
+        .find(|row| row.domain == host)
+        .map(|row| row.tenant_key))
 }
 
 /// Why a normalised host can't be a tenant's domain, if it can't.
@@ -163,14 +190,27 @@ fn refused(host: &str) -> laravel::Result<Option<&'static str>> {
     if host.is_empty() {
         return Ok(Some("the host is empty"));
     }
+    if !host.is_ascii() {
+        return Ok(Some(
+            "it isn't ASCII; attach an internationalised domain in its punycode form (xn--…)",
+        ));
+    }
+    if !host.bytes().all(|byte| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'-')
+    }) {
+        return Ok(Some(
+            "it isn't a host name: only ASCII letters, digits, '.' and '-' are allowed",
+        ));
+    }
     if crate::config::with_config(|config| config.is_central_domain(host))? {
         return Ok(Some("it's a central domain"));
     }
     Ok(None)
 }
 
-/// The migration that creates the central `tenants` table. Register it with
-/// `Application::configure().with_migrations(..)`; it runs with the application's `migrate`.
+/// The migrations that create the central `tenants` table and, since 0.1.0-beta.4, add its
+/// `database_identity` column. Register them with `Application::configure().with_migrations(..)`;
+/// they run with the application's `migrate`.
 #[must_use]
 pub fn migrations() -> laravel::db::Migrations {
     laravel::db::migrations!("src/default_tenant/migrations/tenants")

@@ -5,13 +5,13 @@ PostgreSQL is the default driver: the `postgres` feature is on unless you turn d
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.1.4", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.1.0-beta.3"
+laravel-rust-tenancy = "0.1.0-beta.4"
 ```
 
 ## Tenant databases
 
 - Each tenant is a database on the template connection's server, named `database_prefix` + key: `tenant_acme`. Names are at most **63 bytes**, PostgreSQL's identifier limit, checked before any SQL is built.
-- `PostgresDatabaseManager` runs `CREATE DATABASE` and `DROP DATABASE … WITH (FORCE)` on the central connection, so its role needs `CREATEDB`. `WITH (FORCE)` ends other sessions on the database being dropped.
+- `PostgresDatabaseManager` runs `CREATE DATABASE` and `DROP DATABASE … WITH (FORCE)` on the central connection, so its role needs `CREATEDB`. `WITH (FORCE)` ends other sessions on the database being dropped, but only those the central role may signal: another role's session (an autovacuum worker, a monitoring tool) fails the drop with "permission denied to terminate process". The manager then tries again, five times over about 1.5 seconds, and returns the error if the session is still there. MySQL waits for other sessions instead, and SQLite removes the file regardless, so they don't need this.
 - The template is a `postgres://` URL or typed `PgConnectOptions`. A URL with a `dbname` parameter is refused: `SQLx` applies it after the path, so every tenant would reach the template's database.
 - A new tenant connection is checked once, with `SELECT current_database()`, then its [provisioning marker](/database/creating-and-removing-tenants#not-ready-tenants) is read.
 

@@ -218,6 +218,16 @@ pub enum TenancyError {
     #[error("the tenant finder can't enumerate tenants; implement `TenantFinder::chunk`")]
     NotEnumerable,
 
+    /// A finder asked for one key returned a tenant with another, such as a lookup that matched
+    /// by a case- or accent-insensitive collation. Refused: a key never runs as another tenant.
+    #[error("the tenant finder returned tenant `{returned}` when asked for `{requested}`")]
+    FinderReturnedOtherTenant {
+        /// The key asked for.
+        requested: String,
+        /// The key of the tenant it returned.
+        returned: String,
+    },
+
     /// A finder's chunk wasn't in ascending key order after its cursor.
     #[error("tenant finder chunk out of order: `{key}` doesn't sort after `{after}`")]
     ChunkOutOfOrder {
@@ -426,6 +436,117 @@ pub enum TenancyError {
         key: String,
     },
 
+    /// The tenant's database exists, but its marker's identity isn't the one the application
+    /// stored for the tenant ([`Tenant::database_identity`](crate::Tenant::database_identity)),
+    /// or the application stored none and a database exists under the tenant's name. The database
+    /// belongs to someone else, typically an earlier tenant with the same key whose database
+    /// wasn't dropped. It's refused, never served or migrated. Renders as `500`: an operator
+    /// must check the database and drop it (`tenants:drop-database --orphan`) or, if it's this
+    /// tenant's, record its identity (`tenants:record-identity`).
+    ///
+    /// When `recorded` is `false` the tenant has no identity recorded at all. That's what an
+    /// upgrade to 0.1.0-beta.4 looks like before `tenants:record-identity` runs, and the
+    /// message says so and names the command.
+    #[error("{}", identity_message(key, database, *recorded))]
+    DatabaseIdentityMismatch {
+        /// The tenant's key.
+        key: String,
+        /// The database.
+        database: String,
+        /// Whether the tenant had an identity recorded (a different one), rather than none.
+        recorded: bool,
+    },
+
+    /// A problem with [per-tenant MySQL users](crate::mysql_users): the settings are invalid or
+    /// used without MySQL, the backstop is off without them, a tenant has no user yet, or its
+    /// password can't be decrypted.
+    #[error("MySQL tenant users: {reason}")]
+    MySqlTenantUsers {
+        /// What's wrong.
+        reason: String,
+    },
+
+    /// [`urls`](crate::urls) can't work out the tenant's host: its primary domain is empty, a
+    /// central domain or not a host name, or no domain is configured.
+    #[error("can't build a URL for tenant `{key}`: {reason}")]
+    TenantUrlUnavailable {
+        /// The tenant's key.
+        key: String,
+        /// Why.
+        reason: &'static str,
+    },
+
+    /// [`urls::signed_route`](crate::urls::signed_route) was asked for a URL the framework
+    /// builds on another host: outside a request on the tenant's host, only a route in a domain
+    /// group can be signed for the tenant. The framework signs a URL for the host it builds it on
+    /// and can't sign one for another.
+    #[error(
+        "can't sign a URL on tenant `{key}`'s host here: sign it in a request on that host, or put the route in a domain group"
+    )]
+    TenantUrlNotSignable {
+        /// The tenant's key.
+        key: String,
+    },
+
+    /// The tenant is in maintenance (`tenants:down`). Renders as `503`, like
+    /// [`TenantNotReady`](Self::TenantNotReady), but is its own error: the tenant is provisioned,
+    /// and an operator took it down on purpose.
+    #[error("tenant `{key}` is down for maintenance")]
+    TenantInMaintenance {
+        /// The tenant's key.
+        key: String,
+        /// How many seconds clients should wait, if the operator said.
+        retry_after: Option<u64>,
+    },
+
+    /// A tenant storage path would leave the tenant's directory: empty, absolute, with an empty,
+    /// `.` or `..` segment, a backslash or a control character.
+    #[error("`{path}` isn't a path inside the tenant's storage")]
+    OutsideTenantStorage {
+        /// The path, truncated to 200 characters.
+        path: String,
+    },
+
+    /// A [`TenantDisk`](crate::storage::TenantDisk) was used in another tenant's scope, or one
+    /// made from the current scope was used outside it.
+    #[error("tenant `{disk}`'s storage was used {}", match current { Some(key) => format!("in tenant `{key}`'s scope"), None => "outside its scope".to_owned() })]
+    TenantStorageMismatch {
+        /// The tenant the disk is for.
+        disk: String,
+        /// The tenant in scope, if any.
+        current: Option<String>,
+    },
+
+    /// An impersonation token was refused: unknown, tampered with, expired, already used, for
+    /// another tenant or guard, consumed on a central domain, or its user isn't the tenant's.
+    /// The response says no more than that; the reason is logged. Renders as `403`.
+    #[error("this impersonation link isn't valid")]
+    ImpersonationRefused {
+        /// Why, for logs.
+        reason: &'static str,
+    },
+
+    /// [`Impersonation::create`](crate::impersonation::Impersonation::create) was called inside
+    /// a tenant scope. Tokens are created by central code only, so one tenant's code doesn't mint
+    /// a link into another tenant by mistake. It's a guard against mistakes, not a boundary:
+    /// code that calls `tenancy::central` first isn't in a tenant scope. Renders as `500`: it's a
+    /// mistake in the application.
+    #[error(
+        "impersonation tokens are created by central code only; this call ran inside tenant `{scope}`'s scope"
+    )]
+    ImpersonationInTenantScope {
+        /// The tenant whose scope the call ran in.
+        scope: String,
+    },
+
+    /// An impersonation's redirect path isn't a path on the tenant's own host: it must start
+    /// with one `/`, and carry no scheme, host, backslash or control character.
+    #[error("`{path}` isn't a relative path on the tenant's host")]
+    InvalidRedirectPath {
+        /// The path, truncated to 200 characters.
+        path: String,
+    },
+
     /// A tenant operation would have dropped or provisioned the central or template
     /// connection's database.
     #[error("refusing to touch `{database}`: it's the central or template connection's database")]
@@ -527,10 +648,15 @@ impl TenancyError {
             Self::SessionTenantMismatch
             | Self::UserTenantMismatch
             | Self::SignedUrlTenantMismatch
+            | Self::ImpersonationRefused { .. }
             | Self::InvalidSignature => StatusCode::FORBIDDEN,
-            Self::TenantNotReady { .. } => StatusCode::SERVICE_UNAVAILABLE,
+            Self::TenantNotReady { .. } | Self::TenantInMaintenance { .. } => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             Self::DatabaseExists { .. } | Self::AlreadyProvisioned { .. } => StatusCode::CONFLICT,
-            Self::DomainNotAllowed { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::DomainNotAllowed { .. } | Self::InvalidRedirectPath { .. } => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
             Self::AmbiguousHost { .. } => StatusCode::BAD_REQUEST,
             Self::InvalidKey { .. }
             | Self::ReservedKey { .. }
@@ -571,6 +697,8 @@ impl TenancyError {
             | Self::TenantIsCentral { .. }
             | Self::DatabaseMismatch { .. }
             | Self::ChunkOutOfOrder { .. }
+            | Self::FinderReturnedOtherTenant { .. }
+            | Self::ImpersonationInTenantScope { .. }
             | Self::NotPostgres { .. }
             | Self::WrongDriver { .. }
             | Self::MixedDrivers { .. }
@@ -579,6 +707,12 @@ impl TenancyError {
             | Self::SqliteDirectory { .. }
             | Self::OutsideDirectory { .. }
             | Self::PartiallyApplied { .. }
+            | Self::DatabaseIdentityMismatch { .. }
+            | Self::OutsideTenantStorage { .. }
+            | Self::MySqlTenantUsers { .. }
+            | Self::TenantUrlUnavailable { .. }
+            | Self::TenantUrlNotSignable { .. }
+            | Self::TenantStorageMismatch { .. }
             | Self::ProtectedDatabase { .. } => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -596,5 +730,18 @@ impl TenancyError {
     #[track_caller]
     pub fn into_error(self) -> laravel::Error {
         laravel::Error::new(self.status(), self)
+    }
+}
+
+/// The message of [`TenancyError::DatabaseIdentityMismatch`].
+fn identity_message(key: &str, database: &str, recorded: bool) -> String {
+    if recorded {
+        format!(
+            "tenant `{key}`'s database `{database}` doesn't carry the identity stored for the tenant; refusing to use another tenant's database"
+        )
+    } else {
+        format!(
+            "tenant `{key}` has no database identity recorded, but a database `{database}` already exists under its name, so it's refused: a tenant with no identity recorded never continues an existing database, whatever its marker says. If it's this tenant's own ready database (from before identities were recorded, as after upgrading to 0.1.0-beta.4), record it with `tenants:record-identity --tenant={key}`. Otherwise (an earlier tenant with this key left it behind, or this tenant's provisioning stopped before its identity was recorded), check its data, then drop it with `tenants:drop-database --tenant={key} --force`"
+        )
     }
 }

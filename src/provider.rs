@@ -69,6 +69,12 @@ impl ServiceProvider for TenancyServiceProvider {
             .add::<crate::commands::MigrateTenants>()
             .add::<crate::commands::TenantMigrationStatus>()
             .add::<crate::commands::MarkTenantsReady>()
+            .add::<crate::commands::RecordTenantIdentities>()
+            .add::<crate::commands::TenantsDown>()
+            .add::<crate::commands::TenantsUp>()
+            .add::<crate::commands::SeedTenants>()
+            .add::<crate::commands::MigrateFreshTenants>()
+            .add::<crate::commands::TenantDatabaseUsers>()
             .add::<crate::commands::CreateTenantDatabases>()
             .add::<crate::commands::DropTenantDatabase>()
             .add::<crate::commands::Doctor>();
@@ -105,6 +111,7 @@ impl ServiceProvider for TenancyServiceProvider {
                     .into_iter()
                     .flatten()
                     .collect(),
+                    enabled: tenancy.sql_backstop,
                 };
                 manager.before_executing(move |query| {
                     started.check_query(&query.connection, query.driver, &query.sql, &others)?;

@@ -53,20 +53,26 @@ pub mod default_tenant;
 mod directory;
 mod driver;
 mod error;
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
+pub mod impersonation;
 pub mod jobs;
 mod key;
+pub mod maintenance;
 pub mod middleware;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
 pub mod migrations;
 pub mod models;
+pub mod mysql_users;
 mod protected;
 mod provider;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
 pub mod provisioning;
 pub mod resolvers;
+pub mod seeders;
 pub mod signed;
 mod single_guard;
 mod sql;
+pub mod storage;
 pub mod tenancy;
 mod tenant;
 mod tenant_guard;
@@ -75,15 +81,42 @@ mod tenant_guard;
     any(feature = "postgres", feature = "mysql", feature = "sqlite")
 ))]
 pub mod testing;
+pub mod urls;
 
 pub use config::{CentralTableRule, HostSource, Mode, TenancyConfig, Unresolved};
 pub use directory::{TenantEntry, TenantWalk, Tenants};
 pub use error::TenancyError;
 pub use key::TenantKey;
 pub use provider::TenancyServiceProvider;
-pub use tenant::Tenant;
+pub use tenant::{StoredIdentity, Tenant};
 
 #[doc(hidden)]
 pub mod __private {
     pub use inventory;
+}
+
+/// The documentation site's pages whose Rust examples are compiled and run as doctests, so they
+/// can't drift from the API. Every fenced block on these pages names its language.
+#[cfg(doctest)]
+mod doc_pages {
+    #[doc = include_str!("../docs/database/database-identity.md")]
+    struct DatabaseIdentity;
+
+    #[doc = include_str!("../docs/features/impersonation.md")]
+    struct Impersonation;
+
+    #[doc = include_str!("../docs/features/storage.md")]
+    struct Storage;
+
+    #[doc = include_str!("../docs/features/maintenance.md")]
+    struct Maintenance;
+
+    #[doc = include_str!("../docs/database/seeding-and-fresh.md")]
+    struct SeedingAndFresh;
+
+    #[doc = include_str!("../docs/features/tenant-urls.md")]
+    struct TenantUrls;
+
+    #[doc = include_str!("../docs/database/mysql.md")]
+    struct MySql;
 }

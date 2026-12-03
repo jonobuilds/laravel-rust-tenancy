@@ -48,6 +48,8 @@ You need Rust 1.99 or newer, and PostgreSQL with a role that may create database
    cargo run -- tenants:create-database --migrate
    ```
 
+   Each team's row records its new database's identity (`teams.database_identity`), and a request is served only a database that carries it. If you ran this example before 0.1.0-beta.4, its databases already exist with no identity recorded and requests for them fail with `500`: run `cargo run -- tenants:record-identity --all` once to record them.
+
 6. **Serve it:**
 
    ```bash
@@ -74,10 +76,11 @@ curl http://acme.localhost:8000/projects
 
 ```bash
 curl http://acme.localhost:8000/visits
+curl http://acme.localhost:8000/export
 curl http://acme.localhost:8000/share      # a link only acme can open (needs APP_KEY)
 ```
 
-Acme sees only its own projects, and each team counts its own visits under the same cache key. `http://umbrella.localhost:8000/projects` (no such team), `http://localhost:8000/projects` (a tenant route on the central domain) and `http://acme.localhost:8000/` (a central route on a tenant's domain) are all 404s. Browsers and curl send `*.localhost` to your machine without any `/etc/hosts` entries.
+Acme sees only its own projects, and each team counts its own visits under the same cache key. `/export` writes the team's projects to `storage/app/private/tenants/acme/exports/projects.csv`, inside its own directory. `http://umbrella.localhost:8000/projects` (no such team), `http://localhost:8000/projects` (a tenant route on the central domain) and `http://acme.localhost:8000/` (a central route on a tenant's domain) are all 404s. Browsers and curl send `*.localhost` to your machine without any `/etc/hosts` entries.
 
 Sign a new team up. One call creates its row in the central database and provisions its own database (`example_tenant_initech`), migrated and ready:
 
@@ -88,7 +91,7 @@ curl http://initech.localhost:8000/projects
 
 A team whose row exists but whose database isn't provisioned yet gets `503`, never another team's data. Busy applications dispatch the package's `ProvisionTenant` job from the signup route instead, and answer straight away.
 
-Other commands to try: `cargo run -- tenants:list`, `cargo run -- tenants:migrate:status`, `cargo run -- tenants:doctor`, and `cargo run -- tenants:drop-database --tenant=acme --force`.
+Other commands to try: `cargo run -- tenants:seed` (adds a welcome project to every team), `cargo run -- tenants:migrate-fresh --tenant=acme --force --seed` (local only: drops and rebuilds acme's database), `cargo run -- tenants:down --tenant=acme` (then `/projects` on acme answers `503` while globex carries on, until `tenants:up --tenant=acme`), `cargo run -- tenants:list`, `cargo run -- tenants:migrate:status`, `cargo run -- tenants:doctor`, and `cargo run -- tenants:drop-database --tenant=acme --force`.
 
 ## Behind Laravel Herd
 

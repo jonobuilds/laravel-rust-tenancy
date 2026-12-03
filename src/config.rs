@@ -25,6 +25,10 @@ use crate::{TenancyError, TenantKey};
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent settings an application turns on or off, not a state machine"
+)]
 pub struct TenancyConfig {
     /// How tenants are isolated. The default is [`Mode::Database`].
     pub mode: Mode,
@@ -123,6 +127,42 @@ pub struct TenancyConfig {
     /// [`HostSource::Host`]: the `Host` header, whatever proxy is trusted. See
     /// [`resolvers::request_host`](crate::resolvers::request_host).
     pub host_source: HostSource,
+    /// The directory every tenant's files go under on a disk, as
+    /// `{storage_prefix}/{tenant key}/`: see [`storage`](crate::storage). The default is
+    /// `tenants`; an empty value puts each tenant's directory at the disk's root.
+    pub storage_prefix: String,
+    /// Disks whose tenant directory [`Tenants::deprovision`](crate::Tenants::deprovision) (and
+    /// `tenants:drop-database`) deletes after dropping the database. Empty by default: files are
+    /// kept.
+    pub delete_storage_on_deprovision: Vec<String>,
+    /// The scheme of tenant URLs built outside a request by [`urls`](crate::urls): `http` or
+    /// `https`. `None` (the default) uses `APP_URL`'s.
+    pub tenant_url_scheme: Option<String>,
+    /// The domain tenants are subdomains of, for [`urls`](crate::urls), such as `example.com`
+    /// (with a port if needed). `None` (the default) uses `APP_URL`'s host and port.
+    pub tenant_url_domain: Option<String>,
+    /// On MySQL in database-per-tenant mode, give each tenant database its own MySQL user,
+    /// granted that database only, and connect tenants as it: see
+    /// [`mysql_users`](crate::mysql_users). Off by default. Needs the central connection's user
+    /// to have `CREATE USER` and `GRANT OPTION` on the tenant databases.
+    pub mysql_tenant_users: bool,
+    /// The host part of tenants' MySQL accounts, such as `%`, `10.0.%` or `localhost`. The
+    /// default is `%`.
+    pub mysql_tenant_user_host: String,
+    /// The start of tenants' MySQL user names, followed by 12 random letters and digits: 1 to
+    /// 20 lowercase letters, digits or `_`. The default is `tnt_`.
+    pub mysql_tenant_user_prefix: String,
+    /// Whether the SQL backstop runs on MySQL and SQLite tenant connections (refusing statements
+    /// that name another database). On by default. It can be turned off only with
+    /// [`mysql_tenant_users`](Self::mysql_tenant_users) on MySQL, where the server refuses
+    /// other databases itself; the application refuses to boot otherwise.
+    pub sql_backstop: bool,
+    /// Read a tenant's [maintenance](crate::maintenance) state on every request and job, with
+    /// one query on its connection. Off by default: each process reads it with the rest of the
+    /// marker, at registration and every
+    /// [`readiness_revalidate_interval`](Self::readiness_revalidate_interval), so `tenants:down`
+    /// reaches other processes within that interval.
+    pub check_tenant_maintenance_per_request: bool,
 }
 
 impl Default for TenancyConfig {
@@ -162,6 +202,15 @@ impl Default for TenancyConfig {
             .map(String::from)
             .to_vec(),
             host_source: HostSource::Host,
+            storage_prefix: "tenants".into(),
+            delete_storage_on_deprovision: Vec::new(),
+            tenant_url_scheme: None,
+            tenant_url_domain: None,
+            mysql_tenant_users: false,
+            mysql_tenant_user_host: "%".into(),
+            mysql_tenant_user_prefix: "tnt_".into(),
+            sql_backstop: true,
+            check_tenant_maintenance_per_request: false,
         }
     }
 }

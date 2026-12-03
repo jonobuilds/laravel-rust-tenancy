@@ -41,6 +41,10 @@ use crate::{TenancyError, TenantKey, Unresolved, tenancy};
 /// [`TenancyConfig::unresolved`](crate::TenancyConfig::unresolved) and
 /// [`unresolved`](Self::unresolved).
 ///
+/// In database-per-tenant mode, a tenant that isn't ready gets
+/// [`TenancyError::TenantNotReady`], and one in [maintenance](crate::maintenance) gets
+/// [`TenancyError::TenantInMaintenance`], both `503` and both before the rest of the stack runs.
+///
 /// ```
 /// use laravel_rust_tenancy::middleware::InitializeTenancy;
 /// use laravel_rust_tenancy::resolvers::{HeaderResolver, find_with};
@@ -92,14 +96,19 @@ impl<R: TenantResolver, F: TenantFinder> InitializeTenancy<R, F> {
             return Ok(None);
         };
 
-        self.finder.find(&key).await
+        crate::resolvers::find_exact(&self.finder, &key).await
     }
 }
 
 impl<R: TenantResolver, F: TenantFinder> Middleware for InitializeTenancy<R, F> {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
         if let Some(tenant) = self.find(&request).await? {
-            return tenancy::run(&tenant, next.run(request)).await;
+            // A tenant in maintenance is refused inside its scope, before the rest of the stack.
+            return tenancy::run(&tenant, async {
+                crate::maintenance::refuse_if_down().await?;
+                Ok(next.run(request).await)
+            })
+            .await?;
         }
 
         let unresolved = match self.unresolved {

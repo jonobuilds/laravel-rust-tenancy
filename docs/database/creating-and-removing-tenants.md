@@ -46,7 +46,7 @@ Validate a new key before you store it: `TenantKey::parse(&input.slug)?` refuses
 There are two entry points, one for each situation:
 
 - **`Tenants::provision(&tenant)` provisions a new tenant.** It creates the tenant's database, marks it `provisioning` with a random identity, runs the tenant migrations (when the application registers a `TenantMigrations` service), and marks it `ready`. **The database must not exist**: when it does, `provision` fails with `TenancyError::DatabaseExists` (`409`) and leaves it alone. A new tenant never adopts an existing database, or the data in it.
-- **`Tenants::resume_provisioning(&tenant, if_ready)` continues or repairs an existing tenant's provisioning**: it creates the database if it's missing, runs the pending migrations and marks it ready. A database that's already marked `ready` is refused with `AlreadyProvisioned` unless `if_ready` is `IfReady::Migrate`: only the caller knows whether a ready database belongs to this tenant or was left behind by an earlier owner of the key.
+- **`Tenants::resume_provisioning(&tenant, if_ready)` continues or repairs an existing tenant's provisioning**: it creates the database if it's missing, runs the pending migrations and marks it ready. A database that's already marked `ready` is refused with `AlreadyProvisioned` unless `if_ready` is `IfReady::Migrate`: only the caller knows whether a ready database belongs to this tenant or was left behind by an earlier owner of the key. For a tenant that [tracks database identities](/database/database-identity), an existing database is continued only when its marker carries the identity stored on the row, whatever `if_ready` says.
 
 On SQLite the database is the tenant's file; see [SQLite](/database/sqlite). Each run holds the tenant's migration lock, so runs for one tenant take turns. Both return a `ProvisionReport` with what they did.
 
@@ -73,6 +73,36 @@ async fn signup(tenants: Inject<Tenants>, slug: String, name: String) -> laravel
 **Resuming is safe after a partial failure, on every driver.** A database that exists is kept, migrations that ran are skipped, and the tenant stays not ready until a run finishes. On MySQL, a migration that failed part-way is [partially applied](/database/mysql#migrations-mysql-can-t-roll-back-schema-changes) and must be repaired before a run can pass it. A ready tenant is never made unready, and a ready tenant whose later migration fails stays ready and is served: `tenants:migrate` reports the failure.
 
 In single-database mode there are no tenant databases, and `provision`, `resume_provisioning` and `deprovision` fail with `RequiresDatabaseMode`.
+
+### Two runs for one tenant at once
+
+Runs for one tenant take turns on its migration lock, but a tenant that [stores its database identity](/database/database-identity) stores a new identity on its row **before** it creates the database, outside the lock. Two runs started together for a tenant with no database (a signup route and a `ProvisionTenant` job, say) can, rarely, leave the row holding the losing run's identity: the loser's write lands after the winner has created the database, written its marker and stored its own identity. The tenant is ready, and refused on every path with `DatabaseIdentityMismatch`, `tenants:record-identity` included, which reports that a different identity is stored. It fails closed: no other tenant is served anything. A compare-and-set store is planned for 0.1.0-beta.5 (V5-1 on [Security reviews](/project/security-reviews)).
+
+To recover, either:
+
+- **Start again**, if the database holds nothing yet:
+
+  ```bash
+  cargo run -- tenants:drop-database --tenant=KEY --force
+  ```
+
+  then provision the tenant again (`Tenants::provision`, or dispatch `ProvisionTenant`).
+
+- **Or keep the database**, giving the row the identity its marker carries. Clear the row's identity, so the tenant has none stored, then let `tenants:record-identity` check the database and record it:
+
+  ```sql
+  -- On the central database, with the built-in model (on MySQL, quote `key` with backticks):
+  UPDATE tenants SET database_identity = NULL WHERE "key" = 'KEY';
+  ```
+
+  ```bash
+  cargo run -- tenants:record-identity --tenant=KEY --dry-run   # should say it would record the marker's identity
+  cargo run -- tenants:record-identity --tenant=KEY
+  ```
+
+  With your own model, clear whichever column `Tenant::database_identity` reads. Do this only for a tenant you've just seen fail this way: clearing the identity of a tenant whose database might not be its own is exactly what the identity exists to prevent.
+
+To avoid it, provision each tenant from one place: either the request or the job, not both.
 
 ### From a queued job
 
@@ -101,13 +131,13 @@ How the package knows, **without a query on every request**:
 - After that the connection is cached, and a request for a ready tenant pays nothing more until the next [check](#readiness-is-per-process). Requests for a tenant that isn't ready pay the check each time, until it's ready.
 - In the process that's provisioning, the connection provisioning registers stays not ready until it finishes, so a request there can't slip through early either.
 
-A database with no marker isn't ready, with one exception for upgrades: on PostgreSQL, a tenant provisioned before 0.1.0-beta.3 has no marker, and counts as ready while every registered tenant migration is recorded as applied. Run `tenants:mark-ready` once after upgrading to give those tenants a marker (see the [upgrade guide](/project/upgrade-guide)). For a database made some other way, such as restored from a backup, run `tenants:mark-ready --tenant=KEY`, which checks its migrations first, or call `provisioning::mark_ready` on a connection to it once it's complete.
+A database with no marker isn't ready, with one exception for upgrades: on PostgreSQL, a tenant provisioned before 0.1.0-beta.3 has no marker, and counts as ready while every registered tenant migration is recorded as applied. Run `tenants:mark-ready` once after upgrading to give those tenants a marker (see the [upgrade guide](/project/upgrade-guide)). For a database made some other way, such as restored from a backup, run `tenants:mark-ready --tenant=KEY`, which checks its migrations first, or call `provisioning::mark_ready` on a connection to it once it's complete. For a tenant that [tracks database identities](/database/database-identity), use `tenants:record-identity --tenant=KEY` instead: `tenants:mark-ready` refuses a database whose identity isn't the one stored for the tenant.
 
 The checks need a connection to the tenant's database. `check_tenant_readiness = false` turns them off, and `verify_tenant_database = false` turns off the check that the server reports the tenant's database; each is independent, and only tests that never connect turn them off.
 
 ### Readiness is per process
 
-Each process (each web server, queue worker or command) keeps its own record of which tenants are ready. Another process may drop a tenant's database and create it again, so a registered connection is **checked again**, with a fresh connection, at the first scope entry after `readiness_revalidate_interval` (30 seconds by default), and at the first entry after a query on it failed: the database must still be ready, with the identity registered. If not, the connection is forgotten and registered afresh, which fails with `TenantNotReady` until the new database is provisioned. Within the interval a process can still enter a tenant whose database was just dropped. Its queries fail only while the database is missing or lacks what they ask for; they never reach the central database or another tenant's. **Within the interval, a tenant re-provisioned under the same key can be served mid-provisioning.** If another process drops the database and starts provisioning a new one, a process that has the tenant registered serves the new database as soon as it has the tables a query asks for, while its marker still says `provisioning`. On MySQL a pooled session survives the drop and keeps using the new database; on PostgreSQL this happens when the process holds no open connection to the tenant. The data is that key's new database, never another key's. If your application reuses keys, set `readiness_revalidate_interval` to zero, which checks on every entry. The database identity on the tenant row in 0.1.0-beta.4 closes this. On SQLite every scope entry also re-runs the path check and compares the file's device and inode, so a dropped and recreated file is never served from an old connection; see [SQLite](/database/sqlite#more-than-one-process).
+Each process (each web server, queue worker or command) keeps its own record of which tenants are ready. Another process may drop a tenant's database and create it again, so a registered connection is **checked again**, with a fresh connection, at the first scope entry after `readiness_revalidate_interval` (30 seconds by default), and at the first entry after a query on it failed: the database must still be ready, with the identity registered. If not, the connection is forgotten and registered afresh, which fails with `TenantNotReady` until the new database is provisioned. Within the interval a process can still enter a tenant whose database was just dropped. Its queries fail only while the database is missing or lacks what they ask for; they never reach the central database or another tenant's. **Within the interval, a tenant re-provisioned under the same key can be served mid-provisioning.** If another process drops the database and starts provisioning a new one, a process that has the tenant registered serves the new database as soon as it has the tables a query asks for, while its marker still says `provisioning`. On MySQL a pooled session survives the drop and keeps using the new database; on PostgreSQL this happens when the process holds no open connection to the tenant. The data is that key's new database, never another key's. **A tenant that [stores its database identity](/database/database-identity) closes this:** deprovisioning clears the row's identity and provisioning stores the new one, the row is loaded on every request, and a process whose cached connection carries another identity checks the database afresh at once. Without it, set `readiness_revalidate_interval` to zero if your application reuses keys, which checks on every entry. On SQLite every scope entry also re-runs the path check and compares the file's device and inode, so a dropped and recreated file is never served from an old connection; see [SQLite](/database/sqlite#more-than-one-process).
 
 ## Removing a tenant
 
@@ -115,17 +145,19 @@ Each process (each web server, queue worker or command) keeps its own record of 
 
 `Tenants::deprovision(&tenant)` closes this process's pools for the tenant and drops its database. It **refuses the central and template connections' databases**, as `tenants:drop-database` does. A request still running for the tenant loses its database: its next query fails, and never reaches another database. Later requests for a tenant whose row remains get `TenantNotReady`. Then delete the row.
 
-Deleting the row first leaves an **orphaned database**. `provision` refuses it for the next tenant that takes the key (`DatabaseExists`), but that doesn't stop the new tenant inheriting its data: a request for the key is served the orphan as soon as the new row exists, and the console commands continue with it. An operator must drop it with `tenants:drop-database --tenant=KEY --force --orphan`. See [Orphaned databases](#orphaned-databases).
+`Tenants::deprovision` also clears the tenant's [stored database identity](/database/database-identity) first, through the finder, so every process refuses the tenant from its next request. If the row can't be written, nothing is dropped.
+
+Deleting the row first leaves an **orphaned database**. `provision` refuses it for the next tenant that takes the key (`DatabaseExists`). What happens next depends on whether your tenants store their database identity. See [Orphaned databases](#orphaned-databases).
 
 ### Orphaned databases
 
-**Until 0.1.0-beta.4, a database left behind after its tenant's row is deleted is served to the next tenant created with that key.** Readiness belongs to the database, not to the row. As soon as a new row with the key exists, a request for it finds the old database, reads `ready`, and is served the previous owner's data, whether `provision` was refused or never called. `tenants:create-database --migrate` and `tenants:migrate` continue with it too.
+**With a [stored database identity](/database/database-identity)** (the built-in tenant model, and any tenant that returns one from `Tenant::database_identity`), the next tenant with the key never gets the orphan. Its row has no identity, or another one, so requests for it are refused with `DatabaseIdentityMismatch` (`500`), and `tenants:create-database`, `tenants:migrate`, `tenants:mark-ready` and the `ProvisionTenant` job refuse the database too. An operator checks the orphan's data and drops it with `tenants:drop-database --tenant=KEY --force --orphan`; the new tenant can then be provisioned.
+
+**Without one** (`StoredIdentity::Untracked`, the default), a database left behind after its tenant's row is deleted is served to the next tenant created with that key. Readiness then belongs to the database, not to the row: as soon as a new row with the key exists, a request for it finds the old database, reads `ready`, and is served the previous owner's data, whether `provision` was refused or never called. `tenants:create-database --migrate` and `tenants:migrate` continue with it too. The package logs a warning once per process that orphan protection is off. In that case:
 
 - **Deprovision before deleting the row**, every time. Never delete a tenant's row on its own.
 - **Run `tenants:doctor`** in your deploy checks or on a schedule. It lists every database under the tenant prefix whose key has no tenant row, and exits with 1 when it finds one. Check an orphan's data, then drop it with `tenants:drop-database --tenant=KEY --orphan --force`.
 - If your application lets a key be reused (a team slug, say), check that no database exists for it before inserting the new row, and refuse or clean up first, as the example's signup does.
-
-The planned fix, in 0.1.0-beta.4, is a **database identity stored on the tenant row**: `provision` records the identity of the database it made on the row, and entering a tenant refuses a database whose identity differs. See the [Roadmap](/project/roadmap).
 
 ## The console commands
 
@@ -137,6 +169,7 @@ The commands run the same code as the API:
 | `tenants:create-database` | creates and marks each database `provisioning`, but doesn't migrate: the tenants stay not ready |
 | `tenants:migrate` | migrates existing databases and marks them ready |
 | `tenants:mark-ready` | marks fully migrated databases ready, for upgrades and restored databases |
+| `tenants:record-identity --tenant=KEY` or `--all` | stores existing databases' identities on their rows, for upgrades to beta.4; see [Database identity](/database/database-identity#upgrading-existing-tenants) |
 | `tenants:drop-database --tenant=KEY --force` | `deprovision` |
 
 The commands work on tenants the finder knows, so they continue with existing databases (`IfReady::Migrate`).
@@ -146,7 +179,7 @@ The commands work on tenants the finder knows, so they continue with existing da
 Applications that don't want their own tenant model can enable the **`default-tenant`** feature. It adds a central `tenants` table (`id`, a unique `key`, `name`, timestamps), its migration, the `TenantRecord` model and the `TenantRecords` finder. Optionally, a `tenant_domains` table plugs into `DomainResolver`. Both tables are central, and work on every driver and in both modes.
 
 ```toml
-laravel-rust-tenancy = { version = "0.1.0-beta.3", features = ["default-tenant"] }
+laravel-rust-tenancy = { version = "0.1.0-beta.4", features = ["default-tenant"] }
 ```
 
 ```rust

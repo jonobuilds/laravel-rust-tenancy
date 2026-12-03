@@ -7,7 +7,7 @@ use laravel::config::database::{ConnectionConfig, Source};
 use laravel::db::Driver;
 
 use crate::config::with_config;
-use crate::{TenancyConfig, TenancyError, TenantKey};
+use crate::{StoredIdentity, TenancyConfig, TenancyError, TenantKey};
 
 /// Why a tenant connection is being entered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +78,9 @@ struct Check {
     /// Queries started on the connection that haven't reported success: failed, or still
     /// running. Read when no scope holds the connection.
     pending: u64,
+    /// The tenant's maintenance, read from its marker at registration and at each revalidation:
+    /// see [`maintenance`](crate::maintenance).
+    maintenance: Option<crate::maintenance::Maintenance>,
     /// On SQLite, the tenant file's path and identity at registration, checked on every entry.
     #[cfg(feature = "sqlite")]
     file: Option<(
@@ -92,8 +95,8 @@ enum Looked {
     Lease(Lease),
     /// Due a check with a fresh connection before it's leased again.
     Due { generation: u64, check: Box<Check> },
-    /// Its SQLite file isn't the one registered: forget it and register again.
-    #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+    /// Its SQLite file isn't the one registered, or the tenant's stored identity isn't the one
+    /// it was registered with: forget it and register again.
     Stale { generation: u64 },
 }
 
@@ -133,14 +136,33 @@ impl TenantConnections {
     /// A new connection is built from the template and, unless
     /// [`TenancyConfig::verify_tenant_database`] is off, connected once to check that the server
     /// reports the expected database, before it's registered.
+    ///
+    /// For a request, `stored` is the identity the application stored for the tenant. When it's
+    /// tracked, registration reads the marker whatever the checks say and refuses a database
+    /// whose identity differs, and an existing registration is used only while its identity is
+    /// the stored one: the tenant's row is loaded per request, so a tenant provisioned again
+    /// under the same key is seen at once, without waiting for the revalidation interval.
     pub(crate) async fn enter(
         self: &Arc<Self>,
         name: &str,
         key: &TenantKey,
         config: &TenancyConfig,
         purpose: Purpose,
+        stored: &StoredIdentity,
     ) -> laravel::Result<Lease> {
-        if let Some(lease) = self.lease_existing(name, key, config, purpose).await? {
+        let stored = if purpose == Purpose::Request {
+            stored
+        } else {
+            // Provisioning compares identities itself, under the tenant's migration lock.
+            &StoredIdentity::Untracked
+        };
+        if !stored.is_tracked() && purpose == Purpose::Request {
+            warn_untracked_once();
+        }
+        if let Some(lease) = self
+            .lease_existing(name, key, config, purpose, stored)
+            .await?
+        {
             return Ok(lease);
         }
 
@@ -161,41 +183,24 @@ impl TenantConnections {
             return Err(TenancyError::TenantIsCentral { database }.into_error());
         }
         let target = Target::new(driver, &database, config)?;
-        let tenant = tenant_config(template, &target, config)?;
-        let mut identity = None;
-        let check_readiness = config.check_tenant_readiness && purpose == Purpose::Request;
-        if config.verify_tenant_database || check_readiness {
-            if purpose == Purpose::Request && !Box::pin(target.exists()).await? {
-                return Err(not_ready(key, config));
-            }
-            let connection = manager.connect(tenant.clone())?;
-            // Boxed: the query's future is large, and `tenancy::run` holds this one.
-            let marker = if config.verify_tenant_database {
-                Box::pin(verify_database(
-                    &connection,
-                    &target.expected,
-                    check_readiness,
-                ))
-                .await?
-            } else {
-                let marker = Box::pin(crate::provisioning::marker(&connection)).await;
-                connection.close().await;
-                Some(marker?)
-            };
-            if let Some(marker) = marker {
-                if marker.readiness != crate::provisioning::Readiness::Ready {
-                    return Err(not_ready(key, config));
-                }
-                identity = marker.identity;
-            }
-        }
+        let credentials = Box::pin(credentials_for(driver, key, config)).await?;
+        let tenant = tenant_config(template, &target, config, credentials.as_ref())?;
+        let Checked {
+            identity,
+            maintenance,
+        } = Box::pin(check_new(&target, &tenant, key, config, purpose, stored)).await?;
 
         let mut state = self.lock();
         // Another request may have registered the connection while this one verified it.
-        match self.lease_entry(&mut state, name, key, config, purpose, false) {
+        match self.lease_entry(&mut state, name, key, config, purpose, false, stored) {
             Some(Ok(Looked::Lease(lease))) => return Ok(lease),
             Some(Err(error)) => return Err(error),
-            Some(Ok(_)) => unreachable!("an entry leased without checks is leased"),
+            Some(Ok(Looked::Stale { .. })) => {
+                return Err(identity_mismatch(key, &database, stored));
+            }
+            Some(Ok(Looked::Due { .. })) => {
+                unreachable!("an entry leased without checks is never due")
+            }
             None => {}
         }
         if manager
@@ -216,10 +221,13 @@ impl TenantConnections {
             config: tenant.clone(),
             expected: target.expected.clone(),
             identity,
-            revalidate: config.verify_tenant_database || config.check_tenant_readiness,
+            revalidate: config.verify_tenant_database
+                || config.check_tenant_readiness
+                || stored.is_tracked(),
             verify_name: config.verify_tenant_database,
             checked: std::time::Instant::now(),
             pending: 0,
+            maintenance,
             #[cfg(feature = "sqlite")]
             file: target.path.clone().map(|path| {
                 let identity = crate::database::sqlite::identity(&path);
@@ -256,13 +264,14 @@ impl TenantConnections {
         key: &TenantKey,
         config: &TenancyConfig,
         purpose: Purpose,
+        stored: &StoredIdentity,
     ) -> laravel::Result<Option<Lease>> {
         // A registered connection is leased as it is, checked again first when it's due, or
         // forgotten and registered afresh when its database isn't the one it registered.
         for _ in 0..2 {
             let looked = {
                 let mut state = self.lock();
-                self.lease_entry(&mut state, name, key, config, purpose, true)
+                self.lease_entry(&mut state, name, key, config, purpose, true, stored)
             };
             match looked {
                 None => break,
@@ -273,8 +282,8 @@ impl TenantConnections {
                     break;
                 }
                 Some(Ok(Looked::Due { generation, check })) => {
-                    if Box::pin(still_the_same(&check)).await {
-                        self.checked(name, generation);
+                    if let Some(maintenance) = Box::pin(still_the_same(&check)).await {
+                        self.checked(name, generation, maintenance);
                     } else {
                         self.forget_generation(name, generation);
                         break;
@@ -287,6 +296,10 @@ impl TenantConnections {
 
     /// Lease the registered `name`, or say it's due a check or stale; `None` when it isn't
     /// registered, or an error when it's registered for another tenant or isn't ready.
+    ///
+    /// A request whose tenant's stored identity isn't the one the entry was registered with
+    /// finds it stale, with or without `checks`: the tenant was provisioned again since.
+    #[allow(clippy::too_many_arguments)]
     fn lease_entry(
         self: &Arc<Self>,
         state: &mut State,
@@ -295,6 +308,7 @@ impl TenantConnections {
         config: &TenancyConfig,
         purpose: Purpose,
         checks: bool,
+        stored: &StoredIdentity,
     ) -> Option<laravel::Result<Looked>> {
         state.clock += 1;
         let now = state.clock;
@@ -311,6 +325,11 @@ impl TenantConnections {
                 key: key.to_string(),
             }
             .into_error()));
+        }
+        if purpose == Purpose::Request && !stored.accepts(entry.check.identity.as_deref()) {
+            return Some(Ok(Looked::Stale {
+                generation: entry.generation,
+            }));
         }
         if checks && purpose == Purpose::Request {
             let generation = entry.generation;
@@ -341,12 +360,46 @@ impl TenantConnections {
     }
 
     /// Record that the registration `generation` of `name` was checked just now.
-    fn checked(&self, name: &str, generation: u64) {
+    fn checked(
+        &self,
+        name: &str,
+        generation: u64,
+        maintenance: Option<crate::maintenance::Maintenance>,
+    ) {
         if let Some(entry) = self.lock().entries.get_mut(name)
             && entry.generation == generation
         {
             entry.check.checked = std::time::Instant::now();
             entry.check.pending = 0;
+            entry.check.maintenance = maintenance;
+        }
+    }
+
+    /// The maintenance recorded for the registration `generation` of `name`, as its marker said
+    /// at registration or at the last revalidation; `None` when it isn't down or isn't
+    /// registered.
+    pub(crate) fn maintenance_of(
+        &self,
+        name: &str,
+        generation: Option<u64>,
+    ) -> Option<crate::maintenance::Maintenance> {
+        let state = self.lock();
+        let entry = state.entries.get(name)?;
+        if generation.is_some_and(|generation| generation != entry.generation) {
+            return None;
+        }
+        entry.check.maintenance.clone()
+    }
+
+    /// Record that `name`'s tenant was taken down or brought up by this process, so its own
+    /// requests see it at once.
+    pub(crate) fn set_maintenance(
+        &self,
+        name: &str,
+        maintenance: Option<crate::maintenance::Maintenance>,
+    ) {
+        if let Some(entry) = self.lock().entries.get_mut(name) {
+            entry.check.maintenance = maintenance;
         }
     }
 
@@ -558,6 +611,97 @@ impl Target {
     }
 }
 
+/// With per-tenant MySQL users, the tenant's own user, which it logs in as or not at all;
+/// otherwise `None`, and it logs in as the template's user.
+async fn credentials_for(
+    driver: Driver,
+    key: &TenantKey,
+    config: &TenancyConfig,
+) -> laravel::Result<Option<crate::mysql_users::Credentials>> {
+    if driver == Driver::MySql && crate::mysql_users::enabled(config) {
+        Ok(Some(crate::mysql_users::require(key).await?))
+    } else {
+        Ok(None)
+    }
+}
+
+/// What a new registration learnt from the tenant's marker.
+#[derive(Default)]
+struct Checked {
+    identity: Option<String>,
+    maintenance: Option<crate::maintenance::Maintenance>,
+}
+
+/// Before registering a new connection: check that it reaches `target` and, for a request,
+/// that the database exists, is ready and carries an identity `stored` accepts. Returns the
+/// marker's identity and maintenance, or nothing when the marker wasn't read.
+async fn check_new(
+    target: &Target,
+    tenant: &ConnectionConfig,
+    key: &TenantKey,
+    config: &TenancyConfig,
+    purpose: Purpose,
+    stored: &StoredIdentity,
+) -> laravel::Result<Checked> {
+    let check_readiness = config.check_tenant_readiness && purpose == Purpose::Request;
+    // A tracked identity is compared whatever the checks say, so the marker is read.
+    let read_marker = check_readiness || stored.is_tracked();
+    if !config.verify_tenant_database && !read_marker {
+        return Ok(Checked::default());
+    }
+    if purpose == Purpose::Request && !Box::pin(target.exists()).await? {
+        return Err(not_ready(key, config));
+    }
+    let connection = laravel::db::manager().connect(tenant.clone())?;
+    // Boxed: the query's future is large, and `tenancy::run` holds this one.
+    let marker = if config.verify_tenant_database {
+        Box::pin(verify_database(&connection, &target.expected, read_marker)).await?
+    } else {
+        let marker = Box::pin(crate::provisioning::marker(&connection)).await;
+        connection.close().await;
+        Some(marker?)
+    };
+    let Some(marker) = marker else {
+        return Ok(Checked::default());
+    };
+    // Not ready first: a tenant whose provisioning is running has stored nothing yet, or stored
+    // the identity of the database being provisioned.
+    if marker.readiness != crate::provisioning::Readiness::Ready {
+        return Err(not_ready(key, config));
+    }
+    if !stored.accepts(marker.identity.as_deref()) {
+        return Err(identity_mismatch(key, &target.database, stored));
+    }
+    Ok(Checked {
+        identity: marker.identity,
+        maintenance: marker.maintenance,
+    })
+}
+
+/// The identity-mismatch error, for a tenant that stored `stored`.
+fn identity_mismatch(key: &TenantKey, database: &str, stored: &StoredIdentity) -> laravel::Error {
+    TenancyError::DatabaseIdentityMismatch {
+        key: key.to_string(),
+        database: database.to_owned(),
+        recorded: matches!(stored, StoredIdentity::Stored(_)),
+    }
+    .into_error()
+}
+
+/// Log, once per process, that a tenant was registered without a stored database identity, so
+/// orphan protection is off.
+fn warn_untracked_once() {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        tracing::warn!(
+            target: "laravel_rust_tenancy",
+            "tenants return no database identity (`Tenant::database_identity`), so orphan \
+             protection is off: a database left behind by an earlier tenant with the same key is \
+             served to the next one. See the documentation's \"Database identity\" page."
+        );
+    });
+}
+
 /// The not-ready error, with the configured status.
 fn not_ready(key: &TenantKey, config: &TenancyConfig) -> laravel::Error {
     laravel::Error::new(
@@ -615,10 +759,15 @@ async fn verify_database(
 
 /// Whether the database `check` describes is still the one registered: the server reports the
 /// same database, its marker says ready, and the marker's identity is the one registered. Any
-/// error counts as no.
-async fn still_the_same(check: &Check) -> bool {
+/// error counts as no. When it is, returns the marker's maintenance, which revalidation
+/// refreshes.
+#[allow(
+    clippy::option_option,
+    reason = "outer: still the same; inner: the maintenance it records"
+)]
+async fn still_the_same(check: &Check) -> Option<Option<crate::maintenance::Maintenance>> {
     let Ok(connection) = laravel::db::manager().connect(check.config.clone()) else {
-        return false;
+        return None;
     };
     let marker = if check.verify_name {
         verify_database(&connection, &check.expected, true).await
@@ -628,11 +777,13 @@ async fn still_the_same(check: &Check) -> bool {
         marker.map(Some)
     };
     match marker {
-        Ok(Some(marker)) => {
-            marker.readiness == crate::provisioning::Readiness::Ready
-                && marker.identity == check.identity
+        Ok(Some(marker))
+            if marker.readiness == crate::provisioning::Readiness::Ready
+                && marker.identity == check.identity =>
+        {
+            Some(marker.maintenance)
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -692,6 +843,9 @@ impl TenantConnections {
             }
             .into_error());
         }
+        if !others.enabled {
+            return Ok(());
+        }
         crate::tenant_guard::check(connection, driver, sql, &database, others)
     }
 
@@ -699,12 +853,19 @@ impl TenantConnections {
     /// requests in this process may use it, and record the marker's identity. A later
     /// registration of the same name (after a deprovision and a new provision started) is left
     /// alone: it isn't the one this provisioning run prepared.
-    pub(crate) fn mark_ready(&self, name: &str, generation: u64, identity: Option<String>) {
+    pub(crate) fn mark_ready(
+        &self,
+        name: &str,
+        generation: u64,
+        identity: Option<String>,
+        maintenance: Option<crate::maintenance::Maintenance>,
+    ) {
         if let Some(entry) = self.lock().entries.get_mut(name)
             && entry.generation == generation
         {
             entry.ready = true;
             entry.check.identity = identity;
+            entry.check.maintenance = maintenance;
             entry.check.checked = std::time::Instant::now();
             entry.check.pending = 0;
         }
@@ -796,11 +957,13 @@ fn evict(state: &mut State, capacity: usize) -> Vec<String> {
 }
 
 /// The template's configuration pointed at the tenant's database: the database swapped in a
-/// server URL or typed options, or for SQLite, the tenant's checked file.
+/// server URL or typed options, or for SQLite, the tenant's checked file. With `credentials`
+/// (per-tenant MySQL users), the user and password are swapped too.
 fn tenant_config(
     mut template: ConnectionConfig,
     target: &Target,
     config: &TenancyConfig,
+    credentials: Option<&crate::mysql_users::Credentials>,
 ) -> laravel::Result<ConnectionConfig> {
     // A reader or writer endpoint has its own URL, which would still point at the template's
     // database. Refuse rather than send tenant queries there.
@@ -832,13 +995,25 @@ fn tenant_config(
         (_, Source::Url(url)) if url.starts_with("sqlite:") => {
             return Err(unsupported(config, "its URL doesn't match its driver"));
         }
-        (_, Source::Url(url)) => Source::Url(
-            with_database(&url, database).map_err(|reason| unsupported(config, reason))?,
-        ),
+        (_, Source::Url(url)) => {
+            let url =
+                with_database(&url, database).map_err(|reason| unsupported(config, reason))?;
+            Source::Url(match credentials {
+                Some(credentials) => with_credentials(&url, credentials)
+                    .map_err(|reason| unsupported(config, reason))?,
+                None => url,
+            })
+        }
         #[cfg(feature = "postgres")]
         (_, Source::Postgres(options)) => Source::Postgres(options.database(database)),
         #[cfg(feature = "mysql")]
-        (_, Source::MySql(options)) => Source::MySql(options.database(database)),
+        (_, Source::MySql(options)) => Source::MySql(match credentials {
+            Some(credentials) => options
+                .database(database)
+                .username(&credentials.username)
+                .password(&credentials.password),
+            None => options.database(database),
+        }),
         _ => {
             return Err(unsupported(
                 config,
@@ -848,6 +1023,63 @@ fn tenant_config(
     };
 
     Ok(template)
+}
+
+/// How to log in to `database` as `credentials`' user on its own, outside every pool: the
+/// template connection's settings with the database, user and password swapped, as a tenant
+/// connection would get them. For checking a MySQL account's password before it's stored.
+#[cfg(feature = "mysql")]
+pub(crate) fn mysql_login_options(
+    database: &str,
+    credentials: &crate::mysql_users::Credentials,
+) -> laravel::Result<laravel::db::sqlx::mysql::MySqlConnectOptions> {
+    let config = with_config(Clone::clone)?;
+    let template = laravel::db::manager()
+        .configuration(&config.template_connection)
+        .map_err(|_| unsupported(&config, "it isn't defined"))?;
+    match template.source {
+        Source::Url(url) if url.starts_with("mysql:") => {
+            let url = with_database(&url, database)
+                .and_then(|url| with_credentials(&url, credentials))
+                .map_err(|reason| unsupported(&config, reason))?;
+            url.parse()
+                .map_err(|_| unsupported(&config, "its URL can't be parsed"))
+        }
+        Source::MySql(options) => Ok(options
+            .database(database)
+            .username(&credentials.username)
+            .password(&credentials.password)),
+        _ => Err(unsupported(&config, "it isn't a MySQL connection")),
+    }
+}
+
+/// `url` with its user and password replaced by `credentials`'. The user name is letters, digits
+/// and `_`; the password is the server's, generated with punctuation, so it's percent-encoded.
+fn with_credentials(
+    url: &str,
+    credentials: &crate::mysql_users::Credentials,
+) -> Result<String, &'static str> {
+    let mut url = url::Url::parse(url).map_err(|_| "its URL can't be parsed")?;
+    url.set_username(&credentials.username)
+        .map_err(|()| "its URL can't carry a user")?;
+    // Every byte but letters and digits percent-encoded: `set_password` leaves `%` as it is,
+    // and the driver decodes the URL, so a generated password holding `%4f` would change.
+    url.set_password(Some(&percent_encoded(&credentials.password)))
+        .map_err(|()| "its URL can't carry a password")?;
+    Ok(url.into())
+}
+
+/// `text` with every byte but ASCII letters and digits percent-encoded.
+fn percent_encoded(text: &str) -> String {
+    use std::fmt::Write as _;
+    text.bytes().fold(String::new(), |mut encoded, byte| {
+        if byte.is_ascii_alphanumeric() {
+            encoded.push(char::from(byte));
+        } else {
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+        encoded
+    })
 }
 
 /// `url` with its path replaced by `/database`.
@@ -883,6 +1115,24 @@ fn unsupported(config: &TenancyConfig, reason: &str) -> laravel::Error {
 mod tests {
     use super::*;
 
+    #[test]
+    fn generated_passwords_survive_the_url() {
+        assert_eq!(percent_encoded("aZ9"), "aZ9");
+        assert_eq!(percent_encoded("%4f@:/ x"), "%254f%40%3A%2F%20x");
+        let url = with_credentials(
+            "mysql://template@127.0.0.1:3306/tenant_a",
+            &crate::mysql_users::Credentials {
+                username: "tnt_abc".into(),
+                password: "p%4f@d/s".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            url,
+            "mysql://tnt_abc:p%254f%40d%2Fs@127.0.0.1:3306/tenant_a"
+        );
+    }
+
     fn state(entries: &[(&str, usize, u64)]) -> State {
         State {
             entries: entries
@@ -915,6 +1165,7 @@ mod tests {
             verify_name: true,
             checked: std::time::Instant::now(),
             pending: 0,
+            maintenance: None,
             #[cfg(feature = "sqlite")]
             file: None,
         }
@@ -936,7 +1187,7 @@ mod tests {
         connections.lock().entries.insert("acme".into(), second);
 
         // The first run finishes.
-        connections.mark_ready("acme", 1, Some("first".into()));
+        connections.mark_ready("acme", 1, Some("first".into()), None);
         let entry = &connections.lock().entries["acme"];
         assert!(
             !entry.ready,

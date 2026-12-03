@@ -105,7 +105,14 @@ pub(crate) fn check_drivers(
     };
     let central_driver = central_connection.driver();
     require_enabled(central, central_driver)?;
+    let users = |reason: String| Err(TenancyError::MySqlTenantUsers { reason }.into_error());
     if config.mode != Mode::Database {
+        if config.mysql_tenant_users || !config.sql_backstop {
+            return users(
+                "`mysql_tenant_users` and `sql_backstop` apply to database-per-tenant mode only"
+                    .to_owned(),
+            );
+        }
         return Ok(());
     }
 
@@ -124,6 +131,18 @@ pub(crate) fn check_drivers(
     #[cfg(feature = "sqlite")]
     if tenant_driver == Driver::Sqlite {
         crate::database::sqlite::check_template(manager, config)?;
+    }
+    if config.mysql_tenant_users && tenant_driver != Driver::MySql {
+        return users(format!(
+            "`mysql_tenant_users` needs MySQL tenant connections; they use {tenant_driver}"
+        ));
+    }
+    crate::mysql_users::check_settings(config)?;
+    if !config.sql_backstop && !config.mysql_tenant_users {
+        return users(
+            "`sql_backstop` can be turned off only with `mysql_tenant_users` on MySQL, where the server refuses other databases itself"
+                .to_owned(),
+        );
     }
     Ok(())
 }

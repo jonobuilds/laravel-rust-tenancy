@@ -78,11 +78,13 @@ async fn each_team_keeps_its_projects_in_its_own_database(_app: Application) {
 #[laravel::test(app = create)]
 async fn the_projects_route_serves_the_requested_team(app: Application) {
     // `acme` is a team in the central database, from the example's migration. Its tenant
-    // database is created for this test only.
-    let acme = TestTeam("acme".into());
+    // database is created for this test only. The `Team` model stores its database identity,
+    // so it's provisioned as itself (not a stand-in type), which records the identity on its
+    // row, and loaded again afterwards, as a request loads it.
+    let team = acme().await;
 
-    Box::pin(with_tenant_database(&acme, async {
-        as_tenant(&acme, Project::create().name("Anvil"))
+    Box::pin(with_tenant_database(&team, async {
+        as_tenant(&acme().await, Project::create().name("Anvil"))
             .await
             .unwrap()
             .unwrap();
@@ -98,6 +100,15 @@ async fn the_projects_route_serves_the_requested_team(app: Application) {
     }))
     .await
     .unwrap();
+}
+
+/// The `acme` team's row, as it is now.
+async fn acme() -> Team {
+    Teams
+        .find(&TenantKey::parse("acme").unwrap())
+        .await
+        .unwrap()
+        .expect("the example's migration adds acme")
 }
 
 /// The finder this example wrote by hand before `tenant_finder!`, kept to check the macro.

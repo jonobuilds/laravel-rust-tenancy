@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::connections::Purpose;
 use crate::resolvers::TenantFinder;
-use crate::{TenancyError, Tenant, TenantKey, tenancy};
+use crate::{StoredIdentity, TenancyError, Tenant, TenantKey, tenancy};
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -50,6 +50,7 @@ impl std::fmt::Debug for Tenants {
 pub struct TenantEntry {
     key: TenantKey,
     connection_name: String,
+    identity: StoredIdentity,
     run: RunAs,
 }
 
@@ -64,6 +65,7 @@ impl std::fmt::Debug for TenantEntry {
         f.debug_struct("TenantEntry")
             .field("key", &self.key)
             .field("connection_name", &self.connection_name)
+            .field("identity", &self.identity)
             .finish_non_exhaustive()
     }
 }
@@ -72,6 +74,7 @@ impl TenantEntry {
     pub(crate) fn new<T: Tenant>(tenant: T) -> laravel::Result<Self> {
         let key = TenantKey::parse(tenant.tenant_key())?;
         let connection_name = tenant.connection_name();
+        let identity = tenant.database_identity();
         let run = Arc::new(
             move |work: BoxFuture<'static, laravel::Result<()>>, purpose: Purpose| {
                 let tenant = tenant.clone();
@@ -83,8 +86,16 @@ impl TenantEntry {
         Ok(Self {
             key,
             connection_name,
+            identity,
             run,
         })
+    }
+
+    /// The database identity the application stored for the tenant, as
+    /// [`Tenant::database_identity`] returned it when the tenant was loaded.
+    #[must_use]
+    pub const fn database_identity(&self) -> &StoredIdentity {
+        &self.identity
     }
 
     /// The tenant's key.
@@ -132,6 +143,12 @@ trait Directory: Send + Sync + 'static {
         after: Option<&'a TenantKey>,
         limit: NonZeroUsize,
     ) -> BoxFuture<'a, laravel::Result<Vec<TenantEntry>>>;
+
+    fn store_identity<'a>(
+        &'a self,
+        key: &'a TenantKey,
+        identity: Option<String>,
+    ) -> BoxFuture<'a, laravel::Result<()>>;
 }
 
 impl<F: TenantFinder> Directory for F {
@@ -140,7 +157,7 @@ impl<F: TenantFinder> Directory for F {
         key: &'a TenantKey,
     ) -> BoxFuture<'a, laravel::Result<Option<TenantEntry>>> {
         Box::pin(async move {
-            TenantFinder::find(self, key)
+            crate::resolvers::find_exact(self, key)
                 .await?
                 .map(TenantEntry::new)
                 .transpose()
@@ -162,6 +179,14 @@ impl<F: TenantFinder> Directory for F {
             check_order(after, &entries)?;
             Ok(entries)
         })
+    }
+
+    fn store_identity<'a>(
+        &'a self,
+        key: &'a TenantKey,
+        identity: Option<String>,
+    ) -> BoxFuture<'a, laravel::Result<()>> {
+        Box::pin(TenantFinder::store_database_identity(self, key, identity))
     }
 }
 
@@ -198,6 +223,11 @@ impl Tenants {
     ///
     /// The run holds the tenant's migration lock, and the tenant stays not ready until it
     /// finishes. See [`provisioning`](crate::provisioning) for how readiness is decided.
+    ///
+    /// The report carries the new database's [identity](crate::Tenant::database_identity). The
+    /// finder's [`store_database_identity`](TenantFinder::store_database_identity) is called
+    /// with it as soon as the marker is written, before the migrations run; a finder that
+    /// doesn't implement it leaves storing the identity to the application.
     ///
     /// ```no_run
     /// # use laravel_rust_tenancy::{Tenant, Tenants};
@@ -244,6 +274,7 @@ impl Tenants {
                 migrate: true,
             },
             "Tenants::provision",
+            Some(self),
         )
         .await
     }
@@ -262,6 +293,11 @@ impl Tenants {
     /// [`TenancyError::AlreadyProvisioned`] unless `if_ready` is [`IfReady::Migrate`]: only the
     /// caller knows whether a ready database is this tenant's own (`tenants:migrate`) or was left
     /// behind by an earlier owner of the key. The [`ProvisionTenant`] job refuses.
+    ///
+    /// When the tenant [tracks its database identity](crate::Tenant::database_identity), an
+    /// existing database whose identity isn't the stored one, or a ready database when none is
+    /// stored, is refused with [`TenancyError::DatabaseIdentityMismatch`] whatever `if_ready`
+    /// says.
     ///
     /// [`IfReady::Migrate`]: crate::provisioning::IfReady::Migrate
     /// [`ProvisionTenant`]: crate::provisioning::ProvisionTenant
@@ -313,13 +349,19 @@ impl Tenants {
                 migrate: true,
             },
             "Tenants::resume_provisioning",
+            Some(self),
         )
         .await
     }
 
-    /// Deprovision `tenant`: close this process's pools for it and drop its database, if it
-    /// exists. Refuses the central and template connections' databases, as
-    /// `tenants:drop-database` does. Database-per-tenant mode only.
+    /// Deprovision `tenant`: clear its stored database identity through the finder's
+    /// [`store_database_identity`](TenantFinder::store_database_identity), close this process's
+    /// pools for it and drop its database, if it exists. Refuses the central and template
+    /// connections' databases, as `tenants:drop-database` does. Database-per-tenant mode only.
+    ///
+    /// The identity is cleared first, so every process refuses the tenant from its next request,
+    /// whatever its revalidation interval, and a database provisioned again under the key is
+    /// never served on the old row's identity.
     ///
     /// **To remove a tenant, deprovision it first, then delete its row.** Deleting the row first
     /// leaves an orphaned database that [`provision`](Self::provision) refuses for the next
@@ -340,8 +382,25 @@ impl Tenants {
         tenant: &T,
     ) -> laravel::Result<crate::provisioning::DeprovisionReport> {
         let key = TenantKey::parse(tenant.tenant_key())?;
-        crate::provisioning::deprovision(&key, &tenant.connection_name(), "Tenants::deprovision")
-            .await
+        crate::provisioning::deprovision(
+            &key,
+            &tenant.connection_name(),
+            "Tenants::deprovision",
+            Some(self),
+        )
+        .await
+    }
+
+    /// Store `identity` as the tenant `key`'s database identity, or clear it with `None`,
+    /// through the finder's
+    /// [`store_database_identity`](TenantFinder::store_database_identity), on the central
+    /// connection.
+    pub(crate) async fn store_identity(
+        &self,
+        key: &TenantKey,
+        identity: Option<String>,
+    ) -> laravel::Result<()> {
+        Box::pin(tenancy::central(self.finder.store_identity(key, identity))).await
     }
 
     /// Wrap the application's finder.

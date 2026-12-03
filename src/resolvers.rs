@@ -229,6 +229,33 @@ pub trait TenantFinder: Send + Sync + 'static {
         let _ = (after, limit);
         std::future::ready(Err(TenancyError::NotEnumerable.into_error()))
     }
+
+    /// Store `identity` on the row of the tenant `key` as its database identity, or clear it
+    /// with `None`. The value [`Tenant::database_identity`] returns afterwards must be
+    /// [`StoredIdentity::Stored`](crate::StoredIdentity::Stored) with this identity, or
+    /// [`NotStored`](crate::StoredIdentity::NotStored) after `None`.
+    ///
+    /// The package calls it on the central connection: provisioning, as soon as a new
+    /// database's marker is written (before its migrations run); deprovisioning, with `None`,
+    /// before the database is dropped; and `tenants:record-identity`.
+    ///
+    /// The default does nothing, for applications that don't track identities or store the one
+    /// in [`ProvisionReport::identity`](crate::provisioning::ProvisionReport::identity)
+    /// themselves. [`tenant_finder!`](crate::tenant_finder) implements it when given an
+    /// identity column.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the row can't be written. Provisioning stops before migrating, and
+    /// deprovisioning before dropping anything.
+    fn store_database_identity(
+        &self,
+        key: &TenantKey,
+        identity: Option<String>,
+    ) -> impl Future<Output = laravel::Result<()>> + Send {
+        let _ = (key, identity);
+        std::future::ready(Ok(()))
+    }
 }
 
 /// Generate a [`TenantFinder`] for a model whose tenant key is in one column, with the `find` and
@@ -243,6 +270,35 @@ pub trait TenantFinder: Send + Sync + 'static {
 /// with the walk and can serve it. The model must implement
 /// [`Tenant`](crate::Tenant) with that column as its key. Implement the trait by hand for
 /// anything else, such as a key spread over several columns or a soft-deleted row.
+///
+/// Add `identity = column` to have the finder store database identities in that nullable text
+/// column ([`TenantFinder::store_database_identity`]); the model's
+/// [`Tenant::database_identity`](crate::Tenant::database_identity) then returns
+/// `StoredIdentity::from_column` of it. See the documentation's "Database identity" page.
+///
+/// ```no_run
+/// use laravel::model::model;
+/// use laravel_rust_tenancy::{StoredIdentity, Tenant, tenant_finder};
+///
+/// #[model]
+/// pub struct Shop {
+///     pub id: i64,
+///     pub slug: String,
+///     pub database_identity: Option<String>,
+/// }
+///
+/// impl Tenant for Shop {
+///     fn tenant_key(&self) -> String { self.slug.clone() }
+///     fn database_identity(&self) -> StoredIdentity {
+///         StoredIdentity::from_column(self.database_identity.clone())
+///     }
+/// }
+///
+/// tenant_finder!(
+///     /// Finds shops by slug, and stores their database identities.
+///     pub Shops, Shop, slug, identity = database_identity
+/// );
+/// ```
 ///
 /// ```no_run
 /// use laravel::model::model;
@@ -265,7 +321,7 @@ pub trait TenantFinder: Send + Sync + 'static {
 /// ```
 #[macro_export]
 macro_rules! tenant_finder {
-    ($(#[$meta:meta])* $vis:vis $finder:ident, $model:ty, $column:ident $(,)?) => {
+    (@finder $(#[$meta:meta])* $vis:vis $finder:ident, $model:ty, $column:ident, { $($store:tt)* }) => {
         $(#[$meta])*
         #[derive(Debug, Clone, Copy, Default)]
         $vis struct $finder;
@@ -304,7 +360,34 @@ macro_rules! tenant_finder {
                     .get()
                     .await
             }
+
+            $($store)*
         }
+    };
+    ($(#[$meta:meta])* $vis:vis $finder:ident, $model:ty, $column:ident $(,)?) => {
+        $crate::tenant_finder!(@finder $(#[$meta])* $vis $finder, $model, $column, {});
+    };
+    (
+        $(#[$meta:meta])* $vis:vis $finder:ident, $model:ty, $column:ident,
+        identity = $identity:ident $(,)?
+    ) => {
+        $crate::tenant_finder!(@finder $(#[$meta])* $vis $finder, $model, $column, {
+            async fn store_database_identity(
+                &self,
+                key: &$crate::TenantKey,
+                identity: ::std::option::Option<::std::string::String>,
+            ) -> ::laravel::Result<()> {
+                <$model>::query()
+                    .filter(
+                        ::laravel::db::col(::std::stringify!($column))
+                            .eq(::std::borrow::ToOwned::to_owned(key.as_str())),
+                    )
+                    .update()
+                    .$identity(identity)
+                    .await
+                    .map(drop)
+            }
+        });
     };
 }
 
@@ -660,6 +743,28 @@ impl TenantResolver for PathResolver {
         request: &Request,
     ) -> impl Future<Output = laravel::Result<Option<String>>> + Send {
         std::future::ready(Ok(Self::key_for_path(request.path())))
+    }
+}
+
+/// `finder.find(key)`, refusing a tenant whose key isn't exactly `key`. Every lookup by key in the
+/// package goes through it, so a finder that matches by a collation (case, accents, trailing
+/// spaces) or by mistake returns another tenant can't make one key run as another.
+pub(crate) async fn find_exact<F: TenantFinder>(
+    finder: &F,
+    key: &TenantKey,
+) -> laravel::Result<Option<F::Tenant>> {
+    let Some(tenant) = finder.find(key).await? else {
+        return Ok(None);
+    };
+    let returned = tenant.tenant_key();
+    if returned == key.as_str() {
+        Ok(Some(tenant))
+    } else {
+        Err(crate::TenancyError::FinderReturnedOtherTenant {
+            requested: key.to_string(),
+            returned: returned.chars().take(64).collect(),
+        }
+        .into_error())
     }
 }
 

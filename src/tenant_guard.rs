@@ -37,6 +37,8 @@ pub(crate) struct Others {
     pub(crate) prefix: String,
     /// The central and template databases.
     pub(crate) protected: Vec<String>,
+    /// Whether the backstop runs: [`TenancyConfig::sql_backstop`](crate::TenancyConfig::sql_backstop).
+    pub(crate) enabled: bool,
 }
 
 const DYNAMIC: &str = "`DO`, `PREPARE`, `EXECUTE` and `DEALLOCATE` run SQL the package can't read";
@@ -300,6 +302,7 @@ mod tests {
         Others {
             prefix: "tenant_".into(),
             protected: vec!["central".into()],
+            enabled: true,
         }
     }
 

@@ -66,6 +66,16 @@ assert!(error.is::<TenancyError>());
 | `NotPostgres` | 500 | A PostgreSQL-only operation was given a connection to another database. |
 | `DatabaseExists` | 409 | `Tenants::provision` found the new tenant's database already there (an earlier tenant's, or a concurrent call's). It's left alone: a new tenant never adopts an existing database. |
 | `AlreadyProvisioned` | 409 | `Tenants::resume_provisioning` found the database already marked ready, and wasn't given `IfReady::Migrate`. |
+| `TenantUrlUnavailable` | 500 | `urls` can't work out the tenant's host: its primary domain is empty, central or not a host name. See [Tenant URLs](/features/tenant-urls). |
+| `TenantUrlNotSignable` | 500 | `urls::signed_route` was asked for a URL the framework builds on another host. See [Signed](/features/tenant-urls#signed). |
+| `TenantInMaintenance` | 503 | The tenant was taken down with `tenants:down`. Distinct from `TenantNotReady`; carries `retry_after`. See [Maintenance mode](/features/maintenance). |
+| `OutsideTenantStorage` | 500 | A tenant storage path would leave the tenant's directory. See [Tenant storage](/features/storage#what-s-refused). |
+| `TenantStorageMismatch` | 500 | A `TenantDisk` was used in another tenant's scope, or outside the scope it was made in. |
+| `ImpersonationRefused` | 403 | An impersonation token was refused: unknown, tampered with, expired, already used, for another tenant, guard or database, consumed on a central domain, or its user isn't the tenant's. The reason is logged, not shown. See [Impersonation](/features/impersonation#what-consume-refuses). |
+| `ImpersonationInTenantScope` | 500 | `Impersonation::create` was called inside a tenant scope. Tokens are created by central code only. It catches mistakes: code that calls `tenancy::central` first isn't refused. See [Impersonation](/features/impersonation#the-tenant-scope-refusal-catches-mistakes-not-deliberate-code). |
+| `FinderReturnedOtherTenant` | 500 | A tenant finder asked for one key returned a tenant with another, such as a lookup that matched by a case- or accent-insensitive collation. Refused, so a key never runs as another tenant. |
+| `InvalidRedirectPath` | 422 | An impersonation's redirect path isn't a relative path on the tenant's host. |
+| `DatabaseIdentityMismatch` | 500 | The tenant's database exists but doesn't carry the identity stored for the tenant, or none is stored and a database exists under the tenant's name: it belongs to someone else, typically an earlier tenant with the key. Refused by requests, provisioning and the console. With none stored (`recorded: false`, as after upgrading to beta.4), the message says so and names `tenants:record-identity --tenant=KEY`. See [Database identity](/database/database-identity). |
 | `DomainNotAllowed` | 422 | `TenantDomain::attach` was given an empty host or a central domain. |
 | `MigrationLockTimeout` | 500 | On MySQL, tenant migrations waited `migration_lock_timeout` for the tenant's lock and didn't get it. Nothing was migrated. |
 | `CentralDatabaseUnknown` | 500 | On MySQL, the central connection names no database, so the package won't create, migrate or drop a tenant database. |

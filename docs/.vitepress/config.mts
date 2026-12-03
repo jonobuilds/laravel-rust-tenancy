@@ -26,7 +26,7 @@ export default defineConfig({
       { text: 'Reference', link: '/reference/configuration', activeMatch: '/reference/' },
       { text: 'Changelog', link: '/project/changelog' },
       {
-        text: '0.1.0-beta.3',
+        text: '0.1.0-beta.4',
         items: [
           { text: 'Upgrade guide', link: '/project/upgrade-guide' },
           { text: 'crates.io', link: 'https://crates.io/crates/laravel-rust-tenancy' },
@@ -50,10 +50,12 @@ export default defineConfig({
         text: 'Database per tenant',
         items: [
           { text: 'Creating and removing tenants', link: '/database/creating-and-removing-tenants' },
+          { text: 'Database identity', link: '/database/database-identity' },
           { text: 'Connections', link: '/database/connections' },
           { text: 'Pinning central drivers', link: '/database/pinning-central-drivers' },
           { text: 'Tenant tables and the central rule', link: '/database/tenant-tables' },
           { text: 'Migrations and console commands', link: '/database/migrations' },
+          { text: 'Seeding and starting over', link: '/database/seeding-and-fresh' },
           { text: 'PostgreSQL', link: '/database/postgresql' },
           { text: 'MySQL', link: '/database/mysql' },
           { text: 'SQLite', link: '/database/sqlite' },
@@ -67,6 +69,10 @@ export default defineConfig({
           { text: 'Queued jobs', link: '/features/queued-jobs' },
           { text: 'Cache, locks and rate limits', link: '/features/cache' },
           { text: 'Signed URLs', link: '/features/signed-urls' },
+          { text: 'Tenant URLs', link: '/features/tenant-urls' },
+          { text: 'Impersonation', link: '/features/impersonation' },
+          { text: 'Tenant storage', link: '/features/storage' },
+          { text: 'Maintenance mode', link: '/features/maintenance' },
           { text: 'Custom domains', link: '/features/custom-domains' },
           { text: 'Testing', link: '/features/testing' },
         ],

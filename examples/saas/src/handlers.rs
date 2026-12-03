@@ -2,7 +2,7 @@
 //! that `InitializeTenancy` resolved from the subdomain.
 
 use laravel::container::Inject;
-use laravel::http::{Json, Request};
+use laravel::http::Json;
 use laravel::time::ToSpan as _;
 use laravel_rust_tenancy::models::TenantModel;
 use laravel_rust_tenancy::{TenancyError, TenantKey, Tenants, tenancy};
@@ -11,26 +11,15 @@ use serde::Deserialize;
 use crate::models::{Project, Team};
 
 /// `GET http://localhost:8000/`: the central landing page, listing every team. Each team's link
-/// is its subdomain of the host the request came to, such as `acme.localhost:8000` or, behind
-/// Laravel Herd, `acme.saas.test`. The scheme is `APP_URL`'s: behind a proxy that terminates
-/// HTTPS, as Herd does, the app itself only sees HTTP.
-pub async fn landing(request: Request) -> laravel::Result<String> {
-    let host = request
-        .header("host")
-        .unwrap_or("localhost:8000")
-        .to_owned();
-    let scheme = if laravel::config().app.url.starts_with("https://") {
-        "https"
-    } else {
-        "http"
-    };
+/// is on its own host, built from `APP_URL` by `urls::to`: `acme.localhost:8000`, or behind
+/// Laravel Herd (`APP_URL=http://saas.test`), `acme.saas.test`. The same helper works in queued
+/// jobs and commands, which have no request to take a host from.
+pub async fn landing() -> laravel::Result<String> {
     let teams = Team::query().order_by("slug").get().await?;
     let mut page = String::from("Teams:\n");
     for team in teams {
-        page.push_str(&format!(
-            "- {} at {scheme}://{}.{host}/projects\n",
-            team.name, team.slug
-        ));
+        let url = laravel_rust_tenancy::urls::to(&team, "/projects")?;
+        page.push_str(&format!("- {} at {url}\n", team.name));
     }
     Ok(page)
 }
@@ -140,4 +129,21 @@ pub async fn share() -> laravel::Result<String> {
 pub async fn shared() -> laravel::Result<String> {
     let team = tenancy::current::<Team>()?;
     Ok(format!("shared by {}\n", team.name))
+}
+
+/// `GET http://{team}.localhost:8000/export`: write this team's projects to a CSV file in its
+/// own directory of the `local` disk (`storage/app/private/tenants/{team}/exports/…`), and say
+/// where. Another team's export never lands there: paths are built from the validated key.
+pub async fn export() -> laravel::Result<String> {
+    let projects = Project::for_tenant()?.order_by("id").get().await?;
+    let mut csv = String::from("id,name\n");
+    for project in projects {
+        csv.push_str(&format!("{},{}\n", project.id, project.name));
+    }
+    let disk = laravel_rust_tenancy::storage::disk("local")?;
+    disk.put("exports/projects.csv", csv).await?;
+    Ok(format!(
+        "wrote {}\n",
+        laravel_rust_tenancy::storage::path("exports/projects.csv")?
+    ))
 }

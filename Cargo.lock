@@ -2186,7 +2186,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-tenancy"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "futures-util",
  "inventory",
@@ -2195,6 +2195,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "tracing",
  "url",
 ]
 

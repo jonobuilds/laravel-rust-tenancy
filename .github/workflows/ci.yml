@@ -108,12 +108,18 @@ jobs:
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
 
+      # Per-tenant MySQL users (`mysql_tenant_users`) need it to create accounts and pass on its
+      # privileges on those databases; the tests name every account `tenancy_test_u…`. The image
+      # has binary logging on, so without `log_bin_trust_function_creators` a user without SUPER
+      # can't create the triggers some tests use to make a write fail.
       - name: A MySQL user that can only touch tenancy_test_ databases
         if: matrix.driver == 'mysql'
         run: |
           mysql -h 127.0.0.1 -P 3306 -uroot -proot -e "
             CREATE USER 'tenancy'@'%' IDENTIFIED BY 'tenancy';
-            GRANT ALL PRIVILEGES ON \`tenancy\\_test\\_%\`.* TO 'tenancy'@'%';
+            GRANT ALL PRIVILEGES ON \`tenancy\\_test\\_%\`.* TO 'tenancy'@'%' WITH GRANT OPTION;
+            GRANT CREATE USER ON *.* TO 'tenancy'@'%';
+            SET PERSIST log_bin_trust_function_creators = 1;
             SHOW GRANTS FOR 'tenancy'@'%';"
 
       - uses: actions/checkout@v7
@@ -126,6 +132,17 @@ jobs:
 
       - name: Tests
         run: cargo test --all-features --tests
+
+      # V5-2: whether this MySQL mishandles one prepared `ALTER USER … RETAIN CURRENT PASSWORD`
+      # executed again. Client only; it reports and always succeeds. The package doesn't depend
+      # on the answer: it never prepares account statements.
+      - name: MySQL server behaviour (V5-2 reproduction)
+        if: always() && matrix.driver == 'mysql'
+        env:
+          ADMIN_USER: tenancy
+          ADMIN_PASSWORD: tenancy
+          PROBE_USER: tenancy_test_uprobe
+        run: scripts/mysql-retain-prepared-repro.sh
 
   example:
     name: Example app (fresh clone, documented steps)

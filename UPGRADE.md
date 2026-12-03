@@ -4,9 +4,50 @@
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.1.0-beta.4 | `=0.1.4` |
 | 0.1.0-beta.3 | `=0.1.4` |
 | 0.1.0-beta.2 | `=0.1.4` |
 | 0.1.0-beta.1 | `=0.1.4` |
+
+## Upgrading to 0.1.0-beta.4
+
+It still pins `laravel-rust` `=0.1.4`. Change the version in your `Cargo.toml`:
+
+```toml
+laravel-rust-tenancy = "0.1.0-beta.4"
+```
+
+### If you use the built-in tenant model (`default-tenant`)
+
+Its `tenants` table gains a `database_identity` column, and `TenantRecords` now stores each tenant's database identity and serves a tenant only the database that carries it. Existing tenants have none recorded, so **requests for them are refused with `DatabaseIdentityMismatch` until you record it**. Straight after deploying:
+
+```bash
+cargo run -- migrate
+cargo run -- tenants:doctor                            # drop any orphaned database first
+cargo run -- tenants:record-identity --all --dry-run    # read what it would do; changes nothing
+cargo run -- tenants:record-identity --all
+```
+
+Until then, the error names `tenants:record-identity`, and `tenants:doctor` lists the tenants still missing one. `--dry-run` prints, for each tenant, whether it would record the identity the database's marker already carries, write a new one (a marker without one: expected once, on this upgrade), or refuse and why, and changes nothing; the real run prints the same detail as it acts. `tenants:record-identity` trusts that each tenant's existing database is its own: run `tenants:doctor` first, and don't run `--all` again later (see the "Database identity" page). It also handles a PostgreSQL tenant from before 0.1.0-beta.3 with no marker, whose tenant migrations are all applied: it gives the database a marker and identity, then records it. `tenants:mark-ready` refuses a tenant that tracks identities and has none stored, as every path but `tenants:record-identity` does.
+
+### If you use your own tenant model
+
+Nothing changes until you opt in. The package logs a warning once per process that orphan protection is off. To turn it on: add a nullable `database_identity` column (64 characters), return `StoredIdentity::from_column(..)` from `Tenant::database_identity`, add `identity = database_identity` to your `tenant_finder!` (or implement `TenantFinder::store_database_identity`), deploy, then run the three commands above.
+
+### Likely
+
+- **`tenants:down` reaches other processes within `readiness_revalidate_interval`** (30 seconds by default). Set `check_tenant_maintenance_per_request = true` to read the state on every request instead, at one query each.
+- **`check_tenant_readiness = false`** now also turns off the maintenance check.
+- **`TenantDomain::attach` refuses non-ASCII hosts** (attach IDNs as punycode, `xn--…`) and another tenant's subdomain of a central domain or the tenant URL domain. `migrate` adds a `default-tenant` domains migration that gives `tenant_domains.domain` a binary collation. A row already holding a non-ASCII domain no longer resolves: replace it with its punycode form.
+- **`Impersonation::create` inside a tenant scope** now fails with `ImpersonationInTenantScope`. Call it from central code, or wrap the call in `tenancy::central` deliberately, after your own authorisation check.
+- **A custom `TenantFinder` that returns a tenant whose key differs from the one asked for** (a lookup by a case-insensitive collation, say) is refused with `FinderReturnedOtherTenant`.
+- **Code that builds `TenancyConfig`, `ProvisionReport` or `DeprovisionReport` field by field** keeps compiling (they're `#[non_exhaustive]`); new fields default as before.
+
+### New, opt-in
+
+- **MySQL user per tenant**: register `mysql_users::migrations()`, grant the central user `CREATE USER` and `WITH GRANT OPTION` on the tenant databases, set `mysql_tenant_users = true`, deploy, then run `tenants:db-users` once to give existing tenants their users. Until a tenant has one, requests for it are refused with `MySqlTenantUsers`. See "A MySQL user per tenant" on the MySQL page.
+- **Impersonation**: register `impersonation::migrations()`.
+- **Tenant storage, maintenance mode, seeders and tenant URLs** need no migration.
 
 ## Upgrading to 0.1.0-beta.3
 
