@@ -68,22 +68,73 @@ pub fn driver() -> TestDriver {
     }
 }
 
+/// The prefix of every SQLite test directory under the system's temporary directory.
+const SQLITE_DIR_PREFIX: &str = "laravel_rust_tenancy_";
+
+/// The file in each SQLite test directory its process holds locked while it runs.
+const SQLITE_DIR_LOCK: &str = ".in-use";
+
 /// This process's SQLite directory: fresh, empty, and the only place SQLite tests touch.
+///
+/// A test process can't remove its own directory (the harness exits without running
+/// destructors), so each one holds a lock on a file in it, and the first call in every process
+/// removes the directories of processes that have finished: those whose lock is free.
 pub fn sqlite_dir() -> std::path::PathBuf {
-    static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    static DIR: std::sync::OnceLock<(std::path::PathBuf, std::fs::File)> =
+        std::sync::OnceLock::new();
     DIR.get_or_init(|| {
+        sweep_finished_sqlite_dirs();
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "laravel_rust_tenancy_{}_{nanos}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("{SQLITE_DIR_PREFIX}{}_{nanos}", std::process::id()));
         std::fs::create_dir(&dir).expect("creating the SQLite test directory");
-        std::fs::canonicalize(dir).expect("canonicalising the SQLite test directory")
+        let lock = std::fs::File::create(dir.join(SQLITE_DIR_LOCK))
+            .expect("creating the SQLite test directory's lock file");
+        lock.lock().expect("locking the SQLite test directory");
+        (
+            std::fs::canonicalize(dir).expect("canonicalising the SQLite test directory"),
+            lock,
+        )
     })
+    .0
     .clone()
+}
+
+/// Remove the SQLite test directories of finished processes: their lock file is free (or, from
+/// before the lock, missing), and they're at least a minute old, so a directory another process
+/// is still setting up is left alone.
+fn sweep_finished_sqlite_dirs() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    let minute = std::time::Duration::from_secs(60);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let ours = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(SQLITE_DIR_PREFIX));
+        let old = entry
+            .metadata()
+            .ok()
+            .filter(std::fs::Metadata::is_dir)
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= minute);
+        if !ours || !old {
+            continue;
+        }
+        let finished = match std::fs::File::open(path.join(SQLITE_DIR_LOCK)) {
+            Ok(lock) => lock.try_lock().is_ok(),
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        };
+        if finished {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
 }
 
 /// The URL of the SQLite file `stem.sqlite` in [`sqlite_dir`].

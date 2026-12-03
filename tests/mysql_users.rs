@@ -501,3 +501,180 @@ async fn an_account_that_cannot_be_dropped_is_reported_and_listed(app: Applicati
     })
     .await;
 }
+
+async fn add_notes(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+    tx.query("CREATE TABLE notes (id BIGINT PRIMARY KEY)")
+        .statement()
+        .await?;
+    Ok(())
+}
+
+fn locks_app() -> Application {
+    let url = url_or_unreachable();
+    database_builder_on(
+        &url,
+        &with_database_name(&url, &central_for("locks")),
+        |config| {
+            config.mysql_tenant_users = driver() == TestDriver::MySql;
+            config.mysql_tenant_user_prefix = format!("{PREFIX}u");
+            config.mysql_tenant_user_host = "%".into();
+            config.migration_lock_timeout = std::time::Duration::from_secs(2);
+        },
+    )
+    .replace_env(laravel::config::Env::from_iter([
+        ("APP_ENV", "testing"),
+        (
+            "APP_KEY",
+            "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+        ),
+    ]))
+    .with_migrations(laravel_rust_tenancy::mysql_users::migrations())
+    .with_services(|app| {
+        app.instance(Tenants::new(find_with(|key: TenantKey| async move {
+            Ok(Some(Team(key.into())))
+        })));
+        app.instance(
+            laravel_rust_tenancy::migrations::TenantMigrations::new().add(
+                "2026_12_05_000001_add_notes",
+                laravel_rust_tenancy::tenant_migration!(add_notes),
+            ),
+        );
+    })
+    .create()
+}
+
+/// A native MySQL connection to `database` as `user`, kept open.
+async fn native(
+    url: &str,
+    database: &str,
+    user: Option<(&str, &str)>,
+) -> laravel::db::sqlx::MySqlConnection {
+    use laravel::db::sqlx::Connection as _;
+    let mut parsed = url::Url::parse(&with_database_name(url, database)).unwrap();
+    if let Some((user, password)) = user {
+        parsed.set_username(user).unwrap();
+        parsed.set_password(Some(password)).unwrap();
+    }
+    laravel::db::sqlx::MySqlConnection::connect(parsed.as_str())
+        .await
+        .unwrap()
+}
+
+async fn on(connection: &mut laravel::db::sqlx::MySqlConnection, sql: &str) -> Result<(), String> {
+    laravel::db::sqlx::raw_sql(AssertSqlSafe(sql.to_owned()))
+        .execute(connection)
+        .await
+        .map(drop)
+        .map_err(|error| error.to_string())
+}
+
+/// R7-5 on MySQL: with per-tenant users, the migration lock and the tenant's account lock are
+/// rows of the central `tenant_database_user_locks`, which a tenant user can't read or lock; the
+/// old `GET_LOCK` name, which any account can take, no longer blocks a migration. A row held by
+/// another session ends the wait at `migration_lock_timeout`, changing nothing; deprovisioning
+/// removes the tenant's rows.
+#[laravel::test(app = locks_app)]
+async fn the_central_locks_hold_against_tenant_users(app: Application) {
+    if driver() != TestDriver::MySql {
+        return;
+    }
+    let Some(url) = database_url("the_central_locks_hold_against_tenant_users") else {
+        return;
+    };
+    let central = central_for("locks");
+    let key = process_key("myulk");
+    with_database(&url, &central, async {
+        app.command("migrate").await.assert_successful();
+        support::with_cleanup(&url, std::slice::from_ref(&key), async {
+            let team = Team(key.clone());
+            let database = format!("{PREFIX}{key}");
+            tenants().await.provision(&team).await.unwrap();
+            let user = stored_user(&key).await.unwrap();
+            let encrypted = laravel::db::connection(support::CENTRAL)
+                .unwrap()
+                .query("SELECT password FROM tenant_database_users WHERE tenant_key = ?")
+                .bind(key.clone())
+                .scalar::<String>()
+                .await
+                .unwrap()
+                .unwrap();
+            let password = laravel::crypt::decrypt_string(&encrypted).unwrap();
+
+            // The tenant user takes the old `GET_LOCK` name: the migration doesn't wait for it.
+            let mut tenant = native(&url, &database, Some((&user, &password))).await;
+            on(
+                &mut tenant,
+                "SELECT GET_LOCK(CONCAT('tenancy_migrate:', LEFT(SHA2(DATABASE(), 256), 40)), 0)",
+            )
+            .await
+            .unwrap();
+            let started = std::time::Instant::now();
+            app.command(&format!("tenants:migrate --tenant={key}"))
+                .await
+                .assert_successful();
+            assert!(started.elapsed() < std::time::Duration::from_secs(2));
+            // It can't reach the lock table.
+            let reached = on(
+                &mut tenant,
+                &format!("SELECT name FROM `{central}`.tenant_database_user_locks FOR UPDATE"),
+            )
+            .await;
+            assert!(reached.is_err(), "a tenant user read the central lock table");
+            let _ = laravel::db::sqlx::Connection::close(tenant).await;
+
+            // Another session holds the tenant's migration row, then its account row.
+            for (row, command) in [
+                (format!("migrate:{database}"), format!("tenants:migrate --tenant={key}")),
+                (format!("roles:{key}"), format!("tenants:db-users --rotate --tenant={key}")),
+            ] {
+                let mut holder = native(&url, &central, None).await;
+                on(&mut holder, "START TRANSACTION").await.unwrap();
+                on(
+                    &mut holder,
+                    &format!("INSERT IGNORE INTO tenant_database_user_locks (name) VALUES ('{row}')"),
+                )
+                .await
+                .unwrap();
+                on(
+                    &mut holder,
+                    &format!("SELECT name FROM tenant_database_user_locks WHERE name = '{row}' FOR UPDATE"),
+                )
+                .await
+                .unwrap();
+                let started = std::time::Instant::now();
+                let ran = app.command(&command).await;
+                let took = started.elapsed();
+                let said = format!("{}{}", ran.output(), ran.error_output());
+                let _ = on(&mut holder, "COMMIT").await;
+                let _ = laravel::db::sqlx::Connection::close(holder).await;
+                assert_ne!(ran.exit_code(), 0, "`{command}`: {said}");
+                assert!(took < std::time::Duration::from_secs(8), "`{command}` waited {took:?}");
+                assert!(said.contains("held by"), "`{command}`: {said}");
+            }
+            assert!(logs_in(&url, &user, &password, &database).await, "the account changed");
+
+            // A rotation makes the account row; deprovisioning removes both rows.
+            app.command(&format!("tenants:db-users --rotate --tenant={key}"))
+                .await
+                .assert_successful();
+            let rows = format!(
+                "SELECT CAST(COUNT(*) AS CHAR) FROM tenant_database_user_locks \
+                 WHERE name IN ('roles:{key}', 'migrate:{database}')"
+            );
+            let count = |sql: String| async move {
+                laravel::db::connection(support::CENTRAL)
+                    .unwrap()
+                    .query(AssertSqlSafe(sql))
+                    .scalar::<String>()
+                    .await
+                    .unwrap()
+                    .unwrap()
+            };
+            assert_eq!(count(rows.clone()).await, "2");
+            tenants().await.deprovision(&team).await.unwrap();
+            assert_eq!(count(rows).await, "0", "the lock rows outlived the tenant");
+        })
+        .await;
+    })
+    .await;
+}

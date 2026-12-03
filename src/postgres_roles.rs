@@ -15,8 +15,8 @@
 //!   - a group role (`NOLOGIN`), which holds the tenant's privileges: `CONNECT` on its own
 //!     database and nothing else on the server; `USAGE` on its schemas; `SELECT`, `INSERT`,
 //!     `UPDATE` and `DELETE` on its tables; `USAGE` and `SELECT` on sequences; `EXECUTE` on
-//!     routines; `SELECT` only on the provisioning marker; nothing on `tenant_migrations`;
-//!     `TEMPORARY` only with
+//!     routines; `SELECT` only on the provisioning marker; nothing on `tenant_migrations` or
+//!     the migration lock table; it owns the tenant's large objects; `TEMPORARY` only with
 //!     [`tenant_temporary_tables`](crate::TenancyConfig::tenant_temporary_tables);
 //!   - two login roles, `…_1` and `…_2`, members of the group, which rotation alternates
 //!     between. Tenant connections log in as the one stored; the other has a random password
@@ -26,8 +26,9 @@
 //!   change their passwords, grant and drop them, and nothing else. To end a login role's
 //!   sessions (`--discard-old`, the `--rotate` repair, a forced drop of the tenant's database),
 //!   it grants itself membership in that role (`INHERIT TRUE, SET FALSE`), ends them, and
-//!   revokes it, under a per-tenant lock, so two processes acting on one tenant wait for each
-//!   other. A membership a crash leaves behind is cleared by the next of these on that tenant,
+//!   revokes it, under a per-tenant lock (a row in the central `tenant_database_user_locks`
+//!   table, which tenant roles can't reach), so two processes acting on one tenant wait for each
+//!   other; each reads the stored role inside it, and ends by logging in with what's stored. A membership a crash leaves behind is cleared by the next of these on that tenant,
 //!   and `tenants:doctor` lists it (`--revoke-admin-memberships` removes it). A standing
 //!   membership in every login role slowed every role statement as tenants accumulated (see
 //!   the PostgreSQL database page).
@@ -52,10 +53,16 @@
 //!
 //! A tenant login role may still `ALTER ROLE CURRENT_USER PASSWORD` or `… SET`: PostgreSQL lets
 //! any role change its own. It affects only that login role, and fails closed: the stored
-//! password stops working, `tenants:doctor` reports it, and `tenants:db-users --rotate` repairs
-//! it without the old password. `postgres` and `template1` grant `CONNECT` to `PUBLIC` by
+//! password stops working, `tenants:doctor` reports it, and `tenants:db-users --rotate --repair`
+//! repairs it without the old password (plain `--rotate` refuses, and only a password the server
+//! rejects is repaired). `postgres` and `template1` grant `CONNECT` to `PUBLIC` by
 //! default, and only their owner (usually a superuser) can revoke it: `tenants:doctor` lists
-//! every database a tenant role can connect to besides its own.
+//! every database a tenant role can connect to besides its own. Every role can list every
+//! database (so every tenant's key), role and session on the server.
+//!
+//! A `SECURITY DEFINER` routine a tenant migration creates runs as the admin account. One whose
+//! `search_path` isn't pinned with `pg_temp` last fails every migration run, `tenants:db-users`
+//! and `tenants:doctor`, and has `EXECUTE` revoked.
 
 use std::fmt::Write as _;
 #[cfg(not(feature = "postgres"))]
@@ -66,6 +73,7 @@ use laravel::db::Driver;
 
 use crate::config::with_config;
 use crate::mysql_users::Credentials;
+use crate::tenant_lock::CentralLock;
 use crate::{TenancyConfig, TenancyError, TenantKey};
 
 /// Characters of randomness after the role name prefix.
@@ -83,6 +91,43 @@ const MIN_SERVER_VERSION: i32 = 160_000;
 /// PBKDF2 iterations in the verifier: PostgreSQL's default `scram_iterations`.
 #[cfg(feature = "postgres")]
 const SCRAM_ITERATIONS: u32 = 4096;
+
+/// The package's own objects in a tenant database, as `oid`s: the marker, `tenant_migrations`
+/// and every sequence it owns, and the migration lock table. Granted apart from the sweep: the
+/// marker read-only, the rest not at all.
+macro_rules! package_objects {
+    () => {
+        "SELECT c.oid FROM pg_catalog.pg_class c \
+         WHERE c.oid IN (to_regclass('public.tenant_provisioning'), \
+         to_regclass('tenant_migrations'), to_regclass('public.tenant_migration_lock')) \
+         UNION SELECT d.objid FROM pg_catalog.pg_depend d \
+         WHERE d.classid = 'pg_catalog.pg_class'::regclass \
+         AND d.refclassid = 'pg_catalog.pg_class'::regclass \
+         AND d.refobjid = to_regclass('tenant_migrations') AND d.deptype IN ('a', 'i')"
+    };
+}
+
+/// The schemas the sweep grants in: those the admin account (`$1`) owns, and `public`.
+macro_rules! granted_schema {
+    () => {
+        "(n.nspowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1) \
+         OR n.nspname = 'public') \
+         AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema'"
+    };
+}
+
+/// Not a member of an extension: an extension's objects are its own business.
+macro_rules! not_extension_member {
+    ($catalog:literal, $oid:literal) => {
+        concat!(
+            "NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend e WHERE e.classid = '",
+            $catalog,
+            "'::regclass AND e.objid = ",
+            $oid,
+            " AND e.deptype = 'e')"
+        )
+    };
+}
 
 /// Whether tenants get their own PostgreSQL roles: the switch is on, in database-per-tenant
 /// mode, and tenants are on PostgreSQL.
@@ -131,6 +176,13 @@ pub(crate) async fn check_server(template: &AnyConnection) -> laravel::Result<()
         .scalar::<String>()
         .await?
         .unwrap_or_default();
+    judge_server(&found)
+}
+
+/// [`check_server`]'s verdict on what the server said: `number|version|role|createrole|createdb`,
+/// each flag `yes` or `no`.
+#[cfg(feature = "postgres")]
+fn judge_server(found: &str) -> laravel::Result<()> {
     let parts: Vec<&str> = found.split('|').collect();
     let [number, version, role, createrole, createdb] = parts[..] else {
         return Err(refusal("the template's role couldn't be read"));
@@ -318,38 +370,6 @@ impl Admin {
         Ok(Self(typed.acquire().await?.detach()))
     }
 
-    /// [`open`](Self::open), holding the per-tenant lock for `group` until closed: the
-    /// migrator's lock (`pg_advisory_lock` on a detached connection, released when it closes),
-    /// keyed by the tenant's group role in the admin connection's database, so it outlives the
-    /// tenant's own database being dropped. Waits at most
-    /// [`migration_lock_timeout`](crate::TenancyConfig::migration_lock_timeout).
-    async fn locked(group: &str) -> laravel::Result<Self> {
-        let mut admin = Self::open().await?;
-        let timeout = with_config(|config| config.migration_lock_timeout)?;
-        let locked = async {
-            admin
-                .run(format!("SET lock_timeout = {}", timeout.as_millis().max(1)))
-                .await?;
-            laravel::db::sqlx::query("SELECT pg_catalog.pg_advisory_lock(hashtextextended($1, 0))")
-                .bind(format!("laravel_rust_tenancy:roles:{group}"))
-                .persistent(false)
-                .execute(&mut admin.0)
-                .await?;
-            admin.run("SET lock_timeout = 0".to_owned()).await
-        }
-        .await;
-        match locked {
-            Ok(()) => Ok(admin),
-            Err(error) => {
-                admin.close().await;
-                Err(refusal(format!(
-                    "another process is changing the roles `{group}…`, and their lock wasn't \
-                     free within {timeout:?} ({error})"
-                )))
-            }
-        }
-    }
-
     /// Grant the admin the privileges of `roles` (`INHERIT TRUE, SET FALSE`): it may then end
     /// their sessions and drop what they own. Granted only for that, and revoked after.
     async fn inherit(&mut self, roles: &[&str]) -> laravel::Result<()> {
@@ -443,6 +463,68 @@ impl Admin {
             .collect()
     }
 
+    /// The text column of each row `sql` returns; it takes no parameter.
+    async fn texts_unbound(&mut self, sql: &'static str) -> laravel::Result<Vec<String>> {
+        use laravel::db::sqlx::Row as _;
+        let rows = laravel::db::sqlx::query(sql)
+            .persistent(false)
+            .fetch_all(&mut self.0)
+            .await?;
+        rows.iter()
+            .map(|row| Ok(row.try_get::<String, _>(0)?))
+            .collect()
+    }
+
+    /// The tables, views and foreign tables (or with `sequences`, the sequences) the admin
+    /// account `user` owns in the schemas the sweep grants in, qualified and quoted, without
+    /// the package's own or an extension's.
+    async fn object_names(&mut self, sequences: bool, user: &str) -> laravel::Result<Vec<String>> {
+        const TABLES: &str = concat!(
+            "SELECT c.oid::regclass::text FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') \
+             AND c.relowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1) AND ",
+            granted_schema!(),
+            " AND c.oid NOT IN (",
+            package_objects!(),
+            ") AND ",
+            not_extension_member!("pg_catalog.pg_class", "c.oid"),
+            " ORDER BY 1"
+        );
+        const SEQUENCES: &str = concat!(
+            "SELECT c.oid::regclass::text FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE c.relkind = 'S' \
+             AND c.relowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1) AND ",
+            granted_schema!(),
+            " AND c.oid NOT IN (",
+            package_objects!(),
+            ") AND ",
+            not_extension_member!("pg_catalog.pg_class", "c.oid"),
+            " ORDER BY 1"
+        );
+        self.texts(if sequences { SEQUENCES } else { TABLES }, user)
+            .await
+    }
+
+    /// The routines the admin account `user` owns in the schemas the sweep grants in, with
+    /// their argument types, without an extension's.
+    async fn routine_names(&mut self, user: &str) -> laravel::Result<Vec<String>> {
+        self.texts(
+            concat!(
+                "SELECT p.oid::regprocedure::text FROM pg_catalog.pg_proc p \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+                 WHERE p.proowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1) AND ",
+                granted_schema!(),
+                " AND ",
+                not_extension_member!("pg_catalog.pg_proc", "p.oid"),
+                " ORDER BY 1"
+            ),
+            user,
+        )
+        .await
+    }
+
     /// Fail unless the admin account owns `database`: it grants and revokes on it.
     async fn require_owner(&mut self, database: &str) -> laravel::Result<()> {
         let found = self
@@ -534,9 +616,6 @@ impl Admin {
     fn in_database(_database: &str) -> Ready<laravel::Result<Self>> {
         Self::open()
     }
-    fn locked(_group: &str) -> Ready<laravel::Result<Self>> {
-        Self::open()
-    }
     fn inherit(&mut self, _roles: &[&str]) -> Ready<laravel::Result<()>> {
         ready(Ok(()))
     }
@@ -550,6 +629,19 @@ impl Admin {
         ready(Ok(()))
     }
     fn texts(&mut self, _sql: &'static str, _bind: &str) -> Ready<laravel::Result<Vec<String>>> {
+        ready(Ok(Vec::new()))
+    }
+    fn texts_unbound(&mut self, _sql: &'static str) -> Ready<laravel::Result<Vec<String>>> {
+        ready(Ok(Vec::new()))
+    }
+    fn object_names(
+        &mut self,
+        _sequences: bool,
+        _user: &str,
+    ) -> Ready<laravel::Result<Vec<String>>> {
+        ready(Ok(Vec::new()))
+    }
+    fn routine_names(&mut self, _user: &str) -> Ready<laravel::Result<Vec<String>>> {
         ready(Ok(Vec::new()))
     }
     fn require_owner(&mut self, _database: &str) -> Ready<laravel::Result<()>> {
@@ -584,46 +676,127 @@ fn quoted(roles: &[&str]) -> String {
         .join(", ")
 }
 
+/// Why a login failed.
+pub(crate) struct LoginFailure {
+    /// The server answered that the password is wrong (`28P01`, `invalid_password`): the only
+    /// answer that means the stored password no longer works.
+    rejected: bool,
+    /// The server's reason, which names the role but never the password, or why the server
+    /// couldn't be asked.
+    reason: String,
+}
+
+impl std::fmt::Display for LoginFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
 /// Log in to `database` as `role` with `password` on a new connection of its own, outside every
-/// pool, and close it. `Err` holds the server's reason, which names the role but never the
-/// password.
+/// pool, and close it.
 #[cfg(feature = "postgres")]
-async fn logs_in(database: &str, role: &str, password: &str) -> Result<(), String> {
+async fn logs_in(database: &str, role: &str, password: &str) -> Result<(), LoginFailure> {
     use laravel::db::sqlx::{Connection as _, PgConnection};
     let credentials = Credentials {
         username: role.to_owned(),
         password: password.to_owned(),
     };
     let options = crate::connections::postgres_login_options(database, Some(&credentials))
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| LoginFailure {
+            rejected: false,
+            reason: error.to_string(),
+        })?;
     match PgConnection::connect_with(&options).await {
         Ok(connection) => {
             let _ = connection.close().await;
             Ok(())
         }
         Err(error) => Err(match error.as_database_error() {
-            Some(database_error) => database_error.message().to_owned(),
-            None => format!("the server couldn't be reached ({error})"),
+            Some(database_error) => LoginFailure {
+                rejected: database_error.code().is_some_and(|code| code == "28P01"),
+                reason: database_error.message().to_owned(),
+            },
+            None => LoginFailure {
+                rejected: false,
+                reason: format!("the server couldn't be reached ({error})"),
+            },
         }),
     }
 }
 
 #[cfg(not(feature = "postgres"))]
 #[allow(clippy::unused_async)]
-async fn logs_in(_database: &str, _role: &str, _password: &str) -> Result<(), String> {
-    Err("the package was built without the `postgres` feature".to_owned())
+async fn logs_in(_database: &str, _role: &str, _password: &str) -> Result<(), LoginFailure> {
+    Err(LoginFailure {
+        rejected: false,
+        reason: "the package was built without the `postgres` feature".to_owned(),
+    })
 }
+
+/// The tenant's lock, `roles:{key}` in the central lock table, which no tenant role can take.
+/// Waits at most [`migration_lock_timeout`](crate::TenancyConfig::migration_lock_timeout).
+async fn lock(key: &TenantKey) -> laravel::Result<CentralLock> {
+    lock_named(
+        crate::tenant_lock::roles(key),
+        &format!("tenant `{key}`'s roles"),
+    )
+    .await
+}
+
+async fn lock_named(name: String, what: &str) -> laravel::Result<CentralLock> {
+    crate::tenant_lock::acquire(name).await.map_err(|error| {
+        error.into_error(|blocking, waited| {
+            refusal(format!(
+                "another process is changing {what}: their lock, held by {blocking}, wasn't free \
+                 within {waited:?}; nothing was changed"
+            ))
+        })
+    })
+}
+
+/// At the end of every change, under the lock: the stored credential logs in.
+async fn prove(key: &TenantKey, database: &str) -> laravel::Result<()> {
+    let stored = require(key).await?;
+    logs_in(database, &stored.username, &stored.password)
+        .await
+        .map_err(|failure| {
+            refusal(format!(
+                "tenant `{key}`'s stored credential doesn't log in as `{}` after the change \
+                 ({failure})",
+                stored.username
+            ))
+        })
+}
+
+/// The group role's attributes.
+const GROUP_ATTRIBUTES: &str =
+    "NOLOGIN NOINHERIT NOCREATEDB NOCREATEROLE NOSUPERUSER NOREPLICATION NOBYPASSRLS";
+/// A login role's attributes.
+const LOGIN_ATTRIBUTES: &str =
+    "LOGIN INHERIT NOCREATEDB NOCREATEROLE NOSUPERUSER NOREPLICATION NOBYPASSRLS";
 
 /// Create `key`'s roles for `database`, grant them that database, log in as the first, grant
 /// on what the database holds, and store the credentials. Does nothing when `key` already has a
-/// row, even one whose password can't be decrypted.
+/// row, even one whose password can't be decrypted. Under the tenant's lock, which it reads the
+/// row inside.
 pub(crate) async fn create(key: &TenantKey, database: &str) -> laravel::Result<bool> {
     let config = with_config(Clone::clone)?;
     check_settings(&config)?;
+    crate::database::check_database_name(database, Driver::Postgres)?;
+    let lock = lock(key).await?;
+    let made = create_locked(key, database, &config).await;
+    lock.release().await;
+    made
+}
+
+async fn create_locked(
+    key: &TenantKey,
+    database: &str,
+    config: &TenancyConfig,
+) -> laravel::Result<bool> {
     if row(key).await?.is_some() {
         return Ok(false);
     }
-    crate::database::check_database_name(database, Driver::Postgres)?;
     let group = format!(
         "{}{}",
         config.mysql_tenant_user_prefix,
@@ -631,20 +804,18 @@ pub(crate) async fn create(key: &TenantKey, database: &str) -> laravel::Result<b
     );
     let (first, second) = (format!("{group}_1"), format!("{group}_2"));
     let password = new_password();
-    let mut admin = Admin::locked(&group).await?;
+    let mut admin = Admin::open().await?;
     if let Err(error) = admin.require_owner(database).await {
         admin.close().await;
         return Err(error);
     }
     // Letters, digits and `_` only in the names, a validated database name, and verifiers in
     // base64: no quote can be closed. One implicit transaction: every role and grant, or none.
-    let login = "LOGIN INHERIT NOCREATEDB NOCREATEROLE NOSUPERUSER NOREPLICATION NOBYPASSRLS";
     let made = admin
         .run(format!(
-            "CREATE ROLE \"{group}\" NOLOGIN NOINHERIT NOCREATEDB NOCREATEROLE NOSUPERUSER \
-             NOREPLICATION NOBYPASSRLS; \
-             CREATE ROLE \"{first}\" {login} PASSWORD '{}'; \
-             CREATE ROLE \"{second}\" {login} PASSWORD '{}'; \
+            "CREATE ROLE \"{group}\" {GROUP_ATTRIBUTES}; \
+             CREATE ROLE \"{first}\" {LOGIN_ATTRIBUTES} PASSWORD '{}'; \
+             CREATE ROLE \"{second}\" {LOGIN_ATTRIBUTES} PASSWORD '{}'; \
              GRANT \"{group}\" TO \"{first}\", \"{second}\" WITH INHERIT TRUE, SET FALSE; \
              {}",
             verifier(&password),
@@ -659,16 +830,21 @@ pub(crate) async fn create(key: &TenantKey, database: &str) -> laravel::Result<b
         )));
     }
     let checked = match logs_in(database, &first, &password).await {
-        Ok(()) => grant_in(database, &group, &config).await,
-        Err(reason) => Err(refusal(format!(
-            "tenant `{key}`'s new role `{first}` doesn't log in ({reason})"
+        Ok(()) => grant_in(key, database, &group, config).await,
+        Err(failure) => Err(refusal(format!(
+            "tenant `{key}`'s new role `{first}` doesn't log in ({failure})"
         ))),
     };
     let stored = match checked {
-        Ok(()) => store_new(key, &first, &password).await,
+        // Stored but not working: the row goes with the roles, below.
+        Ok(()) => match store_new(key, &first, &password).await {
+            Ok(()) => prove(key, database).await,
+            Err(error) => Err(error),
+        },
         Err(error) => Err(error),
     };
     if let Err(error) = stored {
+        let _ = forget(key).await;
         let undone = abandon(&mut admin, database, &group).await;
         admin.close().await;
         return Err(refusal(format!(
@@ -715,14 +891,50 @@ fn database_grants(database: &str, group: &str, temporary: bool) -> String {
     )
 }
 
+/// What every grant run does at the database level and to `public`, for `--dry-run`.
+pub(crate) fn planned_database_grants(database: &str, temporary: bool) -> String {
+    format!(
+        "revoke CONNECT and TEMPORARY on {database} from PUBLIC, and CREATE on its `public` \
+         schema; grant CONNECT{} on it to the group role, and in it USAGE on its schemas, \
+         SELECT, INSERT, UPDATE and DELETE on its tables, USAGE and SELECT on its sequences, \
+         EXECUTE on its routines (all of them the admin account's), with default privileges \
+         for what later migrations make; SELECT only on the provisioning marker, and nothing on \
+         `tenant_migrations`, its sequence or the migration lock table",
+        if temporary { " and TEMPORARY" } else { "" }
+    )
+}
+
+/// `SECURITY DEFINER` routines the admin account owns in the tenant database whose
+/// `search_path` isn't pinned with `pg_temp` last. A tenant role that may make temporary
+/// objects (`tenant_temporary_tables`), or create in a schema the routine searches, could
+/// shadow what the routine uses and run statements as the admin account.
+const UNPINNED_DEFINERS: &str = "SELECT p.oid::regprocedure::text FROM pg_catalog.pg_proc p \
+     JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+     WHERE p.prosecdef \
+     AND p.proowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user) \
+     AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema' \
+     AND NOT EXISTS (SELECT 1 FROM unnest(coalesce(p.proconfig, '{}'::text[])) AS s(setting) \
+       WHERE s.setting LIKE 'search\\_path=%' \
+       AND btrim(regexp_replace(substr(s.setting, 13), '^.*,', ''), ' \"') = 'pg_temp') \
+     ORDER BY 1";
+
 /// Grant `group` what it may use inside `database`, as the admin account, idempotently: run
-/// before a tenant's first migration and after every migration run.
-async fn grant_in(database: &str, group: &str, config: &TenancyConfig) -> laravel::Result<()> {
+/// before a tenant's first migration and after every migration run. Fails, granting nothing,
+/// when the database holds an unpinned `SECURITY DEFINER` routine of the admin account's (whose
+/// `EXECUTE` it revokes from `PUBLIC` and `group`) or a table or sequence another role owns.
+async fn grant_in(
+    key: &TenantKey,
+    database: &str,
+    group: &str,
+    config: &TenancyConfig,
+) -> laravel::Result<()> {
     let mut admin = Admin::in_database(database).await?;
     let granted = async {
         admin.require_owner(database).await?;
-        // The schemas the admin account owns, and `public` (owned by `pg_database_owner`).
         let user = current_user(&mut admin).await?;
+        refuse_unpinned_definers(&mut admin, key, group, &user).await?;
+        refuse_foreign_objects(&mut admin, key, &user).await?;
+        // The schemas the admin account owns, and `public` (owned by `pg_database_owner`).
         let schemas = admin
             .texts(
                 "SELECT quote_ident(nspname) FROM pg_catalog.pg_namespace \
@@ -742,30 +954,52 @@ async fn grant_in(database: &str, group: &str, config: &TenancyConfig) -> larave
             database_grants(database, group, config.tenant_temporary_tables)
         );
         for schema in &schemas {
+            let _ = write!(sql, "; GRANT USAGE ON SCHEMA {schema} TO \"{group}\"");
+        }
+        // Each object by name, the package's own left out: not `ON ALL … IN SCHEMA`, which
+        // would cover the migrations table's sequence and the migration lock table.
+        for (sequences, privileges, what) in [
+            (false, "SELECT, INSERT, UPDATE, DELETE", "TABLE"),
+            (true, "USAGE, SELECT", "SEQUENCE"),
+        ] {
+            let names = admin.object_names(sequences, &user).await?;
+            for chunk in names.chunks(500) {
+                let _ = write!(
+                    sql,
+                    "; GRANT {privileges} ON {what} {} TO \"{group}\"",
+                    chunk.join(", ")
+                );
+            }
+        }
+        let routines = admin.routine_names(&user).await?;
+        for chunk in routines.chunks(500) {
             let _ = write!(
                 sql,
-                "; GRANT USAGE ON SCHEMA {schema} TO \"{group}\"; \
-                 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {schema} TO \"{group}\"; \
-                 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA {schema} TO \"{group}\"; \
-                 GRANT EXECUTE ON ALL ROUTINES IN SCHEMA {schema} TO \"{group}\""
+                "; GRANT EXECUTE ON ROUTINE {} TO \"{group}\"",
+                chunk.join(", ")
             );
         }
-        // The marker is read-only to the tenant; the migrations table isn't its at all.
-        for (table, select) in [
-            (crate::provisioning::QUALIFIED_TABLE, true),
-            (crate::migrations::TABLE, false),
-        ] {
-            let found = admin
-                .texts(
-                    "SELECT to_regclass($1)::text WHERE to_regclass($1) IS NOT NULL",
-                    table,
-                )
-                .await?;
-            if let Some(qualified) = found.first() {
-                let _ = write!(sql, "; REVOKE ALL ON TABLE {qualified} FROM \"{group}\"");
-                if select {
-                    let _ = write!(sql, "; GRANT SELECT ON TABLE {qualified} TO \"{group}\"");
-                }
+        // The package's own: the marker read-only; the migrations table, its sequence and the
+        // migration lock table not at all, whatever an earlier grant or a default privilege
+        // gave.
+        for package in admin
+            .texts_unbound(concat!(
+                "SELECT c.relkind::text || '|' || quote_ident(n.nspname) || '.' || \
+                 quote_ident(c.relname) FROM pg_catalog.pg_class c \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.oid IN (",
+                package_objects!(),
+                ") ORDER BY 1"
+            ))
+            .await?
+        {
+            let (kind, package) = package.split_once('|').unwrap_or_default();
+            let kind = if kind == "S" { "SEQUENCE" } else { "TABLE" };
+            let _ = write!(sql, "; REVOKE ALL ON {kind} {package} FROM PUBLIC, \"{group}\"");
+            if package == crate::provisioning::QUALIFIED_TABLE {
+                let _ = write!(sql, "; GRANT SELECT ON TABLE {package} TO \"{group}\"");
+            }
+            if package == crate::migrations::lock::POSTGRES_TABLE {
+                let _ = write!(sql, "; {}", crate::migrations::lock::POSTGRES_TABLE_CLOSED);
             }
         }
         admin.run(sql).await
@@ -773,6 +1007,120 @@ async fn grant_in(database: &str, group: &str, config: &TenancyConfig) -> larave
     .await;
     admin.close().await;
     granted
+}
+
+/// Fail when the tenant database holds unpinned `SECURITY DEFINER` routines of the admin
+/// account's, having revoked `EXECUTE` on them from `PUBLIC` and `group`.
+async fn refuse_unpinned_definers(
+    admin: &mut Admin,
+    key: &TenantKey,
+    group: &str,
+    user: &str,
+) -> laravel::Result<()> {
+    let found = admin.texts_unbound(UNPINNED_DEFINERS).await?;
+    if found.is_empty() {
+        return Ok(());
+    }
+    let revoked = admin
+        .run(
+            found
+                .iter()
+                .map(|routine| {
+                    format!("REVOKE EXECUTE ON ROUTINE {routine} FROM PUBLIC, \"{group}\"")
+                })
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
+        .await;
+    let fixes = found
+        .iter()
+        .map(|routine| format!("`ALTER ROUTINE {routine} SET search_path = public, pg_temp`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(refusal(format!(
+        "tenant `{key}`'s database has SECURITY DEFINER routines owned by the admin account \
+         `{user}` whose search_path doesn't end with pg_temp: {}. A tenant's role could make \
+         them run its own statements as the admin account. {} Pin each in a tenant migration \
+         ({fixes}: the schemas it uses, then pg_temp last), then run `tenants:migrate` again",
+        found.join(", "),
+        match revoked {
+            Ok(()) => "EXECUTE on them has been revoked from PUBLIC and the tenant's role \
+                       until then, and nothing was granted."
+                .to_owned(),
+            Err(error) => format!(
+                "EXECUTE on them COULDN'T BE REVOKED ({error}): revoke it from PUBLIC and \
+                 `{group}` now."
+            ),
+        }
+    )))
+}
+
+/// Fail, naming each with its owner, when a table, view or sequence in the granted schemas
+/// belongs to a role other than the admin account (and to no extension): the admin can't grant
+/// on it.
+async fn refuse_foreign_objects(
+    admin: &mut Admin,
+    key: &TenantKey,
+    user: &str,
+) -> laravel::Result<()> {
+    let found = admin
+        .texts(
+            concat!(
+                "SELECT format('%s %s, owned by `%s`', \
+             CASE c.relkind WHEN 'S' THEN 'sequence' WHEN 'v' THEN 'view' \
+             WHEN 'm' THEN 'materialized view' WHEN 'f' THEN 'foreign table' ELSE 'table' END, \
+             c.oid::regclass, pg_catalog.pg_get_userbyid(c.relowner)) \
+             FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S') \
+             AND c.relowner <> (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1) \
+             AND c.oid NOT IN (",
+                package_objects!(),
+                ") AND ",
+                granted_schema!(),
+                " AND ",
+                not_extension_member!("pg_catalog.pg_class", "c.oid"),
+                " ORDER BY 1 LIMIT 20"
+            ),
+            user,
+        )
+        .await?;
+    if found.is_empty() {
+        return Ok(());
+    }
+    Err(refusal(format!(
+        "tenant `{key}`'s database holds objects the admin account `{user}` doesn't own, so it \
+         can't grant them to the tenant's role: {}. As each one's owner or a superuser, give \
+         them to the admin account (`ALTER TABLE … OWNER TO \"{user}\"`, or `ALTER SEQUENCE`, \
+         `ALTER VIEW`), or drop them, then run `tenants:db-users --tenant={key}` again; nothing \
+         was granted",
+        found.join("; ")
+    )))
+}
+
+/// What [`grant_in`] would refuse for `key`, without changing anything: for `--dry-run`.
+pub(crate) async fn grant_problem(key: &TenantKey, database: &str) -> Option<String> {
+    let mut admin = Admin::in_database(database).await.ok()?;
+    let found = async {
+        let user = current_user(&mut admin).await?;
+        let definers = admin.texts_unbound(UNPINNED_DEFINERS).await?;
+        if !definers.is_empty() {
+            return Ok::<_, laravel::Error>(Some(format!(
+                "its database has SECURITY DEFINER routines owned by `{user}` whose search_path \
+                 doesn't end with pg_temp: {}",
+                definers.join(", ")
+            )));
+        }
+        Ok(refuse_foreign_objects(&mut admin, key, &user)
+            .await
+            .err()
+            .map(|error| error.to_string()))
+    }
+    .await;
+    admin.close().await;
+    match found {
+        Ok(found) => found,
+        Err(error) => Some(format!("its database couldn't be checked: {error}")),
+    }
 }
 
 #[cfg(feature = "postgres")]
@@ -799,7 +1147,7 @@ pub(crate) async fn grant(key: &TenantKey, database: &str) -> laravel::Result<()
         return Ok(());
     };
     let (group, _) = group_and_sibling(&login)?;
-    grant_in(database, &group, &config).await
+    grant_in(key, database, &group, &config).await
 }
 
 /// Undo half-made roles: revoke what they were granted in `database` (if it exists), then drop
@@ -853,88 +1201,126 @@ async fn abandon(admin: &mut Admin, database: &str, group: &str) -> laravel::Res
 /// Reads only the role name, so a password that can't be decrypted doesn't keep the roles.
 pub(crate) async fn drop(key: &TenantKey) -> laravel::Result<bool> {
     let config = with_config(Clone::clone)?;
-    let Some((login, _)) = row(key).await? else {
-        return Ok(false);
-    };
-    let (group, _) = group_and_sibling(&login)?;
     let database = crate::driver::database_name(&config, key)?;
-    let mut admin = Admin::locked(&group).await?;
-    let dropped = abandon(&mut admin, &database, &group).await;
-    admin.close().await;
-    dropped.map_err(|error| {
-        refusal(format!(
-            "tenant `{key}`'s roles `{group}`, `{group}_1` and `{group}_2` weren't dropped \
-             ({error}); its credentials are kept, so `tenants:doctor` keeps listing them"
-        ))
-    })?;
-    forget(key).await?;
-    Ok(true)
+    let lock = lock(key).await?;
+    let dropped = async {
+        let Some((login, _)) = row(key).await? else {
+            return Ok(false);
+        };
+        let (group, _) = group_and_sibling(&login)?;
+        let mut admin = Admin::open().await?;
+        let dropped = abandon(&mut admin, &database, &group).await;
+        admin.close().await;
+        dropped.map_err(|error| {
+            refusal(format!(
+                "tenant `{key}`'s roles `{group}`, `{group}_1` and `{group}_2` weren't dropped \
+                 ({error}); its credentials are kept, so `tenants:doctor` keeps listing them"
+            ))
+        })?;
+        forget(key).await?;
+        Ok(true)
+    }
+    .await;
+    match dropped {
+        Ok(true) => lock.release_forgetting(&[]).await,
+        _ => lock.release().await,
+    }
+    dropped
 }
 
 /// A tenant's roles between [`before_drop`] and its database's forced drop: the tenant's lock
 /// held, the admin given its login roles' privileges so the drop may end their sessions.
 pub(crate) struct Dropping {
     admin: Admin,
+    lock: CentralLock,
     key: TenantKey,
     group: String,
     logins: Vec<String>,
 }
 
-/// Before `key`'s database is dropped `WITH (FORCE)`: take its lock and give the admin its
-/// login roles' privileges. `None` when it has no roles.
+/// Before `key`'s database is dropped `WITH (FORCE)`: take its lock, read its row inside it, and
+/// give the admin its login roles' privileges. `None` when it has no roles.
 pub(crate) async fn before_drop(key: &TenantKey) -> laravel::Result<Option<Dropping>> {
-    let Some((login, _)) = row(key).await? else {
-        return Ok(None);
-    };
-    let (group, _) = group_and_sibling(&login)?;
-    let mut admin = Admin::locked(&group).await?;
-    let granted = async {
-        let logins = admin
-            .existing(&[&format!("{group}_1"), &format!("{group}_2")])
-            .await?;
-        let names: Vec<&str> = logins.iter().map(String::as_str).collect();
-        admin.inherit(&names).await?;
-        Ok::<_, laravel::Error>(logins)
+    let lock = lock(key).await?;
+    let found = async {
+        let Some((login, _)) = row(key).await? else {
+            return Ok(None);
+        };
+        let (group, _) = group_and_sibling(&login)?;
+        let mut admin = Admin::open().await?;
+        let granted = async {
+            let logins = admin
+                .existing(&[&format!("{group}_1"), &format!("{group}_2")])
+                .await?;
+            let names: Vec<&str> = logins.iter().map(String::as_str).collect();
+            admin.inherit(&names).await?;
+            Ok::<_, laravel::Error>(logins)
+        }
+        .await;
+        match granted {
+            Ok(logins) => Ok(Some((admin, group, logins))),
+            Err(error) => {
+                admin.close().await;
+                Err(refusal(format!(
+                    "tenant `{key}`'s roles couldn't be prepared for dropping its database \
+                     ({error})"
+                )))
+            }
+        }
     }
     .await;
-    match granted {
-        Ok(logins) => Ok(Some(Dropping {
+    match found {
+        Ok(Some((admin, group, logins))) => Ok(Some(Dropping {
             admin,
+            lock,
             key: key.clone(),
             group,
             logins,
         })),
+        Ok(None) => {
+            lock.release().await;
+            Ok(None)
+        }
         Err(error) => {
-            admin.close().await;
-            Err(refusal(format!(
-                "tenant `{key}`'s roles couldn't be prepared for dropping its database ({error})"
-            )))
+            lock.release().await;
+            Err(error)
         }
     }
 }
 
 impl Dropping {
-    /// After the drop: when the database went, drop the roles and forget the credentials;
-    /// otherwise revoke the membership [`before_drop`] granted. Releases the lock.
+    /// After the drop: when the database went, drop the roles, forget the credentials and the
+    /// tenant's lock row; otherwise revoke the membership [`before_drop`] granted. Releases the
+    /// lock.
     pub(crate) async fn finish(mut self, database_dropped: bool) -> laravel::Result<()> {
         let names: Vec<&str> = self.logins.iter().map(String::as_str).collect();
         if !database_dropped {
             let revoked = self.admin.disinherit(&names).await;
             self.admin.close().await;
+            self.lock.release().await;
             return revoked;
         }
-        let database = with_config(|config| crate::driver::database_name(config, &self.key))??;
-        let dropped = abandon(&mut self.admin, &database, &self.group).await;
+        let finished = async {
+            let database = with_config(|config| crate::driver::database_name(config, &self.key))??;
+            let dropped = abandon(&mut self.admin, &database, &self.group).await;
+            let group = &self.group;
+            dropped.map_err(|error| {
+                refusal(format!(
+                    "tenant `{}`'s roles `{group}`, `{group}_1` and `{group}_2` weren't dropped \
+                     ({error}); its credentials are kept, so `tenants:doctor` keeps listing them",
+                    self.key
+                ))
+            })?;
+            forget(&self.key).await
+        }
+        .await;
         self.admin.close().await;
-        let group = &self.group;
-        dropped.map_err(|error| {
-            refusal(format!(
-                "tenant `{}`'s roles `{group}`, `{group}_1` and `{group}_2` weren't dropped \
-                 ({error}); its credentials are kept, so `tenants:doctor` keeps listing them",
-                self.key
-            ))
-        })?;
-        forget(&self.key).await
+        if finished.is_ok() {
+            self.lock.release_forgetting(&[]).await;
+        } else {
+            self.lock.release().await;
+        }
+        finished
     }
 }
 
@@ -948,30 +1334,196 @@ async fn forget(key: &TenantKey) -> laravel::Result<()> {
     Ok(())
 }
 
-/// Give `key` a new password on its idle login role, log in with it, store it, and switch
-/// tenant connections to that role.
-///
-/// The stored login role keeps working until [`discard_old`], so connections other processes
-/// open meanwhile still log in. When the stored password no longer logs in (the tenant changed
-/// it with `ALTER ROLE CURRENT_USER PASSWORD`, or it was changed outside the package), nothing
-/// is worth keeping: the old login role gets a random password nothing stores and its sessions
-/// end at once. Neither needs the old password.
-pub(crate) async fn rotate(key: &TenantKey) -> laravel::Result<String> {
+/// Recreate whichever of `key`'s three roles is missing (dropped by hand, or left by a crash),
+/// under its lock: the stored login role with its stored password, the other with a random
+/// one nothing stores, the group with its database grants. Returns the names recreated;
+/// `tenants:db-users` then grants on what the database holds.
+pub(crate) async fn restore(key: &TenantKey, database: &str) -> laravel::Result<Vec<String>> {
     let config = with_config(Clone::clone)?;
-    let database = crate::driver::database_name(&config, key)?;
-    let (active, encrypted) = row(key).await?.ok_or_else(|| {
+    let lock = lock(key).await?;
+    let restored = restore_locked(key, database, &config).await;
+    lock.release().await;
+    restored
+}
+
+async fn restore_locked(
+    key: &TenantKey,
+    database: &str,
+    config: &TenancyConfig,
+) -> laravel::Result<Vec<String>> {
+    let Some((active, encrypted)) = row(key).await? else {
+        return Ok(Vec::new());
+    };
+    let (group, idle) = group_and_sibling(&active)?;
+    let mut admin = Admin::open().await?;
+    let restored = async {
+        let existing = admin.existing(&[&group, &active, &idle]).await?;
+        let missing: Vec<String> = [&group, &active, &idle]
+            .into_iter()
+            .filter(|role| !existing.contains(role))
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            return Ok(missing);
+        }
+        let group_missing = missing.contains(&group);
+        let mut sql = String::new();
+        if group_missing {
+            admin.require_owner(database).await?;
+            let _ = write!(
+                sql,
+                "CREATE ROLE \"{group}\" {GROUP_ATTRIBUTES}; {}; ",
+                database_grants(database, &group, config.tenant_temporary_tables)
+            );
+        }
+        let mut members = Vec::new();
+        for login in [&active, &idle] {
+            if missing.contains(login) {
+                let password = if *login == active {
+                    laravel::crypt::decrypt_string(&encrypted).map_err(|error| {
+                        refusal(format!(
+                            "tenant `{key}`'s stored role `{active}` is missing, and its stored \
+                             password can't be decrypted ({error}) to make it again; nothing \
+                             was changed"
+                        ))
+                    })?
+                } else {
+                    new_password()
+                };
+                let _ = write!(
+                    sql,
+                    "CREATE ROLE \"{login}\" {LOGIN_ATTRIBUTES} PASSWORD '{}'; ",
+                    verifier(&password)
+                );
+            }
+            if group_missing || missing.contains(login) {
+                members.push(login.as_str());
+            }
+        }
+        let _ = write!(
+            sql,
+            "GRANT \"{group}\" TO {} WITH INHERIT TRUE, SET FALSE",
+            quoted(&members)
+        );
+        admin.run(sql).await?;
+        Ok::<_, laravel::Error>(missing)
+    }
+    .await;
+    admin.close().await;
+    let missing = restored.map_err(|error| {
         refusal(format!(
-            "tenant `{key}` has no PostgreSQL role; run `tenants:db-users --tenant={key}`"
+            "tenant `{key}`'s missing roles couldn't be made again ({error})"
         ))
     })?;
-    let (group, idle) = group_and_sibling(&active)?;
-    // A password that can't be decrypted counts as one that doesn't log in.
-    let works = match laravel::crypt::decrypt_string(&encrypted) {
-        Ok(password) => logs_in(&database, &active, &password).await.is_ok(),
-        Err(_) => false,
+    if !missing.is_empty() {
+        prove(key, database).await?;
+    }
+    Ok(missing)
+}
+
+/// Which of `key`'s three roles don't exist, for `tenants:doctor` and `--dry-run`. Empty when
+/// all do or it has no roles.
+pub(crate) async fn missing_roles(key: &TenantKey) -> laravel::Result<Vec<String>> {
+    let Some((active, _)) = row(key).await? else {
+        return Ok(Vec::new());
     };
+    let (group, idle) = group_and_sibling(&active)?;
+    let mut admin = Admin::open().await?;
+    let existing = admin.existing(&[&group, &active, &idle]).await;
+    admin.close().await;
+    let existing = existing?;
+    Ok([group, active, idle]
+        .into_iter()
+        .filter(|role| !existing.contains(role))
+        .collect())
+}
+
+/// What `--rotate` would find for `key`, without changing anything: for `--dry-run`.
+pub(crate) async fn planned_rotation(key: &TenantKey, repair: bool) -> laravel::Result<String> {
+    let config = with_config(Clone::clone)?;
+    let database = crate::driver::database_name(&config, key)?;
+    let Some((active, encrypted)) = row(key).await? else {
+        return Ok("has no roles: would fail".to_owned());
+    };
+    let (_, idle) = group_and_sibling(&active)?;
+    let missing = missing_roles(key).await?;
+    if !missing.is_empty() {
+        return Ok(format!(
+            "would fail: its roles {} are missing (`tenants:db-users --tenant={key}` makes them \
+             again)",
+            quoted_names(&missing)
+        ));
+    }
+    let Ok(password) = laravel::crypt::decrypt_string(&encrypted) else {
+        return Ok(
+            "would fail: its stored password can't be decrypted, so whether it logs in can't be \
+             checked"
+                .to_owned(),
+        );
+    };
+    let resets = "reset both login roles' own settings";
+    Ok(
+        match (logs_in(&database, &active, &password).await, repair) {
+            (Ok(()), false) => format!(
+                "would rotate its password: {resets}, give `{idle}` a new password and log in with \
+             it, store it, and give `{active}`'s large objects to the group; `{active}` keeps \
+             working until --discard-old"
+            ),
+            (Ok(()), true) => format!(
+                "would refuse: its stored password logs in as `{active}`, so there is nothing to \
+             repair (use --rotate)"
+            ),
+            (Err(failure), false) if failure.rejected => format!(
+                "would refuse: its stored password doesn't log in as `{active}` ({failure}). \
+             `--rotate --repair` would {resets}, give `{idle}` a new password and store it, \
+             discard `{active}`'s password and end its sessions, and give its large objects to \
+             the group"
+            ),
+            (Err(failure), true) if failure.rejected => format!(
+                "would repair: its stored password doesn't log in as `{active}` ({failure}); would \
+             {resets}, give `{idle}` a new password and store it, discard `{active}`'s password \
+             and end its sessions, and give its large objects to the group"
+            ),
+            (Err(failure), _) => format!(
+                "would fail: whether its stored password logs in as `{active}` couldn't be checked \
+             ({failure})"
+            ),
+        },
+    )
+}
+
+/// `names`, each in backticks, joined with `, `.
+fn quoted_names(names: &[String]) -> String {
+    names
+        .iter()
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Give `key` a new password on its idle login role, log in with it, store it, and switch
+/// tenant connections to that role, under its lock, reading its row inside it.
+///
+/// Only when the stored password logs in: the stored login role keeps working until
+/// [`discard_old`], so connections other processes open meanwhile still log in. When the server
+/// answers that the stored password is wrong (the tenant changed it with `ALTER ROLE
+/// CURRENT_USER PASSWORD`, or it was changed outside the package), `repair` must be given: the
+/// old login role then gets a random password nothing stores and its sessions end at once.
+/// Any other failure to log in (a connection limit, a timeout, the server out of reach), or a
+/// stored password that can't be decrypted, changes nothing.
+pub(crate) async fn rotate(key: &TenantKey, repair: bool) -> laravel::Result<String> {
+    let config = with_config(Clone::clone)?;
+    let database = crate::driver::database_name(&config, key)?;
+    let lock = lock(key).await?;
+    let rotated = rotate_locked(key, &database, repair).await;
+    lock.release().await;
+    rotated
+}
+
+async fn rotate_locked(key: &TenantKey, database: &str, repair: bool) -> laravel::Result<String> {
+    let (active, idle, group, repairing) = rotation_checks(key, database, repair).await?;
     let password = new_password();
-    let mut admin = Admin::locked(&group).await?;
+    let mut admin = Admin::open().await?;
     // Settings the tenant gave either login role (`ALTER ROLE CURRENT_USER SET`, such as
     // `default_transaction_read_only`) go first: the role being switched to starts clean.
     let changed = async {
@@ -986,11 +1538,12 @@ pub(crate) async fn rotate(key: &TenantKey) -> laravel::Result<String> {
     }
     .await;
     let checked = match changed {
-        Ok(()) => logs_in(&database, &idle, &password)
+        Ok(()) => logs_in(database, &idle, &password)
             .await
-            .map_err(|reason| {
+            .map_err(|failure| {
                 refusal(format!(
-                    "tenant `{key}`'s role `{idle}` doesn't log in with its new password ({reason})"
+                    "tenant `{key}`'s role `{idle}` doesn't log in with its new password \
+                     ({failure})"
                 ))
             }),
         Err(error) => Err(error),
@@ -1015,30 +1568,103 @@ pub(crate) async fn rotate(key: &TenantKey) -> laravel::Result<String> {
             }
         )));
     }
-    if works {
-        // A membership a crash left on either login role goes too.
-        let cleared = admin.disinherit(&[&active, &idle]).await;
-        admin.close().await;
-        cleared?;
-        return Ok(format!(
-            "rotated its password: connections now log in as `{idle}`; `{active}` keeps \
-             working until --discard-old"
-        ));
+    let finished = async {
+        if repairing {
+            admin.scramble(&active).await.map_err(|error| {
+                refusal(format!(
+                    "tenant `{key}` now logs in as `{idle}` with a new password, but `{active}`, \
+                     whose stored password didn't log in, COULDN'T BE RESET ({error}): \
+                     `ALTER ROLE \"{active}\" PASSWORD NULL`"
+                ))
+            })?;
+        } else {
+            // A membership a crash left on either login role goes too.
+            admin.disinherit(&[&active, &idle]).await?;
+        }
+        give_large_objects(database, &group, &active)
+            .await
+            .map_err(|error| {
+                refusal(format!(
+                    "tenant `{key}` now logs in as `{idle}`, but the large objects `{active}` \
+                     owns couldn't be given to `{group}` ({error}); --discard-old tries again"
+                ))
+            })?;
+        prove(key, database).await
     }
-    let discarded = admin.scramble(&active).await;
+    .await;
     admin.close().await;
-    match discarded {
-        Ok(()) => Ok(format!(
+    finished?;
+    Ok(if repairing {
+        format!(
             "repaired: its stored password didn't log in as `{active}`, so connections now log \
              in as `{idle}` with a new one, `{active}`'s password was discarded and its \
-             sessions ended, and both roles' own settings were reset"
-        )),
-        Err(error) => Err(refusal(format!(
-            "tenant `{key}` now logs in as `{idle}` with a new password, but `{active}`, whose \
-             stored password didn't log in, COULDN'T BE RESET ({error}): \
-             `ALTER ROLE \"{active}\" PASSWORD NULL`"
-        ))),
+             sessions ended, its large objects were given to the group, and both roles' own \
+             settings were reset"
+        )
+    } else {
+        format!(
+            "rotated its password: connections now log in as `{idle}`; `{active}` keeps \
+             working until --discard-old"
+        )
+    })
+}
+
+/// What [`rotate_locked`] checks before changing anything: the tenant's stored login role, its
+/// idle sibling, its group, and whether this is a repair. Refuses, changing nothing, when the
+/// stored password can't be decrypted, a role is missing, or `repair` doesn't match what the
+/// server says of the stored password.
+async fn rotation_checks(
+    key: &TenantKey,
+    database: &str,
+    repair: bool,
+) -> laravel::Result<(String, String, String, bool)> {
+    let (active, encrypted) = row(key).await?.ok_or_else(|| {
+        refusal(format!(
+            "tenant `{key}` has no PostgreSQL role; run `tenants:db-users --tenant={key}`"
+        ))
+    })?;
+    let (group, idle) = group_and_sibling(&active)?;
+    let stored = laravel::crypt::decrypt_string(&encrypted).map_err(|error| {
+        refusal(format!(
+            "tenant `{key}`'s stored password can't be decrypted ({error}), so whether it still \
+             logs in as `{active}` can't be checked; nothing was changed. Restore the \
+             application key that encrypted it"
+        ))
+    })?;
+    let missing = missing_roles(key).await?;
+    if !missing.is_empty() {
+        return Err(refusal(format!(
+            "tenant `{key}`'s roles {} are missing; `tenants:db-users --tenant={key}` makes them \
+             again. Nothing was changed",
+            quoted_names(&missing)
+        )));
     }
+    let repairing = match logs_in(database, &active, &stored).await {
+        Ok(()) if repair => {
+            return Err(refusal(format!(
+                "tenant `{key}`'s stored password logs in as `{active}`: there is nothing to \
+                 repair, and --repair would discard a working password. Use --rotate; nothing \
+                 was changed"
+            )));
+        }
+        Ok(()) => false,
+        Err(failure) if failure.rejected && repair => true,
+        Err(failure) if failure.rejected => {
+            return Err(refusal(format!(
+                "tenant `{key}`'s stored password no longer logs in as `{active}` (the server \
+                 says: {failure}). `tenants:db-users --rotate --repair --tenant={key}` gives \
+                 `{idle}` a new password, discards `{active}`'s and ends its sessions; nothing \
+                 was changed"
+            )));
+        }
+        Err(failure) => {
+            return Err(refusal(format!(
+                "whether tenant `{key}`'s stored password still logs in as `{active}` couldn't \
+                 be checked ({failure}); nothing was changed"
+            )));
+        }
+    };
+    Ok((active, idle, group, repairing))
 }
 
 async fn store_rotated(key: &TenantKey, login: &str, password: &str) -> laravel::Result<()> {
@@ -1059,35 +1685,118 @@ async fn store_rotated(key: &TenantKey, login: &str, password: &str) -> laravel:
     Ok(())
 }
 
-/// Stop `key`'s previous login role working, after a [`rotate`]: give it a random password
-/// nothing stores and end its sessions.
-pub(crate) async fn discard_old(key: &TenantKey) -> laravel::Result<String> {
-    let Some((active, _)) = row(key).await? else {
-        return Err(refusal(format!(
-            "tenant `{key}` has no PostgreSQL role; run `tenants:db-users --tenant={key}`"
-        )));
-    };
-    let (group, idle) = group_and_sibling(&active)?;
-    let mut admin = Admin::locked(&group).await?;
-    let scrambled = match admin.scramble(&idle).await {
-        // A membership a crash left on the stored role goes too.
-        Ok(()) => admin.disinherit(&[&active]).await,
-        Err(error) => Err(error),
-    };
-    admin.close().await;
-    scrambled.map_err(|error| {
-        refusal(format!(
-            "tenant `{key}`'s previous role `{idle}` wasn't reset ({error})"
-        ))
-    })?;
-    Ok(format!(
-        "discarded `{idle}`'s password and ended its sessions"
-    ))
+/// Give the large objects `login` owns in `database` to `group`, so whichever login role is
+/// stored reads, writes and unlinks them. A large object belongs to the role that made it; the
+/// login roles alternate. The admin is a member of `login` (to act as its owner) and may
+/// `SET ROLE` to `group` (to make it the owner) only for this, in one transaction.
+#[cfg(feature = "postgres")]
+async fn give_large_objects(database: &str, group: &str, login: &str) -> laravel::Result<()> {
+    use laravel::db::sqlx::Row as _;
+    let mut inside = Admin::in_database(database).await?;
+    let given = async {
+        let owned: i64 = laravel::db::sqlx::query(
+            "SELECT count(*) FROM pg_catalog.pg_largeobject_metadata \
+             WHERE lomowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1)",
+        )
+        .bind(login)
+        .persistent(false)
+        .fetch_one(&mut inside.0)
+        .await?
+        .try_get(0)?;
+        if owned == 0 {
+            return Ok(());
+        }
+        inside
+            .run(format!(
+                "GRANT \"{login}\" TO CURRENT_USER WITH INHERIT TRUE, SET FALSE; \
+                 GRANT \"{group}\" TO CURRENT_USER WITH INHERIT FALSE, SET TRUE; \
+                 DO $tenancy$ DECLARE lo oid; BEGIN \
+                 FOR lo IN SELECT oid FROM pg_catalog.pg_largeobject_metadata \
+                 WHERE lomowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = '{login}') \
+                 LOOP EXECUTE format('ALTER LARGE OBJECT %s OWNER TO \"{group}\"', lo); \
+                 END LOOP; END $tenancy$; \
+                 REVOKE \"{login}\", \"{group}\" FROM CURRENT_USER"
+            ))
+            .await
+    }
+    .await;
+    inside.close().await;
+    given
 }
 
-/// What's wrong with `key`'s credential, for `tenants:doctor`: no row, a password that can't be
-/// decrypted or is empty, or a stored password that doesn't log in. `None` when nothing is.
+#[cfg(not(feature = "postgres"))]
+#[allow(clippy::unused_async)]
+async fn give_large_objects(_database: &str, _group: &str, _login: &str) -> laravel::Result<()> {
+    Ok(())
+}
+
+/// Stop `key`'s previous login role working, after a [`rotate`]: give it a random password
+/// nothing stores, end its sessions, and give the large objects it made to the group. Under the
+/// tenant's lock, reading the row inside it; finishes by logging in with the stored credential.
+pub(crate) async fn discard_old(key: &TenantKey) -> laravel::Result<String> {
+    let config = with_config(Clone::clone)?;
+    let database = crate::driver::database_name(&config, key)?;
+    let lock = lock(key).await?;
+    let discarded = async {
+        let Some((active, _)) = row(key).await? else {
+            return Err(refusal(format!(
+                "tenant `{key}` has no PostgreSQL role; run `tenants:db-users --tenant={key}`"
+            )));
+        };
+        let (group, idle) = group_and_sibling(&active)?;
+        let missing = missing_roles(key).await?;
+        if !missing.is_empty() {
+            return Err(refusal(format!(
+                "tenant `{key}`'s roles {} are missing; `tenants:db-users --tenant={key}` makes \
+                 them again. Nothing was changed",
+                quoted_names(&missing)
+            )));
+        }
+        let mut admin = Admin::open().await?;
+        let scrambled = match admin.scramble(&idle).await {
+            // A membership a crash left on the stored role goes too.
+            Ok(()) => admin.disinherit(&[&active]).await,
+            Err(error) => Err(error),
+        };
+        admin.close().await;
+        scrambled.map_err(|error| {
+            refusal(format!(
+                "tenant `{key}`'s previous role `{idle}` wasn't reset ({error})"
+            ))
+        })?;
+        give_large_objects(&database, &group, &idle)
+            .await
+            .map_err(|error| {
+                refusal(format!(
+                    "tenant `{key}`'s previous role `{idle}` was discarded, but the large \
+                     objects it owns couldn't be given to `{group}` ({error}); --discard-old \
+                     tries again"
+                ))
+            })?;
+        prove(key, &database).await?;
+        Ok(format!(
+            "discarded `{idle}`'s password and ended its sessions"
+        ))
+    }
+    .await;
+    lock.release().await;
+    discarded
+}
+
+/// What's wrong with `key`'s credential, for `tenants:doctor`: no row, a missing role, a
+/// password that can't be decrypted or is empty, or a stored password that doesn't log in.
+/// `None` when nothing is.
 pub(crate) async fn credential_problem(key: &TenantKey, database: &str) -> Option<String> {
+    match missing_roles(key).await {
+        Ok(missing) if !missing.is_empty() => {
+            return Some(format!(
+                "its roles {} are missing; `tenants:db-users --tenant={key}` makes them again",
+                quoted_names(&missing)
+            ));
+        }
+        Err(error) => return Some(format!("its roles couldn't be checked: {error}")),
+        Ok(_) => {}
+    }
     let credentials = match credentials(key).await {
         Ok(None) => return Some("no PostgreSQL role is stored for it".to_owned()),
         Err(error) => return Some(format!("its stored credentials can't be read: {error}")),
@@ -1099,16 +1808,27 @@ pub(crate) async fn credential_problem(key: &TenantKey, database: &str) -> Optio
     logs_in(database, &credentials.username, &credentials.password)
         .await
         .err()
-        .map(|reason| {
-            format!(
-                "its stored password doesn't log in as `{}` ({reason})",
-                credentials.username
-            )
+        .map(|failure| {
+            if failure.rejected {
+                format!(
+                    "its stored password doesn't log in as `{}` ({failure}); \
+                     `tenants:db-users --rotate --repair --tenant={key}` repairs it",
+                    credentials.username
+                )
+            } else {
+                format!(
+                    "whether its stored password logs in as `{}` couldn't be checked \
+                     ({failure})",
+                    credentials.username
+                )
+            }
         })
 }
 
-/// Inside `key`'s database: tables its roles can't read, and objects they own (they should own
-/// nothing). `None` when nothing is wrong or it has no roles.
+/// Inside `key`'s database: tables its roles can't read, objects they own (they should own
+/// nothing but large objects), privileges on the package's own tables beyond reading the
+/// marker, and what [`grant_in`] would refuse (an unpinned `SECURITY DEFINER` routine, an
+/// object another role owns). `None` when nothing is wrong or it has no roles.
 pub(crate) async fn privilege_problem(key: &TenantKey, database: &str) -> Option<String> {
     let Ok(Some((login, _))) = row(key).await else {
         return None;
@@ -1120,24 +1840,44 @@ pub(crate) async fn privilege_problem(key: &TenantKey, database: &str) -> Option
     };
     let found = admin
         .texts(
-            "SELECT concat_ws(' | ', \
-               (SELECT 'can''t read ' || string_agg(c.oid::regclass::text, ', ' ORDER BY 1) \
-                FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-                WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') \
-                AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema' \
-                AND c.relname <> 'tenant_migrations' \
-                AND NOT has_table_privilege($1, c.oid, 'SELECT')), \
-               (SELECT 'owns ' || string_agg(c.oid::regclass::text, ', ' ORDER BY 1) \
-                FROM pg_catalog.pg_class c \
-                WHERE pg_catalog.pg_get_userbyid(c.relowner) IN ($1, $1 || '_1', $1 || '_2')))",
+            concat!(
+                "SELECT concat_ws(' | ', \
+                   (SELECT 'can''t read ' || string_agg(c.oid::regclass::text, ', ' ORDER BY 1) \
+                    FROM pg_catalog.pg_class c \
+                    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                    WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') \
+                    AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema' \
+                    AND c.oid NOT IN (",
+                package_objects!(),
+                ") AND NOT has_table_privilege($1, c.oid, 'SELECT')), \
+                   (SELECT 'owns ' || string_agg(c.oid::regclass::text, ', ' ORDER BY 1) \
+                    FROM pg_catalog.pg_class c \
+                    WHERE pg_catalog.pg_get_userbyid(c.relowner) IN ($1, $1 || '_1', $1 || '_2')), \
+                   (SELECT 'holds privileges it shouldn''t on ' \
+                      || string_agg(c.oid::regclass::text, ', ' ORDER BY 1) \
+                    FROM pg_catalog.pg_class c WHERE c.oid IN (",
+                package_objects!(),
+                ") AND CASE WHEN c.relkind = 'S' \
+                      THEN has_sequence_privilege($1, c.oid, 'USAGE, SELECT, UPDATE') \
+                      WHEN c.oid = to_regclass('public.tenant_provisioning') \
+                      THEN has_table_privilege($1, c.oid, \
+                        'INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') \
+                      ELSE has_table_privilege($1, c.oid, \
+                        'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') END))"
+            ),
             &group,
         )
         .await;
     admin.close().await;
     match found {
-        Ok(found) => found.into_iter().find(|text| !text.is_empty()),
-        Err(error) => Some(format!("its database couldn't be checked: {error}")),
+        Ok(found) => {
+            if let Some(found) = found.into_iter().find(|text| !text.is_empty()) {
+                return Some(found);
+            }
+        }
+        Err(error) => return Some(format!("its database couldn't be checked: {error}")),
     }
+    grant_problem(key, database).await
 }
 
 /// Roles under the prefix that belong to no stored credential: what a deprovision couldn't
@@ -1251,7 +1991,7 @@ pub(crate) async fn admin_memberships() -> laravel::Result<Vec<String>> {
             "SELECT r.rolname::text FROM pg_catalog.pg_auth_members m \
              JOIN pg_catalog.pg_roles r ON r.oid = m.roleid \
              WHERE m.member = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user) \
-             AND m.inherit_option AND r.rolname LIKE $1 ORDER BY 1",
+             AND (m.inherit_option OR m.set_option) AND r.rolname LIKE $1 ORDER BY 1",
             &prefix_pattern(&config),
         )
         .await;
@@ -1259,14 +1999,41 @@ pub(crate) async fn admin_memberships() -> laravel::Result<Vec<String>> {
     found
 }
 
-/// Revoke the admin's `INHERIT` memberships in `roles`, each under its tenant's lock.
+/// Revoke the admin's `INHERIT` or `SET` memberships in `roles`, each under its tenant's lock
+/// (or, for a role no stored credential names, a lock of its group's own).
 pub(crate) async fn revoke_admin_memberships(roles: &[String]) -> laravel::Result<()> {
+    let tenants: Vec<(String, String)> = listed().await?;
     for role in roles {
         let role = checked_role(role.clone())?;
         let group = group_and_sibling(&role).map_or_else(|_| role.clone(), |(group, _)| group);
-        let mut admin = Admin::locked(&group).await?;
-        let revoked = admin.disinherit(&[&role]).await;
-        admin.close().await;
+        let owner = tenants.iter().find_map(|(key, login)| {
+            group_and_sibling(login)
+                .ok()
+                .filter(|(stored, _)| *stored == group)
+                .and_then(|_| TenantKey::parse(key).ok())
+        });
+        let lock = match &owner {
+            Some(key) => lock(key).await?,
+            None => {
+                lock_named(
+                    format!("roles-unstored:{group}"),
+                    &format!("the roles `{group}…`"),
+                )
+                .await?
+            }
+        };
+        let revoked = async {
+            let mut admin = Admin::open().await?;
+            let revoked = admin.disinherit(&[&role]).await;
+            admin.close().await;
+            revoked
+        }
+        .await;
+        if owner.is_some() {
+            lock.release().await;
+        } else {
+            lock.release_forgetting(&[]).await;
+        }
         revoked?;
     }
     Ok(())
@@ -1402,6 +2169,43 @@ mod tests {
         assert_eq!(base64(b"foo"), "Zm9v");
         assert_eq!(base64(b"foob"), "Zm9vYg==");
         assert_eq!(base64(&[0xfb, 0xff, 0xfe]), "+//+");
+    }
+
+    /// The boot refusals, fed what the server would say: no old server or role needed.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn boot_refuses_an_old_server_or_a_role_without_createrole() {
+        use super::judge_server;
+        let refused = |found: &str| {
+            let error = judge_server(found).expect_err(found);
+            assert!(
+                error
+                    .downcast_ref::<crate::TenancyError>()
+                    .is_some_and(|error| matches!(
+                        error,
+                        crate::TenancyError::PostgresTenantRoles { .. }
+                    )),
+                "{error}"
+            );
+            error.to_string()
+        };
+        let old = refused("150008|15.8|app|yes|yes");
+        assert!(
+            old.contains("PostgreSQL 16 or later") && old.contains("15.8"),
+            "{old}"
+        );
+        let older = refused("120022|12.22|app|yes|yes");
+        assert!(older.contains("12.22"), "{older}");
+        let no_createrole = refused("160004|16.4|app|no|yes");
+        assert!(
+            no_createrole.contains("CREATEROLE") && no_createrole.contains("`app`"),
+            "{no_createrole}"
+        );
+        let no_createdb = refused("180001|18.1|app|yes|no");
+        assert!(no_createdb.contains("CREATEDB"), "{no_createdb}");
+        assert!(refused("").contains("couldn't be read"));
+        judge_server("160000|16.0|app|yes|yes").unwrap();
+        judge_server("180006|18.6|app|yes|yes").unwrap();
     }
 
     #[test]

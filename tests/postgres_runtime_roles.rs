@@ -91,17 +91,30 @@ async fn seed_note() -> laravel::Result<()> {
 /// An application with runtime roles on, when the roles server is set; otherwise one that
 /// isn't used (the tests skip), with the feature off so boot doesn't reach for a server.
 fn roles_app(label: &'static str) -> Application {
+    roles_app_with(label, &[], |_| {})
+}
+
+/// [`roles_app`], with `configure` applied, and a directory that lists the tenants `listed`
+/// (each through [`process_key`]) for commands run without `--tenant`.
+fn roles_app_with(
+    label: &'static str,
+    listed: &[&str],
+    configure: impl FnOnce(&mut laravel_rust_tenancy::TenancyConfig) + 'static,
+) -> Application {
     let url = std::env::var(ROLES_VAR)
         .ok()
         .filter(|url| !url.is_empty() && driver() == TestDriver::Postgres);
     let on = url.is_some();
     let url = url.unwrap_or_else(support::unreachable_url);
+    let listed: std::sync::Arc<Vec<String>> =
+        std::sync::Arc::new(listed.iter().map(|label| process_key(label)).collect());
     database_builder_on(
         &url,
         &with_database_name(&url, &central_for(label)),
         move |config| {
             config.tenant_database_users = on;
             config.mysql_tenant_user_prefix = ROLE_PREFIX.into();
+            configure(config);
         },
     )
     .replace_env(laravel::config::Env::from_iter([
@@ -112,10 +125,27 @@ fn roles_app(label: &'static str) -> Application {
         ),
     ]))
     .with_migrations(laravel_rust_tenancy::mysql_users::migrations())
-    .with_services(|app| {
-        app.instance(Tenants::new(find_with(|key: TenantKey| async move {
-            Ok(Some(Team(key.into())))
-        })));
+    .with_services(move |app| {
+        app.instance(Tenants::new(
+            find_with(|key: TenantKey| async move { Ok(Some(Team(key.into()))) }).chunk_with(
+                move |after: Option<TenantKey>, limit: std::num::NonZeroUsize| {
+                    let listed = std::sync::Arc::clone(&listed);
+                    async move {
+                        let mut keys: Vec<String> = listed
+                            .iter()
+                            .filter(|key| {
+                                after
+                                    .as_ref()
+                                    .is_none_or(|after| key.as_str() > after.as_str())
+                            })
+                            .cloned()
+                            .collect();
+                        keys.sort();
+                        Ok(keys.into_iter().take(limit.get()).map(Team).collect())
+                    }
+                },
+            ),
+        ));
         app.instance(TenantMigrations::new().add(
             "2026_12_03_000001_create_notes",
             tenant_migration!(create_notes),
@@ -486,8 +516,8 @@ async fn part_1_statements_are_refused_by_the_server(app: Application) {
 }
 
 /// Rotation alternates login roles; `--discard-old` ends the previous one; and a tenant that
-/// changed its own password is reported by `tenants:doctor` and repaired by `--rotate` without
-/// the old password.
+/// changed its own password is reported by `tenants:doctor`, refused by `--rotate`, and repaired
+/// by `--rotate --repair` without the old password.
 fn rotation_app() -> Application {
     roles_app("rotation")
 }
@@ -534,34 +564,40 @@ async fn rotation_alternates_and_repairs_a_changed_password(app: Application) {
             assert_eq!(user, second, "requests log in as the new role");
 
             // Discard the previous one: its password stops working and its sessions end. Another
-            // process holds this tenant's roles lock meanwhile: the command waits for it.
+            // process holds this tenant's roles lock meanwhile, a row of the central
+            // `tenant_database_user_locks`: the command waits for it.
             let mut holder = {
                 use laravel::db::sqlx::Connection as _;
                 laravel::db::sqlx::PgConnection::connect(&with_database_name(&url, &central))
                     .await
                     .unwrap()
             };
-            let lock = format!("hashtextextended('laravel_rust_tenancy:roles:{group}', 0)");
-            laravel::db::sqlx::raw_sql(AssertSqlSafe(format!("SELECT pg_advisory_lock({lock})")))
-                .execute(&mut holder)
-                .await
-                .unwrap();
+            laravel::db::sqlx::raw_sql(AssertSqlSafe(format!(
+                "BEGIN; INSERT INTO tenant_database_user_locks (name) VALUES ('roles:{a}') \
+                 ON CONFLICT (name) DO NOTHING; \
+                 SELECT name FROM tenant_database_user_locks WHERE name = 'roles:{a}' FOR UPDATE"
+            )))
+            .execute(&mut holder)
+            .await
+            .unwrap();
             let held_for = std::time::Duration::from_millis(700);
             let started = std::time::Instant::now();
-            let (discarded, ()) = tokio::join!(
-                app.command(&format!("tenants:db-users --discard-old --tenant={a}")),
+            let ((discarded, took), ()) = tokio::join!(
+                async {
+                    let discarded =
+                        app.command(&format!("tenants:db-users --discard-old --tenant={a}")).await;
+                    (discarded, started.elapsed())
+                },
                 async {
                     tokio::time::sleep(held_for).await;
-                    laravel::db::sqlx::raw_sql(AssertSqlSafe(format!(
-                        "SELECT pg_advisory_unlock({lock})"
-                    )))
-                    .execute(&mut holder)
-                    .await
-                    .unwrap();
+                    laravel::db::sqlx::raw_sql("COMMIT")
+                        .execute(&mut holder)
+                        .await
+                        .unwrap();
                 }
             );
             discarded.assert_successful();
-            assert!(started.elapsed() >= held_for, "it waited for the lock: {:?}", started.elapsed());
+            assert!(took >= held_for, "it waited for the lock: {took:?}");
             {
                 use laravel::db::sqlx::Connection as _;
                 let _ = holder.close().await;
@@ -614,10 +650,19 @@ async fn rotation_alternates_and_repairs_a_changed_password(app: Application) {
                 .assert_output_contains("default_transaction_read_only=on")
                 .assert_error_output_contains("1 tenant role setting(s) found");
 
-            // `--rotate` repairs it, without the old password: the other login role gets a new
-            // one, and the changed role's password is discarded and its sessions ended.
-            let mut tenant_session = session(&url, &database, &second, "chosen-by-the-tenant").await;
+            // Plain `--rotate` refuses, names `--rotate --repair`, and changes nothing.
             app.command(&format!("tenants:db-users --rotate --tenant={a}"))
+                .await
+                .assert_exit_code(1)
+                .assert_error_output_contains("--rotate --repair")
+                .assert_error_output_contains("nothing was changed");
+            assert_eq!(stored_login(&a).await, second);
+            assert_eq!(central_text(settings.clone()).await, format!("{second}=default_transaction_read_only=on"));
+
+            // `--rotate --repair` repairs it, without the old password: the other login role gets
+            // a new one, and the changed role's password is discarded and its sessions ended.
+            let mut tenant_session = session(&url, &database, &second, "chosen-by-the-tenant").await;
+            app.command(&format!("tenants:db-users --rotate --repair --tenant={a}"))
                 .await
                 .assert_successful()
                 .assert_output_contains("repaired");
@@ -990,6 +1035,489 @@ async fn admin_membership_scales_to_2000_tenants(app: Application) {
                 }
                 unprepared(&sql).await;
             }
+        })
+        .await;
+    })
+    .await;
+}
+
+// 0.1.0-beta.7, after the seventh review --------------------------------------------------------
+
+/// Every mode `LOCK TABLE` takes.
+const LOCK_MODES: [&str; 8] = [
+    "ACCESS SHARE",
+    "ROW SHARE",
+    "ROW EXCLUSIVE",
+    "SHARE UPDATE EXCLUSIVE",
+    "SHARE",
+    "SHARE ROW EXCLUSIVE",
+    "EXCLUSIVE",
+    "ACCESS EXCLUSIVE",
+];
+
+/// Run `sql` as text on `connection`; `Err` holds the server's message.
+async fn raw_on(connection: &mut laravel::db::sqlx::PgConnection, sql: &str) -> Result<(), String> {
+    laravel::db::sqlx::raw_sql(AssertSqlSafe(sql.to_owned()))
+        .execute(connection)
+        .await
+        .map(drop)
+        .map_err(|error| match error.as_database_error() {
+            Some(database) => database.message().to_owned(),
+            None => error.to_string(),
+        })
+}
+
+/// A native connection as the admin account (the roles server's role) to `database`, named
+/// `application` in `pg_stat_activity`.
+async fn admin_session(
+    url: &str,
+    database: &str,
+    application: &str,
+) -> laravel::db::sqlx::PgConnection {
+    use laravel::db::sqlx::Connection as _;
+    let mut parsed = url::Url::parse(&with_database_name(url, database)).unwrap();
+    parsed
+        .query_pairs_mut()
+        .append_pair("application_name", application);
+    laravel::db::sqlx::PgConnection::connect(parsed.as_str())
+        .await
+        .unwrap()
+}
+
+/// The stored login role's own session in `key`'s database.
+async fn tenant_session(url: &str, key: &str) -> laravel::db::sqlx::PgConnection {
+    session(
+        url,
+        &format!("{PREFIX}{key}"),
+        &stored_login(key).await,
+        &stored_password(key).await,
+    )
+    .await
+}
+
+/// The tenant's role can't lock `public.tenant_migration_lock` in any mode, or touch the
+/// package's other tables beyond reading the marker.
+async fn assert_package_objects_refused(url: &str, key: &str, stage: &str) {
+    let mut tenant = tenant_session(url, key).await;
+    for mode in LOCK_MODES {
+        let locked = raw_on(
+            &mut tenant,
+            &format!("BEGIN; LOCK TABLE public.tenant_migration_lock IN {mode} MODE"),
+        )
+        .await;
+        let _ = raw_on(&mut tenant, "ROLLBACK").await;
+        assert!(
+            locked
+                .as_ref()
+                .is_err_and(|error| error.contains("permission denied")),
+            "{stage}: the tenant's role locked the migration lock table IN {mode} MODE: {locked:?}"
+        );
+    }
+    for sql in [
+        "SELECT * FROM public.tenant_migration_lock",
+        "SELECT * FROM tenant_migrations",
+        "SELECT nextval('public.tenant_migrations_id_seq')",
+        "SELECT setval('public.tenant_migrations_id_seq', 1)",
+        "UPDATE public.tenant_provisioning SET status = status",
+        "LOCK TABLE tenant_migrations IN ACCESS SHARE MODE",
+    ] {
+        let _ = raw_on(&mut tenant, "ROLLBACK").await;
+        let done = raw_on(&mut tenant, &format!("BEGIN; {sql}")).await;
+        let _ = raw_on(&mut tenant, "ROLLBACK").await;
+        assert!(done.is_err(), "{stage}: the tenant's role ran `{sql}`");
+    }
+    raw_on(&mut tenant, "SELECT status FROM public.tenant_provisioning")
+        .await
+        .unwrap_or_else(|error| panic!("{stage}: the marker isn't readable: {error}"));
+    let _ = laravel::db::sqlx::Connection::close(tenant).await;
+}
+
+fn locks_app() -> Application {
+    roles_app_with("locks", &["pglk"], |config| {
+        config.migration_lock_timeout = std::time::Duration::from_secs(2);
+    })
+}
+
+/// R7-2, R7-5, R7-12: the migration lock is a table the tenant's role can't lock in any mode,
+/// after a migration run and after `tenants:db-users` for every tenant; no grant or default
+/// privilege covers it; the package's other tables stay out of the tenant's reach. A lock held
+/// by another session ends the wait at `migration_lock_timeout` with an error naming it, for
+/// the migration lock and the tenant's roles lock; and deprovisioning removes the tenant's lock
+/// row.
+#[laravel::test(app = locks_app)]
+async fn the_lock_tables_refuse_tenant_roles_and_waits_name_the_holder(app: Application) {
+    let Some(url) = roles_url("the_lock_tables_refuse_tenant_roles_and_waits_name_the_holder")
+    else {
+        return;
+    };
+    let _serial = SERIAL.lock().await;
+    let central = central_for("locks");
+    support::with_database(&url, &central, async {
+        app.command("migrate").await.assert_successful();
+        let a = process_key("pglk");
+        support::with_cleanup(&url, std::slice::from_ref(&a), async {
+            let team = Team(a.clone());
+            tenants().await.provision(&team).await.unwrap();
+            let database = format!("{PREFIX}{a}");
+            assert_package_objects_refused(&url, &a, "after provisioning's migration run").await;
+            app.command(&format!("tenants:migrate --tenant={a}"))
+                .await
+                .assert_successful();
+            assert_package_objects_refused(&url, &a, "after tenants:migrate").await;
+            app.command("tenants:db-users").await.assert_successful();
+            assert_package_objects_refused(&url, &a, "after tenants:db-users for every tenant")
+                .await;
+
+            // Nobody but its owner, the admin account, holds anything on the lock table.
+            let mut admin = admin_session(&url, &database, "tenancy-test-check").await;
+            let mut acl = String::new();
+            {
+                use laravel::db::sqlx::Row as _;
+                let row = laravel::db::sqlx::query(
+                    "SELECT count(*)::text FROM pg_class c, aclexplode(c.relacl) a \
+                     WHERE c.oid = 'public.tenant_migration_lock'::regclass \
+                     AND a.grantee <> c.relowner",
+                )
+                .fetch_one(&mut admin)
+                .await
+                .unwrap();
+                let _ = write!(acl, "{}", row.get::<String, _>(0));
+            }
+            assert_eq!(
+                acl, "0",
+                "someone besides the owner holds a privilege on the lock table"
+            );
+
+            // The migration lock, held by another session: the wait ends, naming it.
+            raw_on(
+                &mut admin,
+                "BEGIN; LOCK TABLE public.tenant_migration_lock IN EXCLUSIVE MODE",
+            )
+            .await
+            .unwrap();
+            let started = std::time::Instant::now();
+            let migrated = app.command(&format!("tenants:migrate --tenant={a}")).await;
+            let took = started.elapsed();
+            let said = format!("{}{}", migrated.output(), migrated.error_output());
+            let _ = raw_on(&mut admin, "ROLLBACK").await;
+            let _ = laravel::db::sqlx::Connection::close(admin).await;
+            assert_ne!(migrated.exit_code(), 0, "{said}");
+            assert!(took < std::time::Duration::from_secs(8), "waited {took:?}");
+            assert!(said.contains("held by session"), "{said}");
+            assert!(said.contains("tenancy-test-check"), "{said}");
+
+            // The tenant's roles lock, a central row, held by another session: the same.
+            let mut holder = admin_session(&url, &central, "tenancy-test-holder").await;
+            raw_on(
+                &mut holder,
+                &format!(
+                    "BEGIN; INSERT INTO tenant_database_user_locks (name) VALUES ('roles:{a}') \
+                     ON CONFLICT (name) DO NOTHING; \
+                     SELECT name FROM tenant_database_user_locks WHERE name = 'roles:{a}' \
+                     FOR UPDATE"
+                ),
+            )
+            .await
+            .unwrap();
+            let before = stored_login(&a).await;
+            let started = std::time::Instant::now();
+            let rotated = app
+                .command(&format!("tenants:db-users --rotate --tenant={a}"))
+                .await;
+            let took = started.elapsed();
+            let said = format!("{}{}", rotated.output(), rotated.error_output());
+            let _ = raw_on(&mut holder, "COMMIT").await;
+            let _ = laravel::db::sqlx::Connection::close(holder).await;
+            assert_ne!(rotated.exit_code(), 0, "{said}");
+            assert!(took < std::time::Duration::from_secs(8), "waited {took:?}");
+            assert!(said.contains("held by session"), "{said}");
+            assert!(said.contains("tenancy-test-holder"), "{said}");
+            assert!(said.contains("nothing was changed"), "{said}");
+            assert_eq!(stored_login(&a).await, before);
+
+            // Deprovisioning removes the tenant's lock row.
+            let rows = format!(
+                "SELECT count(*)::text FROM tenant_database_user_locks WHERE name = 'roles:{a}'"
+            );
+            assert_eq!(central_text(rows.clone()).await, "1");
+            tenants().await.deprovision(&team).await.unwrap();
+            assert_eq!(
+                central_text(rows).await,
+                "0",
+                "the lock row outlived the tenant"
+            );
+        })
+        .await;
+    })
+    .await;
+}
+
+fn repair_app() -> Application {
+    roles_app("repair")
+}
+
+/// R7-3, R7-7: `--rotate` changes nothing unless the server rejects the stored password, and
+/// `--repair` refuses a working one; a stored password that can't be decrypted changes
+/// nothing either way; a missing stored login role is reported and made again with its stored
+/// password.
+#[laravel::test(app = repair_app)]
+async fn rotate_changes_nothing_unless_the_password_is_rejected(app: Application) {
+    let Some(url) = roles_url("rotate_changes_nothing_unless_the_password_is_rejected") else {
+        return;
+    };
+    let _serial = SERIAL.lock().await;
+    let central = central_for("repair");
+    support::with_database(&url, &central, async {
+        app.command("migrate").await.assert_successful();
+        let a = process_key("pgrp");
+        support::with_cleanup(&url, std::slice::from_ref(&a), async {
+            let team = Team(a.clone());
+            tenants().await.provision(&team).await.unwrap();
+            let database = format!("{PREFIX}{a}");
+            let (login_role, password) = (stored_login(&a).await, stored_password(&a).await);
+            let mut open = session(&url, &database, &login_role, &password).await;
+
+            // `--repair` on a password that works: refused, nothing changed.
+            app.command(&format!("tenants:db-users --rotate --repair --dry-run --tenant={a}"))
+                .await
+                .assert_successful()
+                .assert_output_contains("would refuse");
+            app.command(&format!("tenants:db-users --rotate --repair --tenant={a}"))
+                .await
+                .assert_exit_code(1)
+                .assert_error_output_contains("nothing to repair");
+            assert_eq!(stored_login(&a).await, login_role);
+            assert!(alive(&mut open).await);
+
+            // A stored password that can't be decrypted: both refuse, nothing changed.
+            let encrypted = central_text(format!(
+                "SELECT password FROM tenant_database_users WHERE tenant_key = '{a}'"
+            ))
+            .await;
+            support::execute(&format!(
+                "UPDATE tenant_database_users SET password = 'not-encrypted' WHERE tenant_key = '{a}'"
+            ))
+            .await;
+            for flags in ["--rotate", "--rotate --repair"] {
+                app.command(&format!("tenants:db-users {flags} --tenant={a}"))
+                    .await
+                    .assert_exit_code(1)
+                    .assert_error_output_contains("can't be decrypted")
+                    .assert_error_output_contains("nothing was changed");
+            }
+            support::query("UPDATE tenant_database_users SET password = $1 WHERE tenant_key = $2")
+                .bind(encrypted)
+                .bind(a.clone())
+                .statement()
+                .await
+                .unwrap();
+            assert_eq!(stored_login(&a).await, login_role);
+            login(&url, &database, &login_role, &password).await.unwrap();
+            assert!(alive(&mut open).await, "the working role's session was ended");
+            let _ = laravel::db::sqlx::Connection::close(open).await;
+
+            // The stored login role dropped by hand: reported, and made again with the stored
+            // password; requests work again.
+            support::execute(&format!("DROP ROLE \"{login_role}\"")).await;
+            app.command("tenants:doctor")
+                .await
+                .assert_exit_code(1)
+                .assert_output_contains(&login_role)
+                .assert_output_contains("are missing");
+            app.command(&format!("tenants:db-users --dry-run --tenant={a}"))
+                .await
+                .assert_successful()
+                .assert_output_contains(&format!("would make `{login_role}` again"));
+            app.command(&format!("tenants:db-users --rotate --tenant={a}"))
+                .await
+                .assert_exit_code(1)
+                .assert_error_output_contains("are missing");
+            app.command(&format!("tenants:db-users --tenant={a}"))
+                .await
+                .assert_successful()
+                .assert_output_contains(&format!("made `{login_role}` again"));
+            login(&url, &database, &login_role, &password).await.unwrap();
+            let user = Box::pin(tenancy::run(&team, async {
+                support::scalar("SELECT current_user::text").await
+            }))
+            .await
+            .unwrap();
+            assert_eq!(user, login_role);
+            tenants().await.deprovision(&team).await.unwrap();
+        })
+        .await;
+    })
+    .await;
+}
+
+fn objects_app() -> Application {
+    roles_app_with("objects", &[], |config| {
+        config.tenant_temporary_tables = true;
+    })
+}
+
+/// R7-6, with `tenant_temporary_tables` on: large objects a tenant session makes survive a
+/// rotation and `--discard-old`, whichever login role made them, and the tenant can still remove
+/// them. Nothing else a login role can make outlives its session: afterwards neither login role
+/// owns anything in the tenant's database.
+#[laravel::test(app = objects_app)]
+async fn large_objects_survive_rotation_and_nothing_else_is_owned(app: Application) {
+    let Some(url) = roles_url("large_objects_survive_rotation_and_nothing_else_is_owned") else {
+        return;
+    };
+    let _serial = SERIAL.lock().await;
+    let central = central_for("objects");
+    support::with_database(&url, &central, async {
+        app.command("migrate").await.assert_successful();
+        let a = process_key("pgob");
+        support::with_cleanup(&url, std::slice::from_ref(&a), async {
+            let team = Team(a.clone());
+            tenants().await.provision(&team).await.unwrap();
+            let database = format!("{PREFIX}{a}");
+            let first = stored_login(&a).await;
+            let mut old = tenant_session(&url, &a).await;
+            // Everything a login role may make with temporary tables on, and a large object.
+            for sql in [
+                "CREATE TEMPORARY TABLE scratch (x integer)",
+                "CREATE TEMPORARY SEQUENCE scratch_numbers",
+                "CREATE TEMPORARY VIEW scratch_view AS SELECT 1 AS x",
+                "CREATE FUNCTION pg_temp.scratch_fn() RETURNS integer LANGUAGE sql AS 'SELECT 1'",
+                "SELECT lo_from_bytea(424242, 'before the rotation')",
+            ] {
+                raw_on(&mut old, sql)
+                    .await
+                    .unwrap_or_else(|error| panic!("`{sql}`: {error}"));
+            }
+            app.command(&format!("tenants:db-users --rotate --tenant={a}"))
+                .await
+                .assert_successful();
+            let second = stored_login(&a).await;
+            assert_ne!(first, second);
+            // The previous role's session lives on and makes another.
+            raw_on(&mut old, "SELECT lo_from_bytea(424243, 'after the rotation')")
+                .await
+                .unwrap();
+            let read = |oid: u32| {
+                let team = team.clone();
+                async move {
+                    Box::pin(tenancy::run(&team, async move {
+                        support::scalar(&format!("SELECT convert_from(lo_get({oid}), 'UTF8')"))
+                            .await
+                    }))
+                    .await
+                    .unwrap()
+                }
+            };
+            assert_eq!(read(424_242).await, "before the rotation");
+            app.command(&format!("tenants:db-users --discard-old --tenant={a}"))
+                .await
+                .assert_successful();
+            assert!(!alive(&mut old).await);
+            let _ = laravel::db::sqlx::Connection::close(old).await;
+            assert_eq!(read(424_243).await, "after the rotation");
+            // The tenant may still remove them: the group owns them.
+            Box::pin(tenancy::run(&team, async {
+                support::scalar("SELECT lo_unlink(424242)::text").await;
+            }))
+            .await
+            .unwrap();
+            let owned = central_text(format!(
+                "SELECT coalesce(string_agg(r.rolname || ':' || d.classid::regclass::text, ', '), '') \
+                 FROM pg_shdepend d JOIN pg_roles r ON r.oid = d.refobjid \
+                 JOIN pg_database db ON db.oid = d.dbid \
+                 WHERE db.datname = '{database}' AND d.deptype = 'o' \
+                 AND r.rolname IN ('{first}', '{second}')"
+            ))
+            .await;
+            assert_eq!(owned, "", "a login role still owns something in the tenant's database");
+            tenants().await.deprovision(&team).await.unwrap();
+        })
+        .await;
+    })
+    .await;
+}
+
+fn definers_app() -> Application {
+    roles_app("definers")
+}
+
+/// R7-1: a `SECURITY DEFINER` routine of the admin account's whose `search_path` doesn't end with
+/// `pg_temp` fails `tenants:migrate`, `tenants:db-users` and `tenants:doctor`, naming it and the
+/// fix, with `tenant_temporary_tables` off too; the tenant's role can't run it until it's pinned.
+/// A pinned one is fine.
+#[laravel::test(app = definers_app)]
+async fn unpinned_security_definer_routines_fail_every_check(app: Application) {
+    let Some(url) = roles_url("unpinned_security_definer_routines_fail_every_check") else {
+        return;
+    };
+    let _serial = SERIAL.lock().await;
+    let central = central_for("definers");
+    support::with_database(&url, &central, async {
+        app.command("migrate").await.assert_successful();
+        let a = process_key("pgdf");
+        support::with_cleanup(&url, std::slice::from_ref(&a), async {
+            let team = Team(a.clone());
+            tenants().await.provision(&team).await.unwrap();
+            let database = format!("{PREFIX}{a}");
+            let mut admin = admin_session(&url, &database, "tenancy-test-definers").await;
+            raw_on(
+                &mut admin,
+                "CREATE FUNCTION public.bare_definer() RETURNS integer LANGUAGE sql \
+                 SECURITY DEFINER AS 'SELECT 1'; \
+                 CREATE FUNCTION public.pinned_definer() RETURNS integer LANGUAGE sql \
+                 SECURITY DEFINER SET search_path = public, pg_temp AS 'SELECT 2'; \
+                 GRANT EXECUTE ON FUNCTION public.bare_definer(), public.pinned_definer() TO PUBLIC",
+            )
+            .await
+            .unwrap();
+            app.command(&format!("tenants:db-users --dry-run --tenant={a}"))
+                .await
+                .assert_successful()
+                .assert_output_contains("would fail")
+                .assert_output_contains("bare_definer()");
+            let doctor = app.command("tenants:doctor").await;
+            let said = format!("{}{}", doctor.output(), doctor.error_output());
+            assert_eq!(doctor.exit_code(), 1, "{said}");
+            assert!(said.contains("bare_definer()"), "{said}");
+            assert!(!said.contains("pinned_definer()"), "{said}");
+            for command in [
+                format!("tenants:db-users --tenant={a}"),
+                format!("tenants:migrate --tenant={a}"),
+            ] {
+                let ran = app.command(&command).await;
+                let said = format!("{}{}", ran.output(), ran.error_output());
+                assert_ne!(ran.exit_code(), 0, "`{command}`: {said}");
+                assert!(said.contains("bare_definer()"), "`{command}`: {said}");
+                assert!(
+                    said.contains("ALTER ROUTINE bare_definer() SET search_path = public, pg_temp"),
+                    "`{command}`: {said}"
+                );
+                assert!(!said.contains("pinned_definer()"), "`{command}`: {said}");
+            }
+            let mut tenant = tenant_session(&url, &a).await;
+            let bare = raw_on(&mut tenant, "SELECT public.bare_definer()").await;
+            assert!(
+                bare.as_ref().is_err_and(|error| error.contains("permission denied")),
+                "the tenant's role ran the unpinned routine: {bare:?}"
+            );
+            raw_on(&mut tenant, "SELECT public.pinned_definer()").await.unwrap();
+            // Pinned, it's granted again by the next run.
+            raw_on(
+                &mut admin,
+                "ALTER FUNCTION public.bare_definer() SET search_path = public, pg_temp",
+            )
+            .await
+            .unwrap();
+            app.command(&format!("tenants:db-users --tenant={a}"))
+                .await
+                .assert_successful();
+            raw_on(&mut tenant, "SELECT public.bare_definer()").await.unwrap();
+            app.command("tenants:doctor")
+                .await
+                .assert_output_missing("bare_definer()");
+            let _ = laravel::db::sqlx::Connection::close(tenant).await;
+            let _ = laravel::db::sqlx::Connection::close(admin).await;
+            tenants().await.deprovision(&team).await.unwrap();
         })
         .await;
     })

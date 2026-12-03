@@ -334,34 +334,93 @@ fn refusal(reason: &str) -> laravel::Error {
     .into_error()
 }
 
+/// Why a login failed.
+struct LoginFailure {
+    /// The server refused the account: a wrong password (1045), a locked account (3118) or an
+    /// expired password (1862). The only answers that mean the stored password no longer works.
+    rejected: bool,
+    /// The server's reason, which names the user but never the password.
+    reason: String,
+}
+
+impl std::fmt::Display for LoginFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
 /// Log in to `database` as `username` with `password` on a new connection of its own, outside
-/// every pool, and close it. `Err` holds the server's reason, which names the user but never the
-/// password.
+/// every pool, and close it.
 #[cfg(feature = "mysql")]
-async fn logs_in(database: &str, username: &str, password: &str) -> Result<(), String> {
+async fn logs_in(database: &str, username: &str, password: &str) -> Result<(), LoginFailure> {
+    use laravel::db::sqlx::mysql::MySqlDatabaseError;
     use laravel::db::sqlx::{Connection as _, MySqlConnection};
     let credentials = Credentials {
         username: username.to_owned(),
         password: password.to_owned(),
     };
-    let options = crate::connections::mysql_login_options(database, &credentials)
-        .map_err(|error| error.to_string())?;
+    let options =
+        crate::connections::mysql_login_options(database, &credentials).map_err(|error| {
+            LoginFailure {
+                rejected: false,
+                reason: error.to_string(),
+            }
+        })?;
     match MySqlConnection::connect_with(&options).await {
         Ok(connection) => {
             let _ = connection.close().await;
             Ok(())
         }
         Err(error) => Err(match error.as_database_error() {
-            Some(database_error) => database_error.message().to_owned(),
-            None => "the server couldn't be reached".to_owned(),
+            Some(database_error) => LoginFailure {
+                rejected: database_error
+                    .try_downcast_ref::<MySqlDatabaseError>()
+                    .is_some_and(|mysql| matches!(mysql.number(), 1045 | 3118 | 1862)),
+                reason: database_error.message().to_owned(),
+            },
+            None => LoginFailure {
+                rejected: false,
+                reason: "the server couldn't be reached".to_owned(),
+            },
         }),
     }
 }
 
 #[cfg(not(feature = "mysql"))]
 #[allow(clippy::unused_async)]
-async fn logs_in(_database: &str, _username: &str, _password: &str) -> Result<(), String> {
-    Err("the package was built without the `mysql` feature".to_owned())
+async fn logs_in(_database: &str, _username: &str, _password: &str) -> Result<(), LoginFailure> {
+    Err(LoginFailure {
+        rejected: false,
+        reason: "the package was built without the `mysql` feature".to_owned(),
+    })
+}
+
+/// The tenant's lock, `roles:{key}` in the central lock table, which no tenant user can take.
+async fn lock(key: &TenantKey) -> laravel::Result<crate::tenant_lock::CentralLock> {
+    crate::tenant_lock::acquire(crate::tenant_lock::roles(key))
+        .await
+        .map_err(|error| {
+            error.into_error(|blocking, waited| {
+                refusal(&format!(
+                    "another process is changing tenant `{key}`'s MySQL user: its lock, held by \
+                     {blocking}, wasn't free within {waited:?}; nothing was changed"
+                ))
+            })
+        })
+}
+
+/// At the end of every change, under the lock: the stored credential logs in.
+async fn prove(key: &TenantKey, database: &str) -> laravel::Result<()> {
+    let stored = require(key).await?;
+    logs_in(database, &stored.username, &stored.password)
+        .await
+        .map_err(|failure| {
+            refusal(&format!(
+                "tenant `{key}`'s stored credential doesn't log in as `{}` after the change \
+                 ({failure})",
+                stored.username
+            ))
+        })
 }
 
 /// Whether `username` can log in to `database` with an empty password.
@@ -436,7 +495,7 @@ async fn check_new_password(
     password: &str,
 ) -> laravel::Result<()> {
     let problem = match logs_in(database, username, password).await {
-        Err(reason) => format!("the new password doesn't log in ({reason})"),
+        Err(failure) => format!("the new password doesn't log in ({failure})"),
         Ok(()) if accepts_empty_password(database, username).await => {
             "the account also accepts an empty password".to_owned()
         }
@@ -448,7 +507,8 @@ async fn check_new_password(
     Err(TenancyError::MySqlTenantUsers {
         reason: format!(
             "tenant `{key}`'s account was changed but {problem}; {}, and the stored password \
-             wasn't changed. Run `tenants:db-users --rotate --tenant={key}` to give it a new one",
+             wasn't changed. Run `tenants:db-users --rotate --repair --tenant={key}` to give it a \
+             new one",
             match lock {
                 Ok(()) => format!("{account} has been locked"),
                 Err(error) => format!("{account} COULDN'T BE LOCKED ({error}): lock it now"),
@@ -463,10 +523,21 @@ async fn check_new_password(
 pub(crate) async fn create(key: &TenantKey, database: &str) -> laravel::Result<bool> {
     let config = with_config(Clone::clone)?;
     check_settings(&config)?;
-    if credentials(key).await?.is_some() {
+    crate::database::check_database_name(database, laravel::db::Driver::MySql)?;
+    let lock = lock(key).await?;
+    let made = create_locked(key, database, &config).await;
+    lock.release().await;
+    made
+}
+
+async fn create_locked(
+    key: &TenantKey,
+    database: &str,
+    config: &crate::TenancyConfig,
+) -> laravel::Result<bool> {
+    if username(key).await?.is_some() {
         return Ok(false);
     }
-    crate::database::check_database_name(database, laravel::db::Driver::MySql)?;
     let username = format!(
         "{}{}",
         config.mysql_tenant_user_prefix,
@@ -522,7 +593,16 @@ pub(crate) async fn create(key: &TenantKey, database: &str) -> laravel::Result<b
         Ok::<_, laravel::Error>(())
     }
     .await;
+    let stored = match stored {
+        Ok(()) => prove(key, database).await,
+        Err(error) => Err(error),
+    };
     if let Err(error) = stored {
+        let _ = central()?
+            .query("DELETE FROM tenant_database_users WHERE tenant_key = ?")
+            .bind(key.as_str())
+            .statement()
+            .await;
         let error = abandon(&mut admin, key, &account, database, &username, &error).await;
         admin.close().await;
         return Err(error);
@@ -547,10 +627,29 @@ async fn abandon(
     failed(error, key, &state, account)
 }
 
-/// Drop `key`'s user, if it has one, with its grants, and forget its credentials. Reads only
-/// the user name, so a password that can't be decrypted doesn't keep the account.
+/// Drop `key`'s user, if it has one, with its grants, and forget its credentials and its lock
+/// rows. Reads only the user name, so a password that can't be decrypted doesn't keep the
+/// account. Under the tenant's lock, reading the row inside it.
 pub(crate) async fn drop(key: &TenantKey) -> laravel::Result<bool> {
     let config = with_config(Clone::clone)?;
+    let database = crate::driver::database_name(&config, key)?;
+    let lock = lock(key).await?;
+    let dropped = drop_locked(key, &config, &database).await;
+    match dropped {
+        Ok(true) => {
+            lock.release_forgetting(&[crate::tenant_lock::migrate(&database)])
+                .await;
+        }
+        _ => lock.release().await,
+    }
+    dropped
+}
+
+async fn drop_locked(
+    key: &TenantKey,
+    config: &crate::TenancyConfig,
+    database: &str,
+) -> laravel::Result<bool> {
     let Some(username) = username(key).await? else {
         return Ok(false);
     };
@@ -559,8 +658,7 @@ pub(crate) async fn drop(key: &TenantKey) -> laravel::Result<bool> {
     // `DROP USER` removes the account's privileges with it.
     let dropped = admin.run(format!("DROP USER IF EXISTS {account}")).await;
     if let Err(error) = dropped {
-        let database = crate::driver::database_name(&config, key)?;
-        let state = secure(&mut admin, &account, &database, &username).await;
+        let state = secure(&mut admin, &account, database, &username).await;
         admin.close().await;
         return Err(failed(&error, key, &state, &account));
     }
@@ -573,23 +671,38 @@ pub(crate) async fn drop(key: &TenantKey) -> laravel::Result<bool> {
     Ok(true)
 }
 
-/// Give `key`'s user a new password, log in with it, and store it.
+/// Give `key`'s user a new password, log in with it, and store it, under the tenant's lock,
+/// reading the row inside it; finishes by logging in with what's stored.
 ///
 /// When the stored password logs in, it keeps working (`RETAIN CURRENT PASSWORD`) until
-/// [`discard_old`], so connections other processes open meanwhile still log in. When it doesn't
-/// (the account was locked by a failed check, or its password was changed outside the package),
-/// or the account accepts an empty password, nothing is worth keeping: the previous password is
-/// discarded, the account gets only the new one, and it's unlocked.
-pub(crate) async fn rotate(key: &TenantKey) -> laravel::Result<()> {
+/// [`discard_old`], so connections other processes open meanwhile still log in. When the server
+/// refuses it (a wrong password, a locked account: a failed check locks it, or it was changed
+/// outside the package), `repair` must be given: the previous password is then discarded, the
+/// account gets only the new one, and it's unlocked. An account that accepts an empty password
+/// is closed the same way without `repair`: it's open to anyone. Any other failure to log in,
+/// or a stored password that can't be decrypted, changes nothing.
+pub(crate) async fn rotate(key: &TenantKey, repair: bool) -> laravel::Result<String> {
     let config = with_config(Clone::clone)?;
-    let credentials = require(key).await?;
-    let username = credentials.username.clone();
     let database = crate::driver::database_name(&config, key)?;
+    let lock = lock(key).await?;
+    let rotated = rotate_locked(key, &config, &database, repair).await;
+    lock.release().await;
+    rotated
+}
+
+async fn rotate_locked(
+    key: &TenantKey,
+    config: &crate::TenancyConfig,
+    database: &str,
+    repair: bool,
+) -> laravel::Result<String> {
+    let credentials = require(key)
+        .await
+        .map_err(|error| refusal(&format!("{error}; nothing was changed")))?;
+    let username = credentials.username.clone();
     let account = account(&username, &config.mysql_tenant_user_host);
-    let retain = !accepts_empty_password(&database, &username).await
-        && logs_in(&database, &username, &credentials.password)
-            .await
-            .is_ok();
+    let (open, retain) = rotation_kind(key, database, &credentials, repair).await?;
+    let database = database.to_owned();
     let mut admin = Admin::open().await?;
     let changed = async {
         if retain {
@@ -640,22 +753,85 @@ pub(crate) async fn rotate(key: &TenantKey) -> laravel::Result<()> {
     .await;
     let Err(error) = stored else {
         admin.close().await;
-        return Ok(());
+        prove(key, &database).await?;
+        return Ok(if retain {
+            "rotated its password".to_owned()
+        } else if open {
+            "rotated its password: its account accepted an empty password, so it has only the \
+             new one"
+                .to_owned()
+        } else {
+            "repaired: the server refused its stored password, so its account has only a new \
+             one, unlocked"
+                .to_owned()
+        });
     };
+    let state = restore_stored(&mut admin, &account, &database, &credentials).await;
+    admin.close().await;
+    Err(TenancyError::MySqlTenantUsers {
+        reason: format!(
+            "tenant `{key}`'s new database password couldn't be stored ({error}); {state}"
+        ),
+    }
+    .into_error())
+}
+
+/// How [`rotate_locked`] changes the account, as `(open, retain)`: `open` when it accepts an
+/// empty password, `retain` when the stored password still logs in and is kept working. Refuses,
+/// changing nothing, when `repair` doesn't match what the server says of the stored password,
+/// or the server can't be asked.
+async fn rotation_kind(
+    key: &TenantKey,
+    database: &str,
+    credentials: &Credentials,
+    repair: bool,
+) -> laravel::Result<(bool, bool)> {
+    let username = &credentials.username;
+    if accepts_empty_password(database, username).await {
+        return Ok((true, false));
+    }
+    match logs_in(database, username, &credentials.password).await {
+        Ok(()) if repair => Err(refusal(&format!(
+            "tenant `{key}`'s stored password logs in as `{username}`: there is nothing to \
+             repair, and --repair would discard a working password. Use --rotate; nothing was \
+             changed"
+        ))),
+        Ok(()) => Ok((false, true)),
+        Err(failure) if failure.rejected && repair => Ok((false, false)),
+        Err(failure) if failure.rejected => Err(refusal(&format!(
+            "the server refuses tenant `{key}`'s stored password for `{username}` ({failure}). \
+             `tenants:db-users --rotate --repair --tenant={key}` gives it a new one and \
+             discards the old; nothing was changed"
+        ))),
+        Err(failure) => Err(refusal(&format!(
+            "whether tenant `{key}`'s stored password still logs in as `{username}` couldn't be \
+             checked ({failure}); nothing was changed"
+        ))),
+    }
+}
+
+/// After a new password couldn't be stored: give the account back the stored password, or lock
+/// it. Says which.
+async fn restore_stored(
+    admin: &mut Admin,
+    account: &str,
+    database: &str,
+    credentials: &Credentials,
+) -> String {
     // The account has a password nothing stores. Give it back the stored one, so the row and
     // the account agree and the next rotation retains a password the tenant knows; a second
     // rotation that couldn't store would otherwise retain this unknown one and drop the stored.
     let outcome = if credentials.password.is_empty() {
         Err("the stored password is empty".to_owned())
     } else {
-        match admin.restore(&account, &credentials.password).await {
+        match admin.restore(account, &credentials.password).await {
             Err(restore) => Err(format!("restoring it failed ({restore})")),
-            Ok(()) => logs_in(&database, &username, &credentials.password)
+            Ok(()) => logs_in(database, &credentials.username, &credentials.password)
                 .await
-                .map_err(|reason| format!("it doesn't log in after restoring ({reason})")),
+                .map_err(|failure| format!("it doesn't log in after restoring ({failure})")),
         }
     };
-    let state = match outcome {
+    match outcome {
         Ok(()) => "the account's password is the stored one again".to_owned(),
         Err(problem) => {
             let lock = admin
@@ -669,33 +845,33 @@ pub(crate) async fn rotate(key: &TenantKey) -> laravel::Result<()> {
                 }
             )
         }
-    };
-    admin.close().await;
-    Err(TenancyError::MySqlTenantUsers {
-        reason: format!(
-            "tenant `{key}`'s new database password couldn't be stored ({error}); {state}"
-        ),
     }
-    .into_error())
 }
 
-/// Stop `key`'s user's previous password working, after a [`rotate`].
+/// Stop `key`'s user's previous password working, after a [`rotate`], under the tenant's lock,
+/// reading the row inside it; finishes by logging in with what's stored.
 pub(crate) async fn discard_old(key: &TenantKey) -> laravel::Result<()> {
     let config = with_config(Clone::clone)?;
-    let credentials = require(key).await?;
-    let account = account(&credentials.username, &config.mysql_tenant_user_host);
-    let mut admin = Admin::open().await?;
-    let discarded = admin
-        .run(format!("ALTER USER {account} DISCARD OLD PASSWORD"))
-        .await;
-    if let Err(error) = discarded {
-        let database = crate::driver::database_name(&config, key)?;
-        let state = secure(&mut admin, &account, &database, &credentials.username).await;
+    let database = crate::driver::database_name(&config, key)?;
+    let lock = lock(key).await?;
+    let discarded = async {
+        let credentials = require(key).await?;
+        let account = account(&credentials.username, &config.mysql_tenant_user_host);
+        let mut admin = Admin::open().await?;
+        let discarded = admin
+            .run(format!("ALTER USER {account} DISCARD OLD PASSWORD"))
+            .await;
+        if let Err(error) = discarded {
+            let state = secure(&mut admin, &account, &database, &credentials.username).await;
+            admin.close().await;
+            return Err(failed(&error, key, &state, &account));
+        }
         admin.close().await;
-        return Err(failed(&error, key, &state, &account));
+        prove(key, &database).await
     }
-    admin.close().await;
-    Ok(())
+    .await;
+    lock.release().await;
+    discarded
 }
 
 /// What's wrong with `key`'s credential, for `tenants:doctor`: no credentials row, a password

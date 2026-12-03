@@ -109,12 +109,12 @@ pub struct TenancyConfig {
     /// checked on every entry. The default is 30 seconds. See
     /// [`provisioning`](crate::provisioning).
     pub readiness_revalidate_interval: std::time::Duration,
-    /// On MySQL, how long tenant migrations wait for a tenant's migration lock before failing
-    /// with [`TenancyError::MigrationLockTimeout`]. MySQL's named locks are shared by the whole
-    /// server, so any session (another tenant's, through raw SQL) can hold one; the wait must
-    /// end. The default is 30 seconds. PostgreSQL's advisory lock belongs to the tenant's own
-    /// database and SQLite's lock file sits beside the tenant's file, so they wait as long as
-    /// another migration of the same tenant runs.
+    /// How long tenant migrations wait for a tenant's migration lock before failing with
+    /// [`TenancyError::MigrationLockTimeout`], which names the session holding it when the
+    /// server says; and, with per-tenant database accounts
+    /// ([`tenant_database_users`](Self::tenant_database_users)), how long creating, rotating,
+    /// discarding or dropping a tenant's account waits for that tenant's lock. Every driver
+    /// (0.1.0-beta.7; MySQL only before). The default is 30 seconds.
     pub migration_lock_timeout: std::time::Duration,
     /// Keys that never name a tenant: names a subdomain or a database shouldn't take, such as
     /// `www` or `admin`. [`TenantKey::parse`](crate::TenantKey::parse) refuses them with

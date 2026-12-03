@@ -77,6 +77,7 @@ pub mod storage;
 pub mod tenancy;
 mod tenant;
 mod tenant_guard;
+mod tenant_lock;
 #[cfg(all(
     feature = "testing",
     any(feature = "postgres", feature = "mysql", feature = "sqlite")

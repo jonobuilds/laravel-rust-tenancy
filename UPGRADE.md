@@ -20,7 +20,10 @@ It still pins `laravel-rust` `=0.1.5`:
 laravel-rust-tenancy = "0.1.0-beta.7"
 ```
 
-**Nothing changes until you turn on `tenant_database_users`.** There's no migration to run for the upgrade itself. One thing applies to every PostgreSQL install: the provisioning marker is now read as `public.tenant_provisioning`, so a tenant database whose marker is in another schema on the `search_path` isn't found. The package always creates it in `public`.
+**Nothing changes until you turn on `tenant_database_users`**, except for what applies to every install:
+
+- **`MigrationLockTimeout` has a new field, `blocking`**, naming the session that held the lock, and is now returned on every driver: PostgreSQL and SQLite migrations used to wait for the lock without limit, and now wait `migration_lock_timeout` (30 seconds by default). A pattern match on its fields needs `blocking` or `..`. Raise the setting if your migrations legitimately queue longer.
+- **One thing for every PostgreSQL install:** the provisioning marker is now read as `public.tenant_provisioning`, so a tenant database whose marker is in another schema on the `search_path` isn't found. The package always creates it in `public`.
 
 `tenant_database_users` is the new name of the per-tenant account switch, for both drivers. On MySQL, `mysql_tenant_users = true` still works and means the same; you may rename it. On PostgreSQL only `tenant_database_users` turns it on.
 
@@ -30,7 +33,7 @@ It needs **PostgreSQL 16 or later**: below 16 the application refuses to boot wi
 
 1. **Give the template connection's role `CREATEROLE`**, as a superuser: `ALTER ROLE app CREATEROLE;`. It keeps `CREATEDB`, and needn't be a superuser. Boot checks both.
 2. **Move request-time DDL into tenant migrations.** Requests then log in as the tenant's role, which owns no table: `CREATE`, `ALTER` and `DROP TABLE` from a request fail. Tenant migrations run as the admin account, and seeders as the tenant's role. If tenant code creates temporary tables, set `tenant_temporary_tables = true`.
-3. **Register `mysql_users::migrations()`** (the central `tenant_database_users` table; skip it if you already use MySQL users), set `tenant_database_users = true`, deploy, and run `migrate`.
+3. **Register `mysql_users::migrations()`** (the central `tenant_database_users` and `tenant_database_user_locks` tables), set `tenant_database_users = true`, deploy, and run `migrate`.
 4. **Give existing tenants their roles**, straight after deploying, since until then their requests are refused with `PostgresTenantRoles`:
 
    ```bash
@@ -41,7 +44,14 @@ It needs **PostgreSQL 16 or later**: below 16 the application refuses to boot wi
    This also revokes `PUBLIC`'s `CONNECT` on the central database when the admin account owns it; when another role does, it prints the statement for that owner to run.
 5. **Run `tenants:doctor`.** It lists every database a tenant role can still connect to. For `postgres` and `template1` that takes a superuser: `REVOKE CONNECT ON DATABASE postgres, template1 FROM PUBLIC;`, after granting `CONNECT` back to the roles that need it. Recommended, not required; some managed services don't allow it.
 
+If a tenant migration creates a `SECURITY DEFINER` routine, pin its `search_path` (`ALTER FUNCTION f(…) SET search_path = public, pg_temp;`) in a tenant migration first: with roles on, every migration run, `tenants:db-users` and `tenants:doctor` fail on an unpinned one, and revoke `EXECUTE` on it. See [Functions that run as the admin account](https://jonobuilds.github.io/laravel-rust-tenancy/database/postgresql#functions-that-run-as-the-admin-account).
+
 To turn it off again, set it to `false`: tenant connections use the template's role again, as in 0.1.0-beta.6, and the roles stay until you drop them.
+
+### Per-tenant MySQL users
+
+- **Run `migrate`** after upgrading: `mysql_users::migrations()` adds the central `tenant_database_user_locks` table. With per-tenant users on, tenant migrations and account changes lock a row in it instead of `GET_LOCK`, which any account could take. Until it exists they fail, saying to run `migrate`.
+- **`tenants:db-users --rotate` no longer discards a password the server rejects.** It refuses, changing nothing, and names `--rotate --repair`, which does what `--rotate` did. To recover an account the package locked, use `--rotate --repair`. An account that accepts an empty password is still closed by plain `--rotate`.
 
 ## Upgrading to 0.1.0-beta.6
 

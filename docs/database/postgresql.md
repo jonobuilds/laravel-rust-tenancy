@@ -19,7 +19,10 @@ laravel-rust-tenancy = "0.1.0-beta.7"
 
 Each tenant migration runs in a transaction with its row in `tenant_migrations`. PostgreSQL rolls schema changes back with the transaction, so a migration that fails leaves nothing behind, and the next run retries it.
 
-Runs against one tenant take turns through a session-level **advisory lock** (`pg_advisory_lock`), held on a connection taken out of the pool. Advisory locks belong to a database, so each tenant has its own.
+Runs against one tenant take turns through a lock held on a connection taken out of the pool. A run waits for it at most [`migration_lock_timeout`](/reference/configuration) (30 seconds by default), then fails with `MigrationLockTimeout`, having migrated nothing; the error names the session holding the lock (its process ID, role, database and application name). Run it again.
+
+- **Without [a role per tenant](#a-postgresql-role-per-tenant)**, the lock is a session-level **advisory lock** (`pg_advisory_lock`). Advisory locks belong to a database, so each tenant has its own. Any session on the tenant's database can take it, the tenant's own connections included, which is why the wait is bounded.
+- **With a role per tenant**, the lock is the table `public.tenant_migration_lock` in the tenant's database, locked `IN EXCLUSIVE MODE` in a transaction. The admin account creates it and grants it to no one: its privileges are revoked from `PUBLIC` and every other role in the transaction that creates it, and again by every grant run, so a tenant's roles can't lock it in any mode, `ACCESS SHARE` included, and can't hold the tenant's migrations back.
 
 ## A PostgreSQL role per tenant
 
@@ -51,8 +54,8 @@ let app = Application::configure()
 ### Setting it up
 
 1. Give the template connection's role `CREATEROLE`, as a superuser: `ALTER ROLE app CREATEROLE;`, where `app` is the role your connections log in as. It already has `CREATEDB`.
-2. Register `mysql_users::migrations()`, set `tenant_database_users = true`, deploy, and run `migrate`.
-3. Run `tenants:db-users --dry-run`, read it, then `tenants:db-users`. For each tenant without roles it creates them and grants them what the tenant's database holds. **It also closes the central database** (below): with `--dry-run` it prints the statement it would run.
+2. Register `mysql_users::migrations()`, set `tenant_database_users = true`, deploy, and run `migrate`. It creates `tenant_database_users`, which holds each tenant's role and password, and `tenant_database_user_locks`, which holds the [per-tenant locks](#ending-a-tenant-s-sessions).
+3. Run `tenants:db-users --dry-run`, read it, then `tenants:db-users`. For each tenant without roles it creates them and grants them what the tenant's database holds. **It also closes the central database** (below). `--dry-run` prints, for each tenant, what it would grant and revoke, the roles it would make again, and what would fail (an [unpinned function](#functions-that-run-as-the-admin-account), an object another role owns), and the statement it would run on the central database.
 4. Run `tenants:doctor`. It lists every database a tenant role can still connect to besides its own; see [Databases every role can connect to](#databases-every-role-can-connect-to).
 
 Until step 3 has run for a tenant, its requests are refused with `PostgresTenantRoles`: a tenant with no role is never served as the admin account. Provisioning makes new tenants' roles itself.
@@ -63,10 +66,12 @@ Each tenant gets three roles, named `mysql_tenant_user_prefix` (1 to 18 characte
 
 | Role | Attributes | What it holds |
 |---|---|---|
-| The group role, `tnt_x` | `NOLOGIN`, no other attributes | `CONNECT` on its own database. In it: `USAGE` on its schemas; `SELECT`, `INSERT`, `UPDATE` and `DELETE` on tables; `USAGE` and `SELECT` on sequences; `EXECUTE` on routines; `SELECT` only on the provisioning marker; nothing on `tenant_migrations`. `TEMPORARY` only with `tenant_temporary_tables` |
+| The group role, `tnt_x` | `NOLOGIN`, no other attributes | `CONNECT` on its own database. In it: `USAGE` on its schemas; `SELECT`, `INSERT`, `UPDATE` and `DELETE` on tables; `USAGE` and `SELECT` on sequences; `EXECUTE` on routines; `SELECT` only on the provisioning marker; nothing on `tenant_migrations`, its sequence or the migration lock table. `TEMPORARY` only with `tenant_temporary_tables`. It owns its large objects (below) |
 | Two login roles, `tnt_x_1` and `tnt_x_2` | `LOGIN INHERIT`, no other attributes | Membership in the group. Tenant connections log in as the stored one; the other has a random password nothing stores. Rotation alternates between them |
 
-`CONNECT` and `TEMPORARY` on each tenant database are revoked from `PUBLIC`, and `CREATE` on its `public` schema. Default privileges are set, so tables a later migration creates are granted the same way.
+`CONNECT` and `TEMPORARY` on each tenant database are revoked from `PUBLIC`, and `CREATE` on its `public` schema. Default privileges are set, so tables a later migration creates are granted the same way. The package's own tables are excluded each time: `PUBLIC` and the tenant's roles hold nothing on them but `SELECT` on the marker.
+
+Grants run after every tenant migration run, and by `tenants:db-users`. They fail, naming the object, its owner and the fix, when a table, sequence or routine in the tenant's database belongs to a role other than the admin account (an extension's objects excepted): the admin account can't grant on it, and the tenant's roles would silently lack it. Run `ALTER TABLE … OWNER TO` the admin account, as that owner or a superuser, then `tenants:db-users --tenant=KEY`.
 
 **Passwords** are 40 random letters and digits (`laravel::str::random`, the operating system's secure generator). The server is sent a SCRAM-SHA-256 verifier computed by the package, never the password, so no statement, query listener or server log holds it. A new password is logged in with before it's stored. They're kept in the central `tenant_database_users` table, encrypted with the application key, as [MySQL's](/database/mysql#where-the-credentials-are-kept) are.
 
@@ -92,18 +97,28 @@ Checked on PostgreSQL 18.6 with the refusal switched off, sending each statement
 
 What the server allowed: `ALTER ROLE CURRENT_USER SET …` and `… IN DATABASE … SET …`, `DROP OWNED BY CURRENT_USER` (it owns nothing, so it does nothing), and `ALTER ROLE CURRENT_USER PASSWORD …`. PostgreSQL lets any role change its own settings and password. These affect only that login role, and fail closed:
 
-- **A changed password**: the stored one stops logging in, so the tenant's new connections fail. `tenants:doctor` reports it, and `tenants:db-users --rotate --tenant=KEY` repairs it without the old password: the other login role gets a new password and becomes the stored one, and the changed role is given a password nothing stores and its sessions are ended.
+- **A changed password**: the stored one stops logging in, so the tenant's new connections fail. `tenants:doctor` reports it, and `tenants:db-users --rotate --repair --tenant=KEY` repairs it without the old password: the other login role gets a new password and becomes the stored one, and the changed role is given a password nothing stores and its sessions are ended. Plain `--rotate` refuses, changing nothing, and names `--repair`.
 - **Its own settings** (`ALTER ROLE CURRENT_USER SET default_transaction_read_only = on`, say): `tenants:doctor` lists every setting on a tenant's login roles, and `tenants:db-users --rotate` resets both login roles' (`ALTER ROLE … RESET ALL`).
 
 ### Rotating passwords
 
-`tenants:db-users --rotate` gives the idle login role a new password and makes it the stored one; the previous role keeps working, with its sessions, so connections other processes open meanwhile still log in. Once every process has registered the tenant again (after `readiness_revalidate_interval`, or a restart), `--discard-old` gives the previous role a password nothing stores and ends its sessions.
+`tenants:db-users --rotate` first logs in with the stored password. When it works, the idle login role gets a new password and becomes the stored one; the previous role keeps working, with its sessions, so connections other processes open meanwhile still log in. Once every process has registered the tenant again (after `readiness_revalidate_interval`, or a restart), `--discard-old` gives the previous role a password nothing stores and ends its sessions.
+
+- **Until `--discard-old`, the previous role still works.** A process that registered the tenant before the rotation keeps logging in as it until it registers the tenant again, and sessions already open stay open. So a password that leaked is closed by `--discard-old`, not by `--rotate`.
+- **Only when the server rejects the stored password** (invalid password: the tenant changed it) does it take `--rotate --repair`, which discards it: the idle role gets a new password and becomes the stored one, and the changed role gets a password nothing stores and its sessions end at once. Plain `--rotate` refuses, changing nothing. `--repair` refuses when the stored password still logs in, so it never discards a working one.
+- **Any other failure changes nothing**, with or without `--repair`: a connection limit, a timeout, the server out of reach, a login role or the group missing (see [Missing roles](#missing-roles)), or a stored password the application key can't decrypt. That last needs the key that encrypted it back, in `APP_KEY` or `APP_PREVIOUS_KEYS`.
+- **Large objects** (`lo_create`, `lo_from_bytea`) belong to the login role whose session made them. `--rotate`, `--repair` and `--discard-old` give the previous login role's large objects to the group, so the next login role reads and removes them. One that the previous role's sessions make after a rotation is unreadable to the new role until `--discard-old`, which ends those sessions and moves it. Nothing else a login role can make outlives its session: with `tenant_temporary_tables` on it can create temporary tables, sequences, views and functions, which go with it.
+- Each rotation resets both login roles' own settings (`ALTER ROLE … RESET ALL`), and finishes by logging in with what's stored.
+
+### Missing roles
+
+`tenants:doctor` reports a tenant whose group or login role is missing (dropped by hand, say), and fails. `tenants:db-users --tenant=KEY` makes them again: the stored login role with its stored password, the other with a random one nothing stores, the group with its database grants and both memberships, then grants what the database holds and logs in with what's stored. `--dry-run` names the roles it would make. `--rotate` and `--discard-old` refuse until they're back.
 
 ### Ending a tenant's sessions
 
 The admin account holds no standing privileges of a tenant's roles. Having created them, it holds the `ADMIN`-only membership PostgreSQL 16 and later give a role's creator, which lets it change their passwords and drop them, and nothing else. To end a login role's sessions (`--discard-old`, the `--rotate` repair, dropping a tenant's database, undoing a half-made tenant), it grants itself membership in that role (`INHERIT TRUE, SET FALSE`), ends them, and revokes it.
 
-- **A per-tenant lock** surrounds each of these, and creating and rotating: a session-level advisory lock (`pg_advisory_lock`) on a connection of its own, as the [migration lock](#migrations), keyed by the tenant's group role in the admin connection's database. Two processes acting on one tenant wait for each other, at most `migration_lock_timeout` (30 seconds by default), then fail with `PostgresTenantRoles`.
+- **A per-tenant lock** surrounds each of these, and creating, rotating, repairing, making missing roles again and dropping: a row in the central `tenant_database_user_locks` table, locked with `SELECT … FOR UPDATE` in a transaction on a connection of its own. Tenant roles can't reach it: they can't connect to the central database once it's [closed](#databases-every-role-can-connect-to), and hold no privilege on the table. Two processes acting on one tenant wait for each other, at most `migration_lock_timeout` (30 seconds by default), then fail with `PostgresTenantRoles`, naming the session that holds it, and change nothing. Each reads the tenant's stored role inside the lock, and finishes by logging in with what's stored. Deprovisioning removes the tenant's row.
 - **A membership a crash leaves behind** (between the grant and the revoke) is cleared by the next of these on that tenant. `tenants:doctor` lists every one and fails; `tenants:doctor --revoke-admin-memberships` revokes them.
 
 ### Databases every role can connect to
@@ -114,6 +129,29 @@ PostgreSQL grants `CONNECT` on every new database to `PUBLIC`, which includes ev
 - **`postgres` and `template1`**, and any other database on the server. They usually belong to the bootstrap superuser, so only a superuser can revoke it: `REVOKE CONNECT ON DATABASE postgres, template1 FROM PUBLIC;`. That stops every role connecting to them that has `CONNECT` only through `PUBLIC`, so grant it back to the roles that need it (monitoring, backups, other applications) first. **Recommended, not required**: boot doesn't refuse without it. Some managed services don't let you run it. A server, or a cluster, used only by this application avoids the question.
 
 `tenants:doctor` lists every database a tenant role can connect to besides its own, as a warning, without failing.
+
+### What every tenant role can see
+
+PostgreSQL lets every role read the system catalogs and statistics views, for every database on the server, and the package doesn't change that: revoking them from `PUBLIC` breaks clients, drivers and tools. From any tenant connection, SQL can list:
+
+- **every database's name** (`pg_database`). Tenant databases are named `database_prefix` plus the tenant's key, so **this lists every tenant's key**. If a key is itself sensitive (a customer's name, say), use opaque keys;
+- **every role's name and attributes** (`pg_roles`), not passwords;
+- **every session on the server** (`pg_stat_activity`): its process ID, database, role and application name. Its client address, start time, state and query text only for the role's own sessions (checked on PostgreSQL 18.6);
+- **each database's counters** (`pg_stat_database`): transactions, rows read and written, blocks read, deadlocks, temporary files.
+
+It can't read another database's rows, tables or schema, or the central database's. A server, or a cluster, per application keeps other applications out of these lists; nothing on one server hides tenants from each other here.
+
+### Functions that run as the admin account
+
+Tenant migrations run as the admin account, so a `SECURITY DEFINER` routine a migration creates runs as the admin account, whoever calls it, and the admin account has `CREATEDB` and `CREATEROLE`. **If its `search_path` isn't pinned, a tenant can make it run SQL of the tenant's choosing as the admin account**: the routine looks names up through the caller's `search_path`, and, with `tenant_temporary_tables` on, the caller's temporary schema comes first, where the tenant can put a table, view or function of the same name. Without temporary tables there's less to shadow, but the caller still chooses the `search_path`.
+
+The package refuses them, whether or not temporary tables are on. After every tenant migration run, and in `tenants:db-users` and `tenants:doctor`, it lists the `SECURITY DEFINER` routines the admin account owns in the tenant's database whose `search_path` isn't set with `pg_temp` last, revokes `EXECUTE` on each from `PUBLIC` and the tenant's roles, and fails with an error naming each one and the fix:
+
+```sql
+ALTER FUNCTION add_note(text) SET search_path = public, pg_temp;
+```
+
+Put that in a tenant migration, after the one that creates the routine, or write the routine with it (`CREATE FUNCTION … SECURITY DEFINER SET search_path = public, pg_temp AS …`), and run `tenants:migrate`. Inside the routine, qualify what it uses (`public.notes`) as well. Better still, don't use `SECURITY DEFINER` in a tenant database: its tables are already the tenant's.
 
 ### What it costs
 

@@ -77,7 +77,7 @@ Writers to one file take turns (see [Limits](#limits)); migrations of one tenant
 
 Each tenant migration runs in a transaction with its row in `tenant_migrations`. SQLite rolls schema changes back with the transaction.
 
-Runs against one tenant take turns through a `BEGIN IMMEDIATE` transaction on a lock table, in a lock file beside the tenant's file (`tenant_acme.sqlite-lock`). The lock can't live in the tenant's own file: SQLite allows one writer per file, so a transaction held there would block the migrations' own writes. The lock file is checked like the database file, and the operating system releases the lock if the process dies.
+Runs against one tenant take turns through a `BEGIN IMMEDIATE` transaction on a lock table, in a lock file beside the tenant's file (`tenant_acme.sqlite-lock`). The lock can't live in the tenant's own file: SQLite allows one writer per file, so a transaction held there would block the migrations' own writes. The lock file is checked like the database file, and the operating system releases the lock if the process dies. A run waits for it at most [`migration_lock_timeout`](/reference/configuration) (30 seconds by default), then fails with `MigrationLockTimeout`, having migrated nothing. SQLite doesn't say which connection holds a lock, so the error names the lock file.
 
 ## Limits
 

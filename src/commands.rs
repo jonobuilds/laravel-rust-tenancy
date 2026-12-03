@@ -16,7 +16,7 @@
 //! | `tenants:drop-database --tenant=KEY --force` | Drop one tenant's database |
 //! | `tenants:down [--tenant=KEY] [--message=TEXT] [--retry=SECONDS]` | Put tenants into maintenance |
 //! | `tenants:up [--tenant=KEY]` | Bring tenants out of maintenance |
-//! | `tenants:db-users [--tenant=KEY] [--rotate \| --discard-old]` | Create or rotate per-tenant MySQL users |
+//! | `tenants:db-users [--tenant=KEY] [--rotate [--repair] \| --discard-old] [--dry-run]` | Create, repair or rotate per-tenant database accounts |
 //! | `tenants:seed [--tenant=KEY] [--seeder=NAME] [--force]` | Run the registered tenant seeders |
 //! | `tenants:migrate-fresh [--tenant=KEY] --force [--production] [--seed]` | Drop, recreate and migrate tenant databases |
 //! | `tenants:doctor` | List tenant tables that also exist in the central database, and orphaned tenant databases; on PostgreSQL, warn when the tenant connections' role can manage the server |
@@ -608,9 +608,12 @@ async fn fresh(tenant: &TenantEntry, tenants: &Tenants) -> laravel::Result<Strin
 /// role and two login roles per tenant: `--rotate` gives the idle login role a new password and
 /// switches the tenant to it, and `--discard-old` gives the previous one a password nothing
 /// stores and ends its sessions. Creating also grants the tenant's role what its database
-/// already holds, and is safe to run again. When a tenant's stored password no longer logs in
-/// (its role changed its own password), `--rotate` repairs it without the old one, and it resets
-/// any settings the tenant's roles gave themselves.
+/// already holds, makes any of its roles that are missing again, and is safe to run again. When
+/// the server rejects a tenant's stored password (its role changed its own password), `--rotate`
+/// refuses and `--rotate --repair` repairs it without the old one; either resets any settings
+/// the tenant's roles gave themselves. Any other failure to check the password changes nothing.
+/// Each tenant's changes run under its lock, a row in `tenant_database_user_locks`, and end by
+/// logging in with what's stored.
 ///
 /// Without `--rotate` or `--discard-old` on PostgreSQL it first revokes `PUBLIC`'s `CONNECT` on
 /// the central database when the admin account owns it (`--dry-run` shows it); when another
@@ -620,15 +623,28 @@ async fn fresh(tenant: &TenantEntry, tenants: &Tenants) -> laravel::Result<Strin
 pub struct TenantDatabaseUsers {
     #[command(flatten)]
     selection: Selection,
-    /// Give each account a new password, keeping the previous one working.
-    #[arg(long)]
-    rotate: bool,
+    #[command(flatten)]
+    rotation: Rotation,
     /// Stop each account's previous password working.
     #[arg(long, conflicts_with = "rotate")]
     discard_old: bool,
     /// Say what would be done for each tenant, and change nothing.
     #[arg(long)]
     dry_run: bool,
+}
+
+/// `tenants:db-users`' `--rotate` and `--repair`.
+#[derive(Debug, clap::Args)]
+struct Rotation {
+    /// Give each account a new password, keeping the previous one working. Refuses, changing
+    /// nothing, when the server rejects the stored password (see `--repair`) or can't be asked.
+    #[arg(long)]
+    rotate: bool,
+    /// With `--rotate`: when the server rejects the stored password (the tenant changed it, or
+    /// the account was locked), discard it, end the old login role's sessions (PostgreSQL), and
+    /// give the account a new one. Refuses when the stored password still logs in.
+    #[arg(long, requires = "rotate")]
+    repair: bool,
 }
 
 #[command]
@@ -646,7 +662,7 @@ impl TenantDatabaseUsers {
             laravel::resolve::<crate::connections::TenantConnections>()
                 .await?
                 .into();
-        if postgres && !self.rotate && !self.discard_old {
+        if postgres && !self.rotation.rotate && !self.discard_old {
             Box::pin(self.close_central(console)).await?;
         }
         let mut targets = Targets::new(&tenants, &self.selection)?;
@@ -716,10 +732,8 @@ impl TenantDatabaseUsers {
     }
 
     async fn mysql(&self, key: &TenantKey) -> laravel::Result<String> {
-        if self.rotate {
-            Box::pin(crate::mysql_users::rotate(key))
-                .await
-                .map(|()| "rotated its password".to_owned())
+        if self.rotation.rotate {
+            Box::pin(crate::mysql_users::rotate(key, self.rotation.repair)).await
         } else if self.discard_old {
             Box::pin(crate::mysql_users::discard_old(key))
                 .await
@@ -740,48 +754,108 @@ impl TenantDatabaseUsers {
     }
 
     async fn postgres(&self, key: &TenantKey) -> laravel::Result<String> {
-        if self.rotate {
-            Box::pin(crate::postgres_roles::rotate(key)).await
+        if self.rotation.rotate {
+            Box::pin(crate::postgres_roles::rotate(key, self.rotation.repair)).await
         } else if self.discard_old {
             Box::pin(crate::postgres_roles::discard_old(key)).await
         } else {
             let database = database_name(key)?;
             let made = Box::pin(crate::postgres_roles::create(key, &database)).await?;
-            if !made {
-                // Grants on what its database holds now, for a tenant that already had roles.
-                Box::pin(crate::postgres_roles::grant(key, &database)).await?;
+            if made {
+                return Ok("created its roles and granted them its database".to_owned());
             }
-            Ok(if made {
-                "created its roles and granted them its database"
+            // A role dropped by hand, or left out by a crash, is made again first.
+            let restored = Box::pin(crate::postgres_roles::restore(key, &database)).await?;
+            // Grants on what its database holds now, for a tenant that already had roles.
+            Box::pin(crate::postgres_roles::grant(key, &database)).await?;
+            Ok(if restored.is_empty() {
+                "has roles; granted them what its database holds".to_owned()
             } else {
-                "has roles; granted them what its database holds"
-            }
-            .to_owned())
+                format!(
+                    "has roles; made {} again; granted them what its database holds",
+                    restored
+                        .iter()
+                        .map(|role| format!("`{role}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })
         }
     }
 
     async fn planned(&self, key: &TenantKey, postgres: bool) -> laravel::Result<String> {
-        let has = if postgres {
-            crate::postgres_roles::listed()
-                .await?
-                .iter()
-                .any(|(stored, _)| stored == key.as_str())
-        } else {
-            crate::mysql_users::listed()
-                .await?
-                .iter()
-                .any(|(stored, _)| stored == key.as_str())
-        };
-        let account = if postgres { "roles" } else { "user" };
-        Ok(match (has, self.rotate, self.discard_old) {
-            (false, false, false) => format!("would create its {account}"),
-            (false, _, _) => format!("has no {account}: would fail"),
-            (true, true, _) => "would rotate its password".to_owned(),
-            (true, _, true) => "would discard its previous password".to_owned(),
-            (true, false, false) if postgres => {
-                "has roles: would grant them what its database holds".to_owned()
+        if postgres {
+            return self.planned_postgres(key).await;
+        }
+        let has = crate::mysql_users::listed()
+            .await?
+            .iter()
+            .any(|(stored, _)| stored == key.as_str());
+        Ok(match (has, self.rotation.rotate, self.discard_old) {
+            (false, false, false) => "would create its user".to_owned(),
+            (false, _, _) => "has no user: would fail".to_owned(),
+            (true, true, _) if self.rotation.repair => {
+                "would repair its password, if the server refuses the stored one: discard it \
+                 and give the account only a new one, unlocked"
+                    .to_owned()
             }
+            (true, true, _) => "would rotate its password, keeping the stored one working \
+                                until --discard-old"
+                .to_owned(),
+            (true, _, true) => "would discard its previous password".to_owned(),
             (true, false, false) => "has a user: nothing to do".to_owned(),
+        })
+    }
+
+    /// Everything the real run would do for `key` on PostgreSQL, read without changing anything.
+    async fn planned_postgres(&self, key: &TenantKey) -> laravel::Result<String> {
+        let has = crate::postgres_roles::listed()
+            .await?
+            .iter()
+            .any(|(stored, _)| stored == key.as_str());
+        let database = database_name(key)?;
+        let temporary = with_config(|config| config.tenant_temporary_tables)?;
+        let grants = crate::postgres_roles::planned_database_grants(&database, temporary);
+        if !has {
+            if self.rotation.rotate || self.discard_old {
+                return Ok("has no roles: would fail".to_owned());
+            }
+            if let Some(problem) = crate::postgres_roles::grant_problem(key, &database).await {
+                return Ok(format!("would fail: {problem}"));
+            }
+            return Ok(format!(
+                "would create its roles (a group role and two login roles), log in as one, \
+                 store its password, and {grants}"
+            ));
+        }
+        if self.rotation.rotate {
+            return crate::postgres_roles::planned_rotation(key, self.rotation.repair).await;
+        }
+        let missing = crate::postgres_roles::missing_roles(key).await?;
+        let missing = missing
+            .iter()
+            .map(|role| format!("`{role}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if self.discard_old {
+            return Ok(if missing.is_empty() {
+                "would give its previous login role a password nothing stores, end its \
+                 sessions, and give its large objects to the group"
+                    .to_owned()
+            } else {
+                format!(
+                    "would fail: its roles {missing} are missing (`tenants:db-users \
+                     --tenant={key}` makes them again)"
+                )
+            });
+        }
+        if let Some(problem) = crate::postgres_roles::grant_problem(key, &database).await {
+            return Ok(format!("would fail: {problem}"));
+        }
+        Ok(if missing.is_empty() {
+            format!("has roles: would {grants}")
+        } else {
+            format!("has roles: would make {missing} again, then {grants}")
         })
     }
 }
@@ -1210,9 +1284,21 @@ fn report_credentials(console: &mut Console, problems: Vec<[String; 2]>, postgre
             format!("`tenants:db-users --tenant={key}` creates one; until then its requests are refused")
         } else if problem.starts_with("its stored credentials can't be read") {
             "restore the application key they were encrypted with (`APP_PREVIOUS_KEYS`), then check again".to_owned()
-        } else {
+        } else if problem.contains("are missing") {
+            format!("`tenants:db-users --tenant={key}` makes them again")
+        } else if problem.contains("couldn't be checked") {
+            "nothing to repair yet: check the server can be reached, then run `tenants:doctor` again".to_owned()
+        } else if postgres {
+            format!(
+                "`tenants:db-users --rotate --repair --tenant={key}`: the other login role gets a new password, and this one's is discarded and its sessions ended"
+            )
+        } else if problem.contains("empty password") {
             format!(
                 "`tenants:db-users --rotate --tenant={key}`: with no working password to keep, the account gets only the new one"
+            )
+        } else {
+            format!(
+                "`tenants:db-users --rotate --repair --tenant={key}`: with no working password to keep, the account gets only the new one"
             )
         };
         [key, problem, advice]

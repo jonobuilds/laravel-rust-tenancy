@@ -609,18 +609,21 @@ pub enum TenancyError {
         reason: &'static str,
     },
 
-    /// On MySQL, tenant migrations waited
+    /// Tenant migrations waited
     /// [`migration_lock_timeout`](crate::TenancyConfig::migration_lock_timeout) for the tenant's
     /// migration lock and didn't get it: another migration of the tenant is still running, or
-    /// another session holds the lock. Nothing was migrated; run it again.
+    /// another session holds the lock, which `blocking` names when the server says. Nothing was
+    /// migrated; run it again. Every driver since 0.1.0-beta.7; MySQL only before.
     #[error(
-        "timed out after {seconds}s waiting for the tenant migration lock of `{database}`: another migration of this tenant is running, or another session holds the lock; nothing was migrated"
+        "timed out after {seconds}s waiting for the tenant migration lock of `{database}`, held by {blocking}: another migration of this tenant is running, or another session holds the lock; nothing was migrated"
     )]
     MigrationLockTimeout {
         /// The tenant database.
         database: String,
         /// How long it waited, in seconds.
         seconds: u64,
+        /// The session holding the lock, as far as the server said (0.1.0-beta.7).
+        blocking: String,
     },
 
     /// On a tenant connection, a statement that reaches, or may reach, outside the tenant's own
