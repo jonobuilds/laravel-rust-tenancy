@@ -12,6 +12,7 @@
 
 mod support;
 
+use laravel_rust_tenancy::resolvers::IdentityWrite;
 use std::num::NonZeroUsize;
 
 use laravel::Application;
@@ -107,12 +108,18 @@ impl laravel_rust_tenancy::resolvers::TenantFinder for Shops {
     async fn store_database_identity(
         &self,
         key: &TenantKey,
+        expected: Option<&str>,
         identity: Option<String>,
-    ) -> laravel::Result<()> {
-        if let Some(row) = rows().get_mut(key.as_str()) {
-            *row = identity;
-        }
-        Ok(())
+    ) -> laravel::Result<IdentityWrite> {
+        // A compare-and-set under the map's lock, as the contract asks.
+        let mut rows = rows();
+        Ok(match rows.get_mut(key.as_str()) {
+            Some(row) if row.as_deref() == expected => {
+                *row = identity;
+                IdentityWrite::Written
+            }
+            _ => IdentityWrite::Conflict,
+        })
     }
 }
 

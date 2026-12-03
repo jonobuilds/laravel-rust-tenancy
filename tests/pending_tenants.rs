@@ -113,12 +113,19 @@ impl laravel_rust_tenancy::resolvers::TenantFinder for Shops {
     async fn store_database_identity(
         &self,
         key: &TenantKey,
+        expected: Option<&str>,
         identity: Option<String>,
-    ) -> laravel::Result<()> {
-        if let Some(row) = rows().get_mut(key.as_str()) {
-            *row = identity;
-        }
-        Ok(())
+    ) -> laravel::Result<laravel_rust_tenancy::resolvers::IdentityWrite> {
+        use laravel_rust_tenancy::resolvers::IdentityWrite;
+        // A compare-and-set under the map's lock, as the contract asks.
+        let mut rows = rows();
+        Ok(match rows.get_mut(key.as_str()) {
+            Some(row) if row.as_deref() == expected => {
+                *row = identity;
+                IdentityWrite::Written
+            }
+            _ => IdentityWrite::Conflict,
+        })
     }
 }
 
@@ -958,4 +965,113 @@ async fn mysql_refuses_pending_databases(app: Application) {
     let (code, said) = run(&app, "tenants:pending-list").await;
     assert_ne!(code, 0);
     assert!(said.contains("PostgreSQL and SQLite"), "{said}");
+}
+
+fn cas_app() -> Application {
+    pool_app("cas", false, Set::Notes)
+}
+
+fn cas_roles_app() -> Application {
+    pool_app("casroles", true, Set::Notes)
+}
+
+/// V5-1 in the pool: a claim stores the tenant's identity by compare-and-set against what the
+/// tenant was loaded with. When another run changed the row first, the claim takes nothing: the
+/// candidate stays in the pool, no database is renamed, and with roles on no role or account is
+/// made. A run loaded afresh then claims it, which also shows the tenant's lock was let go.
+async fn a_claim_whose_row_changed_takes_nothing(app: &Application, roles: bool, test: &str) {
+    let Some(url) = url_for(test, roles) else {
+        return;
+    };
+    let label = if roles { "casroles" } else { "cas" };
+    let keys = vec![support::unique_key("tracked_cas")];
+    let (url, key) = (&url, &keys[0]);
+    with_pool(url, label, app, &keys, || async move {
+        let (code, said) = run(app, "tenants:pending-create 1").await;
+        assert_eq!(code, 0, "{said}");
+
+        let stale = shop(key);
+        // Another run stored its identity meanwhile.
+        rows().insert(key.clone(), Some("stored-by-another-run".to_owned()));
+        let error = tenants()
+            .await
+            .provision_from_pending(&stale)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<TenancyError>(),
+                Some(TenancyError::IdentityConflict { .. })
+            ),
+            "{error}"
+        );
+        assert_eq!(
+            rows().get(key).cloned().flatten().as_deref(),
+            Some("stored-by-another-run"),
+            "the other run's identity is left alone"
+        );
+        assert_eq!(
+            pool_rows()
+                .await
+                .into_iter()
+                .map(|(_, state)| state)
+                .collect::<Vec<_>>(),
+            ["available"],
+            "the candidate went back to the pool"
+        );
+        let (manager, admin) = support::admin_manager(url);
+        assert!(
+            !manager.exists(&tenant_database(key)).await.unwrap(),
+            "nothing was renamed to the tenant's database"
+        );
+        if let Some(admin) = admin {
+            admin.close().await;
+        }
+        if roles {
+            let accounts = laravel::db::connection(support::CENTRAL)
+                .unwrap()
+                .query(support::q(
+                    "SELECT COUNT(*) FROM tenant_database_users WHERE tenant_key = $1",
+                ))
+                .bind(key.as_str())
+                .scalar::<i64>()
+                .await
+                .unwrap()
+                .unwrap_or_default();
+            assert_eq!(accounts, 0, "no account was made for the losing claim");
+        }
+
+        // Loaded again with what the row holds now, after the other run gave up.
+        rows().insert(key.clone(), None);
+        let report = tenants()
+            .await
+            .provision_from_pending(&shop(key))
+            .await
+            .unwrap();
+        assert!(report.from_pool, "the candidate is claimed by the next run");
+        if roles {
+            assert_logs_in_as_its_role(key).await;
+        }
+    })
+    .await;
+}
+
+#[laravel::test(app = cas_app)]
+async fn a_claim_whose_row_changed_meanwhile_takes_nothing(app: Application) {
+    a_claim_whose_row_changed_takes_nothing(
+        &app,
+        false,
+        "a_claim_whose_row_changed_meanwhile_takes_nothing",
+    )
+    .await;
+}
+
+#[laravel::test(app = cas_roles_app)]
+async fn with_roles_a_claim_whose_row_changed_makes_no_roles(app: Application) {
+    a_claim_whose_row_changed_takes_nothing(
+        &app,
+        true,
+        "with_roles_a_claim_whose_row_changed_makes_no_roles",
+    )
+    .await;
 }

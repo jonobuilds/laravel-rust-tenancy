@@ -647,24 +647,48 @@ impl Owner {
         }
     }
 
-    /// Store `identity` on a tracked tenant's row, on the central connection.
-    async fn store(&self, identity: Option<&str>) -> laravel::Result<()> {
+    /// The identity the tenant was loaded with, as its row should still hold it.
+    fn expected(&self) -> Option<&str> {
+        match &self.stored {
+            StoredIdentity::Stored(stored) => Some(stored),
+            _ => None,
+        }
+    }
+
+    /// Store `identity` on a tracked tenant's row, on the central connection, by
+    /// compare-and-set: only if the row still holds what the tenant was loaded with. Fails
+    /// with [`TenancyError::IdentityConflict`] when another run changed it first.
+    async fn store(&self, identity: &str) -> laravel::Result<()> {
         match &self.tenants {
             Some(tenants) if self.stored.is_tracked() => {
                 tenants
-                    .store_identity(&self.key, identity.map(str::to_owned))
+                    .swap_identity(&self.key, self.expected(), Some(identity.to_owned()))
                     .await
             }
             _ => Ok(()),
         }
     }
 
-    /// Put back what the row stored before this run.
-    async fn restore(&self) -> laravel::Result<()> {
-        match &self.stored {
-            StoredIdentity::Untracked => Ok(()),
-            StoredIdentity::NotStored => self.store(None).await,
-            StoredIdentity::Stored(stored) => self.store(Some(stored)).await,
+    /// Check that a tracked tenant's row still holds `identity`, the one this run stored.
+    async fn verify(&self, identity: &str) -> laravel::Result<()> {
+        match &self.tenants {
+            Some(tenants) if self.stored.is_tracked() => {
+                tenants.verify_identity(&self.key, Some(identity)).await
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Put back what the row stored before this run, which stored `wrote`: by compare-and-set,
+    /// so a row another run has changed since is left alone.
+    async fn restore(&self, wrote: &str) -> laravel::Result<()> {
+        match &self.tenants {
+            Some(tenants) if self.stored.is_tracked() => {
+                tenants
+                    .swap_identity(&self.key, Some(wrote), self.expected().map(str::to_owned))
+                    .await
+            }
+            _ => Ok(()),
         }
     }
 }
@@ -673,10 +697,16 @@ impl Owner {
 /// identity its marker gets, which for a tenant that tracks identities is stored on the tenant's
 /// row **before** the database is created: if storing fails, nothing is created.
 ///
+/// The identity is stored by compare-and-set ([`Owner::store`]): of two runs for one tenant that
+/// both find no database, only the first to store its identity goes on to create the database;
+/// the other fails with [`TenancyError::IdentityConflict`] having created nothing, and a retry
+/// continues the first run's database.
+///
 /// A database that already exists is refused with [`TenancyError::DatabaseExists`] when
-/// `steps.existing` is [`Existing::Refuse`], and otherwise left for [`Owner::check`]. One that a
-/// concurrent call creates first is refused too for a tracked tenant (its row now holds the
-/// other call's identity, which this call can't vouch for); an untracked tenant continues it.
+/// `steps.existing` is [`Existing::Refuse`], and otherwise left for [`Owner::check`]. One that
+/// something else creates first, after this run stored its identity, is refused for a tracked
+/// tenant (and the row put back, as it doesn't carry this run's identity); an untracked tenant
+/// continues it.
 async fn prepare_database(
     database: &str,
     steps: Steps,
@@ -702,20 +732,19 @@ async fn prepare_database(
         )));
     }
     let identity = new_identity();
-    owner.store(Some(&identity)).await?;
+    owner.store(&identity).await?;
     match manager.create(database).await {
         Ok(()) => Ok(Some(identity)),
         Err(error) => {
+            let _ = owner.restore(&identity).await;
             if manager.exists(database).await.unwrap_or(false) {
-                // Created concurrently. The row is left alone: the call that created it stores
-                // its identity again once its marker is written.
+                // Created by something else: it doesn't carry this run's identity.
                 if steps.existing == Existing::Refuse || owner.stored.is_tracked() {
                     Err(exists())
                 } else {
                     Ok(None)
                 }
             } else {
-                let _ = owner.restore().await;
                 Err(error)
             }
         }
@@ -735,10 +764,9 @@ async fn write_start(
 ) -> laravel::Result<bool> {
     if let Some(identity) = fresh {
         // This run created the database: its marker gets the identity already stored for the
-        // tenant. Stored again, in case a concurrent run that lost the race to create it stored
-        // its own in between.
+        // tenant, by compare-and-set, so no other run can have replaced it. Checked again.
         write_new_marker(connection, identity).await?;
-        owner.store(Some(identity)).await?;
+        owner.verify(identity).await?;
         return Ok(true);
     }
     let was = marker(connection).await?;
@@ -1407,14 +1435,18 @@ async fn record_identity_in(
                     "would record the identity {database}'s marker already carries"
                 ));
             }
-            tenants.store_identity(tenant.key(), Some(identity)).await?;
+            tenants
+                .swap_identity(tenant.key(), None, Some(identity))
+                .await?;
             Ok(format!(
                 "recorded the identity {database}'s marker already carried"
             ))
         }
         Adoption::New(reason, None) => Ok(new_identity_message(&database, &reason, true)),
         Adoption::New(reason, Some(identity)) => {
-            tenants.store_identity(tenant.key(), Some(identity)).await?;
+            tenants
+                .swap_identity(tenant.key(), None, Some(identity))
+                .await?;
             Ok(new_identity_message(&database, &reason, false))
         }
     }
@@ -1573,7 +1605,14 @@ async fn drop_database_in(
     // from its next request, and a database provisioned again under the key is never served on
     // the old identity. If it can't be cleared, nothing is dropped.
     if let Some(tenants) = tenants {
-        tenants.store_identity(key, None).await?;
+        // By compare-and-set against what the row holds now: a concurrent change is refused
+        // rather than overwritten, and nothing is dropped.
+        let current = Box::pin(tenants.find(key)).await?;
+        if let Some(StoredIdentity::Stored(stored)) =
+            current.as_ref().map(TenantEntry::database_identity)
+        {
+            tenants.swap_identity(key, Some(stored), None).await?;
+        }
     }
 
     // Close this process's pools for the tenant first. A request that registers the connection

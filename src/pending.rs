@@ -746,6 +746,12 @@ async fn claim(
 ) -> laravel::Result<Option<String>> {
     let key = tenant.key();
     let tracked = tenant.database_identity().is_tracked();
+    // What the tenant's row held when it was loaded: the identity is stored by compare-and-set
+    // against it, so of two runs for one tenant only the first claims a database.
+    let expected = match tenant.database_identity() {
+        StoredIdentity::Stored(stored) => Some(stored.clone()),
+        _ => None,
+    };
     if manager.exists(target).await? {
         return Err(TenancyError::DatabaseExists {
             database: target.to_owned(),
@@ -768,15 +774,23 @@ async fn claim(
         let identity = crate::provisioning::new_identity();
         if tracked {
             // The central side decides first: the row holds the identity before the database
-            // is the tenant's.
-            if let Err(error) = tenants.store_identity(key, Some(identity.clone())).await {
+            // is the tenant's. Another run that stored first wins (`IdentityConflict`), and the
+            // candidate goes back to the pool untouched.
+            if let Err(error) = tenants
+                .swap_identity(key, expected.as_deref(), Some(identity.clone()))
+                .await
+            {
                 let _ = set_state(&row.name, "available").await;
                 return Err(error);
             }
         }
+        // Put back what the row held, by compare-and-set: a row another run changed since is
+        // left alone.
         let put_back = || async {
             if tracked {
-                let _ = tenants.store_identity(key, None).await;
+                let _ = tenants
+                    .swap_identity(key, Some(&identity), expected.clone())
+                    .await;
             }
         };
         match Box::pin(mark_claimed(&row, &identity)).await {

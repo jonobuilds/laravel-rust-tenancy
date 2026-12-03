@@ -21,6 +21,20 @@
 
 Unreleased; this section grows as the release does.
 
+- **Breaking, for a finder that implements `store_database_identity` by hand.** The method is now a compare-and-set, and its signature changed, so your implementation stops compiling until you update it:
+
+  ```rust ignore
+  // Before
+  async fn store_database_identity(&self, key: &TenantKey, identity: Option<String>)
+      -> laravel::Result<()>;
+  // After
+  async fn store_database_identity(&self, key: &TenantKey, expected: Option<&str>, identity: Option<String>)
+      -> laravel::Result<IdentityWrite>;
+  ```
+
+  Add `AND identity = $expected` (or `AND identity IS NULL` for `None`) to your `UPDATE`, comparing bytes (`COLLATE "C"` on PostgreSQL, `CAST(… AS BINARY)` on MySQL), and return `IdentityWrite::from_rows(affected)`. The Database identity page has a complete example. `tenant_finder!(.., identity = column)` and the built-in model need no change.
+- Provisioning, and a claim from the pending pool, can now fail with `TenancyError::IdentityConflict` (`409`) when another run for the same tenant stored its identity first. It created nothing; retry, or treat it as "already being set up".
+
 - **Pending databases are off** until `pending_pool_size` is above `0`; nothing changes without it. To use them, see the Pending databases page (`docs/database/pending-databases.md`): register `pending::migrations()` (and `mysql_users::migrations()`, whose lock table they use on a PostgreSQL or MySQL central database), run `migrate`, schedule `pending::schedule_top_up`, and call `Tenants::provision_from_pending` for new tenants. Pick a `pending_database_prefix` that neither starts with your `database_prefix` nor is started by it: the default `"pending_"` suits the default `"tenant_"`, but a `database_prefix` of `"p"` or `"pending_tenant_"` needs another.
 - **Run `migrate` before deploying if you use `tenant_database_users` or `mysql_tenant_users`.** `mysql_users::migrations()` adds a `server` column to `tenant_database_users`, and the new code reads it: until the migration has run, tenant credentials can't be read and those tenants' requests fail. Existing rows get `NULL`, the default server, which is where their accounts are.
 - **Database servers are unused** until you register one; nothing changes without it. To place tenants on other servers, see the Database servers page (`docs/database/database-servers.md`): register `servers::migrations()`, run `migrate`, add each server with `tenants:server-add`, and return its name from `Tenant::database_server`.
@@ -71,7 +85,7 @@ Keep your own driver feature in place of `database-postgres`. Then work through 
 
 No other package code changed, and no package API changed. Framework changes your application may notice:
 
-- **Sticky reads are on by default.** After a request, job or command writes to a connection with read replicas, its later reads use the writer. **If your central connection has read replicas and you set `DB_STICKY=false`**, a tenant read back from a replica right after provisioning can be missing the database identity just stored, and the tenant is then refused with `DatabaseIdentityMismatch` although nothing is wrong (the planned compare-and-set identity write will report the same lag as `IdentityConflict`). Either way it fails closed: nothing is served from or created in the wrong database, and a retry succeeds once the replica catches up. Keep sticky reads on for the central connection. Sticky reads cover one request, job or command only: a request that follows provisioning can still read a lagging replica, so send it to the writer if you provision and serve the tenant back to back. Tenant connections can't have replicas: the package refuses read and write endpoints on the tenant template.
+- **Sticky reads are on by default.** After a request, job or command writes to a connection with read replicas, its later reads use the writer. **If your central connection has read replicas and you set `DB_STICKY=false`**, a tenant read back from a replica right after provisioning can be missing the database identity just stored, and the tenant is then refused with `DatabaseIdentityMismatch` although nothing is wrong (from the next release, whose identity write is a compare-and-set, the same lag can instead fail provisioning with `IdentityConflict`). Either way it fails closed: nothing is served from or created in the wrong database, and a retry succeeds once the replica catches up. Keep sticky reads on for the central connection. Sticky reads cover one request, job or command only: a request that follows provisioning can still read a lagging replica, so send it to the writer if you provision and serve the tenant back to back. Tenant connections can't have replicas: the package refuses read and write endpoints on the tenant template.
 - `first_or_create` and `update_or_create` (and the package's `*_for_tenant` versions) read from the writer.
 - A zero decimal keeps its scale (`"0.00"`); a JSON body's keys are capped at ten times `LimitBody`; `queue::tables!()` indexes `jobs` on `(queue, id)`.
 

@@ -123,12 +123,19 @@ impl laravel_rust_tenancy::resolvers::TenantFinder for Finder {
     async fn store_database_identity(
         &self,
         key: &TenantKey,
+        expected: Option<&str>,
         identity: Option<String>,
-    ) -> laravel::Result<()> {
-        if let Some(row) = rows().get_mut(key.as_str()) {
-            row.1 = identity;
-        }
-        Ok(())
+    ) -> laravel::Result<laravel_rust_tenancy::resolvers::IdentityWrite> {
+        use laravel_rust_tenancy::resolvers::IdentityWrite;
+        // A compare-and-set under the map's lock, as the contract asks.
+        let mut rows = rows();
+        Ok(match rows.get_mut(key.as_str()) {
+            Some(row) if row.1.as_deref() == expected => {
+                row.1 = identity;
+                IdentityWrite::Written
+            }
+            _ => IdentityWrite::Conflict,
+        })
     }
 }
 
@@ -940,6 +947,58 @@ async fn a_superuser_admin_account_needs_the_flag_and_is_warned_about(app: Appli
         // The admin account owns every built-in routine on PostgreSQL: the grant run's sweep
         // must leave them callable.
         builtins_stay_callable(&key).await;
+    })
+    .await;
+}
+
+fn cas_app() -> Application {
+    default_app("cas")
+}
+
+/// V5-1 on a registered server: provisioning stores the identity by compare-and-set before it
+/// creates anything. When another run changed the row first, nothing is made on the server, no
+/// database and no account, and a run loaded afresh provisions the tenant there.
+#[laravel::test(app = cas_app)]
+async fn a_server_tenant_whose_row_changed_gets_nothing_made(app: Application) {
+    let test = "a_server_tenant_whose_row_changed_gets_nothing_made";
+    let Some(url) = support::database_url(test) else {
+        return;
+    };
+    let Some((server, password)) = second_server(test) else {
+        return;
+    };
+    let server_admin = logging_in(&server, &password, admin_database());
+    let key = process_key("cas");
+    let keys = [key.clone()];
+    with_servers(&url, &server_admin, "cas", &app, &keys, || async {
+        let (code, out) = run(&app, &add_command("second", &server)).await;
+        assert_eq!(code, 0, "{out}");
+
+        let stale = place(&key, Some("second"));
+        // Another run stored its identity meanwhile.
+        if let Some(row) = rows().get_mut(&key) {
+            row.1 = Some("stored-by-another-run".to_owned());
+        }
+        let error = tenants().await.provision(&stale).await.unwrap_err();
+        assert!(
+            matches!(
+                tenancy_error(&error),
+                Some(TenancyError::IdentityConflict { .. })
+            ),
+            "{error}"
+        );
+        assert!(
+            !exists_on(&server_admin, &tenant_database(&key)).await,
+            "a database was made on the server"
+        );
+        assert!(account_rows().await.is_empty(), "an account was recorded");
+
+        if let Some(row) = rows().get_mut(&key) {
+            row.1 = None;
+        }
+        tenants().await.provision(&placed(&key)).await.unwrap();
+        assert!(exists_on(&server_admin, &tenant_database(&key)).await);
+        assert_eq!(account_rows().await, vec![format!("{key}|second")]);
     })
     .await;
 }

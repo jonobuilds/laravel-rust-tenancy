@@ -14,7 +14,7 @@ That closes two holes that exist when the database is trusted by its name alone:
 Two pieces, both optional and both off by default:
 
 1. **`Tenant::database_identity`** returns what the row stores, as a `StoredIdentity`.
-2. **`TenantFinder::store_database_identity`** writes it. The package calls it with a new database's identity **before it creates the database** (and again once the marker is written), with `None` before deprovisioning drops a database, and from `tenants:record-identity`. If storing fails, no database is created.
+2. **`TenantFinder::store_database_identity`** writes it, by [compare-and-set](#the-compare-and-set-contract). The package calls it with a new database's identity **before it creates the database**, with `None` before deprovisioning drops a database, and from `tenants:record-identity`. If storing fails or finds the row changed, no database is created and none is dropped.
 
 With `tenant_finder!`, pass `identity = column` and the macro writes the second one:
 
@@ -49,7 +49,100 @@ tenant_finder!(
 
 The built-in tenant model (`default-tenant` feature) does all of this: its `tenants` table gains a `database_identity` column in a new migration, and `TenantRecords` stores it.
 
-A finder written by hand implements `store_database_identity` itself. If it doesn't, provisioning can't store the identity: take it from `ProvisionReport::identity` and store it yourself. Until it's stored, every path but `tenants:record-identity` refuses the database, so the `ProvisionTenant` job and the console commands can't continue a run that stopped part-way.
+A finder written by hand implements `store_database_identity` itself, keeping the contract below. If it doesn't, provisioning can't store the identity: take it from `ProvisionReport::identity` and store it yourself. Until it's stored, every path but `tenants:record-identity` refuses the database, so the `ProvisionTenant` job and the console commands can't continue a run that stopped part-way, and two runs for one tenant aren't kept apart.
+
+## The compare-and-set contract
+
+`store_database_identity(key, expected, identity)` writes `identity` (or clears it, for `None`) **only if the row still holds `expected`**, and says which happened:
+
+- **One conditional statement.** `UPDATE … SET identity = $new WHERE key = $key AND identity = $expected`, or `AND identity IS NULL` when `expected` is `None`. Never read the row and then write it: two runs can interleave between the two.
+- **Byte-for-byte comparison.** `COLLATE "C"` on PostgreSQL, `CAST(… AS BINARY)` on MySQL. A case-insensitive collation would match a different identity.
+- **Report the outcome.** `IdentityWrite::Written` when the statement changed the row, `IdentityWrite::Conflict` when it matched none. `IdentityWrite::from_rows(n)` turns the affected-row count into one. Don't retry or overwrite on a conflict.
+
+The package never asks to write the value the row is expected to hold already, so "changed" and "matched" are the same count on every driver. After `Written` it loads the tenant again with `find` and checks, in Rust, that `Tenant::database_identity` returns exactly the new value. After `Conflict`, provisioning fails with `TenancyError::IdentityConflict` before creating anything, and deprovisioning before dropping anything.
+
+The same store, with the same contract, is used everywhere an identity is written:
+
+- **A claim from the [pending pool](/database/pending-databases)** stores the new identity before the candidate is renamed. When another run stored first, the claim takes nothing: the candidate goes back to the pool, nothing is renamed, and with a role per tenant no role or account is made.
+- **A tenant on a [registered server](/database/database-servers)** has its identity stored in the central row before anything is made on its server, so a losing run leaves no database and no account there.
+- **With a role per tenant or a MySQL user per tenant**, a losing run makes no role, user or grant. Ordinary provisioning stores the identity before it creates anything; a claim stores it while holding the tenant's lock in the central lock table, and on a conflict releases that lock having renamed nothing.
+
+### When another run got there first
+
+`IdentityConflict` (`409`) means nothing was created: the other run owns the database. Retry with `resume_provisioning`, or treat it as "already being set up":
+
+```rust no_run
+use laravel_rust_tenancy::{TenancyError, Tenant, Tenants};
+
+async fn provision_once<T: Tenant>(tenants: &Tenants, tenant: &T) -> laravel::Result<()> {
+    match tenants.provision(tenant).await {
+        Ok(_) => Ok(()),
+        // Another run is creating this tenant's database: it will finish the job.
+        Err(error) if matches!(error.downcast_ref(), Some(TenancyError::IdentityConflict { .. })) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+```
+
+### A finder written by hand
+
+On PostgreSQL:
+
+```rust no_run
+use laravel::db::{self, col};
+use laravel_rust_tenancy::resolvers::{IdentityWrite, TenantFinder};
+use laravel_rust_tenancy::{StoredIdentity, Tenant, TenantKey};
+
+#[derive(Clone, db::FromRow)]
+struct Shop {
+    slug: String,
+    database_identity: Option<String>,
+}
+
+impl Tenant for Shop {
+    fn tenant_key(&self) -> String {
+        self.slug.clone()
+    }
+
+    fn database_identity(&self) -> StoredIdentity {
+        StoredIdentity::from_column(self.database_identity.clone())
+    }
+}
+
+struct Shops;
+
+impl TenantFinder for Shops {
+    type Tenant = Shop;
+
+    async fn find(&self, key: &TenantKey) -> laravel::Result<Option<Shop>> {
+        db::table("shops")
+            .filter(col("slug").eq(key.as_str().to_owned()))
+            .first()
+            .await
+    }
+
+    async fn store_database_identity(
+        &self,
+        key: &TenantKey,
+        expected: Option<&str>,
+        identity: Option<String>,
+    ) -> laravel::Result<IdentityWrite> {
+        let holds = match expected {
+            Some(expected) => {
+                let expected = expected.to_owned();
+                db::raw!("database_identity COLLATE \"C\" = {expected}")
+            }
+            None => db::raw!("database_identity IS NULL"),
+        };
+        let changed = db::table("shops")
+            .filter(col("slug").eq(key.as_str().to_owned()))
+            .filter(holds)
+            .update(db::values! { database_identity: identity })
+            .await?;
+        Ok(IdentityWrite::from_rows(changed))
+    }
+}
+```
 
 ## What `StoredIdentity` means
 

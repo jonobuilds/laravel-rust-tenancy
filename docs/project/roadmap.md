@@ -26,7 +26,6 @@ Still open:
 - **Moving a tenant between servers**: a command that copies a tenant's database to another registered server while it's down, then switches it. Refused today (see [Database servers](/database/database-servers#moving-a-tenant-between-servers)).
 - **Pending pools on registered servers**: the pool is on the default server only.
 
-- **A compare-and-set identity store**: provisioning stores a new identity on the row only if the row still holds what the run read, so two runs for one tenant can't leave it refused by its own identity (V5-1). See [Two runs for one tenant at once](/database/creating-and-removing-tenants#two-runs-for-one-tenant-at-once).
 - **Accept the new SQLite URL options in the template check**: `journal_mode`, `synchronous` and `busy_timeout`, which `laravel-rust` applies since 0.1.5 and which don't change where a connection goes. The check refuses them today, so a template that sets one doesn't boot (see [SQLite](/database/sqlite)).
 
 ## Later: isolation the database enforces
