@@ -75,7 +75,7 @@ export default defineConfig({
           { text: 'Impersonation', link: '/features/impersonation' },
           { text: 'Tenant storage', link: '/features/storage' },
           { text: 'Maintenance mode', link: '/features/maintenance' },
-          { text: 'Running commands for tenants', link: '/features/running-commands' },
+          { text: 'Running commands and code for tenants', link: '/features/running-commands' },
           { text: 'Custom domains', link: '/features/custom-domains' },
           { text: 'Testing', link: '/features/testing' },
         ],

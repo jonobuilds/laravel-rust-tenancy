@@ -47,7 +47,7 @@ redis = ["laravel/redis"]
 default-tenant = []
 ## Test helpers for applications: `testing::as_tenant` and `testing::with_tenant_database`.
 ## Enable it in dev-dependencies only, with the driver feature your application uses.
-testing = ["dep:futures-util"]
+testing = []
 
 [dependencies]
 laravel = { version = "=0.1.5", package = "laravel-rust", default-features = false, features = ["database"] }
@@ -57,7 +57,9 @@ serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 # Logging, as the framework does: Laravel Rust's log channels are `tracing` subscribers.
 tracing = "0.1"
-futures-util = { version = "0.3", optional = true }
+# Running work for several tenants at once (`Tenants::run_each_concurrent`). The framework
+# already depends on it.
+futures-util = "0.3"
 # Same range as laravel-rust 0.1.5 (`tokio = "1"`), so both resolve to one tokio. Only the
 # task-local scope and `time::sleep` (retrying a drop) are used directly.
 tokio = { version = "1", features = ["rt", "time"] }

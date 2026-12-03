@@ -1,4 +1,4 @@
-# Running commands for tenants
+# Running commands and code for tenants
 
 `tenants:run` runs one of your application's own console commands as each selected tenant, inside the same tenant scope a request for that tenant gets: in database-per-tenant mode the tenant's connection is the default, and in single-database mode tenant-scoped models and helpers see the tenant's key.
 
@@ -52,6 +52,41 @@ impl SendDigest {
 
 ## Limits
 
-- **Tenants run one after another.** The framework's console is one terminal, and it doesn't let a package run a command with its output captured, so there is no concurrent mode.
+- **Tenants run one after another.** The framework's console is one terminal, and it doesn't let a package run a command with its output captured, so there is no concurrent mode. For concurrent work across tenants in your own code, use [`Tenants::run_each_concurrent`](#running-code-for-every-tenant).
 - **Only commands written in Rust and registered with `TenantCommands`.** It can't run an arbitrary command line or another program for a tenant.
+- **All three drivers and both modes.** Tested on PostgreSQL, MySQL and SQLite, in database-per-tenant and single-database mode.
+
+## Running code for every tenant
+
+`Tenants::run_each` and `Tenants::run_each_concurrent` run a closure inside each tenant's scope, from a command, a job or a scheduled task. `Tenants::each` and `Tenants::walk` hand you tenants without entering their scope; these enter it for you.
+
+```rust
+use std::num::NonZeroUsize;
+
+use laravel::container::Inject;
+use laravel_rust_tenancy::{Tenants, tenancy};
+
+async fn prune_every_tenant(tenants: Inject<Tenants>) -> laravel::Result<()> {
+    let chunk = NonZeroUsize::new(100).unwrap();
+    let at_once = NonZeroUsize::new(4).unwrap();
+    let results = tenants
+        .run_each_concurrent(chunk, at_once, |key| async move {
+            // Inside the tenant's scope: its connection is the default.
+            tracing::info!("pruning {key} ({:?})", tenancy::current_key());
+            Ok(())
+        })
+        .await?;
+    for (key, result) in results {
+        if let Err(error) = result {
+            tracing::error!("{key}: {error}");
+        }
+    }
+    Ok(())
+}
+```
+
+- **Every tenant, in key order**, read `chunk` at a time. The closure gets the tenant's key and runs inside `TenantEntry::run`: in database-per-tenant mode the tenant's connection is the default; in single-database mode tenant models and helpers see the tenant.
+- **Results**: a `(TenantKey, Result)` for every tenant, in key order. A tenant whose scope can't be entered (one that isn't ready, or whose database doesn't carry its stored identity) gets that error and its closure doesn't run. One tenant's error never stops the others.
+- **Errors reading tenants** stop the walk: the call returns the error (for example `NotEnumerable`, when the finder has no `chunk`). With `run_each_concurrent`, no further tenant starts, and the error is returned once the running ones finish.
+- **`run_each_concurrent` runs up to its limit at once, in the calling task**, not on other threads, so each tenant's scope stays its own. In database-per-tenant mode, the limit is also how many tenant databases are open at once. While several tenants run, the `tenant` log context value shows whichever scope wrote it last: it's a log label only.
 - **All three drivers and both modes.** Tested on PostgreSQL, MySQL and SQLite, in database-per-tenant and single-database mode.

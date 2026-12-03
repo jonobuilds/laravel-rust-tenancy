@@ -88,7 +88,7 @@ pub mod testing;
 pub mod urls;
 
 pub use config::{CentralTableRule, HostSource, Mode, TenancyConfig, Unresolved};
-pub use directory::{TenantEntry, TenantWalk, Tenants};
+pub use directory::{TenantEntry, TenantResults, TenantWalk, Tenants};
 pub use error::TenancyError;
 pub use key::TenantKey;
 pub use provider::TenancyServiceProvider;
