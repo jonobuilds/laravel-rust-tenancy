@@ -4,6 +4,14 @@ What's planned, and the [known limits](/project/known-limits) each step closes. 
 
 ## Next feature release
 
+Done on the next release's branch (the follow-ups to the seventh review's verification, each with a test in `tests/review7_followups.rs`):
+
+- **Done: `TEMPORARY` revoked on every path.** A migration run that fails, and one that refuses a tenant for an unpinned `SECURITY DEFINER` routine, revoke `TEMPORARY` from the tenant's group and login roles first, as a successful run does.
+- **Done: routines whose access list is unset.** Every grant run takes `EXECUTE` from `PUBLIC` on each routine the admin account owns whose access list is unset or grants `PUBLIC`, in any schema, so a routine a superuser hands the admin account is covered.
+- **Done (it already held): a routine that loses its pin loses the tenant's grant.** `tenants:migrate` runs the check with nothing pending too; the test shows the run fails naming the routine and the tenant's `EXECUTE` is gone.
+
+Still open:
+
 - **Large objects made before the switch to a role per tenant**: `tenants:db-users` gives the admin account's large objects in a tenant's database to the tenant's group, and `tenants:doctor` reports any left (V7-5).
 - **Bounded per-tenant lock connections**: lock connections drawn from a pool of their own with a configurable size, so a burst of account changes can't exhaust the server's connections (V7-6).
 - **An expired PostgreSQL password named as such**: `tenants:doctor` and `--rotate` read `VALID UNTIL` and say a password has expired, instead of treating it as one the tenant changed.

@@ -17,6 +17,12 @@
 | 0.1.0-beta.2 | `=0.1.4` |
 | 0.1.0-beta.1 | `=0.1.4` |
 
+## Upgrading to the next release
+
+Unreleased; this section grows as the release does.
+
+- **PostgreSQL with `tenant_database_users` on:** the next grant run (`tenants:migrate` or `tenants:db-users`) revokes `PUBLIC`'s `EXECUTE` on every routine the admin account owns whose access list is unset, in any schema, not only the tenant's own. If something other than tenant code relied on calling such a routine through `PUBLIC`, grant `EXECUTE` to that role by name.
+
 ## Upgrading to 0.2.0-beta.2
 
 It still pins `laravel-rust` `=0.2.0`:

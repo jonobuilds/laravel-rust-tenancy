@@ -4,6 +4,15 @@ All notable changes to `laravel-rust-tenancy` are recorded here. The format foll
 
 ## [Unreleased]
 
+### Security
+
+- **PostgreSQL, with a role per tenant: `TEMPORARY` is revoked on every path.** A tenant migration run that fails, and one that refuses the tenant for an unpinned `SECURITY DEFINER` routine, now revoke `TEMPORARY` from the tenant's group and login roles before anything else, as a successful run did. In 0.1.0-beta.7 a `TEMPORARY` granted by hand survived those runs until the next successful one (`tests/review7_followups.rs`).
+- **PostgreSQL, with a role per tenant: routines with an unset access list.** Every grant run takes `EXECUTE` from `PUBLIC` on each routine the admin account owns whose access list is unset (PostgreSQL's implicit grant to `PUBLIC`) or grants `PUBLIC` `EXECUTE`, in any schema, extensions' routines aside. In 0.1.0-beta.7 only routines in the schemas the sweep grants in were covered, so a routine a superuser made in another schema and handed to the admin account stayed callable by every role that could reach the schema.
+
+### Documentation
+
+- `tenants:migrate` runs the unpinned-routine check with nothing pending too, so a routine whose pin is removed later loses the tenant's `EXECUTE` at the next run; it already did in 0.1.0-beta.7, and a test now shows it.
+
 ## [0.2.0-beta.2] - 2026-12-04
 
 Still pins `laravel-rust` `=0.2.0`. Adds tenant settings, login handoff, `RedirectToPrimaryDomain`, the tenant's key on tracing spans, scheduled deletion, `tenants:list --json`, `tenants:usage` and `tenancy:install`. **Scheduled deletion and login handoff are experimental**: neither has had an independent review, and nor has this release; see [Security reviews](https://jonobuilds.github.io/laravel-rust-tenancy/project/security-reviews). If you register the settings or deletion tables, or impersonation's, **run `migrate`**: see the [upgrade guide](https://jonobuilds.github.io/laravel-rust-tenancy/project/upgrade-guide#upgrading-to-0-2-0-beta-2).

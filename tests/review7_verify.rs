@@ -538,8 +538,8 @@ fn v7_2_app() -> Application {
 /// function never reached the check: the function stayed executable by the tenant's role (the
 /// default privileges granted `EXECUTE` on every new routine), the tenant stayed ready, and
 /// R7-1's attack worked. Safe: A can't run `bump()`, and the attack changes nothing. With
-/// `by_hand`, A's roles are given `TEMPORARY` by hand first, so default-deny `EXECUTE` must
-/// hold on its own. The attack is REVIEW-7-VERIFY's.
+/// `by_hand`, A's roles are given `TEMPORARY` by hand after the failed run (which revokes it),
+/// so default-deny `EXECUTE` must hold on its own. The attack is REVIEW-7-VERIFY's.
 async fn v7_2_attack(app: &Application, test: &'static str, by_hand: bool) {
     PHASE.store(0, Ordering::SeqCst);
     let suffix = if by_hand { "h" } else { "" };
@@ -558,12 +558,14 @@ async fn v7_2_attack(app: &Application, test: &'static str, by_hand: bool) {
             // deployed migration would be pending.
             forget_migration(&url, &a, "later").await;
             forget_migration(&url, &a, "broken").await;
-            if by_hand {
-                grant_temporary_by_hand(&a).await;
-            }
             PHASE.store(1, Ordering::SeqCst);
             let migrated = app.command(&format!("tenants:migrate --tenant={a}")).await;
             PHASE.store(0, Ordering::SeqCst);
+            // After the run: since the follow-ups to review 7, a failed run revokes TEMPORARY
+            // too, so granted before it, it would be gone again.
+            if by_hand {
+                grant_temporary_by_hand(&a).await;
+            }
             let said = format!("{}{}", migrated.output(), migrated.error_output());
             let executable = executable(&url, &a, "bump()").await;
             let public = admin_in(

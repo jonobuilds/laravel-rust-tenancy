@@ -563,6 +563,24 @@ impl Admin {
         .await
     }
 
+    /// The routines the admin account `user` owns in any schema whose access list is unset
+    /// (so `PUBLIC` may execute them) or names `PUBLIC` for `EXECUTE`, an extension's left out
+    /// (an extension's objects are its own business), with their argument types.
+    async fn public_routine_names(&mut self, user: &str) -> laravel::Result<Vec<String>> {
+        self.texts(
+            concat!(
+                "SELECT p.oid::regprocedure::text FROM pg_catalog.pg_proc p \
+                 WHERE p.proowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1) \
+                 AND (p.proacl IS NULL OR EXISTS (SELECT 1 FROM aclexplode(p.proacl) a \
+                 WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE')) AND ",
+                not_extension_member!("pg_catalog.pg_proc", "p.oid"),
+                " ORDER BY 1"
+            ),
+            user,
+        )
+        .await
+    }
+
     /// Fail unless the admin account owns `database`: it grants and revokes on it.
     async fn require_owner(&mut self, database: &str) -> laravel::Result<()> {
         let found = self
@@ -680,6 +698,9 @@ impl Admin {
         _sequences: bool,
         _user: &str,
     ) -> Ready<laravel::Result<Vec<String>>> {
+        ready(Ok(Vec::new()))
+    }
+    fn public_routine_names(&mut self, _user: &str) -> Ready<laravel::Result<Vec<String>>> {
         ready(Ok(Vec::new()))
     }
     fn routine_names(&mut self, _user: &str) -> Ready<laravel::Result<Vec<String>>> {
@@ -1025,16 +1046,42 @@ async fn unpinned_definers(admin: &mut Admin) -> laravel::Result<Vec<String>> {
         .collect())
 }
 
-/// What every sweep does first, and what a failed migration run does: no routine is executable
-/// by `PUBLIC`, now or by default, the group gets no routine by default, and no unpinned
-/// `SECURITY DEFINER` routine is executable by the group. Committed on its own, before anything
-/// is checked. Returns the unpinned routines.
-async fn deny_routines(admin: &mut Admin, group: &str, user: &str) -> laravel::Result<Vec<String>> {
+/// What every sweep does first, and what a failed migration run does: no tenant role holds
+/// `TEMPORARY` on `database`, no routine is executable by `PUBLIC`, now or by default, the
+/// group gets no routine by default, and no unpinned `SECURITY DEFINER` routine is executable
+/// by the group. Committed on its own, before anything is checked, so a run that fails or
+/// refuses the tenant leaves all of it done. Returns the unpinned routines.
+async fn deny_routines(
+    admin: &mut Admin,
+    database: &str,
+    group: &str,
+    user: &str,
+) -> laravel::Result<Vec<String>> {
     let unpinned = unpinned_definers(admin).await?;
+    let (first, second) = (format!("{group}_1"), format!("{group}_2"));
+    let roles = admin.existing(&[group, &first, &second]).await?;
     let mut sql = format!(
         "ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON ROUTINES FROM PUBLIC; \
          ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON ROUTINES FROM \"{group}\""
     );
+    if !roles.is_empty() {
+        let roles: Vec<&str> = roles.iter().map(String::as_str).collect();
+        let _ = write!(
+            sql,
+            "; REVOKE TEMPORARY ON DATABASE \"{database}\" FROM {}",
+            quoted(&roles)
+        );
+    }
+    // The admin account's routines anywhere whose access list is unset (the implicit grant to
+    // `PUBLIC`) or grants `PUBLIC` EXECUTE: one a superuser handed it with `ALTER FUNCTION …
+    // OWNER TO`, in a schema the sweep doesn't grant in, is covered too.
+    for chunk in admin.public_routine_names(user).await?.chunks(500) {
+        let _ = write!(
+            sql,
+            "; REVOKE EXECUTE ON ROUTINE {} FROM PUBLIC",
+            chunk.join(", ")
+        );
+    }
     for chunk in admin.routine_names(user).await?.chunks(500) {
         let _ = write!(
             sql,
@@ -1064,7 +1111,7 @@ pub(crate) async fn deny_after_failure(key: &TenantKey, database: &str) -> larav
     let mut admin = Admin::in_database(database).await?;
     let denied = async {
         let user = current_user(&mut admin).await?;
-        deny_routines(&mut admin, &group, &user).await
+        deny_routines(&mut admin, database, &group, &user).await
     }
     .await;
     admin.close().await;
@@ -1081,7 +1128,7 @@ async fn grant_in(key: &TenantKey, database: &str, group: &str) -> laravel::Resu
     let granted = async {
         admin.require_owner(database).await?;
         let user = current_user(&mut admin).await?;
-        let unpinned = deny_routines(&mut admin, group, &user).await?;
+        let unpinned = deny_routines(&mut admin, database, group, &user).await?;
         refuse_unpinned_definers(key, group, &user, &unpinned)?;
         refuse_foreign_objects(&mut admin, key, &user).await?;
         // The schemas the admin account owns, and `public` (owned by `pg_database_owner`).
@@ -1102,17 +1149,6 @@ async fn grant_in(key: &TenantKey, database: &str, group: &str) -> laravel::Resu
              ALTER DEFAULT PRIVILEGES GRANT USAGE, SELECT ON SEQUENCES TO \"{group}\"; {}",
             database_grants(database, group)
         );
-        let logins = admin
-            .existing(&[&format!("{group}_1"), &format!("{group}_2")])
-            .await?;
-        if !logins.is_empty() {
-            let logins: Vec<&str> = logins.iter().map(String::as_str).collect();
-            let _ = write!(
-                sql,
-                "; REVOKE TEMPORARY ON DATABASE \"{database}\" FROM {}",
-                quoted(&logins)
-            );
-        }
         for schema in &schemas {
             let _ = write!(sql, "; GRANT USAGE ON SCHEMA {schema} TO \"{group}\"");
         }
