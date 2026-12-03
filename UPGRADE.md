@@ -4,6 +4,7 @@
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.1.0-beta.9 | `=0.1.5` |
 | 0.1.0-beta.8 | `=0.1.5` |
 | 0.1.0-beta.7 | `=0.1.5` |
 | 0.1.0-beta.6 | `=0.1.5` |
@@ -12,6 +13,25 @@
 | 0.1.0-beta.3 | `=0.1.4` |
 | 0.1.0-beta.2 | `=0.1.4` |
 | 0.1.0-beta.1 | `=0.1.4` |
+
+## Upgrading to 0.1.0-beta.9
+
+It still pins `laravel-rust` `=0.1.5`:
+
+```toml
+laravel-rust-tenancy = "0.1.0-beta.9"
+```
+
+**Run `migrate` after upgrading if you use either of these**, because each adds a central table or column the package reads:
+
+- **The default tenant model** (`default-tenant` feature): `default_tenant::migrations()` gains a migration that adds the `primary_domain` column to `tenants`. `TenantRecord` reads it, so run `migrate` before the new version serves requests.
+- **Resource syncing (experimental)**: register `syncing::migrations()` and run `migrate` to create the central `tenant_resources` table, which records which tenants hold a copy of which central row. Nothing uses it until you do.
+
+Also check:
+
+- **A new console command is registered**: `tenants:sync`. An application command with that name now clashes with the package's.
+- **New `TenancyError` variants:** `DomainNotAttached` (`422`), `SyncInTenantScope` (`500`), `SyncedResourceNotFound` (`404`) and `NoSuchTenant` (`404`). The enum is `#[non_exhaustive]`, so existing matches keep compiling.
+- **`QueryResolver`'s docs now say plainly** that its parameter is chosen by whoever makes the request, so it must not be the only thing deciding which tenant an authenticated user reaches. It was always opt-in, and nothing changed in its behaviour.
 
 ## Upgrading to 0.1.0-beta.8
 

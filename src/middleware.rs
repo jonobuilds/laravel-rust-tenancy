@@ -406,3 +406,177 @@ impl Middleware for BindSessionToTenant {
         Ok(next.run(request).await)
     }
 }
+
+/// Gives each tenant its own session cookie, so one browser keeps a separate session for each
+/// tenant instead of one session that [`BindSessionToTenant`] refuses on every other tenant.
+///
+/// The framework's session cookie has one name for every request, set in the configuration.
+/// Under one host or a shared `SESSION_DOMAIN`, as with path, header or query tenancy, or
+/// subdomains with a cookie domain covering them all, every tenant then reads and overwrites the
+/// same cookie. This middleware renames it per tenant on the way in and out: tenant `acme`'s
+/// browser holds `{cookie}_acme`, which the rest of the stack sees under the configured name. It
+/// does the same for `XSRF-TOKEN`, and for any cookie added with [`also`](Self::also).
+///
+/// Add it to the start of the `web` group, so it runs before `EncryptCookies` and `StartSession`,
+/// with the resolver and finder your tenant routes use:
+///
+/// ```no_run
+/// use laravel::Application;
+/// use laravel_rust_tenancy::middleware::ScopeSessionCookies;
+/// use laravel_rust_tenancy::resolvers::{PathResolver, find_with};
+/// use laravel_rust_tenancy::{Tenant, TenantKey};
+///
+/// #[derive(Clone)]
+/// struct Team(String);
+///
+/// impl Tenant for Team {
+///     fn tenant_key(&self) -> String { self.0.clone() }
+/// }
+///
+/// let teams = find_with(|key: TenantKey| async move { Ok(Some(Team(key.into()))) });
+///
+/// Application::configure().with_middleware(move |middleware, _config| {
+///     middleware.web(|web| {
+///         web.prepend(ScopeSessionCookies::new(PathResolver, teams));
+///     });
+/// });
+/// ```
+///
+/// - On a request the resolver gives the key of a tenant the finder knows, `{cookie}_{key}` is passed on as
+///   `{cookie}`, and a `{cookie}` the browser sent unscoped is dropped, so a central session
+///   never reaches a tenant's routes. The response's `{cookie}` is sent back as `{cookie}_{key}`.
+/// - On a request with no tenant key, an invalid one, or one no tenant has, nothing is renamed:
+///   central routes keep the configured names, and never see a tenant's cookies. With
+///   [`PathResolver`](crate::resolvers::PathResolver), central paths such as `/login` read as
+///   keys, and the finder is what keeps them central.
+/// - The cookies stay encrypted under the configured name, so the framework is unchanged. It
+///   **doesn't replace [`BindSessionToTenant`]**: a browser could send one tenant's cookie under
+///   another's name, and the binding still refuses it.
+///
+/// The resolver and finder run again here, before the session starts, as well as in
+/// [`InitializeTenancy`]. A resolver or finder that fails fails the request.
+#[derive(Debug, Clone)]
+pub struct ScopeSessionCookies<R, F> {
+    resolver: R,
+    finder: F,
+    names: Vec<String>,
+}
+
+impl<R: TenantResolver, F: TenantFinder> ScopeSessionCookies<R, F> {
+    /// Scope the session cookie and `XSRF-TOKEN` by the key `resolver` gives, for tenants
+    /// `finder` knows.
+    pub fn new(resolver: R, finder: F) -> Self {
+        Self {
+            resolver,
+            finder,
+            names: vec!["XSRF-TOKEN".to_owned()],
+        }
+    }
+
+    /// Scope the cookie `name` too.
+    #[must_use]
+    pub fn also(mut self, name: impl Into<String>) -> Self {
+        self.names.push(name.into());
+        self
+    }
+}
+
+impl<R: TenantResolver, F: TenantFinder> Middleware for ScopeSessionCookies<R, F> {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let key = self
+            .resolver
+            .resolve(&request)
+            .await?
+            .and_then(|key| TenantKey::parse(key).ok());
+        let known = match &key {
+            Some(key) => crate::resolvers::find_exact(&self.finder, key)
+                .await?
+                .is_some(),
+            None => false,
+        };
+        let (Some(key), true) = (key, known) else {
+            return Ok(next.run(request).await);
+        };
+        let mut names = vec![laravel::config().session.cookie.clone()];
+        names.extend(self.names.iter().cloned());
+
+        let mut http = request.into_http();
+        scope_request_cookies(http.headers_mut(), &names, key.as_str());
+        let mut response = next.run(Request::from_http(http)).await;
+        scope_response_cookies(response.headers_mut(), &names, key.as_str());
+        Ok(response)
+    }
+}
+
+/// `{name}_{key}`: a scoped cookie's name.
+fn scoped(name: &str, key: &str) -> String {
+    format!("{name}_{key}")
+}
+
+/// Pass each `{name}_{key}` cookie on as `{name}`, and drop each unscoped `{name}`.
+fn scope_request_cookies(
+    headers: &mut laravel::http::header::HeaderMap,
+    names: &[String],
+    key: &str,
+) {
+    let mut kept = Vec::new();
+    for value in headers.get_all(laravel::http::header::COOKIE) {
+        let Ok(value) = value.to_str() else {
+            continue;
+        };
+        for pair in value.split(';') {
+            let pair = pair.trim();
+            if pair.is_empty() {
+                continue;
+            }
+            let name = pair.split_once('=').map_or(pair, |(name, _)| name);
+            if names.iter().any(|scoped_name| scoped_name == name) {
+                continue;
+            }
+            match names.iter().find(|base| scoped(base, key) == name) {
+                Some(base) => {
+                    let value = pair.split_once('=').map_or("", |(_, value)| value);
+                    kept.push(format!("{base}={value}"));
+                }
+                None => kept.push(pair.to_owned()),
+            }
+        }
+    }
+    headers.remove(laravel::http::header::COOKIE);
+    if !kept.is_empty()
+        && let Ok(value) = laravel::http::header::HeaderValue::try_from(kept.join("; "))
+    {
+        headers.insert(laravel::http::header::COOKIE, value);
+    }
+}
+
+/// Send each `Set-Cookie` for `{name}` as `{name}_{key}`.
+fn scope_response_cookies(
+    headers: &mut laravel::http::header::HeaderMap,
+    names: &[String],
+    key: &str,
+) {
+    let cookies: Vec<laravel::http::header::HeaderValue> = headers
+        .get_all(laravel::http::header::SET_COOKIE)
+        .iter()
+        .cloned()
+        .collect();
+    if cookies.is_empty() {
+        return;
+    }
+    headers.remove(laravel::http::header::SET_COOKIE);
+    for cookie in cookies {
+        let renamed = cookie.to_str().ok().and_then(|text| {
+            let (name, rest) = text.split_once('=')?;
+            let name = name.trim();
+            names
+                .iter()
+                .any(|base| base == name)
+                .then(|| format!("{}={rest}", scoped(name, key)))
+        });
+        let value = renamed
+            .and_then(|text| laravel::http::header::HeaderValue::try_from(text).ok())
+            .unwrap_or(cookie);
+        headers.append(laravel::http::header::SET_COOKIE, value);
+    }
+}

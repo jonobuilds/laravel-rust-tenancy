@@ -1,0 +1,543 @@
+//! Resource syncing: a central row copied into the tenants that use it, and kept up to date.
+//!
+//! **Experimental.** It writes into every tenant that holds a copy, and has not had an
+//! independent review. Its API may change in a later beta.
+//!
+//! An application with central accounts that also need a row in each tenant they belong to,
+//! such as a user who signs in centrally and appears in each team's own `users` table,
+//! implements [`SyncedResource`] for that row. The central row is the source of truth:
+//!
+//! - [`attach`] records that a tenant holds a copy of the central row and writes the copy.
+//! - [`push`] writes the central row into every tenant that holds a copy, after the central row
+//!   changes. When the central row is gone, it deletes the copies instead.
+//! - [`detach`] deletes one tenant's copy and forgets that the tenant holds one.
+//! - `tenants:sync` pushes every recorded copy again, for every resource registered with
+//!   [`SyncedResources`]: after a failed push, or to repair copies changed in a tenant.
+//!
+//! Which tenants hold which rows is recorded centrally, in the `tenant_resources` table that
+//! [`migrations`] creates. Each copy is written by the application's own
+//! [`save_copy`](SyncedResource::save_copy), **inside the tenant's scope**, as a request for the
+//! tenant would write it: to the tenant's database in database-per-tenant mode, and through the
+//! tenant model's checks in single-database mode. The functions here run from central code only,
+//! and refuse to run inside a tenant scope.
+//!
+//! Syncing goes one way, from the central row to the copies. A copy changed in a tenant is
+//! overwritten by the next push: a tenant can't change the central row, which other tenants see.
+//!
+//! ```no_run
+//! use laravel::model::model;
+//! use laravel_rust_tenancy::models::TenantModel as _;
+//! use laravel_rust_tenancy::syncing::SyncedResource;
+//!
+//! /// The central account.
+//! #[model(table = "accounts")]
+//! pub struct Account { pub id: i64, pub global_id: String, pub name: String, pub email: String }
+//!
+//! /// Each tenant's copy.
+//! #[model(table = "members")]
+//! pub struct Member { pub id: i64, pub global_id: String, pub name: String, pub email: String }
+//! laravel_rust_tenancy::tenant_model!(Member);
+//!
+//! struct Accounts;
+//!
+//! impl SyncedResource for Accounts {
+//!     const NAME: &'static str = "accounts";
+//!     type Row = Account;
+//!
+//!     async fn find(global_id: &str) -> laravel::Result<Option<Account>> {
+//!         Account::query().filter(Account::global_id.eq(global_id.to_owned())).first().await
+//!     }
+//!
+//!     async fn save_copy(account: &Account) -> laravel::Result<()> {
+//!         let existing = Member::for_tenant()?
+//!             .filter(Member::global_id.eq(account.global_id.clone()))
+//!             .first()
+//!             .await?;
+//!         match existing {
+//!             Some(mut member) => {
+//!                 member.update().name(account.name.clone()).email(account.email.clone()).await?;
+//!             }
+//!             None => {
+//!                 Member::create()
+//!                     .global_id(account.global_id.clone())
+//!                     .name(account.name.clone())
+//!                     .email(account.email.clone())
+//!                     .await?;
+//!             }
+//!         }
+//!         Ok(())
+//!     }
+//!
+//!     async fn delete_copy(global_id: &str) -> laravel::Result<()> {
+//!         Member::for_tenant()?.filter(Member::global_id.eq(global_id.to_owned())).delete().await?;
+//!         Ok(())
+//!     }
+//! }
+//! ```
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
+
+use laravel::console::{Console, clap, command};
+use laravel::container::Inject;
+use laravel::model::model;
+use laravel::time::Timestamp;
+
+use crate::{TenancyError, TenantKey, TenantResults, Tenants, tenancy};
+
+/// A central row that tenants hold copies of. See the [module](self) documentation.
+pub trait SyncedResource: Send + Sync + 'static {
+    /// The resource's name, recorded in `tenant_resources`: at most 64 bytes, and unique among
+    /// the application's synced resources. Changing it orphans the recorded copies.
+    const NAME: &'static str;
+
+    /// The central row, as [`find`](Self::find) reads it.
+    type Row: Send + Sync + 'static;
+
+    /// Read the central row with this global id, or `None` when there's none. Runs on the
+    /// central connection, outside any tenant scope.
+    fn find(global_id: &str) -> impl Future<Output = laravel::Result<Option<Self::Row>>> + Send;
+
+    /// Create or update the current tenant's copy of `row`. Runs inside the tenant's scope.
+    fn save_copy(row: &Self::Row) -> impl Future<Output = laravel::Result<()>> + Send;
+
+    /// Delete the current tenant's copy of the row with this global id, if it has one. Runs
+    /// inside the tenant's scope.
+    fn delete_copy(global_id: &str) -> impl Future<Output = laravel::Result<()>> + Send;
+}
+
+/// The migration that creates the central `tenant_resources` table.
+#[must_use]
+pub fn migrations() -> laravel::db::Migrations {
+    laravel::db::migrations!("src/syncing/migrations")
+}
+
+/// A row of `tenant_resources`: the tenant `tenant_key` holds a copy of the central row
+/// `global_id` of the resource `resource`.
+#[model(table = "tenant_resources")]
+pub struct TenantResource {
+    /// The row's id.
+    pub id: i64,
+    /// The resource's [`NAME`](SyncedResource::NAME).
+    pub resource: String,
+    /// The central row's global id.
+    pub global_id: String,
+    /// The tenant holding the copy.
+    pub tenant_key: String,
+    /// When the copy was first recorded.
+    pub created_at: Option<Timestamp>,
+    /// When the row was last updated.
+    pub updated_at: Option<Timestamp>,
+}
+
+/// Refuse to run inside a tenant scope: these functions choose their tenants themselves, and
+/// tenant code mustn't write into other tenants.
+fn central_only() -> laravel::Result<()> {
+    match tenancy::current_key() {
+        Some(scope) => Err(TenancyError::SyncInTenantScope { scope }.into_error()),
+        None => Ok(()),
+    }
+}
+
+/// Check a global id before it's stored or compared.
+fn check_global_id(global_id: &str) -> laravel::Result<()> {
+    if global_id.is_empty() || global_id.len() > 191 || global_id.chars().any(char::is_control) {
+        return Err(laravel::Error::msg(
+            "a synced resource's global id must be 1 to 191 bytes, with no control characters",
+        ));
+    }
+    Ok(())
+}
+
+/// The tenants recorded as holding a copy of `R`'s row `global_id`, in key order.
+///
+/// # Errors
+///
+/// [`TenancyError::SyncInTenantScope`] inside a tenant scope, or the query's error.
+pub async fn tenants_of<R: SyncedResource>(global_id: &str) -> laravel::Result<Vec<TenantKey>> {
+    central_only()?;
+    check_global_id(global_id)?;
+    let rows = recorded(R::NAME, Some(global_id), None).await?;
+    let mut keys = rows
+        .into_iter()
+        .map(|row| TenantKey::parse(&row.tenant_key))
+        .collect::<laravel::Result<Vec<_>>>()?;
+    keys.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    keys.dedup();
+    Ok(keys)
+}
+
+/// Record that the tenant `key` holds a copy of `R`'s row `global_id`, then write the copy in the
+/// tenant's scope. Attaching a tenant that already holds a copy writes it again.
+///
+/// The record comes first: if writing the copy fails, `tenants:sync` or another `attach` retries
+/// it.
+///
+/// # Errors
+///
+/// [`TenancyError::SyncInTenantScope`] inside a tenant scope,
+/// [`TenancyError::InvalidKey`] for an invalid key, [`TenancyError::NoSuchTenant`] when the
+/// directory doesn't know the tenant, [`TenancyError::SyncedResourceNotFound`] when there's no
+/// central row, or the error of writing the record or the copy.
+pub async fn attach<R: SyncedResource>(
+    tenants: &Tenants,
+    global_id: &str,
+    key: &str,
+) -> laravel::Result<()> {
+    central_only()?;
+    check_global_id(global_id)?;
+    let key = TenantKey::parse(key)?;
+    let Some(entry) = tenants.find(&key).await? else {
+        return Err(TenancyError::NoSuchTenant {
+            key: key.to_string(),
+        }
+        .into_error());
+    };
+    let Some(row) = central_row::<R>(global_id).await? else {
+        return Err(TenancyError::SyncedResourceNotFound {
+            resource: R::NAME.to_owned(),
+            global_id: global_id.to_owned(),
+        }
+        .into_error());
+    };
+    record(R::NAME, global_id, &key).await?;
+    entry.run(async { R::save_copy(&row).await }).await
+}
+
+/// Delete the tenant `key`'s copy of `R`'s row `global_id` in the tenant's scope, then forget
+/// that the tenant holds one. Returns whether a copy was recorded.
+///
+/// The copy goes first: if deleting it fails, the record stays, and `detach` can be retried. A
+/// tenant the directory no longer knows has no copy to delete, so only its record goes.
+///
+/// # Errors
+///
+/// [`TenancyError::SyncInTenantScope`] inside a tenant scope, [`TenancyError::InvalidKey`] for
+/// an invalid key, or the error of deleting the copy or the record.
+pub async fn detach<R: SyncedResource>(
+    tenants: &Tenants,
+    global_id: &str,
+    key: &str,
+) -> laravel::Result<bool> {
+    central_only()?;
+    check_global_id(global_id)?;
+    let key = TenantKey::parse(key)?;
+    if let Some(entry) = tenants.find(&key).await? {
+        let id = global_id.to_owned();
+        entry.run(async move { R::delete_copy(&id).await }).await?;
+    }
+    forget(R::NAME, Some(global_id), Some(&key)).await
+}
+
+/// Write `R`'s row `global_id` into every tenant recorded as holding a copy, each in its own
+/// scope, one tenant at a time. Call it after the central row changes.
+///
+/// When the central row is gone, each tenant's copy is deleted instead, and the record of each
+/// copy deleted goes too: call it after deleting the central row.
+///
+/// One tenant's failure doesn't stop the others: each tenant's result is in the returned
+/// [`TenantResults`], in key order. A recorded tenant the directory no longer knows fails with
+/// [`TenancyError::NoSuchTenant`]; [`forget_tenant`] removes its records.
+///
+/// # Errors
+///
+/// [`TenancyError::SyncInTenantScope`] inside a tenant scope, or the error of reading the
+/// central row or the records. Tenants' own errors are in the results.
+pub async fn push<R: SyncedResource>(
+    tenants: &Tenants,
+    global_id: &str,
+) -> laravel::Result<TenantResults> {
+    central_only()?;
+    check_global_id(global_id)?;
+    let keys = tenants_of::<R>(global_id).await?;
+    push_to::<R>(tenants, global_id, keys).await
+}
+
+/// [`push`] to `keys` only.
+async fn push_to<R: SyncedResource>(
+    tenants: &Tenants,
+    global_id: &str,
+    keys: Vec<TenantKey>,
+) -> laravel::Result<TenantResults> {
+    let row = central_row::<R>(global_id).await?;
+    let mut results = Vec::with_capacity(keys.len());
+    for key in keys {
+        let result = push_one::<R>(tenants, global_id, row.as_ref(), &key).await;
+        results.push((key, result));
+    }
+    Ok(TenantResults::from_results(results))
+}
+
+/// Write `row` into the tenant `key`, or delete its copy and record when `row` is `None`.
+async fn push_one<R: SyncedResource>(
+    tenants: &Tenants,
+    global_id: &str,
+    row: Option<&R::Row>,
+    key: &TenantKey,
+) -> laravel::Result<()> {
+    let Some(entry) = tenants.find(key).await? else {
+        return Err(TenancyError::NoSuchTenant {
+            key: key.to_string(),
+        }
+        .into_error());
+    };
+    if let Some(row) = row {
+        return entry.run(async { R::save_copy(row).await }).await;
+    }
+    let id = global_id.to_owned();
+    entry.run(async move { R::delete_copy(&id).await }).await?;
+    forget(R::NAME, Some(global_id), Some(key)).await.map(drop)
+}
+
+/// Forget every copy recorded for the tenant `key`, of every resource, without touching the
+/// tenant's data. Call it when the tenant is deleted. Returns how many records went.
+///
+/// # Errors
+///
+/// [`TenancyError::SyncInTenantScope`] inside a tenant scope, [`TenancyError::InvalidKey`] for
+/// an invalid key, or the delete's error.
+pub async fn forget_tenant(key: &str) -> laravel::Result<u64> {
+    central_only()?;
+    let key = TenantKey::parse(key)?;
+    let rows = recorded_for_tenant(&key).await?;
+    let ids: Vec<i64> = rows.into_iter().map(|row| row.id).collect();
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    Box::pin(tenancy::central(async move {
+        TenantResource::query()
+            .filter(TenantResource::id.is_in(ids))
+            .delete()
+            .await
+    }))
+    .await
+}
+
+/// Read `R`'s central row outside any scope.
+async fn central_row<R: SyncedResource>(global_id: &str) -> laravel::Result<Option<R::Row>> {
+    let id = global_id.to_owned();
+    Box::pin(tenancy::central(async move { R::find(&id).await })).await
+}
+
+/// The records of `resource`, optionally for one global id and one tenant, compared byte for
+/// byte whatever the columns' collation.
+async fn recorded(
+    resource: &str,
+    global_id: Option<&str>,
+    key: Option<&TenantKey>,
+) -> laravel::Result<Vec<TenantResource>> {
+    let (wanted_resource, wanted_id, wanted_key) = (
+        resource.to_owned(),
+        global_id.map(str::to_owned),
+        key.map(ToString::to_string),
+    );
+    let mut rows = Box::pin(tenancy::central(async move {
+        let mut query =
+            TenantResource::query().filter(TenantResource::resource.eq(wanted_resource));
+        if let Some(id) = wanted_id {
+            query = query.filter(TenantResource::global_id.eq(id));
+        }
+        if let Some(key) = wanted_key {
+            query = query.filter(TenantResource::tenant_key.eq(key));
+        }
+        query.get().await
+    }))
+    .await?;
+    rows.retain(|row| {
+        row.resource == resource
+            && global_id.is_none_or(|id| row.global_id == id)
+            && key.is_none_or(|key| row.tenant_key == key.as_str())
+    });
+    Ok(rows)
+}
+
+/// Every record of the tenant `key`, byte for byte.
+async fn recorded_for_tenant(key: &TenantKey) -> laravel::Result<Vec<TenantResource>> {
+    let wanted = key.to_string();
+    let mut rows = Box::pin(tenancy::central(async move {
+        TenantResource::query()
+            .filter(TenantResource::tenant_key.eq(wanted))
+            .get()
+            .await
+    }))
+    .await?;
+    rows.retain(|row| row.tenant_key == key.as_str());
+    Ok(rows)
+}
+
+/// Record a copy, unless it's recorded already.
+async fn record(resource: &str, global_id: &str, key: &TenantKey) -> laravel::Result<()> {
+    if !recorded(resource, Some(global_id), Some(key))
+        .await?
+        .is_empty()
+    {
+        return Ok(());
+    }
+    let (new_resource, new_id, new_key) =
+        (resource.to_owned(), global_id.to_owned(), key.to_string());
+    let created = Box::pin(tenancy::central(async move {
+        TenantResource::create()
+            .resource(new_resource)
+            .global_id(new_id)
+            .tenant_key(new_key)
+            .await
+    }))
+    .await;
+    match created {
+        Ok(_) => Ok(()),
+        // Recorded at the same time by another process: the unique index kept one.
+        Err(error) => {
+            if recorded(resource, Some(global_id), Some(key))
+                .await?
+                .is_empty()
+            {
+                Err(error)
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Delete the matching records. Returns whether any went.
+async fn forget(
+    resource: &str,
+    global_id: Option<&str>,
+    key: Option<&TenantKey>,
+) -> laravel::Result<bool> {
+    let ids: Vec<i64> = recorded(resource, global_id, key)
+        .await?
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+    if ids.is_empty() {
+        return Ok(false);
+    }
+    Box::pin(tenancy::central(async move {
+        TenantResource::query()
+            .filter(TenantResource::id.is_in(ids))
+            .delete()
+            .await
+    }))
+    .await
+    .map(|deleted| deleted > 0)
+}
+
+/// A boxed future that may borrow.
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Pushes one resource's row to some tenants.
+type PushFn = for<'a> fn(
+    &'a Tenants,
+    String,
+    Vec<TenantKey>,
+) -> BoxFuture<'a, laravel::Result<TenantResults>>;
+
+/// The synced resources `tenants:sync` pushes. Register it as a service:
+///
+/// ```ignore
+/// app.instance(SyncedResources::new().add::<Accounts>());
+/// ```
+#[derive(Default)]
+pub struct SyncedResources {
+    resources: BTreeMap<&'static str, PushFn>,
+}
+
+impl std::fmt::Debug for SyncedResources {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.resources.keys()).finish()
+    }
+}
+
+impl SyncedResources {
+    /// No resources.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Let `tenants:sync` push `R`, under its [`NAME`](SyncedResource::NAME).
+    #[must_use]
+    pub fn add<R: SyncedResource>(mut self) -> Self {
+        self.resources.insert(R::NAME, |tenants, global_id, keys| {
+            Box::pin(async move { push_to::<R>(tenants, &global_id, keys).await })
+        });
+        self
+    }
+
+    /// The registered resources' names, in order.
+    pub fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.resources.keys().copied()
+    }
+}
+
+/// Experimental: push every recorded copy of the registered synced resources again.
+/// It writes into every tenant that holds a copy, and has not had an independent review.
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:sync")]
+pub struct SyncTenants {
+    /// Only this resource, by name. Repeat it for several. Every registered resource without it.
+    #[arg(long = "resource", value_name = "NAME")]
+    resources: Vec<String>,
+    /// Only this tenant's copies, by key. Repeat it for several. Every tenant without it.
+    #[arg(long = "tenant", value_name = "KEY")]
+    tenants: Vec<String>,
+}
+
+#[command]
+impl SyncTenants {
+    async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
+        let Ok(registry) = laravel::resolve::<SyncedResources>().await else {
+            console.error(
+                "No synced resources are registered. Register a `SyncedResources` service with the resources `tenants:sync` may push.",
+            );
+            return Ok(1);
+        };
+        for name in &self.resources {
+            if !registry.resources.contains_key(name.as_str()) {
+                console.error(format!(
+                    "`{name}` isn't registered with `SyncedResources`. Registered: {}",
+                    registry.names().collect::<Vec<_>>().join(", ")
+                ));
+                return Ok(1);
+            }
+        }
+        // Every key is checked before any tenant is written.
+        let only = self
+            .tenants
+            .iter()
+            .map(TenantKey::parse)
+            .collect::<laravel::Result<Vec<_>>>()?;
+
+        let (mut synced, mut failed) = (0_usize, 0_usize);
+        for (name, push) in &registry.resources {
+            if !self.resources.is_empty() && !self.resources.iter().any(|wanted| wanted == name) {
+                continue;
+            }
+            // Each global id's tenants, in order.
+            let mut copies: BTreeMap<String, Vec<TenantKey>> = BTreeMap::new();
+            for row in recorded(name, None, None).await? {
+                let key = TenantKey::parse(&row.tenant_key)?;
+                if only.is_empty() || only.contains(&key) {
+                    copies.entry(row.global_id).or_default().push(key);
+                }
+            }
+            for (global_id, mut keys) in copies {
+                keys.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+                keys.dedup();
+                for (key, result) in push(&tenants, global_id.clone(), keys).await? {
+                    match result {
+                        Ok(()) => synced += 1,
+                        Err(error) => {
+                            failed += 1;
+                            console.error(format!("{name} {global_id} -> {key}: {error}"));
+                        }
+                    }
+                }
+            }
+        }
+        console.error(format!("Synced {synced} copies, {failed} failed."));
+        Ok(u8::from(failed > 0))
+    }
+}

@@ -77,6 +77,7 @@ pub mod signed;
 mod single_guard;
 mod sql;
 pub mod storage;
+pub mod syncing;
 pub mod tenancy;
 mod tenant;
 pub mod tenant_commands;

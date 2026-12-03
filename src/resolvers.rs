@@ -792,9 +792,13 @@ impl TenantResolver for HeaderResolver {
 /// Resolves the tenant from a query parameter of the request's URL, `tenant` by default:
 /// `/projects?tenant=acme` is tenant `acme`.
 ///
-/// Like [`HeaderResolver`], it reads what the client sends: authorise access to the tenant
-/// separately. Unlike a header, the parameter is part of the URL, so Laravel's URL signature
-/// covers it.
+/// **The parameter is chosen by whoever makes the request**, so it must never be the only thing
+/// deciding which tenant an authenticated user reaches: check that the user belongs to the tenant
+/// it names, for example with
+/// [`EnsureUserBelongsToTenant`](crate::auth::EnsureUserBelongsToTenant). It is opt-in:
+/// nothing in the package uses it unless you pass it to
+/// [`InitializeTenancy`](crate::middleware::InitializeTenancy). Unlike a header, the parameter
+/// is part of the URL, so Laravel's URL signature covers it.
 ///
 /// It reads the parameter exactly as the URL carries it. The name must match byte for byte, and
 /// the value isn't percent-decoded (`%61cme` and `ac+me` aren't valid keys, so they leave the
