@@ -454,6 +454,25 @@ async fn a_tenant_lives_on_its_server_with_its_own_account(app: Application) {
         assert!(user.starts_with("tenancy_test_u"), "connected as {user}");
         assert_eq!(count, "1");
 
+        // PostgreSQL's own routines stay callable by the tenant. CI registers the second server
+        // with its bootstrap superuser, which owns every built-in routine: the grant run's sweep
+        // of the admin account's routines must leave those alone.
+        if driver() == TestDriver::Postgres {
+            let denied = tenancy::run(&placed(&key), async {
+                support::scalar(
+                    "SELECT count(*)::text FROM unnest(ARRAY[ \
+                     'pg_catalog.text(name)', 'pg_catalog.lower(text)', 'pg_catalog.now()', \
+                     'pg_catalog.current_database()', 'pg_catalog.length(text)', \
+                     'information_schema._pg_truetypid(pg_attribute,pg_type)' \
+                     ]) AS f(name) WHERE NOT has_function_privilege(f.name, 'EXECUTE')",
+                )
+                .await
+            })
+            .await
+            .unwrap();
+            assert_eq!(denied, "0", "built-in routines the tenant can't execute");
+        }
+
         let (code, out) = run(&app, "tenants:list").await;
         assert_eq!(code, 0, "{out}");
         assert!(out.contains("second"), "{out}");

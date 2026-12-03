@@ -582,13 +582,20 @@ impl Admin {
     }
 
     /// The routines the admin account `user` owns in any schema whose access list is unset
-    /// (so `PUBLIC` may execute them) or names `PUBLIC` for `EXECUTE`, an extension's left out
-    /// (an extension's objects are its own business), with their argument types.
+    /// (so `PUBLIC` may execute them) or names `PUBLIC` for `EXECUTE`, with their argument types.
+    /// Left out: an extension's (its objects are its own business), and PostgreSQL's own. When
+    /// the admin account is the bootstrap superuser it owns every built-in routine, and taking
+    /// `EXECUTE` on those from `PUBLIC` would break every other role in the database: they are
+    /// the ones `initdb` made (an OID below `FirstNormalObjectId`, 16384) and those in
+    /// `pg_catalog`, the other `pg_` schemas and `information_schema`.
     async fn public_routine_names(&mut self, user: &str) -> laravel::Result<Vec<String>> {
         self.texts(
             concat!(
                 "SELECT p.oid::regprocedure::text FROM pg_catalog.pg_proc p \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
                  WHERE p.proowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1) \
+                 AND p.oid >= 16384 \
+                 AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema' \
                  AND (p.proacl IS NULL OR EXISTS (SELECT 1 FROM aclexplode(p.proacl) a \
                  WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE')) AND ",
                 not_extension_member!("pg_catalog.pg_proc", "p.oid"),

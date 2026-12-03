@@ -7,7 +7,7 @@ What's planned, and the [known limits](/project/known-limits) each step closes. 
 Done on the next release's branch (the follow-ups to the seventh review's verification, each with a test in `tests/review7_followups.rs`):
 
 - **Done: `TEMPORARY` revoked on every path.** A migration run that fails, and one that refuses a tenant for an unpinned `SECURITY DEFINER` routine, revoke `TEMPORARY` from the tenant's group and login roles first, as a successful run does.
-- **Done: routines whose access list is unset.** Every grant run takes `EXECUTE` from `PUBLIC` on each routine the admin account owns whose access list is unset or grants `PUBLIC`, in any schema, so a routine a superuser hands the admin account is covered.
+- **Done: routines whose access list is unset.** Every grant run takes `EXECUTE` from `PUBLIC` on each routine the admin account owns whose access list is unset or grants `PUBLIC`, in any schema, so a routine a superuser hands the admin account is covered. PostgreSQL's built-in routines and extensions' are left alone.
 - **Done (it already held): a routine that loses its pin loses the tenant's grant.** `tenants:migrate` runs the check with nothing pending too; the test shows the run fails naming the routine and the tenant's `EXECUTE` is gone.
 
 Also done on the next release's branch:
