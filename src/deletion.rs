@@ -442,8 +442,10 @@ async fn delete_one(
     if mode == Mode::Database
         && let Some(entry) = tenants.find(key).await?
     {
+        // On the tenant's server: the default one, or the registered server it names.
         let report = Box::pin(crate::provisioning::deprovision(
             key,
+            entry.database_server(),
             entry.connection_name(),
             "tenants:delete-due",
             Some(tenants),

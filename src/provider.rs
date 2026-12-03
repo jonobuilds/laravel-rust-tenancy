@@ -87,6 +87,11 @@ impl ServiceProvider for TenancyServiceProvider {
             .add::<crate::commands::CreatePendingDatabases>()
             .add::<crate::commands::ClearPendingDatabases>()
             .add::<crate::commands::ListPendingDatabases>()
+            .add::<crate::commands::AddDatabaseServer>()
+            .add::<crate::commands::ListDatabaseServers>()
+            .add::<crate::commands::CheckDatabaseServers>()
+            .add::<crate::commands::TrustDatabaseServer>()
+            .add::<crate::commands::RemoveDatabaseServer>()
             .add::<crate::commands::Doctor>()
             .add::<crate::backup::BackupTenants>()
             .add::<crate::backup::RestoreTenant>();

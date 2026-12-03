@@ -276,6 +276,14 @@ mod any {
 
         /// Rename the pending database `from` to the tenant database `to`: see
         /// [`for_pending`](Self::for_pending).
+        #[cfg_attr(
+            not(any(feature = "postgres", feature = "sqlite")),
+            allow(
+                clippy::unused_async,
+                clippy::unused_async_trait_impl,
+                reason = "a build without PostgreSQL or SQLite has no rename to wait for"
+            )
+        )]
         pub(crate) async fn rename_pending(&self, from: &str, to: &str) -> laravel::Result<()> {
             match self {
                 #[cfg(feature = "postgres")]

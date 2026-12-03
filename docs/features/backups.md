@@ -59,6 +59,10 @@ If loading fails, the tenant's database is left empty or partly restored. Reques
 
 With `tenant_database_users` on, `tenants:restore` refuses to run. Those are [a user per tenant on MySQL](/database/mysql#a-mysql-user-per-tenant) and [a role per tenant on PostgreSQL](/database/postgresql#a-postgresql-role-per-tenant). A restored database has to be granted to the tenant's own account under the tenant's lock, and the restore doesn't do that yet. `tenants:backup` works with them.
 
+## Tenants on a registered server
+
+A tenant on a [registered database server](/database/database-servers) is backed up from that server, logging in as its admin account, with the TLS the server requires. Every tenant on a registered server has its own account there, so `tenants:restore` refuses it, whatever `tenant_database_users` says. The exception is a server registered with `--insecure-shared-admin-account`.
+
 ## The client tools
 
 PostgreSQL needs `pg_dump` and `pg_restore`. MySQL needs `mysqldump` and `mysql`. SQLite needs nothing. By default the tools are looked up on the `PATH`. For PostgreSQL, use tools from the server's major version or newer: `pg_dump` refuses a newer server. To use other paths, set `BackupTools` as a configuration section:

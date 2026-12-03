@@ -161,11 +161,15 @@ async fn tenant_migrations() -> laravel::Result<Arc<TenantMigrations>> {
     Ok(laravel::resolve::<TenantMigrations>().await?.into())
 }
 
-/// List tenants with their connection and database.
+/// List tenants with their connection, server and database.
 ///
 /// With `--json`, prints one JSON array on standard output and nothing else there: an object per
-/// tenant with `key`, `connection`, `database` and `database_exists`. In single-database mode a
-/// tenant has no database of its own, so both are `null` (and the table leaves them out).
+/// tenant with `key`, `connection`, `server`, `database`, `database_exists` and `error`. `server`
+/// is the [registered server](crate::servers) the tenant's database is on, or `null` for the
+/// default server. In single-database mode a tenant has no database of its own, so `server`,
+/// `database` and `database_exists` are `null` (and the table leaves them out). Whether a
+/// database exists is checked on the tenant's server; when that fails, `database_exists` is
+/// `null`, `error` says why, the rest are still listed, and the command exits with `1`.
 #[derive(Debug, clap::Parser)]
 #[command(name = "tenants:list")]
 pub struct ListTenants {
@@ -181,58 +185,68 @@ pub struct ListTenants {
 struct ListedTenant {
     key: String,
     connection: String,
+    server: Option<String>,
     database: Option<String>,
     database_exists: Option<bool>,
+    error: Option<String>,
 }
 
 #[command]
 impl ListTenants {
     async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
         let per_tenant = with_config(|config| config.mode)? == Mode::Database;
-        let manager = if per_tenant {
-            Some(AnyDatabaseManager::from_config()?)
-        } else {
-            None
-        };
         let mut targets = Targets::new(&tenants, &self.selection)?;
         let mut listed = Vec::new();
         while let Some(chunk) = targets.next_chunk().await? {
             for tenant in chunk {
-                let (database, database_exists) = match &manager {
-                    Some(manager) => {
-                        let database = database_name(tenant.key())?;
-                        let exists = manager.exists(&database).await?;
-                        (Some(database), Some(exists))
-                    }
-                    None => (None, None),
-                };
-                listed.push(ListedTenant {
+                let mut entry = ListedTenant {
                     key: tenant.key().to_string(),
                     connection: tenant.connection_name().to_owned(),
-                    database,
-                    database_exists,
-                });
+                    server: None,
+                    database: None,
+                    database_exists: None,
+                    error: None,
+                };
+                if per_tenant {
+                    let database = database_name(tenant.key())?;
+                    // On the tenant's server.
+                    let exists =
+                        Box::pin(crate::servers::scoped(tenant.database_server(), async {
+                            AnyDatabaseManager::from_config()?.exists(&database).await
+                        }))
+                        .await
+                        .and_then(std::convert::identity);
+                    match exists {
+                        Ok(exists) => entry.database_exists = Some(exists),
+                        Err(error) => entry.error = Some(error.to_string()),
+                    }
+                    entry.server = tenant.database_server().map(str::to_owned);
+                    entry.database = Some(database);
+                }
+                listed.push(entry);
             }
         }
 
+        let failed = listed.iter().any(|tenant| tenant.error.is_some());
         if self.json {
             console.line(serde_json::to_string(&listed)?);
         } else if listed.is_empty() {
             console.info("No tenants.");
         } else if per_tenant {
             console.table(
-                ["Tenant", "Connection", "Database", "Exists"],
+                ["Tenant", "Connection", "Server", "Database", "Exists"],
                 listed.into_iter().map(|tenant| {
+                    let exists = match (tenant.database_exists, tenant.error) {
+                        (_, Some(error)) => format!("unknown: {error}"),
+                        (Some(true), None) => "yes".to_owned(),
+                        _ => "no".to_owned(),
+                    };
                     [
                         tenant.key,
                         tenant.connection,
+                        tenant.server.unwrap_or_else(|| "default".to_owned()),
                         tenant.database.unwrap_or_default(),
-                        if tenant.database_exists == Some(true) {
-                            "yes"
-                        } else {
-                            "no"
-                        }
-                        .to_owned(),
+                        exists,
                     ]
                 }),
             );
@@ -244,7 +258,7 @@ impl ListTenants {
                     .map(|tenant| [tenant.key, tenant.connection]),
             );
         }
-        Ok(0)
+        Ok(u8::from(failed))
     }
 }
 
@@ -745,8 +759,17 @@ impl MigrateFreshTenants {
     }
 }
 
-/// Drop and recreate `tenant`'s database, then provision it.
+/// Drop and recreate `tenant`'s database, then provision it, on the tenant's server.
 async fn fresh(tenant: &TenantEntry, tenants: &Tenants) -> laravel::Result<String> {
+    Box::pin(crate::servers::scoped(
+        tenant.database_server(),
+        Box::pin(fresh_here(tenant, tenants)),
+    ))
+    .await?
+}
+
+/// [`fresh`] inside the tenant's server.
+async fn fresh_here(tenant: &TenantEntry, tenants: &Tenants) -> laravel::Result<String> {
     let config = with_config(Clone::clone)?;
     let database = database_name(tenant.key())?;
     // By name, then as the server sees it.
@@ -772,6 +795,7 @@ async fn fresh(tenant: &TenantEntry, tenants: &Tenants) -> laravel::Result<Strin
         .await?;
         crate::provisioning::drop_database(
             tenant.key(),
+            tenant.database_server(),
             tenant.connection_name(),
             "tenants:migrate-fresh",
             Some(tenants),
@@ -861,7 +885,9 @@ impl TenantDatabaseUsers {
         require_database_mode("tenants:db-users")?;
         let config = with_config(Clone::clone)?;
         let postgres = crate::postgres_roles::enabled(&config);
-        if !postgres && !crate::provisioning::uses_mysql_users(&config)? {
+        // Registered servers have tenant accounts whatever `tenant_database_users` says.
+        let servers = !crate::servers::names_if_set_up().await.is_empty();
+        if !postgres && !crate::provisioning::uses_mysql_users(&config)? && !servers {
             console
                 .error("`tenant_database_users` is off, or tenants aren't on MySQL or PostgreSQL.");
             return Ok(1);
@@ -878,13 +904,13 @@ impl TenantDatabaseUsers {
         while let Some(chunk) = targets.next_chunk().await? {
             for tenant in chunk {
                 let key = tenant.key();
-                let result = if self.dry_run {
-                    self.planned(key, postgres).await
-                } else if postgres {
-                    self.postgres(key).await
-                } else {
-                    self.mysql(key).await
-                };
+                // On the tenant's server, whose admin account makes its accounts.
+                let result = Box::pin(crate::servers::scoped(
+                    tenant.database_server(),
+                    Box::pin(self.one(key, &config)),
+                ))
+                .await
+                .and_then(std::convert::identity);
                 if !self.dry_run {
                     // Register it afresh in this process, with the current password.
                     connections.forget(tenant.connection_name());
@@ -907,6 +933,21 @@ impl TenantDatabaseUsers {
 }
 
 impl TenantDatabaseUsers {
+    /// One tenant, on the server in scope: its accounts, if that server has tenant accounts.
+    async fn one(&self, key: &TenantKey, config: &crate::TenancyConfig) -> laravel::Result<String> {
+        let postgres = crate::postgres_roles::enabled(config);
+        if !postgres && !crate::provisioning::uses_mysql_users(config)? {
+            return Ok("skipped: its server has no tenant accounts".to_owned());
+        }
+        if self.dry_run {
+            self.planned(key, postgres).await
+        } else if postgres {
+            self.postgres(key).await
+        } else {
+            self.mysql(key).await
+        }
+    }
+
     /// The setup step on PostgreSQL: when `PUBLIC` may connect to the central database, revoke
     /// that if the admin account owns it, or else say what its owner should run.
     async fn close_central(&self, console: &mut Console) -> laravel::Result<()> {
@@ -1252,11 +1293,17 @@ impl DropTenantDatabase {
             return Ok(refuse_protected(console));
         }
 
-        // An orphan has no row whose identity to clear.
+        // An orphan has no row whose identity to clear, and is on the default server.
         let owner = tenant.is_some().then_some(&*tenants);
-        let report =
-            crate::provisioning::deprovision(&key, &connection, "tenants:drop-database", owner)
-                .await?;
+        let server = tenant.as_ref().and_then(TenantEntry::database_server);
+        let report = crate::provisioning::deprovision(
+            &key,
+            server,
+            &connection,
+            "tenants:drop-database",
+            owner,
+        )
+        .await?;
         if report.dropped {
             console.success(format!("{key}: {report}"));
         } else {
@@ -1379,6 +1426,7 @@ impl Doctor {
         }
 
         if with_config(|config| config.mode == Mode::Database)? {
+            failed |= Box::pin(report_servers(console, None)).await?;
             failed |= Box::pin(report_orphans(console, self.revoke_admin_memberships)).await?;
             Box::pin(report_pending(console)).await?;
             // A warning, not a failure, in 0.1.0-beta.6.
@@ -1396,6 +1444,31 @@ impl Doctor {
 /// In database-per-tenant mode: list databases under the tenant prefix whose key has no tenant.
 /// Returns whether any was found.
 async fn report_orphans(console: &mut Console, revoke_memberships: bool) -> laravel::Result<bool> {
+    let mut failed = Box::pin(report_orphans_here(console, revoke_memberships)).await?;
+    for server in crate::servers::names_if_set_up().await {
+        console.info(format!("On the server `{server}`:"));
+        match Box::pin(crate::servers::scoped(
+            Some(&server),
+            Box::pin(report_orphans_here(console, revoke_memberships)),
+        ))
+        .await
+        {
+            Ok(result) => failed |= result?,
+            Err(error) => {
+                console.error(format!("The server `{server}` wasn't checked: {error}"));
+                failed = true;
+            }
+        }
+    }
+    Ok(failed)
+}
+
+/// [`report_orphans`] on the current server: the default one, or a registered server in scope.
+/// A database there is a tenant's only when the tenant names this server.
+async fn report_orphans_here(
+    console: &mut Console,
+    revoke_memberships: bool,
+) -> laravel::Result<bool> {
     let tenants = match laravel::container::resolve::<Tenants>().await {
         Ok(tenants) => tenants,
         Err(error) => {
@@ -1415,9 +1488,20 @@ async fn report_orphans(console: &mut Console, revoke_memberships: bool) -> lara
     let check_credentials = postgres || with_config(crate::provisioning::uses_mysql_users)??;
     for database in manager.prefixed_databases().await? {
         let rest = database.get(prefix.len()..).unwrap_or_default();
+        // The server the tenant with this key is on, when it isn't this one.
+        let mut elsewhere = None;
         let (key, owned) = match TenantKey::parse(rest) {
             Ok(key) => {
-                let tenant = tenants.find(&key).await?;
+                let here = crate::servers::current_name();
+                let found = tenants.find(&key).await?;
+                elsewhere = found
+                    .as_ref()
+                    .filter(|tenant| tenant.database_server() != here.as_deref())
+                    .map(|tenant| match tenant.database_server() {
+                        Some(server) => format!("the server `{server}`"),
+                        None => "the default server".to_owned(),
+                    });
+                let tenant = found.filter(|_| elsewhere.is_none());
                 if tenant.as_ref().is_some_and(|tenant| {
                     *tenant.database_identity() == crate::StoredIdentity::NotStored
                 }) {
@@ -1445,7 +1529,15 @@ async fn report_orphans(console: &mut Console, revoke_memberships: bool) -> lara
             // Not a key any tenant could have, so no tenant owns it.
             Err(_) => (rest.to_owned(), false),
         };
-        if !owned {
+        if let Some(place) = elsewhere {
+            orphans.push([
+                database,
+                key.clone(),
+                format!(
+                    "tenant `{key}` is on {place}, so this database is never served; moving a tenant between servers isn't supported: check its data, then drop it as the server's admin account"
+                ),
+            ]);
+        } else if !owned {
             orphans.push([
                 database,
                 key.clone(),
@@ -1964,4 +2056,285 @@ async fn report_pending(console: &mut Console) -> laravel::Result<()> {
         _ => {}
     }
     Ok(())
+}
+
+// Database servers --------------------------------------------------------------------------------
+
+/// Register a database server tenants may be placed on, by name. The admin account's password
+/// comes from a prompt, or from the environment variable `--password-env` names; never from an
+/// argument.
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:server-add")]
+pub struct AddDatabaseServer {
+    /// The name tenants give in `Tenant::database_server`: lowercase letters, digits and `_`, at
+    /// most 32 characters.
+    name: String,
+    /// The server's host name or address.
+    #[arg(long)]
+    host: String,
+    /// The server's port.
+    #[arg(long)]
+    port: u16,
+    /// The admin account: it creates and drops tenant databases and accounts there.
+    #[arg(long)]
+    username: String,
+    /// The database the admin account connects to: `postgres` on PostgreSQL, and
+    /// `information_schema` on MySQL, by default.
+    #[arg(long, value_name = "DATABASE")]
+    admin_database: Option<String>,
+    /// Read the admin password from this environment variable instead of prompting.
+    #[arg(long, value_name = "VAR")]
+    password_env: Option<String>,
+    /// Reach the server without TLS even off loopback: passwords and tenant data cross the
+    /// network in clear text.
+    #[arg(long)]
+    insecure_plaintext: bool,
+    /// Let tenants there connect as the admin account, with no account per tenant: every tenant
+    /// on the server could reach every other's database. Needed for PostgreSQL before 16, or an
+    /// admin account without `CREATEROLE`.
+    #[arg(long)]
+    insecure_shared_admin_account: bool,
+}
+
+#[command]
+impl AddDatabaseServer {
+    async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
+        require_database_mode("tenants:server-add")?;
+        // Refuse before asking for a password.
+        crate::servers::check_settings(&with_config(Clone::clone)?)?;
+        let password = match &self.password_env {
+            Some(var) => match std::env::var(var) {
+                Ok(password) if !password.is_empty() => password,
+                _ => {
+                    console.error(format!("The environment variable {var} is unset or empty."));
+                    return Ok(1);
+                }
+            },
+            None => console
+                .password(format!("The password of `{}`", self.username))
+                .required(true)
+                .await
+                // The prompt's error never carries the answer.
+                .map_err(|error| laravel::Error::msg(format!("no password given: {error}")))?,
+        };
+        let added = Box::pin(crate::servers::add(crate::servers::NewServer {
+            name: self.name.clone(),
+            host: self.host,
+            port: self.port,
+            username: self.username,
+            password,
+            admin_database: self.admin_database,
+            plaintext: self.insecure_plaintext,
+            shared_account: self.insecure_shared_admin_account,
+        }))
+        .await?;
+        for warning in &added.warnings {
+            console.warn(format!("Warning: {warning}."));
+        }
+        console.success(format!(
+            "Registered the server `{}`, fingerprint {}.",
+            self.name, added.fingerprint
+        ));
+        Ok(0)
+    }
+}
+
+/// List the registered database servers.
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:server-list")]
+pub struct ListDatabaseServers {}
+
+#[command]
+impl ListDatabaseServers {
+    async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
+        require_database_mode("tenants:server-list")?;
+        let servers = crate::servers::all().await?;
+        if servers.is_empty() {
+            console.info("No database servers are registered.");
+            return Ok(0);
+        }
+        let rows = servers.iter().map(|server| {
+            [
+                server.name.clone(),
+                format!("{}:{}", server.host, server.port),
+                server.username.clone(),
+                if server.requires_tls() {
+                    "required"
+                } else {
+                    "not required"
+                }
+                .to_owned(),
+                if server.tenant_accounts() {
+                    "per tenant"
+                } else {
+                    "shared admin account"
+                }
+                .to_owned(),
+                server.fingerprints.join(", "),
+            ]
+        });
+        console.table(
+            [
+                "Server",
+                "Address",
+                "Admin",
+                "TLS",
+                "Tenant accounts",
+                "Accepted fingerprints",
+            ],
+            rows,
+        );
+        Ok(0)
+    }
+}
+
+/// Reach each registered database server as its admin account, and check its fingerprint.
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:server-check")]
+pub struct CheckDatabaseServers {
+    /// Only this server.
+    name: Option<String>,
+}
+
+#[command]
+impl CheckDatabaseServers {
+    async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
+        require_database_mode("tenants:server-check")?;
+        let failed = Box::pin(report_servers(console, self.name.as_deref())).await?;
+        Ok(u8::from(failed))
+    }
+}
+
+/// Check every registered server (or only `only`): reachable, an accepted fingerprint, and a
+/// warning for each whose tenants share the admin account. Returns whether any failed.
+async fn report_servers(console: &mut Console, only: Option<&str>) -> laravel::Result<bool> {
+    // Doctor, before servers are set up: nothing to say.
+    if only.is_none() && crate::servers::names_if_set_up().await.is_empty() {
+        return Ok(false);
+    }
+    let servers = crate::servers::all().await?;
+    let mut failed = false;
+    let mut found = false;
+    for server in servers
+        .iter()
+        .filter(|server| only.is_none_or(|name| server.name == name))
+    {
+        found = true;
+        match crate::servers::check(server).await {
+            Ok(fingerprint) => console.success(format!(
+                "The server `{}` answers with an accepted fingerprint ({fingerprint}).",
+                server.name
+            )),
+            Err(problem) => {
+                failed = true;
+                console.error(format!("The server `{}`: {problem}", server.name));
+            }
+        }
+        if !server.tenant_accounts() {
+            console.warn(format!(
+                "Warning: the server `{}` has no account per tenant: its tenants connect as the \
+                 admin account, which can manage the server and reach every tenant's database \
+                 there.",
+                server.name
+            ));
+        }
+        if !server.requires_tls() && !crate::servers::is_loopback(&server.host) {
+            console.warn(format!(
+                "Warning: the server `{}` is reached without TLS: passwords and tenant data cross \
+                 the network in clear text.",
+                server.name
+            ));
+        }
+    }
+    if let Some(name) = only.filter(|_| !found) {
+        console.error(format!("No server named `{name}` is registered."));
+        return Ok(true);
+    }
+    Ok(failed)
+}
+
+/// Accept the fingerprint a registered server reports now, beside those already accepted: after
+/// a failover to a replica, or a PostgreSQL major upgrade that made a new cluster.
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:server-trust")]
+pub struct TrustDatabaseServer {
+    /// The server.
+    name: String,
+}
+
+#[command]
+impl TrustDatabaseServer {
+    async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
+        require_database_mode("tenants:server-trust")?;
+        let (fingerprint, new) = Box::pin(crate::servers::trust(&self.name)).await?;
+        if new {
+            console.success(format!(
+                "The server `{}` is trusted with the fingerprint {fingerprint}.",
+                self.name
+            ));
+        } else {
+            console.info(format!(
+                "The server `{}`'s fingerprint {fingerprint} was already accepted.",
+                self.name
+            ));
+        }
+        Ok(0)
+    }
+}
+
+/// Remove a registered database server. Refused while any tenant names it, or any tenant
+/// account recorded on it remains.
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:server-remove")]
+pub struct RemoveDatabaseServer {
+    /// The server.
+    name: String,
+}
+
+#[command]
+impl RemoveDatabaseServer {
+    async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
+        require_database_mode("tenants:server-remove")?;
+        if crate::servers::read(&self.name).await?.is_none() {
+            console.error(format!("No server named `{}` is registered.", self.name));
+            return Ok(1);
+        }
+        let mut using = Vec::new();
+        let mut walk = tenants.walk(NonZeroUsize::new(500).unwrap_or(NonZeroUsize::MIN));
+        while let Some(chunk) = walk.next_chunk().await? {
+            using.extend(
+                chunk
+                    .iter()
+                    .filter(|tenant| tenant.database_server() == Some(self.name.as_str()))
+                    .map(|tenant| tenant.key().to_string()),
+            );
+        }
+        if !using.is_empty() {
+            let shown = using
+                .iter()
+                .take(20)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            console.error(format!(
+                "Refusing to remove the server `{}`: {} tenant(s) name it ({shown}). Deprovision \
+                 them first; moving a tenant between servers isn't supported.",
+                self.name,
+                using.len()
+            ));
+            return Ok(1);
+        }
+        let accounts = crate::servers::accounts_on(&self.name).await?;
+        if accounts > 0 {
+            console.error(format!(
+                "Refusing to remove the server `{}`: {accounts} tenant account(s) are recorded on \
+                 it. Deprovision their tenants, or drop them with `tenants:drop-database`.",
+                self.name
+            ));
+            return Ok(1);
+        }
+        crate::servers::remove(&self.name).await?;
+        console.success(format!("Removed the server `{}`.", self.name));
+        Ok(0)
+    }
 }

@@ -42,6 +42,8 @@ struct Entry {
     key: TenantKey,
     /// The database the connection reaches.
     database: String,
+    /// The registered server it's on, or `None` for the default server.
+    server: Option<String>,
     /// Scopes currently using the connection.
     active: usize,
     /// Which registration this is, on `State::clock`. A lease releases only the registration it
@@ -167,9 +169,8 @@ impl TenantConnections {
         }
 
         let manager = laravel::db::manager();
-        let template = manager
-            .configuration(&config.template_connection)
-            .map_err(|_| unsupported(config, "it isn't defined"))?;
+        // On a registered server, the template pointed at it.
+        let template = crate::servers::template_config(config)?;
         let driver = crate::driver::tenant_driver(config)?;
         let database = config.database_name_for(key, driver)?;
         // Boxed: on MySQL this asks the server.
@@ -240,6 +241,7 @@ impl TenantConnections {
             Entry {
                 key: key.clone(),
                 database,
+                server: crate::servers::current_name(),
                 active: 1,
                 generation: now,
                 last_used: now,
@@ -325,6 +327,14 @@ impl TenantConnections {
                 key: key.to_string(),
             }
             .into_error()));
+        }
+        if entry.server != crate::servers::current_name() {
+            // The connection reaches the database on another server than the tenant names now.
+            return Some(Err(crate::servers::moved(
+                key,
+                entry.server.as_deref(),
+                crate::servers::current_name().as_deref(),
+            )));
         }
         if purpose == Purpose::Request && !stored.accepts(entry.check.identity.as_deref()) {
             return Some(Ok(Looked::Stale {
@@ -851,8 +861,8 @@ impl TenantConnections {
     /// with no tenant checked.
     ///
     /// It also runs the [backstop](crate::tenant_guard), which refuses statements that name
-    /// another database (MySQL, SQLite) or manage the server (PostgreSQL). On PostgreSQL it runs
-    /// whatever `sql_backstop` says, which can only be turned off on MySQL anyway.
+    /// another database (MySQL, SQLite) or manage the server (PostgreSQL). On PostgreSQL, and for
+    /// a tenant on a registered server, it runs whatever `sql_backstop` says.
     pub(crate) fn check_query(
         &self,
         connection: &str,
@@ -860,12 +870,12 @@ impl TenantConnections {
         sql: &str,
         others: &crate::tenant_guard::Others,
     ) -> laravel::Result<()> {
-        let database = self
+        let found = self
             .lock()
             .entries
             .get(connection)
-            .map(|entry| entry.database.clone());
-        let Some(database) = database else {
+            .map(|entry| (entry.database.clone(), entry.server.is_some()));
+        let Some((database, on_server)) = found else {
             return Ok(());
         };
         if !crate::tenancy::in_scope_of(connection) {
@@ -874,7 +884,8 @@ impl TenantConnections {
             }
             .into_error());
         }
-        if !others.enabled && driver != Driver::Postgres {
+        // On a registered server the backstop always runs.
+        if !others.enabled && driver != Driver::Postgres && !on_server {
             return Ok(());
         }
         crate::tenant_guard::check(connection, driver, sql, &database, others)
@@ -1068,9 +1079,7 @@ fn tenant_config(
 pub(crate) fn pending_connection(database: &str) -> laravel::Result<laravel::db::AnyConnection> {
     let config = with_config(Clone::clone)?;
     let manager = laravel::db::manager();
-    let template = manager
-        .configuration(&config.template_connection)
-        .map_err(|_| unsupported(&config, "it isn't defined"))?;
+    let template = crate::servers::template_config(&config)?;
     let driver = crate::driver::tenant_driver(&config)?;
     crate::database::check_database_name(database, driver)?;
     let target = Target::new(driver, database, &config)?;
@@ -1087,9 +1096,7 @@ pub(crate) fn mysql_login_options(
     credentials: &crate::mysql_users::Credentials,
 ) -> laravel::Result<laravel::db::sqlx::mysql::MySqlConnectOptions> {
     let config = with_config(Clone::clone)?;
-    let template = laravel::db::manager()
-        .configuration(&config.template_connection)
-        .map_err(|_| unsupported(&config, "it isn't defined"))?;
+    let template = crate::servers::template_config(&config)?;
     match template.source {
         Source::Url(url) if url.starts_with("mysql:") => {
             let url = with_database(&url, database)
@@ -1116,9 +1123,7 @@ pub(crate) fn postgres_login_options(
     credentials: Option<&crate::mysql_users::Credentials>,
 ) -> laravel::Result<laravel::db::sqlx::postgres::PgConnectOptions> {
     let config = with_config(Clone::clone)?;
-    let template = laravel::db::manager()
-        .configuration(&config.template_connection)
-        .map_err(|_| unsupported(&config, "it isn't defined"))?;
+    let template = crate::servers::template_config(&config)?;
     let options = match template.source {
         Source::Url(url) if url.starts_with("postgres:") || url.starts_with("postgresql:") => {
             let url =
@@ -1159,7 +1164,7 @@ fn with_credentials(
 }
 
 /// `text` with every byte but ASCII letters and digits percent-encoded.
-fn percent_encoded(text: &str) -> String {
+pub(crate) fn percent_encoded(text: &str) -> String {
     use std::fmt::Write as _;
     text.bytes().fold(String::new(), |mut encoded, byte| {
         if byte.is_ascii_alphanumeric() {
@@ -1232,6 +1237,7 @@ mod tests {
                         Entry {
                             key: TenantKey::parse(name).unwrap(),
                             database: name.to_owned(),
+                            server: None,
                             active,
                             generation: last_used,
                             last_used,

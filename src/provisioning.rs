@@ -787,6 +787,20 @@ pub(crate) async fn provision_keeping(
     maintenance: Option<crate::maintenance::Maintenance>,
 ) -> laravel::Result<ProvisionReport> {
     require_database_mode(operation)?;
+    Box::pin(crate::servers::scoped(
+        tenant.database_server(),
+        Box::pin(provision_keeping_in(tenant, steps, tenants, maintenance)),
+    ))
+    .await?
+}
+
+/// [`provision_keeping`] inside the tenant's server.
+async fn provision_keeping_in(
+    tenant: &TenantEntry,
+    steps: Steps,
+    tenants: Option<&Tenants>,
+    maintenance: Option<crate::maintenance::Maintenance>,
+) -> laravel::Result<ProvisionReport> {
     let config = with_config(Clone::clone)?;
     let database = crate::driver::database_name(&config, tenant.key())?;
     Box::pin(may_change(&config, &database)).await?;
@@ -1051,6 +1065,15 @@ pub(crate) fn uses_mysql_users(config: &crate::TenancyConfig) -> laravel::Result
 /// it did.
 pub(crate) async fn mark_existing_ready(tenant: &TenantEntry) -> laravel::Result<String> {
     require_database_mode("tenants:mark-ready")?;
+    Box::pin(crate::servers::scoped(
+        tenant.database_server(),
+        Box::pin(mark_existing_ready_in(tenant)),
+    ))
+    .await?
+}
+
+/// [`mark_existing_ready`] inside the tenant's server.
+async fn mark_existing_ready_in(tenant: &TenantEntry) -> laravel::Result<String> {
     let config = with_config(Clone::clone)?;
     let database = crate::driver::database_name(&config, tenant.key())?;
     Box::pin(crate::protected::refuse(&config, &database)).await?;
@@ -1151,6 +1174,23 @@ where
         + 'static,
 {
     require_database_mode(operation)?;
+    Box::pin(crate::servers::scoped(
+        tenant.database_server(),
+        Box::pin(with_tenant_database_in(tenant, work)),
+    ))
+    .await?
+}
+
+/// [`with_tenant_database`] inside the tenant's server.
+async fn with_tenant_database_in<F>(tenant: &TenantEntry, work: F) -> laravel::Result<()>
+where
+    F: FnOnce(
+            AnyConnection,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = laravel::Result<()>> + Send>>
+        + Send
+        + 'static,
+{
     let config = with_config(Clone::clone)?;
     let database = crate::driver::database_name(&config, tenant.key())?;
     Box::pin(crate::protected::refuse(&config, &database)).await?;
@@ -1201,6 +1241,19 @@ pub(crate) async fn record_identity(
     dry_run: bool,
 ) -> laravel::Result<String> {
     require_database_mode("tenants:record-identity")?;
+    Box::pin(crate::servers::scoped(
+        tenant.database_server(),
+        Box::pin(record_identity_in(tenant, tenants, dry_run)),
+    ))
+    .await?
+}
+
+/// [`record_identity`] inside the tenant's server.
+async fn record_identity_in(
+    tenant: &TenantEntry,
+    tenants: &Tenants,
+    dry_run: bool,
+) -> laravel::Result<String> {
     let config = with_config(Clone::clone)?;
     let database = crate::driver::database_name(&config, tenant.key())?;
     let stored = tenant.database_identity().clone();
@@ -1385,23 +1438,40 @@ enum NewIdentity {
 /// [`Tenants::deprovision`](crate::Tenants::deprovision).
 pub(crate) async fn deprovision(
     key: &TenantKey,
+    server: Option<&str>,
     connection: &str,
     operation: &'static str,
     tenants: Option<&Tenants>,
 ) -> laravel::Result<DeprovisionReport> {
-    drop_database(key, connection, operation, tenants, true).await
+    drop_database(key, server, connection, operation, tenants, true).await
 }
 
-/// [`deprovision`], deleting the tenant's files on the configured disks only when
+/// [`deprovision`] (on `server`, the registered server the tenant names, `None` for the
+/// default), deleting the tenant's files on the configured disks only when
 /// `purge_files`: `tenants:migrate-fresh` recreates the database and keeps the files.
 pub(crate) async fn drop_database(
     key: &TenantKey,
+    server: Option<&str>,
     connection: &str,
     operation: &'static str,
     tenants: Option<&Tenants>,
     purge_files: bool,
 ) -> laravel::Result<DeprovisionReport> {
     require_database_mode(operation)?;
+    Box::pin(crate::servers::scoped(
+        server,
+        Box::pin(drop_database_in(key, connection, tenants, purge_files)),
+    ))
+    .await?
+}
+
+/// [`drop_database`] on the tenant's server.
+async fn drop_database_in(
+    key: &TenantKey,
+    connection: &str,
+    tenants: Option<&Tenants>,
+    purge_files: bool,
+) -> laravel::Result<DeprovisionReport> {
     let config = with_config(Clone::clone)?;
     let database = crate::driver::database_name(&config, key)?;
     Box::pin(may_change(&config, &database)).await?;

@@ -89,23 +89,31 @@ jobs:
             database_url: postgres://tenancy_admin:tenancy@127.0.0.1:5432/postgres
             roles_url: postgres://tenancy_admin:tenancy@127.0.0.1:5432/postgres
             superuser_url: postgres://tenancy:tenancy@127.0.0.1:5432/postgres
+            server_url: postgres://tenancy@127.0.0.1:5433/postgres
+            server_password: tenancy
           - name: postgres 18
             driver: postgres
             postgres: "18"
             database_url: postgres://tenancy_admin:tenancy@127.0.0.1:5432/postgres
             roles_url: postgres://tenancy_admin:tenancy@127.0.0.1:5432/postgres
             superuser_url: postgres://tenancy:tenancy@127.0.0.1:5432/postgres
+            server_url: postgres://tenancy@127.0.0.1:5433/postgres
+            server_password: tenancy
           - name: mysql
             driver: mysql
             postgres: "18"
             database_url: mysql://tenancy:tenancy@127.0.0.1:3306/information_schema
             roles_url: ""
+            server_url: mysql://root@127.0.0.1:3307/information_schema
+            server_password: root
           # SQLite needs no server: the tests use a fresh temporary directory.
           - name: sqlite
             driver: sqlite
             postgres: "18"
             database_url: ""
             roles_url: ""
+            server_url: ""
+            server_password: ""
 
     services:
       postgres:
@@ -121,6 +129,32 @@ jobs:
           --health-interval 2s
           --health-timeout 5s
           --health-retries 15
+      # A second server of each driver, for tenants on a registered database server
+      # (`tests/database_servers.rs`).
+      postgres_second:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_USER: tenancy
+          POSTGRES_PASSWORD: tenancy
+          POSTGRES_DB: postgres
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U tenancy -d postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+      mysql_second:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root
+        ports:
+          - 3307:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -proot"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
       mysql:
         image: mysql:8.4
         env:
@@ -150,6 +184,9 @@ jobs:
       # The image's bootstrap superuser, for the test that hands the admin a routine.
       TENANCY_TEST_POSTGRES_SUPERUSER_URL: ${{ matrix.superuser_url }}
       TENANCY_TEST_REDIS_URL: redis://127.0.0.1:6379/15
+      # The second server's admin account; `tenants:server-add --password-env` reads the password.
+      TENANCY_TEST_SERVER_URL: ${{ matrix.server_url }}
+      TENANCY_TEST_SERVER_PASSWORD: ${{ matrix.server_password }}
 
     steps:
       - name: Free disk space

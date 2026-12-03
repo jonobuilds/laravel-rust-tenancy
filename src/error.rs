@@ -594,6 +594,35 @@ pub enum TenancyError {
         database: String,
     },
 
+    /// A [tenant database server](crate::servers) can't be registered or used as asked: outside
+    /// database-per-tenant mode, on SQLite, of another driver than the template's, an account
+    /// the server can't hold, a server still in use. The reason says which.
+    #[error("tenant database servers: {reason}")]
+    DatabaseServers {
+        /// What's wrong.
+        reason: String,
+    },
+
+    /// A tenant names a database server ([`Tenant::database_server`](crate::Tenant::database_server))
+    /// that the registry doesn't hold. Fails closed: the tenant isn't served or provisioned
+    /// anywhere. Register the server with `tenants:server-add`, or correct the tenant's row.
+    #[error("the database server `{server}` isn't registered; run `tenants:server-add` for it")]
+    ServerNotApproved {
+        /// The name the tenant gave.
+        server: String,
+    },
+
+    /// A registered database server's fingerprint isn't one accepted for it, or is the central or
+    /// template connection's server's. Checked when its connections are set up and on the
+    /// revalidation interval.
+    #[error("the database server `{server}` was refused: {reason}")]
+    ServerFingerprintMismatch {
+        /// The server's registered name.
+        server: String,
+        /// What it reported, and what to do.
+        reason: String,
+    },
+
     /// Pending tenant databases ([`pending`](crate::pending)) can't be used as configured, or a
     /// pending-database command or claim was refused: MySQL tenants, single-database mode,
     /// clashing prefixes, a tenant migration that needs a tenant, a tenant with an identity
@@ -802,6 +831,9 @@ impl TenancyError {
             | Self::SharedDefaultCacheStore { .. }
             | Self::SignedUrlParameterReserved
             | Self::PendingDatabases { .. }
+            | Self::DatabaseServers { .. }
+            | Self::ServerNotApproved { .. }
+            | Self::ServerFingerprintMismatch { .. }
             | Self::RequiresDatabaseMode { .. }
             | Self::TestDatabaseExists { .. }
             | Self::TenantConnectionOutsideScope { .. }

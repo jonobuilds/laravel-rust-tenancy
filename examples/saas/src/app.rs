@@ -36,10 +36,12 @@ pub fn configure() -> ApplicationBuilder {
         .with_migrations(laravel_rust_tenancy::settings::migrations())
         // The package's central `tenant_deletions` table: teams scheduled for deletion.
         .with_migrations(laravel_rust_tenancy::deletion::migrations())
-        // The package's central tables: the lock table (with tenant database accounts' table)
-        // and the pending databases' table, for `TENANCY_PENDING_POOL_SIZE`.
+        // The package's central tables: the lock table (with tenant database accounts' table),
+        // the pending databases' table, for `TENANCY_PENDING_POOL_SIZE`, and the registry of
+        // database servers a team may be placed on (`tenants:server-add`).
         .with_migrations(laravel_rust_tenancy::mysql_users::migrations())
         .with_migrations(laravel_rust_tenancy::pending::migrations())
+        .with_migrations(laravel_rust_tenancy::servers::migrations())
         .with_config(|config, env| {
             // `postgres` is the connection DATABASE_URL defines: the central database.
             let central = config.database.default.clone();

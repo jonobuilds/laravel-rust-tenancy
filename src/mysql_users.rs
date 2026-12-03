@@ -64,9 +64,15 @@ impl std::fmt::Debug for Credentials {
 }
 
 /// Whether tenant connections use their own MySQL user.
+///
+/// On a [registered server](crate::servers), whatever the setting: tenants there have accounts
+/// of their own unless the server was registered without them.
 pub(crate) fn enabled(config: &TenancyConfig) -> bool {
-    (config.mysql_tenant_users || config.tenant_database_users)
-        && config.mode == crate::Mode::Database
+    config.mode == crate::Mode::Database
+        && match crate::servers::current() {
+            Some(server) => server.tenant_accounts(),
+            None => config.mysql_tenant_users || config.tenant_database_users,
+        }
 }
 
 /// Fail unless the settings can work: MySQL tenant connections, a valid prefix and host.
@@ -111,7 +117,8 @@ fn central() -> laravel::Result<AnyConnection> {
 pub(crate) async fn credentials(key: &TenantKey) -> laravel::Result<Option<Credentials>> {
     let row = central()?
         .query(
-            "SELECT tenant_key, username, password FROM tenant_database_users WHERE tenant_key = ?",
+            "SELECT tenant_key, username, password, server FROM tenant_database_users \
+             WHERE tenant_key = ?",
         )
         .bind(key.as_str())
         .select_one()
@@ -126,6 +133,7 @@ pub(crate) async fn credentials(key: &TenantKey) -> laravel::Result<Option<Crede
         }
         .into_error());
     }
+    crate::servers::check_account_server(key, row.try_get::<Option<String>>("server")?.as_deref())?;
     let username = checked_username(row.try_get("username")?)?;
     let encrypted: String = row.try_get("password")?;
     let password = laravel::crypt::decrypt_string(&encrypted).map_err(|error| {
@@ -141,7 +149,9 @@ pub(crate) async fn credentials(key: &TenantKey) -> laravel::Result<Option<Crede
 /// must work when the password can't be decrypted. `None` when it has no row.
 async fn username(key: &TenantKey) -> laravel::Result<Option<String>> {
     let row = central()?
-        .query("SELECT tenant_key, username FROM tenant_database_users WHERE tenant_key = ?")
+        .query(
+            "SELECT tenant_key, username, server FROM tenant_database_users WHERE tenant_key = ?",
+        )
         .bind(key.as_str())
         .select_one()
         .await?;
@@ -154,6 +164,7 @@ async fn username(key: &TenantKey) -> laravel::Result<Option<String>> {
         }
         .into_error());
     }
+    crate::servers::check_account_server(key, row.try_get::<Option<String>>("server")?.as_deref())?;
     Ok(Some(checked_username(row.try_get("username")?)?))
 }
 
@@ -176,13 +187,19 @@ fn checked_username(username: String) -> laravel::Result<String> {
 
 /// Every credentials row's tenant key and user name, for `tenants:doctor`.
 pub(crate) async fn listed() -> laravel::Result<Vec<(String, String)>> {
+    // The current server's accounts only.
     let rows = central()?
-        .query("SELECT tenant_key, username FROM tenant_database_users ORDER BY tenant_key")
+        .query("SELECT tenant_key, username, server FROM tenant_database_users ORDER BY tenant_key")
         .select()
         .await?;
-    rows.iter()
-        .map(|row| Ok((row.try_get("tenant_key")?, row.try_get("username")?)))
-        .collect()
+    let server = crate::servers::current_name();
+    let mut listed = Vec::new();
+    for row in &rows {
+        if row.try_get::<Option<String>>("server")? == server {
+            listed.push((row.try_get("tenant_key")?, row.try_get("username")?));
+        }
+    }
+    Ok(listed)
 }
 
 /// `key`'s credentials, failing closed when it has none.
@@ -235,7 +252,11 @@ struct Admin(laravel::db::sqlx::MySqlConnection);
 #[cfg(feature = "mysql")]
 impl Admin {
     async fn open() -> laravel::Result<Self> {
-        let central = central()?;
+        // On a registered server, its admin account; otherwise the central connection's user.
+        let central = match crate::servers::admin_connection()? {
+            Some(admin) => admin,
+            None => central()?,
+        };
         let typed = central.typed::<laravel::db::sqlx::MySql>()?;
         Ok(Self(typed.acquire().await?.detach()))
     }
@@ -584,12 +605,13 @@ async fn create_locked(
         let encrypted = laravel::crypt::encrypt_string(&password)?;
         central()?
             .query(
-                "INSERT INTO tenant_database_users (tenant_key, username, password, created_at) \
-                 VALUES (?, ?, ?, CURRENT_TIMESTAMP)",
+                "INSERT INTO tenant_database_users (tenant_key, username, password, server, \
+                 created_at) VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)",
             )
             .bind(key.as_str())
             .bind(username.clone())
             .bind(encrypted)
+            .bind(crate::servers::current_name())
             .statement()
             .await?;
         Ok::<_, laravel::Error>(())

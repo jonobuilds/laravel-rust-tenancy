@@ -163,7 +163,8 @@ impl BackupTenants {
             let mut walk = tenants.walk(self.chunk);
             while let Some(chunk) = walk.next_chunk().await? {
                 for entry in chunk {
-                    let result = Box::pin(backup(entry.key(), &self.to)).await;
+                    let result =
+                        Box::pin(backup(entry.key(), entry.database_server(), &self.to)).await;
                     record(console, entry.key(), result);
                 }
             }
@@ -175,7 +176,7 @@ impl BackupTenants {
                 .collect::<laravel::Result<Vec<_>>>()?;
             for key in keys {
                 let result = match tenants.find(&key).await? {
-                    Some(_) => Box::pin(backup(&key, &self.to)).await,
+                    Some(entry) => Box::pin(backup(&key, entry.database_server(), &self.to)).await,
                     None => Err(failure("no such tenant")),
                 };
                 record(console, &key, result);
@@ -244,7 +245,20 @@ impl RestoreTenant {
             return Ok(1);
         };
 
-        match Box::pin(restore(&entry, &self.from, &config)).await {
+        // On the tenant's server, where its accounts may be on whatever the default server's
+        // setting says.
+        let restored = Box::pin(crate::servers::scoped(entry.database_server(), async {
+            if accounts_enabled(&config)? {
+                return Err(failure(
+                    "the tenant's server has an account per tenant: a restored database must be \
+                     granted to the tenant's own account, which tenants:restore doesn't do yet",
+                ));
+            }
+            Box::pin(restore(&entry, &self.from, &config)).await
+        }))
+        .await
+        .and_then(std::convert::identity);
+        match restored {
             Ok(message) => {
                 console.success(format!("{key}: {message}"));
                 Ok(0)
@@ -341,8 +355,21 @@ fn sha256(path: &Path) -> laravel::Result<(u64, String)> {
     Ok((bytes, hex))
 }
 
-/// Back up `key`'s database into `directory`.
-async fn backup(key: &TenantKey, directory: &Path) -> laravel::Result<String> {
+/// Back up `key`'s database, on `server` (`None`: the default server), into `directory`.
+async fn backup(
+    key: &TenantKey,
+    server: Option<&str>,
+    directory: &Path,
+) -> laravel::Result<String> {
+    Box::pin(crate::servers::scoped(
+        server,
+        Box::pin(backup_here(key, directory)),
+    ))
+    .await?
+}
+
+/// [`backup`] on the tenant's server.
+async fn backup_here(key: &TenantKey, directory: &Path) -> laravel::Result<String> {
     let config = with_config(Clone::clone)?;
     let database = crate::driver::database_name(&config, key)?;
     let manager = AnyDatabaseManager::from_config()?;
@@ -659,7 +686,8 @@ async fn sqlite_backup(source: &Path, target: &Path) -> laravel::Result<()> {
     Ok(())
 }
 
-/// How the client tools log in: the template connection's server and account.
+/// How the client tools log in: the template connection's server and account, or on a
+/// registered server its admin account, with the TLS it requires.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Login {
     host: Option<String>,
@@ -672,9 +700,9 @@ struct Login {
 }
 
 impl Login {
+    /// On a registered server, its admin account and the TLS it requires.
     fn from_template(config: &TenancyConfig, driver: Driver) -> laravel::Result<Self> {
-        let template = laravel::db::manager()
-            .configuration(&config.template_connection)
+        let template = crate::servers::template_config(config)
             .map_err(|_| failure("the template connection isn't defined"))?;
         let Source::Url(url) = template.source else {
             return Err(failure(

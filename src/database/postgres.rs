@@ -78,7 +78,11 @@ impl PostgresDatabaseManager {
                 config.database_prefix.clone(),
             )
         })?;
-        let admin = laravel::db::connection(&central)?;
+        // On a registered server, its admin account.
+        let admin = match crate::servers::admin_connection()? {
+            Some(admin) => admin,
+            None => laravel::db::connection(&central)?,
+        };
         // `restrict_to_prefix` refuses an empty prefix, so this never runs unrestricted.
         Self::new(admin)?.restrict_to_prefix(prefix)
     }

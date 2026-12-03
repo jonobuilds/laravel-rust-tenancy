@@ -106,7 +106,7 @@ if [ "$mode" = database ]; then
     run tenants:drop-database --tenant=acme --force >/dev/null 2>&1
 else
     listed=$(run tenants:list --json 2>/dev/null)
-    grep -qF '"key":"acme","connection":"tenant_acme","database":null' <<<"$listed" ||
+    grep -qF '"key":"acme","connection":"tenant_acme","server":null,"database":null' <<<"$listed" ||
         fail "acme isn't listed: $listed"
 fi
 echo "install-check: ok ($driver, $mode)"

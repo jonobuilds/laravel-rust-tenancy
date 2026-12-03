@@ -1,0 +1,115 @@
+# Database servers
+
+In database-per-tenant mode every tenant's database is on the template connection's server by default. A tenant can instead be on **another PostgreSQL or MySQL server**, registered by name: a bigger customer on a server of its own, or tenants spread over several servers.
+
+A tenant names its server with `Tenant::database_server`:
+
+```rust
+impl Tenant for Team {
+    fn tenant_key(&self) -> String {
+        self.slug.clone()
+    }
+
+    fn database_server(&self) -> Option<String> {
+        // `None`: the default server, the template connection's.
+        self.database_server.clone()
+    }
+}
+```
+
+The name is one the registry holds, never an address. A name the registry doesn't hold is refused with `ServerNotApproved`, so a tenant row can't point the application at a server nobody approved.
+
+Database servers work with **PostgreSQL and MySQL** tenants. SQLite tenants have no server, so a tenant on SQLite that names one is refused, as is `tenants:server-add`. A registered server has the template's driver: a PostgreSQL template can't use a MySQL server, or the other way round.
+
+## Setting it up
+
+1. Register the central tables and run `migrate`. The registry is `servers::migrations()`. Tenant accounts are stored in `tenant_database_users`, from `mysql_users::migrations()`, which gains a `server` column:
+
+   ```rust
+   Application::configure()
+       .with_migrations(laravel_rust_tenancy::mysql_users::migrations())
+       .with_migrations(laravel_rust_tenancy::servers::migrations())
+   ```
+
+2. Register each server with its **admin account**: the account that creates and drops tenant databases and accounts there.
+
+   ```sh
+   tenants:server-add big_customer --host=db2.internal --port=5432 --username=tenancy_admin
+   ```
+
+   The password is asked for at a prompt, or read from an environment variable with `--password-env=VAR`. It is never taken as an argument, so it stays out of shell history and process lists. It's stored encrypted with the application key, and it never appears in logs, events or errors.
+
+3. Return the server's name from `Tenant::database_server` for the tenants that belong there, then provision them as usual.
+
+## What the admin account is for
+
+A server's admin account is used only by central code: provisioning, deprovisioning, `tenants:db-users`, `tenants:migrate` and the other console commands, and `tenants:doctor`. Tenant requests never connect as it, except on a server registered with `--insecure-shared-admin-account` (see below).
+
+On PostgreSQL the admin account needs `CREATEDB` and `CREATEROLE`, and need not be a superuser. On MySQL it needs `CREATE`, `DROP` and the privileges it grants on the tenant databases, `WITH GRANT OPTION`, and `CREATE USER`.
+
+## Tenant accounts
+
+**Every tenant on a registered server has its own account**, whatever `tenant_database_users` says for the default server:
+
+- On PostgreSQL, a group role and two login roles, as for [a role per tenant](/database/postgresql#a-postgresql-role-per-tenant).
+- On MySQL, a user, as for [a MySQL user per tenant](/database/mysql#a-mysql-user-per-tenant).
+
+The server's admin account creates them. Their credentials are stored in `tenant_database_users` with the server's name in the `server` column. A credential recorded for one server is never used on another.
+
+PostgreSQL before 16, or an admin account without `CREATEROLE`, can't hold a role per tenant. `tenants:server-add` refuses such a server unless it's given `--insecure-shared-admin-account`. That flag names the risk: tenants there connect as the admin account, which can manage the server, so every tenant there could reach every other tenant's database there. `tenants:doctor` and `tenants:server-check` warn about such a server on every run.
+
+The package's [text refusal of server-wide statements](/database/connections) runs on every connection to a registered server, whatever `sql_backstop` says.
+
+Per-tenant locks stay in the central lock table, `tenant_database_user_locks`, whatever server the tenant is on.
+
+## TLS
+
+A server that isn't on loopback is reached with TLS, and its certificate and host name are verified: `sslmode=verify-full` on PostgreSQL, `ssl-mode=VERIFY_IDENTITY` on MySQL. This applies to the admin connection and to tenant connections alike, whatever the template's URL says.
+
+`--insecure-plaintext` turns that off for one server. The name says what it does: passwords and tenant data cross the network in clear text. `tenants:doctor` and `tenants:server-check` warn about such a server off loopback on every run.
+
+## Fingerprints
+
+Each server has a fingerprint that the package records when the server is added: PostgreSQL's `system_identifier`, or MySQL's `@@server_uuid`. The fingerprint is checked:
+
+- when the server's admin connection is set up in a process
+- when a tenant connection on it is registered
+- again after every [`readiness_revalidate_interval`](/reference/configuration)
+
+A server whose fingerprint isn't accepted is refused with `ServerFingerprintMismatch`. So is a host name that now points at another server, which might hold a database with the same name.
+
+**A server whose fingerprint is the central or template connection's is always refused**, under any name, by `tenants:server-add`, by `tenants:server-trust` and at every check. Otherwise a second name for the default server could reach the central database's server as a "tenant server".
+
+A server may have several accepted fingerprints. `tenants:server-trust NAME` accepts the one the server reports now, beside those already accepted. Run it after a change you made on purpose:
+
+- **MySQL failover.** A replica has its own `@@server_uuid`, so a failover changes the fingerprint. After promoting a replica you trust, run `tenants:server-trust`. Until you do, the server's tenants are refused.
+- **PostgreSQL major upgrade.** The new version runs in a cluster that `initdb` made, whether you then use `pg_upgrade` or a dump and restore, and a new cluster has a new `system_identifier`. Run `tenants:server-trust` once the upgraded server is serving. Until you do, the server's tenants are refused.
+
+## Moving a tenant between servers
+
+Moving a tenant between servers isn't supported. A tenant whose `database_server` changes after it was provisioned is refused:
+
+- by a connection this process registered on the old server
+- by its stored account, recorded under the old server's name
+
+Nothing is copied or dropped. To move a tenant, copy its database to the new server yourself while it's [down](/features/maintenance), deprovision it on the old one, and then provision it on the new one with that data. `tenants:doctor` lists a database on one server whose tenant names another.
+
+## Backups
+
+`tenants:backup` dumps a tenant on a registered server from that server, logging in as its admin account, with the TLS the server requires. `tenants:restore` refuses such a tenant, because it has its own account there. See [Backing up and restoring tenants](/features/backups#tenants-on-a-registered-server).
+
+## Pending databases
+
+The [pending pool](/database/pending-databases) is on the default server only. `Tenants::provision_from_pending` provisions a tenant on a registered server as `Tenants::provision` does, and the report's `from_pool` is `false`.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `tenants:server-add NAME --host=HOST --port=PORT --username=USER [--admin-database=DB] [--password-env=VAR] [--insecure-plaintext] [--insecure-shared-admin-account]` | Connect as the admin account, check the server, and register it with its fingerprint. Refuses the central or template connection's server, a name already registered, and a PostgreSQL server that can't hold a role per tenant without `--insecure-shared-admin-account` |
+| `tenants:server-list` | List the registered servers: address, admin account, whether TLS is required, tenant accounts, and accepted fingerprints |
+| `tenants:server-check [NAME]` | Reach each server as its admin account, and check its fingerprint. Exits with 1 if any is unreachable or reports a fingerprint that isn't accepted |
+| `tenants:server-trust NAME` | Accept the fingerprint the server reports now |
+| `tenants:server-remove NAME` | Remove a server from the registry. Walks every tenant, and refuses while any names the server or any tenant account is recorded on it |
+
+`tenants:list` shows each tenant's server. `tenants:doctor` checks every registered server: the same checks as `tenants:server-check`, then orphans, credentials and leftover accounts on each server.

@@ -137,10 +137,16 @@ macro_rules! not_extension_member {
 
 /// Whether tenants get their own PostgreSQL roles: the switch is on, in database-per-tenant
 /// mode, and tenants are on PostgreSQL.
+///
+/// On a [registered server](crate::servers), whatever the setting: tenants there have accounts
+/// of their own unless the server was registered without them.
 pub(crate) fn enabled(config: &TenancyConfig) -> bool {
-    config.tenant_database_users
-        && config.mode == crate::Mode::Database
-        && crate::driver::tenant_driver(config).is_ok_and(|driver| driver == Driver::Postgres)
+    let postgres = config.mode == crate::Mode::Database
+        && crate::driver::tenant_driver(config).is_ok_and(|driver| driver == Driver::Postgres);
+    match crate::servers::current() {
+        Some(server) => postgres && server.tenant_accounts(),
+        None => postgres && config.tenant_database_users,
+    }
 }
 
 fn refusal(reason: impl Into<String>) -> laravel::Error {
@@ -261,7 +267,7 @@ fn group_and_sibling(login: &str) -> laravel::Result<(String, String)> {
 async fn row(key: &TenantKey) -> laravel::Result<Option<(String, String)>> {
     let row = central()?
         .query(
-            "SELECT tenant_key, username, password FROM tenant_database_users \
+            "SELECT tenant_key, username, password, server FROM tenant_database_users \
              WHERE tenant_key = $1",
         )
         .bind(key.as_str())
@@ -275,6 +281,7 @@ async fn row(key: &TenantKey) -> laravel::Result<Option<(String, String)>> {
             "the credentials row found for tenant `{key}` has another key"
         )));
     }
+    crate::servers::check_account_server(key, row.try_get::<Option<String>>("server")?.as_deref())?;
     Ok(Some((
         checked_role(row.try_get("username")?)?,
         row.try_get("password")?,
@@ -306,13 +313,19 @@ pub(crate) async fn require(key: &TenantKey) -> laravel::Result<Credentials> {
 
 /// Every credentials row's tenant key and login role, for `tenants:doctor`.
 pub(crate) async fn listed() -> laravel::Result<Vec<(String, String)>> {
+    // The current server's accounts only.
     let rows = central()?
-        .query("SELECT tenant_key, username FROM tenant_database_users ORDER BY tenant_key")
+        .query("SELECT tenant_key, username, server FROM tenant_database_users ORDER BY tenant_key")
         .select()
         .await?;
-    rows.iter()
-        .map(|row| Ok((row.try_get("tenant_key")?, row.try_get("username")?)))
-        .collect()
+    let server = crate::servers::current_name();
+    let mut listed = Vec::new();
+    for row in &rows {
+        if row.try_get::<Option<String>>("server")? == server {
+            listed.push((row.try_get("tenant_key")?, row.try_get("username")?));
+        }
+    }
+    Ok(listed)
 }
 
 /// A random password: letters and digits only, so `SASLprep` leaves it unchanged and the
@@ -385,8 +398,13 @@ struct Admin(laravel::db::sqlx::PgConnection);
 impl Admin {
     /// On the template connection, for statements about roles and databases.
     async fn open() -> laravel::Result<Self> {
-        let template = with_config(|config| config.template_connection.clone())?;
-        let connection = laravel::db::connection(&template)?.outside_transaction();
+        // On a registered server, its admin account; otherwise the template's role.
+        let connection = if let Some(admin) = crate::servers::admin_connection()? {
+            admin
+        } else {
+            let template = with_config(|config| config.template_connection.clone())?;
+            laravel::db::connection(&template)?.outside_transaction()
+        };
         let typed = connection.typed::<laravel::db::sqlx::Postgres>()?;
         Ok(Self(typed.acquire().await?.detach()))
     }
@@ -1002,12 +1020,13 @@ async fn store_new(key: &TenantKey, login: &str, password: &str) -> laravel::Res
     let encrypted = laravel::crypt::encrypt_string(password)?;
     central()?
         .query(
-            "INSERT INTO tenant_database_users (tenant_key, username, password, created_at) \
-             VALUES ($1, $2, $3, CURRENT_TIMESTAMP)",
+            "INSERT INTO tenant_database_users (tenant_key, username, password, server, \
+             created_at) VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP)",
         )
         .bind(key.as_str())
         .bind(login.to_owned())
         .bind(encrypted)
+        .bind(crate::servers::current_name())
         .statement()
         .await?;
     Ok(())

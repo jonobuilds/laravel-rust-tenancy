@@ -98,8 +98,12 @@ pub async fn with_tenant_database<T: Tenant, F: Future>(
     }
     let key = TenantKey::parse(tenant.tenant_key())?;
     let database = with_config(|config| crate::driver::database_name(config, &key))??;
-    let manager = AnyDatabaseManager::from_config()?;
-    if manager.exists(&database).await? {
+    let server = tenant.database_server();
+    let exists = Box::pin(crate::servers::scoped(server.as_deref(), async {
+        AnyDatabaseManager::from_config()?.exists(&database).await
+    }))
+    .await??;
+    if exists {
         return Err(TenancyError::TestDatabaseExists { database }.into_error());
     }
     let entry = TenantEntry::new(tenant.clone())?;
@@ -127,6 +131,7 @@ pub async fn with_tenant_database<T: Tenant, F: Future>(
     // Closes this process's pools for the tenant, then drops its database.
     let dropped = crate::provisioning::deprovision(
         &key,
+        server.as_deref(),
         &tenant.connection_name(),
         "testing::with_tenant_database",
         tenants,

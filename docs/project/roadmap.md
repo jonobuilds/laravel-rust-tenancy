@@ -13,6 +13,7 @@ Done on the next release's branch (the follow-ups to the seventh review's verifi
 Also done on the next release's branch:
 
 - **Done: pending tenant databases.** Databases made and migrated ahead of time, claimed by a rename, on PostgreSQL and SQLite. See [Pending databases](/database/pending-databases).
+- **Done: a tenant on its own database server.** `Tenant::database_server` names a server in a central registry, with an admin account per server, an account per tenant, TLS off loopback and a checked fingerprint, on PostgreSQL and MySQL. See [Database servers](/database/database-servers).
 
 Still open:
 
@@ -21,6 +22,9 @@ Still open:
 - **An expired PostgreSQL password named as such**: `tenants:doctor` and `--rotate` read `VALID UNTIL` and say a password has expired, instead of treating it as one the tenant changed.
 
 - **`tenants:restore` with per-tenant accounts**: grant the restored database to the tenant's own MySQL user or PostgreSQL roles under the tenant's lock, as `tenants:db-users` does, so a restore no longer needs `tenant_database_users` off.
+- **Moving a tenant between servers**: a command that copies a tenant's database to another registered server while it's down, then switches it. Refused today (see [Database servers](/database/database-servers#moving-a-tenant-between-servers)).
+- **Pending pools on registered servers**: the pool is on the default server only.
+
 - **A compare-and-set identity store**: provisioning stores a new identity on the row only if the row still holds what the run read, so two runs for one tenant can't leave it refused by its own identity (V5-1). See [Two runs for one tenant at once](/database/creating-and-removing-tenants#two-runs-for-one-tenant-at-once).
 - **Accept the new SQLite URL options in the template check**: `journal_mode`, `synchronous` and `busy_timeout`, which `laravel-rust` applies since 0.1.5 and which don't change where a connection goes. The check refuses them today, so a template that sets one doesn't boot (see [SQLite](/database/sqlite)).
 

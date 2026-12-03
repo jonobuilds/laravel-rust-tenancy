@@ -668,7 +668,9 @@ pub(crate) async fn provision(
     crate::provisioning::require_database_mode("Tenants::provision_from_pending")?;
     let config = with_config(Clone::clone)?;
     check_settings(&config)?;
-    if config.pending_pool_size == 0 {
+    // The pool is on the default server only: a tenant on a registered server is provisioned
+    // there now.
+    if config.pending_pool_size == 0 || tenant.database_server().is_some() {
         return fall_back(tenant, tenants).await;
     }
     let key = tenant.key().clone();

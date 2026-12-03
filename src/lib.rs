@@ -78,6 +78,7 @@ mod provider;
 pub mod provisioning;
 pub mod resolvers;
 pub mod seeders;
+pub mod servers;
 pub mod settings;
 pub mod signed;
 mod single_guard;
