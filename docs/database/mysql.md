@@ -5,7 +5,7 @@ Enable the `mysql` feature, and the framework's MySQL driver:
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.1.5", default-features = false, features = ["database-mysql"] }
-laravel-rust-tenancy = { version = "0.1.0-beta.5", default-features = false, features = ["mysql"] }
+laravel-rust-tenancy = { version = "0.1.0-beta.6", default-features = false, features = ["mysql"] }
 ```
 
 CI tests MySQL 8.4. **MariaDB isn't supported**: it shares the driver but not all of MySQL's SQL. The application refuses to boot on a `mariadb://` connection, and a MariaDB server behind a `mysql://` URL is refused when the package first talks to it (it asks the server's `VERSION()`).
@@ -68,7 +68,7 @@ With per-tenant users the package's [backstop](#isolation-between-tenants) is re
 
 This section is about MySQL **without** `mysql_tenant_users`.
 
-Every tenant connection is the template connection with its database swapped, so **every tenant connection logs in as the same MySQL user**. With the grant below, that user can reach every tenant's database. A MySQL schema *is* a database, and a connection can name any database its user can reach (`` SELECT … FROM `tenant_globex`.invoices ``), so **one shared user gives no isolation between tenants at the database level**: one raw query, or one SQL injection, in a tenant's request can read or write another tenant's data. On PostgreSQL the server refuses cross-database references, which is why only PostgreSQL's database-per-tenant mode is marked supported.
+Every tenant connection is the template connection with its database swapped, so **every tenant connection logs in as the same MySQL user**. With the grant below, that user can reach every tenant's database. A MySQL schema *is* a database, and a connection can name any database its user can reach (`` SELECT … FROM `tenant_globex`.invoices ``), so **one shared user gives no isolation between tenants at the database level**: one raw query, or one SQL injection, in a tenant's request can read or write another tenant's data. On PostgreSQL the server refuses cross-database references, which is why only PostgreSQL's database-per-tenant mode is marked supported (for rows: server-wide statements have [a limit of their own](/database/postgresql#what-a-tenant-connection-s-role-can-do)).
 
 As a **backstop, not a boundary**, the package reads each statement on a MySQL tenant connection and refuses (`OutsideTenantDatabase`):
 

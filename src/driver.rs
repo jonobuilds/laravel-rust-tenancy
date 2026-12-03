@@ -201,3 +201,67 @@ mod mariadb_tests {
         assert!(!super::is_mariadb_version("8.4.3"));
     }
 }
+
+/// What the role tenant connections log in as may do beyond its tenant's database, on
+/// PostgreSQL in database-per-tenant mode: whether it's a superuser, has `CREATEDB` or
+/// `CREATEROLE`, or owns the central database (directly or through a role it's a member of).
+/// `None` when it can do none of these, or the template isn't PostgreSQL; an error when the
+/// server can't be asked.
+///
+/// The package refuses the statements these rights allow on a tenant connection, but as text: a
+/// `DO` block or a function runs them unseen. See the PostgreSQL database page, "What a tenant
+/// connection's role can do".
+#[cfg(feature = "postgres")]
+pub(crate) async fn postgres_role_warning(
+    config: &TenancyConfig,
+) -> laravel::Result<Option<String>> {
+    let template = laravel::db::connection(&config.template_connection)?;
+    if template.driver() != Driver::Postgres || config.mode != Mode::Database {
+        return Ok(None);
+    }
+    let central = crate::connections::database_of(&central_connection_name(config));
+    let found = template
+        .query(
+            "SELECT current_user::text || '|' || concat_ws(',', \
+             CASE WHEN rolsuper THEN 'superuser' END, \
+             CASE WHEN rolcreatedb THEN 'createdb' END, \
+             CASE WHEN rolcreaterole THEN 'createrole' END, \
+             CASE WHEN EXISTS (SELECT 1 FROM pg_database d WHERE d.datname = $1 \
+             AND pg_has_role(current_user, d.datdba, 'MEMBER')) THEN 'owner' END) \
+             FROM pg_roles WHERE rolname = current_user",
+        )
+        .bind(central.clone().unwrap_or_default())
+        .scalar::<String>()
+        .await?
+        .unwrap_or_default();
+    let (role, rights) = found.split_once('|').unwrap_or((found.as_str(), ""));
+    let risks: Vec<String> = rights
+        .split(',')
+        .filter_map(|right| {
+            Some(match right {
+                "superuser" => "is a superuser, so a tenant connection can do anything on the server".to_owned(),
+                "createdb" => "has CREATEDB, so with the ownership of the tenant databases it gets by creating them, a tenant connection can create, alter and drop databases, other tenants' included".to_owned(),
+                "createrole" => "has CREATEROLE, so a tenant connection can create roles and change other roles".to_owned(),
+                "owner" => format!(
+                    "owns the central database `{}`, so a tenant connection can alter, rename or drop it",
+                    central.as_deref().unwrap_or_default()
+                ),
+                _ => return None,
+            })
+        })
+        .collect();
+    if risks.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "tenant connections on PostgreSQL log in as role `{role}`, which {}. The package refuses \
+         these statements on tenant connections, but as text, not as a boundary: SQL run inside \
+         a `DO` block or a function isn't seen. This isn't a misconfiguration you can fix in the \
+         package's settings today: provisioning needs `CREATEDB`, and tenant connections use the \
+         template's role until the separate runtime role planned for the next feature release. \
+         The one thing to do now is have the central database owned by another role. See \
+         \"What a tenant connection's role can do\" on the PostgreSQL database page of the \
+         documentation.",
+        risks.join("; it ")
+    )))
+}
