@@ -10,6 +10,7 @@ All notable changes to `laravel-rust-tenancy` are recorded here. The format foll
 
 ### Added
 
+- **Tenant broadcast channels** (`broadcast` module). `broadcast::private(name)` and `broadcast::presence(name)` build `tenant.{key}.{name}` from the current tenant's validated key, and fail with `NoTenant` outside a tenant scope, so an event whose `broadcast_on` uses them, dispatched in a tenant scope, goes to that tenant's channels only. `broadcast::pattern` gives the matching authorisation pattern, and `AuthorizeTenantChannels` middleware refuses (`403`) a subscription to any channel that isn't the current tenant's before the framework's handler runs. No tenant public channels. Tested with the framework's broadcast fake and HTTP client in both modes; the example app broadcasts `ProjectCreated` on its team's channel.
 - **The SQLite template accepts `journal_mode`, `synchronous` and `busy_timeout`**, the options `laravel-rust` 0.1.5 applies itself, with exactly the values the framework accepts, in lowercase. Anything else is still refused with `UnsupportedTemplate`. Tenant connections still open their own files in WAL mode.
 
 ### Repository

@@ -1811,14 +1811,17 @@ async fn sound_mysql_tampered_credentials_fail_closed(app: Application) {
                 let (url, user, database) = (url.clone(), user.clone(), tenant_database(&a));
                 async move {
                     let raw = connect_as(&url, &user, &password, &database);
-                    let ok = raw.query("SELECT 1").scalar::<i64>().await.is_ok();
+                    let result = raw.query("SELECT 1").scalar::<i64>().await;
                     raw.close().await;
-                    ok
+                    result.map(|_| ()).map_err(|error| format!("{error:?}"))
                 }
             };
-            assert!(logs_in(good.clone()).await && logs_in(rotated.clone()).await);
+            // The error is printed, so an intermittent failure says why.
+            logs_in(good.clone()).await.expect("the old password, before discarding");
+            logs_in(rotated.clone()).await.expect("the new password, before discarding");
             app.command(&format!("tenants:db-users --discard-old --tenant={a}")).await.assert_successful();
-            assert!(!logs_in(good).await && logs_in(rotated).await);
+            assert!(logs_in(good).await.is_err(), "the old password still works");
+            logs_in(rotated).await.expect("the new password, after discarding");
             assert!(reach(team_a.clone()).await.unwrap().ends_with(&a));
 
             // No row at all (a tenant from before the setting was on): refused, not the
