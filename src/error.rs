@@ -59,6 +59,24 @@ pub enum TenancyError {
         header: &'static str,
     },
 
+    /// Work run for several tenants ([`TenantResults::into_result`]) failed for these tenants.
+    /// Each failure was logged with its tenant. Renders as `500`.
+    ///
+    /// [`TenantResults::into_result`]: crate::TenantResults::into_result
+    #[error("{} tenants failed: {}", keys.len(), keys.join(", "))]
+    TenantsFailed {
+        /// The keys of the tenants that failed, in key order.
+        keys: Vec<String>,
+    },
+
+    /// [`QueryResolver`](crate::resolvers::QueryResolver) found its query parameter more than
+    /// once in the request's URL, so the package won't choose a tenant. Renders as `400`.
+    #[error("the request's URL carries the `{name}` query parameter more than once")]
+    AmbiguousTenantParameter {
+        /// The parameter.
+        name: String,
+    },
+
     /// A central-only route was reached, but no central domains are configured, so the package
     /// can't tell central requests apart.
     #[error("`EnsureCentral` needs `TenancyConfig::central_domains` to be set")]
@@ -587,6 +605,17 @@ pub enum TenancyError {
         database: String,
     },
 
+    /// [`InitializeTenancyFromOrigin`](crate::middleware::InitializeTenancyFromOrigin) found the
+    /// request's `Origin` and `Host` naming different tenants, and the route group doesn't allow
+    /// it. Renders as `403`.
+    #[error("the request's Origin names tenant `{origin}` but its Host names tenant `{host}`")]
+    OriginHostMismatch {
+        /// The tenant the `Origin` names.
+        origin: String,
+        /// The tenant the `Host` names.
+        host: String,
+    },
+
     /// On MySQL, the central connection names no database, so the package can't tell the
     /// central database from a tenant's, and won't create, migrate or drop a tenant database.
     /// Name the database in the central connection's URL.
@@ -664,6 +693,7 @@ impl TenancyError {
             | Self::UserTenantMismatch
             | Self::SignedUrlTenantMismatch
             | Self::ImpersonationRefused { .. }
+            | Self::OriginHostMismatch { .. }
             | Self::InvalidSignature => StatusCode::FORBIDDEN,
             Self::TenantNotReady { .. } | Self::TenantInMaintenance { .. } => {
                 StatusCode::SERVICE_UNAVAILABLE
@@ -672,7 +702,9 @@ impl TenancyError {
             Self::DomainNotAllowed { .. } | Self::InvalidRedirectPath { .. } => {
                 StatusCode::UNPROCESSABLE_ENTITY
             }
-            Self::AmbiguousHost { .. } => StatusCode::BAD_REQUEST,
+            Self::AmbiguousHost { .. } | Self::AmbiguousTenantParameter { .. } => {
+                StatusCode::BAD_REQUEST
+            }
             Self::InvalidKey { .. }
             | Self::ReservedKey { .. }
             | Self::TenantNotFound
@@ -680,6 +712,7 @@ impl TenancyError {
             | Self::WrongTenant
             | Self::TenantRowNotFound => StatusCode::NOT_FOUND,
             Self::NoTenant
+            | Self::TenantsFailed { .. }
             | Self::WrongTenantType { .. }
             | Self::NoCentralDomains
             | Self::NotConfigured

@@ -4,11 +4,13 @@ use laravel::Application;
 use laravel::config::cache::StoreConfig;
 use laravel::foundation::ApplicationBuilder;
 use laravel::routing::Router;
+use laravel_rust_tenancy::broadcast::AuthorizeTenantChannels;
 use laravel_rust_tenancy::middleware::{EnsureCentral, InitializeTenancy};
 use laravel_rust_tenancy::resolvers::SubdomainResolver;
 use laravel_rust_tenancy::signed::ValidateTenantSignature;
 use laravel_rust_tenancy::{Mode, TenancyConfig, TenancyServiceProvider, Tenants};
 
+use crate::commands::tenant_commands;
 use crate::handlers;
 use crate::tenants::{Teams, tenant_migrations, tenant_seeders};
 
@@ -82,6 +84,15 @@ pub fn configure() -> ApplicationBuilder {
             app.instance(Tenants::new(Teams));
             app.instance(tenant_migrations());
             app.instance(tenant_seeders());
+            // Commands `tenants:run` may run for each team.
+            app.instance(tenant_commands());
+        })
+        .with_schedule(|schedule, _config| {
+            // Every team's project count each morning, run as each team by `tenants:run`.
+            schedule
+                .command("tenants:run projects:count")
+                .name("count every team's projects")
+                .daily_at("06:00");
         })
         .with_routing(|routing, _config| {
             routing.routes(|route: &mut Router| {
@@ -100,6 +111,10 @@ pub fn configure() -> ApplicationBuilder {
                         route.get("/visits", handlers::visits);
                         route.get("/export", handlers::export);
                         route.get("/share", handlers::share);
+                        // Echo's subscription check for this team's channels only.
+                        route.middleware(AuthorizeTenantChannels).group(|route| {
+                            route.post("/tenant/broadcasting/auth", handlers::tenant_channels());
+                        });
                         // Only a URL signed for this team opens it.
                         route.middleware(ValidateTenantSignature).group(|route| {
                             route.get("/shared", handlers::shared);

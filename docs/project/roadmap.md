@@ -8,6 +8,7 @@ What's planned, and the [known limits](/project/known-limits) each step closes. 
 - **Bounded per-tenant lock connections**: lock connections drawn from a pool of their own with a configurable size, so a burst of account changes can't exhaust the server's connections (V7-6).
 - **An expired PostgreSQL password named as such**: `tenants:doctor` and `--rotate` read `VALID UNTIL` and say a password has expired, instead of treating it as one the tenant changed.
 
+- **`tenants:restore` with per-tenant accounts**: grant the restored database to the tenant's own MySQL user or PostgreSQL roles under the tenant's lock, as `tenants:db-users` does, so a restore no longer needs `tenant_database_users` off.
 - **A compare-and-set identity store**: provisioning stores a new identity on the row only if the row still holds what the run read, so two runs for one tenant can't leave it refused by its own identity (V5-1). See [Two runs for one tenant at once](/database/creating-and-removing-tenants#two-runs-for-one-tenant-at-once).
 - **Accept the new SQLite URL options in the template check**: `journal_mode`, `synchronous` and `busy_timeout`, which `laravel-rust` 0.1.5 applies and which don't change where a connection goes. The check refuses them today, so a template that sets one doesn't boot (see [SQLite](/database/sqlite)).
 
@@ -17,7 +18,6 @@ What's planned, and the [known limits](/project/known-limits) each step closes. 
 - **A per-tenant owner role on PostgreSQL**, beside row-level security, which revisits ownership too. With [a role per tenant](/database/postgresql#a-postgresql-role-per-tenant), what tenant migrations create would belong to a `NOLOGIN` role of the tenant's own instead of the admin account, so a `SECURITY DEFINER` routine runs with no more than that tenant's own privileges. The [unpinned-routine check](/database/postgresql#functions-that-run-as-the-admin-account) and default-deny `EXECUTE` stay beside it. See [Known limits](/project/known-limits).
 - **Temporary tables for tenant roles on PostgreSQL**, with the owner role. 0.1.0-beta.7 grants tenant roles no `TEMPORARY`, because a temporary object can shadow what a routine owned by the admin account looks up; once migrations no longer create such routines as the admin account, `TEMPORARY` can be granted again.
 - **Opaque tenant database names**: a database name that doesn't carry the tenant's key, so [listing the server's databases](/database/postgresql#what-every-tenant-role-can-see) doesn't list every tenant's key.
-- **`tenants:run`**, running another command for each tenant.
 
 On MySQL and SQLite in single-database mode, and on SQLite in database per tenant, no database-enforced isolation is planned.
 

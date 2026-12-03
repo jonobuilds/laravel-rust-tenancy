@@ -146,14 +146,12 @@ fn is_valid_host(value: &str) -> bool {
 /// use laravel::http::Request;
 /// use laravel_rust_tenancy::resolvers::TenantResolver;
 ///
-/// /// Reads the tenant from a `?tenant=` query parameter.
-/// struct QueryResolver;
+/// /// Reads the tenant from an `X-Team` request header.
+/// struct TeamHeader;
 ///
-/// impl TenantResolver for QueryResolver {
+/// impl TenantResolver for TeamHeader {
 ///     async fn resolve(&self, request: &Request) -> laravel::Result<Option<String>> {
-///         Ok(request.uri().query().and_then(|query| {
-///             query.split('&').find_map(|pair| pair.strip_prefix("tenant=").map(str::to_owned))
-///         }))
+///         Ok(request.header("X-Team").map(str::to_owned))
 ///     }
 /// }
 /// ```
@@ -659,6 +657,85 @@ where
     }
 }
 
+/// Turns a host into a tenant key, for middleware that reads a host from somewhere other than
+/// the request's `Host`, such as [`InitializeTenancyFromOrigin`](crate::middleware::InitializeTenancyFromOrigin).
+/// [`SubdomainResolver`] and [`DomainResolver`] implement it exactly as they resolve a request's
+/// host. The host passed in is already [normalised](normalize_host).
+pub trait HostLookup: Send + Sync + 'static {
+    /// The tenant key for `host`, or `None` when it names no tenant.
+    ///
+    /// # Errors
+    ///
+    /// An error fails the request with that error.
+    fn key_for(&self, host: &str) -> impl Future<Output = laravel::Result<Option<String>>> + Send;
+}
+
+impl HostLookup for SubdomainResolver {
+    fn key_for(&self, host: &str) -> impl Future<Output = laravel::Result<Option<String>>> + Send {
+        let key = if self.central_domains.is_some() {
+            Ok(self.key_for_host(host, &[]))
+        } else {
+            with_config(|config| self.key_for_host(host, &config.central_domains))
+        };
+        std::future::ready(key)
+    }
+}
+
+impl<F, Fut> HostLookup for DomainResolver<F>
+where
+    F: Fn(String) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = laravel::Result<Option<String>>> + Send,
+{
+    async fn key_for(&self, host: &str) -> laravel::Result<Option<String>> {
+        (self.lookup)(host.to_owned()).await
+    }
+}
+
+/// The host of the request's `Origin` header, [normalised](normalize_host), or `None` when it
+/// has none, sends `null`, or sends anything but a serialised origin: `http` or `https`, `://`,
+/// a host name or IP literal checked as a `Host` header is, an optional port, and nothing after
+/// it (no path, user, query or fragment).
+///
+/// **Any client can send any `Origin`.** Browsers set it and scripts can't change it, but every
+/// other client chooses it freely. Use it to *identify* the tenant a browser page belongs to,
+/// never to authorise anything.
+///
+/// # Errors
+///
+/// [`TenancyError::AmbiguousHost`] (`400`) when the request has more than one `Origin` header.
+///
+/// ```
+/// use laravel_rust_tenancy::resolvers::parse_origin;
+///
+/// assert_eq!(parse_origin("https://Acme.Example.com:8443").as_deref(), Some("acme.example.com"));
+/// assert_eq!(parse_origin("null"), None);
+/// assert_eq!(parse_origin("https://acme.example.com/path"), None);
+/// assert_eq!(parse_origin("https://user@acme.example.com"), None);
+/// assert_eq!(parse_origin("ftp://acme.example.com"), None);
+/// ```
+pub fn origin_host(request: &Request) -> laravel::Result<Option<String>> {
+    origin_from_headers(request.headers())
+}
+
+fn origin_from_headers(headers: &laravel::http::HeaderMap) -> laravel::Result<Option<String>> {
+    let mut values = headers.get_all("origin").iter();
+    let first = values.next();
+    if values.next().is_some() {
+        return Err(TenancyError::AmbiguousHost { header: "Origin" }.into_error());
+    }
+    Ok(first
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_origin))
+}
+
+/// The normalised host of a serialised origin, as [`origin_host`] reads one, or `None`.
+#[must_use]
+pub fn parse_origin(origin: &str) -> Option<String> {
+    let (scheme, authority) = origin.split_once("://")?;
+    let web = scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http");
+    (web && !authority.is_empty() && is_valid_host(authority)).then(|| normalize_host(authority))
+}
+
 /// Resolves the tenant from a request header, `X-Tenant` by default.
 ///
 /// Use it for APIs whose clients are trusted to name their tenant, and authorise access to the
@@ -709,6 +786,93 @@ impl TenantResolver for HeaderResolver {
             .map(str::to_owned);
 
         std::future::ready(Ok(key))
+    }
+}
+
+/// Resolves the tenant from a query parameter of the request's URL, `tenant` by default:
+/// `/projects?tenant=acme` is tenant `acme`.
+///
+/// Like [`HeaderResolver`], it reads what the client sends: authorise access to the tenant
+/// separately. Unlike a header, the parameter is part of the URL, so Laravel's URL signature
+/// covers it.
+///
+/// It reads the parameter exactly as the URL carries it. The name must match byte for byte, and
+/// the value isn't percent-decoded (`%61cme` and `ac+me` aren't valid keys, so they leave the
+/// request unresolved). An empty value names no tenant. **A parameter given more than once**
+/// (`?tenant=acme&tenant=globex`) fails the request with
+/// [`TenancyError::AmbiguousTenantParameter`] (`400`) instead of choosing one.
+///
+/// ```
+/// use laravel_rust_tenancy::resolvers::QueryResolver;
+///
+/// assert_eq!(QueryResolver::new().key_for_query("tenant=acme&page=2")?, Some("acme".into()));
+/// assert_eq!(QueryResolver::named("team").key_for_query("team=globex")?, Some("globex".into()));
+/// assert_eq!(QueryResolver::new().key_for_query("page=2")?, None);
+/// assert!(QueryResolver::new().key_for_query("tenant=a&tenant=b").is_err());
+/// # Ok::<_, laravel::Error>(())
+/// ```
+#[derive(Debug, Clone)]
+pub struct QueryResolver {
+    name: String,
+}
+
+impl QueryResolver {
+    /// The parameter [`new`](Self::new) reads.
+    pub const DEFAULT: &'static str = "tenant";
+
+    /// A resolver for the `tenant` query parameter.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::named(Self::DEFAULT)
+    }
+
+    /// A resolver for the query parameter `name`.
+    #[must_use]
+    pub fn named(name: impl Into<String>) -> Self {
+        Self { name: name.into() }
+    }
+
+    /// The key a URL's query string (without the `?`) names, if it names one.
+    ///
+    /// # Errors
+    ///
+    /// [`TenancyError::AmbiguousTenantParameter`] when the parameter appears more than once.
+    pub fn key_for_query(&self, query: &str) -> laravel::Result<Option<String>> {
+        let mut found = None;
+        for pair in query.split('&') {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            if name != self.name {
+                continue;
+            }
+            if found.is_some() {
+                return Err(TenancyError::AmbiguousTenantParameter {
+                    name: self.name.clone(),
+                }
+                .into_error());
+            }
+            found = Some(value);
+        }
+        Ok(found.filter(|value| !value.is_empty()).map(str::to_owned))
+    }
+}
+
+impl Default for QueryResolver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TenantResolver for QueryResolver {
+    fn resolve(
+        &self,
+        request: &Request,
+    ) -> impl Future<Output = laravel::Result<Option<String>>> + Send {
+        let key = request
+            .uri()
+            .query()
+            .map_or(Ok(None), |query| self.key_for_query(query));
+
+        std::future::ready(key)
     }
 }
 
@@ -772,7 +936,30 @@ pub(crate) async fn find_exact<F: TenantFinder>(
 mod tests {
     use laravel::http::{HeaderMap, HeaderValue};
 
-    use super::host_from_headers;
+    use super::{host_from_headers, origin_from_headers};
+
+    #[test]
+    fn one_origin_is_read_and_two_are_ambiguous() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(origin_from_headers(&headers).unwrap(), None);
+        headers.append(
+            "origin",
+            HeaderValue::from_static("https://acme.example.com"),
+        );
+        assert_eq!(
+            origin_from_headers(&headers).unwrap().as_deref(),
+            Some("acme.example.com")
+        );
+        headers.append(
+            "origin",
+            HeaderValue::from_static("https://globex.example.com"),
+        );
+        let error = origin_from_headers(&headers).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(TenancyError::AmbiguousHost { header: "Origin" })
+        ));
+    }
     use crate::{HostSource, TenancyError};
 
     fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {

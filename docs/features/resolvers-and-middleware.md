@@ -28,6 +28,7 @@ Laravel Rust has no middleware aliases: middleware is attached by value, so its 
 |---|---|
 | `InitializeTenancy::new(resolver, finder)` | Resolves the request's tenant and runs the rest of the stack as that tenant. An invalid key, or one the finder doesn't know, leaves the request unresolved, which responds `404 Not Found` by default |
 | `EnsureCentral` | Keeps routes central: responds `404 Not Found` to requests for any host that isn't a central domain, and runs the rest of the stack with tenancy suspended. Fails closed: with no central domains configured, it responds `500` with `NoCentralDomains` |
+| `InitializeTenancyFromOrigin::new(lookup, finder)` | Identifies the tenant from the browser's `Origin` header, for an API called from tenants' frontends. Identifies, never authorises, and is never central. See [Identify by Origin](./identify-by-origin) |
 | `PreventAccessFromCentralDomains` | Responds `404` to requests for a central domain, so tenant routes aren't reachable there |
 | `BindSessionToTenant` | Binds the session to the tenant it started in. See [Sessions](./sessions) |
 | `ValidateTenantSignature` | Checks a tenant-signed URL. See [Signed URLs](./signed-urls) |
@@ -51,6 +52,7 @@ let middleware = InitializeTenancy::new(
 | `DomainResolver::new(lookup)` | The request's full host, through a lookup the application supplies, for tenants on their own domains such as `acme.com`. See [Custom domains](./custom-domains) |
 | `PathResolver` | The first segment of the path: `/acme/projects` is tenant `acme`. The segment stays in the path, so declare tenant routes under a `{tenant}` prefix |
 | `HeaderResolver::new()` | A request header, `X-Tenant` by default, or `HeaderResolver::named("X-Workspace")`. Read [its warning](#headerresolver) first |
+| `QueryResolver::new()` | A query parameter of the URL, `tenant` by default (`/projects?tenant=acme`), or `QueryResolver::named("team")`. Read [its notes](#queryresolver) first |
 
 **Hosts are compared in one form.** Every resolver and central-domain check goes through `resolvers::normalize_host`: lowercase, no port, no trailing dot. `example.com.` is the central domain `example.com`, and `acme.example.com.` is the tenant `acme`. `DomainResolver` passes that form to your lookup, so store custom domains the same way.
 
@@ -70,6 +72,17 @@ Anyone can send `X-Tenant: globex`. Use it only behind authentication that check
 :::
 
 With `HeaderResolver`, a URL signed for one tenant opens the same route for another. See [Signed URLs](./signed-urls).
+
+### `QueryResolver`
+
+::: warning `QueryResolver` trusts a parameter the client chooses.
+Like `HeaderResolver`, anyone can send `?tenant=globex`. Use it only behind authentication that checks the caller may act for that tenant.
+:::
+
+- **The parameter is read exactly as the URL carries it.** The name must match byte for byte (`Tenant` and `tenant[]` aren't `tenant`), and the value isn't percent-decoded, so `%61cme` and `ac+me` aren't valid keys and leave the request unresolved. An empty value names no tenant.
+- **A parameter given more than once fails the request** with `AmbiguousTenantParameter` (`400`), even where unresolved requests continue centrally: `?tenant=acme&tenant=globex` is never read as either.
+- **The parameter is part of the URL**, so Laravel's URL signature covers it: a URL signed for one tenant doesn't open the route for another.
+- Links the application builds must carry the parameter themselves: the [tenant URL](./tenant-urls) helpers build URLs on the tenant's host.
 
 ## Finders
 

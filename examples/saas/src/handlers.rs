@@ -100,6 +100,15 @@ pub struct NewProject {
 /// team's database.
 pub async fn create_project(Json(input): Json<NewProject>) -> laravel::Result<String> {
     let project = Project::create().name(input.name).await?;
+    // To this team's channel only: `private-tenant.{team}.projects`.
+    // The project exists either way: a broadcast that can't be published is reported, not
+    // returned as the request's error.
+    let created = crate::events::ProjectCreated {
+        project_id: project.id,
+    };
+    if let Err(error) = created.dispatch().await {
+        laravel::report(error);
+    }
     Ok(format!(
         "created project {} ({})\n",
         project.id, project.name
@@ -146,4 +155,17 @@ pub async fn export() -> laravel::Result<String> {
         "wrote {}\n",
         laravel_rust_tenancy::storage::path("exports/projects.csv")?
     ))
+}
+
+/// `POST http://{team}.localhost:8000/tenant/broadcasting/auth`: Echo's subscription check for
+/// this team's channels. `AuthorizeTenantChannels`, in front of it, refuses any channel that
+/// isn't this team's; here every visitor to the team's host may listen, as the example has no
+/// logins. A real application checks the signed-in user.
+pub fn tenant_channels() -> laravel::broadcast::Channels {
+    let mut channels = laravel::broadcast::Channels::default();
+    channels.private(
+        &laravel_rust_tenancy::broadcast::pattern("projects"),
+        || async { true },
+    );
+    channels
 }

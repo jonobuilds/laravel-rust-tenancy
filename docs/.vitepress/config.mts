@@ -26,7 +26,7 @@ export default defineConfig({
       { text: 'Reference', link: '/reference/configuration', activeMatch: '/reference/' },
       { text: 'Changelog', link: '/project/changelog' },
       {
-        text: '0.1.0-beta.7',
+        text: '0.1.0-beta.8',
         items: [
           { text: 'Upgrade guide', link: '/project/upgrade-guide' },
           { text: 'crates.io', link: 'https://crates.io/crates/laravel-rust-tenancy' },
@@ -65,14 +65,18 @@ export default defineConfig({
         text: 'Features',
         items: [
           { text: 'Resolvers and middleware', link: '/features/resolvers-and-middleware' },
+          { text: 'Identify by Origin', link: '/features/identify-by-origin' },
           { text: 'Sessions', link: '/features/sessions' },
           { text: 'Queued jobs', link: '/features/queued-jobs' },
           { text: 'Cache, locks and rate limits', link: '/features/cache' },
           { text: 'Signed URLs', link: '/features/signed-urls' },
           { text: 'Tenant URLs', link: '/features/tenant-urls' },
+          { text: 'Broadcasting', link: '/features/broadcasting' },
           { text: 'Impersonation', link: '/features/impersonation' },
           { text: 'Tenant storage', link: '/features/storage' },
           { text: 'Maintenance mode', link: '/features/maintenance' },
+          { text: 'Backing up and restoring tenants', link: '/features/backups' },
+          { text: 'Commands, code and schedules for tenants', link: '/features/running-commands' },
           { text: 'Custom domains', link: '/features/custom-domains' },
           { text: 'Testing', link: '/features/testing' },
         ],

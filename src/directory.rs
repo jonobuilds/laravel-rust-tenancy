@@ -55,10 +55,24 @@ pub struct TenantEntry {
 }
 
 /// Runs a future as one tenant, for a purpose.
-type RunAs = Arc<dyn Fn(Work, Purpose) -> Work + Send + Sync>;
+type RunAs = Arc<dyn Enter>;
 
-/// Work run as a tenant.
-type Work = BoxFuture<'static, laravel::Result<()>>;
+/// Work run as a tenant. It may borrow from its caller, such as a command's console.
+type Work<'a> = BoxFuture<'a, laravel::Result<()>>;
+
+/// Enters one tenant's scope around work, with the tenant's own type erased.
+trait Enter: Send + Sync {
+    fn enter<'a>(&'a self, work: Work<'a>, purpose: Purpose) -> Work<'a>;
+}
+
+/// The application's tenant value, behind [`Enter`].
+struct EnterAs<T>(T);
+
+impl<T: Tenant> Enter for EnterAs<T> {
+    fn enter<'a>(&'a self, work: Work<'a>, purpose: Purpose) -> Work<'a> {
+        Box::pin(async move { tenancy::run_as(&self.0, purpose, work).await? })
+    }
+}
 
 impl std::fmt::Debug for TenantEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -75,13 +89,7 @@ impl TenantEntry {
         let key = TenantKey::parse(tenant.tenant_key())?;
         let connection_name = tenant.connection_name();
         let identity = tenant.database_identity();
-        let run = Arc::new(
-            move |work: BoxFuture<'static, laravel::Result<()>>, purpose: Purpose| {
-                let tenant = tenant.clone();
-                Box::pin(async move { tenancy::run_as(&tenant, purpose, work).await? })
-                    as BoxFuture<'static, _>
-            },
-        );
+        let run: RunAs = Arc::new(EnterAs(tenant));
 
         Ok(Self {
             key,
@@ -118,17 +126,17 @@ impl TenantEntry {
     /// Returns `work`'s error, or an error when the tenant scope can't be entered.
     pub async fn run(
         &self,
-        work: impl Future<Output = laravel::Result<()>> + Send + 'static,
+        work: impl Future<Output = laravel::Result<()>> + Send,
     ) -> laravel::Result<()> {
-        (self.run)(Box::pin(work), Purpose::Request).await
+        self.run.enter(Box::pin(work), Purpose::Request).await
     }
 
     /// [`run`](Self::run) for provisioning, which may enter a tenant that isn't ready yet.
     pub(crate) async fn run_provisioning(
         &self,
-        work: impl Future<Output = laravel::Result<()>> + Send + 'static,
+        work: impl Future<Output = laravel::Result<()>> + Send,
     ) -> laravel::Result<()> {
-        (self.run)(Box::pin(work), Purpose::Provisioning).await
+        self.run.enter(Box::pin(work), Purpose::Provisioning).await
     }
 }
 
@@ -479,6 +487,214 @@ impl Tenants {
         }
         Ok(())
     }
+}
+
+/// What [`Tenants::run_each`] and [`Tenants::run_each_concurrent`] report: each tenant's key and
+/// what its work returned, in key order.
+///
+/// Iterate it for each `(key, result)`, or call [`into_result`](Self::into_result) to fail when
+/// any tenant failed, as a scheduled task should.
+#[derive(Debug, Default)]
+pub struct TenantResults {
+    results: Vec<(TenantKey, laravel::Result<()>)>,
+}
+
+impl TenantResults {
+    /// Each tenant's key and result, in key order.
+    pub fn iter(&self) -> impl Iterator<Item = &(TenantKey, laravel::Result<()>)> {
+        self.results.iter()
+    }
+
+    /// How many tenants ran or were tried.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.results.len()
+    }
+
+    /// Whether there were no tenants.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.results.is_empty()
+    }
+
+    /// The tenants whose work succeeded, in key order.
+    pub fn succeeded(&self) -> impl Iterator<Item = &TenantKey> {
+        self.results
+            .iter()
+            .filter(|(_, result)| result.is_ok())
+            .map(|(key, _)| key)
+    }
+
+    /// The tenants that failed, with their errors, in key order.
+    pub fn failed(&self) -> impl Iterator<Item = (&TenantKey, &laravel::Error)> {
+        self.results
+            .iter()
+            .filter_map(|(key, result)| result.as_ref().err().map(|error| (key, error)))
+    }
+
+    /// `Ok(())` when every tenant succeeded. Otherwise logs each failure, with its tenant, and
+    /// returns [`TenancyError::TenantsFailed`] naming the tenants that failed.
+    ///
+    /// # Errors
+    ///
+    /// [`TenancyError::TenantsFailed`] when any tenant failed.
+    pub fn into_result(self) -> laravel::Result<()> {
+        let mut keys = Vec::new();
+        for (key, error) in self.failed() {
+            tracing::error!(target: "laravel_rust_tenancy", tenant = %key, "{error}");
+            keys.push(key.to_string());
+        }
+        if keys.is_empty() {
+            Ok(())
+        } else {
+            Err(TenancyError::TenantsFailed { keys }.into_error())
+        }
+    }
+}
+
+impl IntoIterator for TenantResults {
+    type Item = (TenantKey, laravel::Result<()>);
+    type IntoIter = std::vec::IntoIter<Self::Item>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.results.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a TenantResults {
+    type Item = &'a (TenantKey, laravel::Result<()>);
+    type IntoIter = std::slice::Iter<'a, (TenantKey, laravel::Result<()>)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.results.iter()
+    }
+}
+
+impl Tenants {
+    /// Run `work` as every tenant, one at a time in key order, inside each tenant's scope, and
+    /// return what each returned.
+    ///
+    /// `work` gets the tenant's key and runs inside [`TenantEntry::run`]: in database-per-tenant
+    /// mode the tenant's connection is the default, and tenant-scoped helpers see the tenant. A
+    /// tenant whose scope can't be entered (one that isn't ready, say) gets that error, and its
+    /// work doesn't run. One tenant's error doesn't stop the others.
+    ///
+    /// ```no_run
+    /// # async fn example(tenants: &laravel_rust_tenancy::Tenants) -> laravel::Result<()> {
+    /// use laravel_rust_tenancy::tenancy;
+    ///
+    /// let results = tenants
+    ///     .run_each(std::num::NonZeroUsize::new(100).unwrap(), |key| async move {
+    ///         assert_eq!(tenancy::current_key().as_deref(), Some(key.as_str()));
+    ///         Ok(())
+    ///     })
+    ///     .await?;
+    /// for (key, result) in results {
+    ///     if let Err(error) = result {
+    ///         eprintln!("{key}: {error}");
+    ///     }
+    /// }
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error from reading a chunk of tenants, such as
+    /// [`TenancyError::NotEnumerable`]. Tenants' own errors are in the results.
+    pub async fn run_each<F, Fut>(
+        &self,
+        chunk_size: NonZeroUsize,
+        mut work: F,
+    ) -> laravel::Result<TenantResults>
+    where
+        F: FnMut(TenantKey) -> Fut,
+        Fut: Future<Output = laravel::Result<()>> + Send,
+    {
+        let mut results = Vec::new();
+        let mut walk = self.walk(chunk_size);
+        while let Some(chunk) = walk.next_chunk().await? {
+            for entry in chunk {
+                let key = entry.key().clone();
+                let result = entry.run(work(key.clone())).await;
+                results.push((key, result));
+            }
+        }
+        Ok(TenantResults { results })
+    }
+
+    /// [`run_each`](Self::run_each), running up to `limit` tenants' work at once.
+    ///
+    /// The work runs concurrently in the calling task, not on other threads, so each tenant's
+    /// scope stays its own: inside `work`, [`tenancy::current_key`] is always that tenant's key.
+    /// Tenants are read `chunk_size` at a time as the work needs them. Results come back in key
+    /// order, whatever order the work finished in.
+    ///
+    /// In database-per-tenant mode each running tenant holds a connection to its own database,
+    /// so `limit` is also how many tenant databases are open at once. The `tenant` log context
+    /// value shows whichever scope wrote it last while tenants run at once: it's a log label
+    /// only (see [`tenancy`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`run_each`](Self::run_each). After a chunk fails to read, no further tenant starts,
+    /// and the error is returned once the running ones finish.
+    pub async fn run_each_concurrent<F, Fut>(
+        &self,
+        chunk_size: NonZeroUsize,
+        limit: NonZeroUsize,
+        work: F,
+    ) -> laravel::Result<TenantResults>
+    where
+        F: Fn(TenantKey) -> Fut,
+        Fut: Future<Output = laravel::Result<()>> + Send,
+    {
+        use futures_util::StreamExt as _;
+        use futures_util::stream::FuturesUnordered;
+
+        let mut walk = self.walk(chunk_size);
+        let mut pending = std::collections::VecDeque::new();
+        let mut running = FuturesUnordered::new();
+        let mut results = Vec::new();
+        let mut walk_error = None;
+        let mut exhausted = false;
+        loop {
+            // Start tenants up to the limit, reading the next chunk when it's needed.
+            while running.len() < limit.get() && walk_error.is_none() {
+                if let Some(entry) = pending.pop_front() {
+                    running.push(run_one(entry, &work));
+                    continue;
+                }
+                if exhausted {
+                    break;
+                }
+                match walk.next_chunk().await {
+                    Ok(Some(chunk)) => pending.extend(chunk),
+                    Ok(None) => exhausted = true,
+                    Err(error) => walk_error = Some(error),
+                }
+            }
+            match running.next().await {
+                Some(result) => results.push(result),
+                None => break,
+            }
+        }
+        if let Some(error) = walk_error {
+            return Err(error);
+        }
+        results.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
+        Ok(TenantResults { results })
+    }
+}
+
+/// Run `work` as `entry`, for [`Tenants::run_each_concurrent`].
+async fn run_one<F, Fut>(entry: TenantEntry, work: &F) -> (TenantKey, laravel::Result<()>)
+where
+    F: Fn(TenantKey) -> Fut,
+    Fut: Future<Output = laravel::Result<()>> + Send,
+{
+    let key = entry.key().clone();
+    let result = entry.run(work(key.clone())).await;
+    (key, result)
 }
 
 /// A cursor over every tenant, from [`Tenants::walk`].

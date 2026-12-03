@@ -39,7 +39,10 @@ assert!(error.is::<TenancyError>());
 | `ConnectionNameTaken` | 500 | A tenant's connection name is already a configured connection, such as the central one. |
 | `NotEnumerable` | 500 | The application's finder doesn't implement `TenantFinder::chunk`, so tenants can't be enumerated. |
 | `ChunkOutOfOrder` | 500 | A finder's chunk wasn't in ascending key order after its cursor. |
-| `AmbiguousHost` | 400 | The request's host can't be read unambiguously: it has two `Host` headers, or, with `HostSource::ForwardedHost`, more than one `X-Forwarded-Host` value. See [Behind a proxy](/features/custom-domains#behind-a-proxy). |
+| `AmbiguousHost` | 400 | The request's host can't be read unambiguously: it has two `Host` headers, or, with `HostSource::ForwardedHost`, more than one `X-Forwarded-Host` value, or, with `InitializeTenancyFromOrigin`, more than one `Origin` header. See [Behind a proxy](/features/custom-domains#behind-a-proxy). |
+| `TenantsFailed` | 500 | `TenantResults::into_result`: work run for several tenants failed for the tenants it names. Each failure was logged with its tenant. See [Scheduled tasks for tenants](/features/running-commands#scheduled-tasks-for-tenants). |
+| `AmbiguousTenantParameter` | 400 | `QueryResolver` found its query parameter more than once in the request's URL, so no tenant is chosen. See [`QueryResolver`](/features/resolvers-and-middleware#queryresolver). |
+| `OriginHostMismatch` | 403 | `InitializeTenancyFromOrigin` found the request's `Origin` and `Host` naming different tenants, and the group didn't call `allow_host_tenant_mismatch()`. See [Identify by Origin](/features/identify-by-origin). |
 | `WrongTenant` | 404 | A model row belongs to another tenant, or a write would move it to another tenant. Renders as `404`, so a request can't learn that another tenant's row exists. |
 | `TenantRowNotFound` | 404 | The current tenant has no row with the key a `TenantRef` holds. |
 | `SessionTenantMismatch` | 403 | The session belongs to another tenant, or to the central application. The session was invalidated. See `BindSessionToTenant`. |

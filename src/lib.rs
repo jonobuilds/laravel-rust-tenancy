@@ -37,7 +37,10 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
+pub mod backup;
 mod boot_check;
+pub mod broadcast;
 pub mod cache;
 mod central_guard;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
@@ -76,6 +79,7 @@ mod sql;
 pub mod storage;
 pub mod tenancy;
 mod tenant;
+pub mod tenant_commands;
 mod tenant_guard;
 mod tenant_lock;
 #[cfg(all(
@@ -86,7 +90,7 @@ pub mod testing;
 pub mod urls;
 
 pub use config::{CentralTableRule, HostSource, Mode, TenancyConfig, Unresolved};
-pub use directory::{TenantEntry, TenantWalk, Tenants};
+pub use directory::{TenantEntry, TenantResults, TenantWalk, Tenants};
 pub use error::TenancyError;
 pub use key::TenantKey;
 pub use provider::TenancyServiceProvider;
@@ -124,4 +128,10 @@ mod doc_pages {
 
     #[doc = include_str!("../docs/database/postgresql.md")]
     struct Postgres;
+
+    #[doc = include_str!("../docs/features/broadcasting.md")]
+    struct Broadcasting;
+
+    #[doc = include_str!("../docs/features/identify-by-origin.md")]
+    struct IdentifyByOrigin;
 }

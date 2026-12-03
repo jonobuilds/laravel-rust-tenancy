@@ -4,6 +4,7 @@
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.1.0-beta.8 | `=0.1.5` |
 | 0.1.0-beta.7 | `=0.1.5` |
 | 0.1.0-beta.6 | `=0.1.5` |
 | 0.1.0-beta.5 | `=0.1.5` |
@@ -11,6 +12,22 @@
 | 0.1.0-beta.3 | `=0.1.4` |
 | 0.1.0-beta.2 | `=0.1.4` |
 | 0.1.0-beta.1 | `=0.1.4` |
+
+## Upgrading to 0.1.0-beta.8
+
+It still pins `laravel-rust` `=0.1.5`:
+
+```toml
+laravel-rust-tenancy = "0.1.0-beta.8"
+```
+
+**Nothing changes for an existing install until it uses something new.** This release adds features and changes none of the isolation code. Check these:
+
+- **Three new console commands are registered**: `tenants:run`, `tenants:backup` and `tenants:restore`. An application command with one of those names now clashes with the package's.
+- **`tenants:restore` is experimental.** It drops and recreates the tenant's database, and has not had an independent review. It refuses while `tenant_database_users` is on. Read [Backing up and restoring tenants](https://jonobuilds.github.io/laravel-rust-tenancy/features/backups) before using it, and take the tenant down first.
+- **`tenants:backup` and `tenants:restore` run the database's client tools** (`pg_dump` and `pg_restore`, or `mysqldump` and `mysql`) from the `PATH`, or from the paths you set in `BackupTools`. On PostgreSQL, use tools from the server's major version or newer.
+- **Dependencies:** `futures-util` is now a regular dependency (the framework already used it), the `mysql` and `sqlite` features now also enable `sha2` (already used with `postgres`), and tokio's `process` feature is used.
+- **New `TenancyError` variants:** `AmbiguousTenantParameter` (`400`), `OriginHostMismatch` (`403`) and `TenantsFailed` (`500`). The enum is `#[non_exhaustive]`, so existing matches keep compiling.
 
 ## Upgrading to 0.1.0-beta.7
 
@@ -193,7 +210,11 @@ Name the pre-release version in full. A requirement of `"0.1"`, which earlier in
 
 ## Re-pinning `laravel-rust` (for maintainers)
 
-A daily workflow (`.github/workflows/repin.yml`) builds and tests against the newest `laravel-rust` with the pin relaxed, including the `UserProvider` tripwire. When it fails, it opens or updates the issue "Framework re-pin needed". That is the signal to start this checklist. It never blocks CI.
+A daily workflow (`.github/workflows/repin.yml`) builds and tests against the newest `laravel-rust` with the pin relaxed, including the `UserProvider` tripwire. It never blocks CI, and it never merges, tags or publishes anything.
+
+- **When it fails**, it opens or updates the issue "Framework re-pin needed". That is the signal to start this checklist.
+- **When every driver passes** against a version newer than the pin, it opens (or updates) a pull request from `repin/laravel-rust-X.Y.Z` that does step 6 for you with `scripts/repin_bump.py`: the pin in `Cargo.toml` and `examples/saas/Cargo.toml` and both lockfiles, the install snippets, the pairing tables, and a CHANGELOG entry saying no package code changed, linking the framework's release. When the CHANGELOG has nothing unreleased it bumps the package version (`0.1.0-beta.N` to `beta.N+1`) and adds an "Upgrading to" section; otherwise it leaves the version for the release that ships the unreleased work and records the re-pin under Unreleased. Its description says `Closes #N` for an open "Framework re-pin needed" issue, so merging it closes the issue. **Review it against steps 2 to 5, 8 and 9 before merging**: passing tests don't check the hidden APIs or the framework's new behaviour.
+- A pull request opened with the workflow's own token doesn't start CI. Add a repository secret `REPIN_TOKEN` (a fine-grained token with contents and pull-requests write on this repository only) and the workflow opens it with that; without it, close and reopen the pull request. The repository setting "Allow GitHub Actions to create and approve pull requests" must be on.
 
 Do this for every new `laravel-rust` version, before releasing a `laravel-rust-tenancy` that pins it. Work on a branch.
 
@@ -211,4 +232,4 @@ Do this for every new `laravel-rust` version, before releasing a `laravel-rust-t
 6. **Bump the pin and the version** in `Cargo.toml` (the pin and the package's own `version`), `examples/saas/Cargo.toml` (then `cargo update -p laravel-rust` there), this file's table and a new "Upgrading to" section, the pairing tables in README.md and `docs/reference/version-pairing.md`, the version in `docs/.vitepress/config.mts`, the install snippets in README.md and `docs/`, SPEC.md, and source comments that describe the current framework ("Laravel Rust 0.1.4 doesn't…"). Leave history as it is ("since 0.1.0-beta.4", "in 0.1.4"). Planned work never names a version number (the roadmap says "next feature release" or "0.2"); keep it that way.
 7. **Run everything,** as CI does, with `CI=true` so missing databases fail rather than skip: `cargo fmt --check`; clippy with `-D warnings` on `--all-features` and on each driver alone; `cargo test --doc --all-features`; rustdoc with `-D warnings`; `cargo test --all-features --tests` on PostgreSQL, MySQL and SQLite, with `TENANCY_TEST_REDIS_URL` set; and in `examples/saas`, `cargo fmt --check`, clippy, `cargo test` and `smoke.sh`.
 8. **Read the new guides** that ship in the crate (`laravel-rust-*/docs/`), especially `packages.md`, and update NOTES.md's list of departures from it.
-9. **Record it:** a "Re-pin to …" section in NOTES.md, a CHANGELOG entry (say plainly when no package code changed), and the security reviews page if a finding's behaviour changed upstream. Close the "Framework re-pin needed" issue when the release is published.
+9. **Record it:** a "Re-pin to …" section in NOTES.md, a CHANGELOG entry (say plainly when no package code changed; the automated pull request writes one), and the security reviews page if a finding's behaviour changed upstream. Merging the automated pull request closes the "Framework re-pin needed" issue; close it yourself if you re-pinned by hand.

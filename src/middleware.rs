@@ -31,7 +31,7 @@
 use laravel::http::{Middleware, Next, Request, Response};
 
 use crate::config::with_config;
-use crate::resolvers::{TenantFinder, TenantResolver};
+use crate::resolvers::{HostLookup, TenantFinder, TenantResolver};
 use crate::{TenancyError, TenantKey, Unresolved, tenancy};
 
 /// Resolves the request's tenant and runs the rest of the stack as that tenant.
@@ -119,6 +119,138 @@ impl<R: TenantResolver, F: TenantFinder> Middleware for InitializeTenancy<R, F> 
             Unresolved::Central => Ok(tenancy::central(next.run(request)).await),
             _ => Err(TenancyError::TenantNotFound.into_error()),
         }
+    }
+}
+
+/// Identifies the tenant from the request's **`Origin`** header, for APIs called from a tenant's
+/// own frontend, and runs the rest of the stack as that tenant. Attach it to the route groups
+/// that need it: nothing else reads `Origin`.
+///
+/// **`Origin` identifies; it never authorises.** Browsers set it and page scripts can't change
+/// it, but any other client (`curl`, a server, a script outside a browser) sends whatever it
+/// likes. A request that says `Origin: https://acme.example.com` may come from anyone. Every
+/// route behind this middleware must authenticate the caller and check they may act for the
+/// tenant (a session bound with [`BindSessionToTenant`], an API token scoped to the tenant,
+/// [`EnsureUserBelongsToTenant`](crate::auth::EnsureUserBelongsToTenant)), exactly as
+/// with [`HeaderResolver`](crate::resolvers::HeaderResolver).
+///
+/// The `Origin` host goes through the same checks as a `Host`: [`normalize_host`](crate::resolvers::normalize_host),
+/// the [central domains](crate::TenancyConfig::central_domains) (a central origin names no
+/// tenant), the `lookup` (a [`SubdomainResolver`](crate::resolvers::SubdomainResolver) or
+/// [`DomainResolver`](crate::resolvers::DomainResolver)), and key validation with reserved keys.
+///
+/// - **Never central.** A request with no `Origin`, `Origin: null`, a malformed one, a central
+///   origin or an unknown tenant responds `404` ([`TenancyError::TenantNotFound`]), whatever
+///   [`TenancyConfig::unresolved`](crate::TenancyConfig::unresolved) says.
+/// - **`Origin` and `Host` must agree.** When the request's `Host` (read as
+///   [`request_host`](crate::resolvers::request_host) reads it) names a tenant through the same
+///   lookup, and it isn't the one `Origin` names, the request is refused with
+///   [`TenancyError::OriginHostMismatch`] (`403`). A `Host` that names no tenant (an API host
+///   such as `api.example.com`) is fine. Call
+///   [`allow_host_tenant_mismatch`](Self::allow_host_tenant_mismatch) to let `Origin` win.
+/// - More than one `Origin` header is `400` ([`TenancyError::AmbiguousHost`]).
+/// - The response gets `Vary: Origin`, so a cache never serves one tenant's answer to another's
+///   page.
+///
+/// A tenant that isn't ready or is in maintenance is refused as with [`InitializeTenancy`].
+///
+/// ```
+/// use laravel::routing::Router;
+/// use laravel_rust_tenancy::middleware::InitializeTenancyFromOrigin;
+/// use laravel_rust_tenancy::resolvers::{SubdomainResolver, find_with};
+/// use laravel_rust_tenancy::{Tenant, TenantKey, tenancy};
+///
+/// #[derive(Clone)]
+/// struct Team(String);
+///
+/// impl Tenant for Team {
+///     fn tenant_key(&self) -> String { self.0.clone() }
+/// }
+///
+/// fn routes(route: &mut Router) {
+///     let teams = find_with(|key: TenantKey| async move { Ok(Some(Team(key.into()))) });
+///     // `api.example.com`, called from pages on `acme.example.com`: the tenant is `acme`.
+///     route
+///         .middleware(InitializeTenancyFromOrigin::new(SubdomainResolver::new(), teams))
+///         .group(|route| {
+///             route.get("/api/whoami", || async { tenancy::require_key() });
+///         });
+/// }
+/// ```
+#[derive(Debug, Clone)]
+pub struct InitializeTenancyFromOrigin<H, F> {
+    hosts: H,
+    finder: F,
+    allow_host_mismatch: bool,
+}
+
+impl<H: HostLookup, F: TenantFinder> InitializeTenancyFromOrigin<H, F> {
+    /// Identify tenants from `Origin` with `hosts`, and load them with `finder`.
+    pub const fn new(hosts: H, finder: F) -> Self {
+        Self {
+            hosts,
+            finder,
+            allow_host_mismatch: false,
+        }
+    }
+
+    /// Serve the tenant `Origin` names even when the `Host` names another. Only for an
+    /// application whose tenants' pages call other tenants' hosts on purpose.
+    #[must_use]
+    pub const fn allow_host_tenant_mismatch(mut self) -> Self {
+        self.allow_host_mismatch = true;
+        self
+    }
+
+    /// The key `host` names through the lookup, or `None`: a central domain, an unknown host, or
+    /// a key that fails validation (reserved ones included).
+    async fn key_for(&self, host: &str) -> laravel::Result<Option<TenantKey>> {
+        if host.is_empty() || with_config(|config| config.is_central_domain(host))? {
+            return Ok(None);
+        }
+        Ok(self
+            .hosts
+            .key_for(host)
+            .await?
+            .and_then(|key| TenantKey::parse(key).ok()))
+    }
+}
+
+impl<H: HostLookup, F: TenantFinder> Middleware for InitializeTenancyFromOrigin<H, F> {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let origin = crate::resolvers::origin_host(&request)?;
+        let key = match origin {
+            Some(host) => self.key_for(&host).await?,
+            None => None,
+        };
+        let Some(key) = key else {
+            return Err(TenancyError::TenantNotFound.into_error());
+        };
+        if !self.allow_host_mismatch {
+            let host = crate::resolvers::request_host(&request)?;
+            if let Some(named) = self.key_for(&host).await?
+                && named.as_str() != key.as_str()
+            {
+                return Err(TenancyError::OriginHostMismatch {
+                    origin: key.to_string(),
+                    host: named.to_string(),
+                }
+                .into_error());
+            }
+        }
+        let Some(tenant) = crate::resolvers::find_exact(&self.finder, &key).await? else {
+            return Err(TenancyError::TenantNotFound.into_error());
+        };
+        let mut response = tenancy::run(&tenant, async {
+            crate::maintenance::refuse_if_down().await?;
+            Ok::<_, laravel::Error>(next.run(request).await)
+        })
+        .await??;
+        response.headers_mut().append(
+            laravel::http::header::VARY,
+            laravel::http::HeaderValue::from_static("origin"),
+        );
+        Ok(response)
     }
 }
 
