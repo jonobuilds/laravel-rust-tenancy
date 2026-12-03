@@ -50,7 +50,7 @@ let app = Application::configure()
 ### What it needs
 
 - **PostgreSQL 16 or later.** On an older server the application refuses to boot with the switch on (`PostgresTenantRoles`), and the [limit below](#what-a-tenant-connection-s-role-can-do) applies, with 0.1.0-beta.6's refusal.
-- **The template connection's role (the admin account) needs `CREATEDB` and `CREATEROLE`**, and need not be a superuser. Boot checks both. The admin account creates and drops tenant databases and roles, owns every tenant database, table and marker, and runs tenant migrations.
+- **The template connection's role (the admin account) needs `CREATEDB` and `CREATEROLE`**, and should not be a superuser. Boot checks both, and warns when it's a superuser, as `tenants:doctor` does: the admin account owns what tenant migrations create, so a `SECURITY DEFINER` routine or a view a migration makes runs with its rights, which for a superuser are the whole server's. The admin account creates and drops tenant databases and roles, owns every tenant database, table and marker, and runs tenant migrations.
 - **The `tenant_database_users` table** in the central database (`mysql_users::migrations()`), and an `APP_KEY`: passwords are stored encrypted with it.
 
 ### Setting it up

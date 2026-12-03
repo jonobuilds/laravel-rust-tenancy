@@ -45,7 +45,18 @@ Database servers work with **PostgreSQL and MySQL** tenants. SQLite tenants have
 
 A server's admin account is used only by central code: provisioning, deprovisioning, `tenants:db-users`, `tenants:migrate` and the other console commands, and `tenants:doctor`. Tenant requests never connect as it, except on a server registered with `--insecure-shared-admin-account` (see below).
 
-On PostgreSQL the admin account needs `CREATEDB` and `CREATEROLE`, and need not be a superuser. On MySQL it needs `CREATE`, `DROP` and the privileges it grants on the tenant databases, `WITH GRANT OPTION`, and `CREATE USER`.
+On PostgreSQL the admin account needs `CREATEDB` and `CREATEROLE`, and need not be a superuser. On MySQL it needs `CREATE`, `DROP` and the privileges it grants on the tenant databases, `WITH GRANT OPTION`, and `CREATE USER`. Grant the MySQL privileges on the tenant databases' names (``GRANT ALL ON `tenant\_%`.* TO … WITH GRANT OPTION``, for the default prefix), not on `*.*`.
+
+### Not a superuser
+
+**`tenants:server-add` refuses an admin account that is a superuser**, unless it's given `--insecure-superuser-admin-account`. The admin account runs tenant migrations, so it owns what they create: tables, and routines, views and triggers too. Those run with their owner's rights:
+
+- **On PostgreSQL**, a `SECURITY DEFINER` routine or a view a migration makes runs as the admin account whoever calls it. A superuser's rights are the whole server's, so one unpinned routine, or a view over the wrong table, hands the tenant the server. A bootstrap superuser also owns every built-in routine.
+- **On MySQL**, a routine, view or trigger runs with its definer's rights by default (`SQL SECURITY DEFINER`), and the definer is the admin account. Unlike PostgreSQL's, the package doesn't check these.
+
+On MySQL an account counts as a superuser when it holds, globally, `SUPER`, `SYSTEM_USER`, `SET_ANY_DEFINER`, `SET_USER_ID` or `ALLOW_NONEXISTENT_DEFINER`, or a data privilege on `*.*` (`SELECT`, `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `DROP`, `ALTER`, `EXECUTE`, `CREATE ROUTINE`, `ALTER ROUTINE`, `TRIGGER` or `FILE`): each lets what the admin account owns reach past the tenant databases. Privileges that reach the account only through a role aren't seen.
+
+The account's rights can change after it's registered, so `tenants:doctor` and `tenants:server-check` look again, and warn, on every run. With the flag, registration warns too.
 
 ## Tenant accounts
 
@@ -113,9 +124,9 @@ The [pending pool](/database/pending-databases) is on the default server only. `
 
 | Command | What it does |
 |---|---|
-| `tenants:server-add NAME --host=HOST --port=PORT --username=USER [--admin-database=DB] [--password-env=VAR] [--insecure-plaintext] [--insecure-shared-admin-account]` | Connect as the admin account, check the server, and register it with its fingerprint. Refuses the central or template connection's server, a name already registered, and a PostgreSQL server that can't hold a role per tenant without `--insecure-shared-admin-account` |
+| `tenants:server-add NAME --host=HOST --port=PORT --username=USER [--admin-database=DB] [--password-env=VAR] [--insecure-plaintext] [--insecure-shared-admin-account] [--insecure-superuser-admin-account]` | Connect as the admin account, check the server, and register it with its fingerprint. Refuses the central or template connection's server, a name already registered, a PostgreSQL server that can't hold a role per tenant without `--insecure-shared-admin-account`, and an admin account that is a superuser without `--insecure-superuser-admin-account` |
 | `tenants:server-list` | List the registered servers: address, admin account, whether TLS is required, tenant accounts, and accepted fingerprints |
-| `tenants:server-check [NAME]` | Reach each server as its admin account, and check its fingerprint. Exits with 1 if any is unreachable or reports a fingerprint that isn't accepted |
+| `tenants:server-check [NAME]` | Reach each server as its admin account, and check its fingerprint. Exits with 1 if any is unreachable or reports a fingerprint that isn't accepted. Warns about an admin account that is a superuser, a shared admin account, and plain text off loopback |
 | `tenants:server-trust NAME` | Accept the fingerprint the server reports now |
 | `tenants:server-remove NAME` | Remove a server from the registry. Walks every tenant, and refuses while any names the server or any tenant account is recorded on it |
 

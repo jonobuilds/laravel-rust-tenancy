@@ -2094,6 +2094,11 @@ pub struct AddDatabaseServer {
     /// admin account without `CREATEROLE`.
     #[arg(long)]
     insecure_shared_admin_account: bool,
+    /// Accept an admin account that is a superuser (on MySQL: one with `SUPER`, `SYSTEM_USER`, a
+    /// definer privilege, or a data privilege on `*.*`). It owns what tenant migrations create,
+    /// so a routine, view or trigger a migration makes runs with rights over the whole server.
+    #[arg(long)]
+    insecure_superuser_admin_account: bool,
 }
 
 #[command]
@@ -2126,6 +2131,7 @@ impl AddDatabaseServer {
             admin_database: self.admin_database,
             plaintext: self.insecure_plaintext,
             shared_account: self.insecure_shared_admin_account,
+            superuser: self.insecure_superuser_admin_account,
         }))
         .await?;
         for warning in &added.warnings {
@@ -2206,7 +2212,8 @@ impl CheckDatabaseServers {
 }
 
 /// Check every registered server (or only `only`): reachable, an accepted fingerprint, and a
-/// warning for each whose tenants share the admin account. Returns whether any failed.
+/// warning for each whose tenants share the admin account, whose admin account is a superuser,
+/// or that is reached without TLS off loopback. Returns whether any failed.
 async fn report_servers(console: &mut Console, only: Option<&str>) -> laravel::Result<bool> {
     // Doctor, before servers are set up: nothing to say.
     if only.is_none() && crate::servers::names_if_set_up().await.is_empty() {
@@ -2221,10 +2228,18 @@ async fn report_servers(console: &mut Console, only: Option<&str>) -> laravel::R
     {
         found = true;
         match crate::servers::check(server).await {
-            Ok(fingerprint) => console.success(format!(
-                "The server `{}` answers with an accepted fingerprint ({fingerprint}).",
-                server.name
-            )),
+            Ok(checked) => {
+                console.success(format!(
+                    "The server `{}` answers with an accepted fingerprint ({}).",
+                    server.name, checked.fingerprint
+                ));
+                if let Some(rights) = &checked.superuser {
+                    console.warn(format!(
+                        "Warning: {}.",
+                        crate::servers::superuser_warning(server, rights)
+                    ));
+                }
+            }
             Err(problem) => {
                 failed = true;
                 console.error(format!("The server `{}`: {problem}", server.name));

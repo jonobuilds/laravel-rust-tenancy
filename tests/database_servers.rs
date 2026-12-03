@@ -5,6 +5,11 @@
 //! user can create `tenancy_test_*` databases and accounts. Its password is in
 //! `TENANCY_TEST_SERVER_PASSWORD`, which `tenants:server-add --password-env` reads. Without them
 //! the tests that need a second server are skipped. SQLite runs only the refusal.
+//!
+//! That user should be an ordinary admin account (CREATEDB and CREATEROLE on PostgreSQL;
+//! CREATE USER and the `tenancy_test_` databases on MySQL). One test registers a superuser on
+//! purpose, with `--insecure-superuser-admin-account`: `TENANCY_TEST_SERVER_SUPERUSER_URL`, on
+//! the same server, whose password is in `TENANCY_TEST_SERVER_SUPERUSER_PASSWORD`.
 
 #![allow(
     clippy::unused_async,
@@ -32,6 +37,10 @@ use support::{PREFIX, TestDriver, database_builder_on, driver, process_key, with
 
 const SERVER_VAR: &str = "TENANCY_TEST_SERVER_URL";
 const PASSWORD_VAR: &str = "TENANCY_TEST_SERVER_PASSWORD";
+const SUPERUSER_VAR: &str = "TENANCY_TEST_SERVER_SUPERUSER_URL";
+const SUPERUSER_PASSWORD_VAR: &str = "TENANCY_TEST_SERVER_SUPERUSER_PASSWORD";
+/// What `tenants:server-add`, `tenants:server-check` and `tenants:doctor` say about a superuser.
+const SUPERUSER_WARNING: &str = "owns what tenant migrations create";
 const TENANT_PREFIX: &str = "tenancy_test_s_";
 
 /// One test at a time: they share the second server.
@@ -170,12 +179,43 @@ fn admin_database() -> &'static str {
 
 /// `tenants:server-add NAME` for the second server.
 fn add_command(name: &str, url: &url::Url) -> String {
+    add_command_reading(name, url, PASSWORD_VAR)
+}
+
+/// `tenants:server-add NAME` for the server at `url`, the password in `password_var`.
+fn add_command_reading(name: &str, url: &url::Url, password_var: &str) -> String {
     format!(
-        "tenants:server-add {name} --host={} --port={} --username={} --password-env={PASSWORD_VAR}",
+        "tenants:server-add {name} --host={} --port={} --username={} --password-env={password_var}",
         url.host_str().expect("a host"),
         url.port().expect("a port"),
         url.username(),
     )
+}
+
+/// The second server's superuser, and its password; `None` off a server driver, or (outside
+/// CI) without them.
+fn second_server_superuser(test: &str) -> Option<(url::Url, String)> {
+    if driver() == TestDriver::Sqlite {
+        return None;
+    }
+    let url = std::env::var(SUPERUSER_VAR)
+        .ok()
+        .filter(|url| !url.is_empty());
+    let password = std::env::var(SUPERUSER_PASSWORD_VAR)
+        .ok()
+        .filter(|password| !password.is_empty());
+    if let (Some(url), Some(password)) = (url, password) {
+        return Some((url::Url::parse(&url).expect("a URL"), password));
+    }
+    assert!(
+        std::env::var("CI").as_deref() != Ok("true"),
+        "{SUPERUSER_VAR} and {SUPERUSER_PASSWORD_VAR} must be set when CI=true; `{test}` needs them"
+    );
+    let _ = writeln!(
+        std::io::stderr(),
+        "SKIPPED {test}: set {SUPERUSER_VAR} and {SUPERUSER_PASSWORD_VAR} to the second server's superuser"
+    );
+    None
 }
 
 /// The client tools `tenants:backup` runs, from `TENANCY_TEST_PG_BIN` or
@@ -391,6 +431,27 @@ async fn with_servers<Fut: Future<Output = ()>>(
     .await;
 }
 
+/// On PostgreSQL, that the tenant `key` can execute PostgreSQL's own routines: a grant run as a
+/// bootstrap superuser, which owns them all, must leave them alone.
+async fn builtins_stay_callable(key: &str) {
+    if driver() != TestDriver::Postgres {
+        return;
+    }
+    let denied = tenancy::run(&placed(key), async {
+        support::scalar(
+            "SELECT count(*)::text FROM unnest(ARRAY[ \
+             'pg_catalog.text(name)', 'pg_catalog.lower(text)', 'pg_catalog.now()', \
+             'pg_catalog.current_database()', 'pg_catalog.length(text)', \
+             'information_schema._pg_truetypid(pg_attribute,pg_type)' \
+             ]) AS f(name) WHERE NOT has_function_privilege(f.name, 'EXECUTE')",
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(denied, "0", "built-in routines the tenant can't execute");
+}
+
 fn tenancy_error(error: &laravel::Error) -> Option<&TenancyError> {
     error.downcast_ref::<TenancyError>()
 }
@@ -418,6 +479,11 @@ async fn a_tenant_lives_on_its_server_with_its_own_account(app: Application) {
         assert_eq!(code, 0, "{out}");
         assert!(out.contains("Registered the server `second`"), "{out}");
         assert!(!out.contains(&password), "the password was printed: {out}");
+        // An ordinary admin account: no superuser warning, here or from the check.
+        assert!(!out.contains(SUPERUSER_WARNING), "{out}");
+        let (code, out) = run(&app, "tenants:server-check").await;
+        assert_eq!(code, 0, "{out}");
+        assert!(!out.contains(SUPERUSER_WARNING), "{out}");
 
         let tenant = place(&key, Some("second"));
         tenants().await.provision(&tenant).await.unwrap();
@@ -454,24 +520,8 @@ async fn a_tenant_lives_on_its_server_with_its_own_account(app: Application) {
         assert!(user.starts_with("tenancy_test_u"), "connected as {user}");
         assert_eq!(count, "1");
 
-        // PostgreSQL's own routines stay callable by the tenant. CI registers the second server
-        // with its bootstrap superuser, which owns every built-in routine: the grant run's sweep
-        // of the admin account's routines must leave those alone.
-        if driver() == TestDriver::Postgres {
-            let denied = tenancy::run(&placed(&key), async {
-                support::scalar(
-                    "SELECT count(*)::text FROM unnest(ARRAY[ \
-                     'pg_catalog.text(name)', 'pg_catalog.lower(text)', 'pg_catalog.now()', \
-                     'pg_catalog.current_database()', 'pg_catalog.length(text)', \
-                     'information_schema._pg_truetypid(pg_attribute,pg_type)' \
-                     ]) AS f(name) WHERE NOT has_function_privilege(f.name, 'EXECUTE')",
-                )
-                .await
-            })
-            .await
-            .unwrap();
-            assert_eq!(denied, "0", "built-in routines the tenant can't execute");
-        }
+        // PostgreSQL's own routines stay callable by the tenant.
+        builtins_stay_callable(&key).await;
 
         let (code, out) = run(&app, "tenants:list").await;
         assert_eq!(code, 0, "{out}");
@@ -814,4 +864,71 @@ async fn a_backup_is_taken_from_and_restored_to_the_tenants_server(app: Applicat
     })
     .await;
     let _ = std::fs::remove_dir_all(&directory);
+}
+
+fn superuser_app() -> Application {
+    default_app("super")
+}
+
+/// A superuser as a server's admin account is refused without
+/// `--insecure-superuser-admin-account`, and warned about with it, by `tenants:server-add`,
+/// `tenants:server-check` and `tenants:doctor`. Tenants there still get accounts of their own,
+/// and PostgreSQL's built-in routines, which a bootstrap superuser owns, stay callable by them.
+#[laravel::test(app = superuser_app)]
+async fn a_superuser_admin_account_needs_the_flag_and_is_warned_about(app: Application) {
+    let test = "a_superuser_admin_account_needs_the_flag_and_is_warned_about";
+    let Some(url) = support::database_url(test) else {
+        return;
+    };
+    let Some((server, password)) = second_server_superuser(test) else {
+        return;
+    };
+    let server_admin = logging_in(&server, &password, admin_database());
+    let key = process_key("super");
+    let keys = [key.clone()];
+    with_servers(&url, &server_admin, "super", &app, &keys, || async {
+        let add = add_command_reading("root", &server, SUPERUSER_PASSWORD_VAR);
+        let (code, out) = run(&app, &add).await;
+        assert_ne!(code, 0, "a superuser admin account was registered: {out}");
+        assert!(out.contains("--insecure-superuser-admin-account"), "{out}");
+        assert!(out.contains(SUPERUSER_WARNING), "{out}");
+        assert!(!out.contains(&password), "the password was printed: {out}");
+        let (_, out) = run(&app, "tenants:server-list").await;
+        assert!(out.contains("No database servers are registered"), "{out}");
+
+        let (code, out) = run(&app, &format!("{add} --insecure-superuser-admin-account")).await;
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("Registered the server `root`"), "{out}");
+        assert!(
+            out.contains("Warning:") && out.contains(SUPERUSER_WARNING),
+            "{out}"
+        );
+        assert!(!out.contains(&password), "the password was printed: {out}");
+
+        // Looked at again on every check.
+        let (code, out) = run(&app, "tenants:server-check root").await;
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains(SUPERUSER_WARNING), "{out}");
+        let (_, out) = run(&app, "tenants:doctor").await;
+        assert!(out.contains(SUPERUSER_WARNING), "{out}");
+
+        // Its tenants still connect as accounts of their own.
+        let tenant = place(&key, Some("root"));
+        tenants().await.provision(&tenant).await.unwrap();
+        let user = tenancy::run(&placed(&key), async {
+            if driver() == TestDriver::Postgres {
+                support::scalar("SELECT current_user::text").await
+            } else {
+                support::scalar("SELECT CURRENT_USER()").await
+            }
+        })
+        .await
+        .unwrap();
+        assert!(user.starts_with("tenancy_test_u"), "connected as {user}");
+
+        // The admin account owns every built-in routine on PostgreSQL: the grant run's sweep
+        // must leave them callable.
+        builtins_stay_callable(&key).await;
+    })
+    .await;
 }

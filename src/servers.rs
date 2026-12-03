@@ -24,6 +24,14 @@
 //!   under the server's name. A server that can't hold them (PostgreSQL before 16, or an admin
 //!   without `CREATEROLE`) is registered only with `--insecure-shared-admin-account`, which names the
 //!   risk: its tenants connect as the admin account. `tenants:doctor` reports it on every run.
+//! - **An admin account that is a superuser** is registered only with
+//!   `--insecure-superuser-admin-account`. The admin account owns what tenant migrations create,
+//!   so a routine, view or trigger a migration makes runs with its rights: a superuser's are the
+//!   whole server's. On MySQL an account counts as one when it holds `SUPER`, `SYSTEM_USER`,
+//!   `SET_ANY_DEFINER`, `SET_USER_ID` or `ALLOW_NONEXISTENT_DEFINER`, or a data privilege
+//!   (`SELECT`, `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `DROP`, `ALTER`, `EXECUTE`,
+//!   `CREATE ROUTINE`, `ALTER ROUTINE`, `TRIGGER`, `FILE`) on `*.*`. `tenants:doctor` and
+//!   `tenants:server-check` look again, and warn, on every run.
 //! - **TLS** is required for a server that isn't on loopback (`sslmode=verify-full`,
 //!   `ssl-mode=VERIFY_IDENTITY`), unless it was registered with `--insecure-plaintext`.
 //! - **Fingerprints** (PostgreSQL's `system_identifier`, MySQL's `@@server_uuid`): checked when
@@ -474,12 +482,72 @@ pub(crate) struct NewServer {
     pub(crate) admin_database: Option<String>,
     pub(crate) plaintext: bool,
     pub(crate) shared_account: bool,
+    /// `--insecure-superuser-admin-account`: accept an admin account that is a superuser.
+    pub(crate) superuser: bool,
 }
 
 /// What `tenants:server-add` found, to say.
 pub(crate) struct Added {
     pub(crate) fingerprint: String,
     pub(crate) warnings: Vec<String>,
+}
+
+/// What `tenants:server-add` refuses, and what it warns about, given what it found on `server`.
+fn judge(
+    server: &Server,
+    inspected: &Inspected,
+    accept_superuser: bool,
+) -> laravel::Result<Vec<String>> {
+    let mut warnings = Vec::new();
+    if let Some(rights) = &inspected.superuser {
+        if !accept_superuser {
+            return Err(refusal(format!(
+                "the admin account `{}` on the server `{}` {rights}. It owns what tenant \
+                 migrations create, so a routine, view or trigger a migration makes runs with \
+                 its rights, which reach the whole server. Register an account that can only \
+                 create databases and accounts ({}), or pass `--insecure-superuser-admin-account` \
+                 to accept that",
+                server.username,
+                server.name,
+                if server.driver == Driver::Postgres {
+                    "CREATEDB and CREATEROLE"
+                } else {
+                    "CREATE USER, and privileges on the tenant databases' names only"
+                }
+            )));
+        }
+        warnings.push(superuser_warning(server, rights));
+    }
+    if server.driver == Driver::Postgres && !inspected.holds_tenant_accounts {
+        if !server.shared_account {
+            return Err(refusal(format!(
+                "the server `{}` can't hold a role per tenant ({}). Its tenants would connect as \
+                 the admin account, which can manage the server: every tenant there could reach \
+                 every other tenant's database. Upgrade it or grant the account CREATEROLE, or \
+                 register it with `--insecure-shared-admin-account` to accept that",
+                server.name, inspected.why_not
+            )));
+        }
+        warnings.push(format!(
+            "the server `{}` can't hold a role per tenant ({}): its tenants connect as the admin \
+             account, which can manage the server",
+            server.name, inspected.why_not
+        ));
+    } else if server.shared_account {
+        warnings.push(format!(
+            "the server `{}` is registered without tenant accounts: its tenants connect as the \
+             admin account, which can manage the server",
+            server.name
+        ));
+    }
+    if server.plaintext && !is_loopback(&server.host) {
+        warnings.push(format!(
+            "the server `{}` is reached without TLS: its passwords and tenants' data cross the \
+             network in clear text",
+            server.name
+        ));
+    }
+    Ok(warnings)
 }
 
 /// `tenants:server-add`: connect as the admin account, check the server, and record it.
@@ -522,37 +590,8 @@ pub(crate) async fn add(new: NewServer) -> laravel::Result<Added> {
     let inspected = Box::pin(inspect(&admin, driver)).await;
     admin.close().await;
     let inspected = inspected?;
-    let mut warnings = Vec::new();
     refuse_reference_fingerprint(&server.name, &inspected.fingerprint).await?;
-    if driver == Driver::Postgres && !inspected.holds_tenant_accounts {
-        if !server.shared_account {
-            return Err(refusal(format!(
-                "the server `{}` can't hold a role per tenant ({}). Its tenants would connect as \
-                 the admin account, which can manage the server: every tenant there could reach \
-                 every other tenant's database. Upgrade it or grant the account CREATEROLE, or \
-                 register it with `--insecure-shared-admin-account` to accept that",
-                server.name, inspected.why_not
-            )));
-        }
-        warnings.push(format!(
-            "the server `{}` can't hold a role per tenant ({}): its tenants connect as the admin \
-             account, which can manage the server",
-            server.name, inspected.why_not
-        ));
-    } else if server.shared_account {
-        warnings.push(format!(
-            "the server `{}` is registered without tenant accounts: its tenants connect as the \
-             admin account, which can manage the server",
-            server.name
-        ));
-    }
-    if server.plaintext && !is_loopback(&server.host) {
-        warnings.push(format!(
-            "the server `{}` is reached without TLS: its passwords and tenants' data cross the \
-             network in clear text",
-            server.name
-        ));
-    }
+    let warnings = judge(&server, &inspected, new.superuser)?;
     let central = central()?;
     let encrypted = laravel::crypt::encrypt_string(&server.password)?;
     central
@@ -614,18 +653,40 @@ pub(crate) async fn trust(name: &str) -> laravel::Result<(String, bool)> {
     Ok((fingerprint, true))
 }
 
+/// What `tenants:server-check` found on a reachable server with an accepted fingerprint.
+pub(crate) struct Checked {
+    pub(crate) fingerprint: String,
+    /// What makes the admin account a superuser, if it is one: looked at on every check, since
+    /// the account's rights can change after registration.
+    pub(crate) superuser: Option<String>,
+}
+
 /// `tenants:server-check`: reach `server` as its admin account and say what's wrong, if
 /// anything.
-pub(crate) async fn check(server: &Server) -> Result<String, String> {
+pub(crate) async fn check(server: &Server) -> Result<Checked, String> {
     let config = with_config(Clone::clone).map_err(|error| error.to_string())?;
     let admin_config = admin_config(server, &config).map_err(|error| error.to_string())?;
-    let fingerprint = fingerprint_of(&admin_config)
-        .await
+    let admin = laravel::db::manager()
+        .connect(admin_config)
         .map_err(|error| format!("unreachable: {error}"))?;
-    check_fingerprint(server, &fingerprint)
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(fingerprint)
+    let read = async {
+        let fingerprint = read_fingerprint(&admin)
+            .await
+            .map_err(|error| format!("unreachable: {error}"))?;
+        check_fingerprint(server, &fingerprint)
+            .await
+            .map_err(|error| error.to_string())?;
+        let superuser = superuser_rights(&admin, server.driver)
+            .await
+            .map_err(|error| format!("its admin account's rights couldn't be read: {error}"))?;
+        Ok(Checked {
+            fingerprint,
+            superuser,
+        })
+    }
+    .await;
+    admin.close().await;
+    read
 }
 
 /// `tenants:server-remove`: delete `name`'s row. The caller has checked no tenant uses it.
@@ -670,15 +731,93 @@ struct Inspected {
     fingerprint: String,
     holds_tenant_accounts: bool,
     why_not: String,
+    /// What makes the admin account a superuser, if it is one.
+    superuser: Option<String>,
+}
+
+/// MySQL privileges that reach past the tenant databases: held globally, they make an admin
+/// account a superuser for [`superuser_rights`]. The first five let an account act as, or create
+/// objects for, any other account; the rest, granted on `*.*`, reach every database.
+pub(crate) const MYSQL_SERVER_WIDE: [&str; 17] = [
+    "SUPER",
+    "SYSTEM_USER",
+    "SET_ANY_DEFINER",
+    "SET_USER_ID",
+    "ALLOW_NONEXISTENT_DEFINER",
+    "SELECT",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "CREATE",
+    "DROP",
+    "ALTER",
+    "EXECUTE",
+    "CREATE ROUTINE",
+    "ALTER ROUTINE",
+    "TRIGGER",
+    "FILE",
+];
+
+/// Whether the account `admin` logs in as is a superuser: on PostgreSQL `rolsuper`, on MySQL any
+/// of [`MYSQL_SERVER_WIDE`] held globally. `Some` says what it holds, as the end of a sentence
+/// about the account.
+pub(crate) async fn superuser_rights(
+    admin: &AnyConnection,
+    driver: Driver,
+) -> laravel::Result<Option<String>> {
+    if driver == Driver::Postgres {
+        let found = admin
+            .query(
+                "SELECT CASE WHEN rolsuper THEN 'yes' ELSE 'no' END \
+                 FROM pg_catalog.pg_roles WHERE rolname = current_user",
+            )
+            .scalar::<String>()
+            .await?;
+        return Ok((found.as_deref() == Some("yes")).then(|| "is a superuser".to_owned()));
+    }
+    // The current account's global privileges, dynamic ones included. Privileges that reach it
+    // through a role aren't listed here.
+    let found = admin
+        .query(
+            "SELECT COALESCE(GROUP_CONCAT(PRIVILEGE_TYPE ORDER BY PRIVILEGE_TYPE SEPARATOR '|'), '') \
+             FROM information_schema.USER_PRIVILEGES WHERE GRANTEE = CONCAT(\
+             QUOTE(SUBSTRING_INDEX(CURRENT_USER(), '@', 1)), '@', \
+             QUOTE(SUBSTRING_INDEX(CURRENT_USER(), '@', -1)))",
+        )
+        .scalar::<String>()
+        .await?
+        .unwrap_or_default();
+    let held: Vec<&str> = found
+        .split('|')
+        .filter(|privilege| MYSQL_SERVER_WIDE.contains(privilege))
+        .collect();
+    Ok((!held.is_empty()).then(|| {
+        format!(
+            "holds {} on the whole server, as a superuser does",
+            held.join(", ")
+        )
+    }))
+}
+
+/// The warning for a registered server whose admin account is a superuser.
+pub(crate) fn superuser_warning(server: &Server, rights: &str) -> String {
+    format!(
+        "the admin account `{}` on the server `{}` {rights}: it owns what tenant migrations \
+         create, so a routine, view or trigger a migration makes there runs with rights over the \
+         whole server",
+        server.username, server.name
+    )
 }
 
 async fn inspect(admin: &AnyConnection, driver: Driver) -> laravel::Result<Inspected> {
     let fingerprint = read_fingerprint(admin).await?;
+    let superuser = superuser_rights(admin, driver).await?;
     if driver != Driver::Postgres {
         return Ok(Inspected {
             fingerprint,
             holds_tenant_accounts: true,
             why_not: String::new(),
+            superuser,
         });
     }
     let found = admin
@@ -707,6 +846,7 @@ async fn inspect(admin: &AnyConnection, driver: Driver) -> laravel::Result<Inspe
         fingerprint,
         holds_tenant_accounts: why_not.is_empty(),
         why_not,
+        superuser,
     })
 }
 
