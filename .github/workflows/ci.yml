@@ -90,9 +90,9 @@ jobs:
             roles_url: postgres://tenancy_admin:tenancy@127.0.0.1:5432/postgres
             superuser_url: postgres://tenancy:tenancy@127.0.0.1:5432/postgres
             server_url: postgres://tenancy_admin@127.0.0.1:5433/postgres
-            server_password: tenancy
+            server_password: second-admin-4d9b20e6f1
             server_superuser_url: postgres://tenancy@127.0.0.1:5433/postgres
-            server_superuser_password: tenancy
+            server_superuser_password: second-superuser-c81f4e2a9b
           - name: postgres 18
             driver: postgres
             postgres: "18"
@@ -100,18 +100,18 @@ jobs:
             roles_url: postgres://tenancy_admin:tenancy@127.0.0.1:5432/postgres
             superuser_url: postgres://tenancy:tenancy@127.0.0.1:5432/postgres
             server_url: postgres://tenancy_admin@127.0.0.1:5433/postgres
-            server_password: tenancy
+            server_password: second-admin-4d9b20e6f1
             server_superuser_url: postgres://tenancy@127.0.0.1:5433/postgres
-            server_superuser_password: tenancy
+            server_superuser_password: second-superuser-c81f4e2a9b
           - name: mysql
             driver: mysql
             postgres: "18"
             database_url: mysql://tenancy:tenancy@127.0.0.1:3306/information_schema
             roles_url: ""
             server_url: mysql://tenancy@127.0.0.1:3307/information_schema
-            server_password: tenancy
+            server_password: second-admin-4d9b20e6f1
             server_superuser_url: mysql://root@127.0.0.1:3307/information_schema
-            server_superuser_password: root
+            server_superuser_password: second-root-5e0a77d1c3
           # SQLite needs no server: the tests use a fresh temporary directory.
           - name: sqlite
             driver: sqlite
@@ -139,11 +139,13 @@ jobs:
           --health-retries 15
       # A second server of each driver, for tenants on a registered database server
       # (`tests/database_servers.rs`).
+      # Its passwords are long and distinctive, unlike the first server's: the tests check that
+      # they never appear in a command's output, which only means something for such a password.
       postgres_second:
         image: postgres:${{ matrix.postgres }}
         env:
           POSTGRES_USER: tenancy
-          POSTGRES_PASSWORD: tenancy
+          POSTGRES_PASSWORD: second-superuser-c81f4e2a9b
           POSTGRES_DB: postgres
         ports:
           - 5433:5432
@@ -155,11 +157,11 @@ jobs:
       mysql_second:
         image: mysql:8.4
         env:
-          MYSQL_ROOT_PASSWORD: root
+          MYSQL_ROOT_PASSWORD: second-root-5e0a77d1c3
         ports:
           - 3307:3306
         options: >-
-          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -proot"
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -psecond-root-5e0a77d1c3"
           --health-interval 2s
           --health-timeout 5s
           --health-retries 30
@@ -210,18 +212,17 @@ jobs:
       # can't create the triggers some tests use to make a write fail.
       - name: A MySQL user that can only touch tenancy_test_ databases, on both servers
         if: matrix.driver == 'mysql'
-        env:
-          MYSQL_PWD: root
         run: |
           for port in 3306 3307; do
-            mysql -h 127.0.0.1 -P "$port" -uroot -e "
-              CREATE USER 'tenancy'@'%' IDENTIFIED BY 'tenancy';
+            if [ "$port" = 3306 ]; then root=root admin=tenancy; else root=second-root-5e0a77d1c3 admin=second-admin-4d9b20e6f1; fi
+            MYSQL_PWD="$root" mysql -h 127.0.0.1 -P "$port" -uroot -e "
+              CREATE USER 'tenancy'@'%' IDENTIFIED BY '$admin';
               GRANT ALL PRIVILEGES ON \`tenancy\\_test\\_%\`.* TO 'tenancy'@'%' WITH GRANT OPTION;
               GRANT CREATE USER ON *.* TO 'tenancy'@'%';
               SET PERSIST log_bin_trust_function_creators = 1;
               SHOW GRANTS FOR 'tenancy'@'%';"
             # Fails if the account holds anything the package counts as a superuser's.
-            wide=$(MYSQL_PWD=tenancy mysql -h 127.0.0.1 -P "$port" -utenancy -N -e "
+            wide=$(MYSQL_PWD="$admin" mysql -h 127.0.0.1 -P "$port" -utenancy -N -e "
               SELECT COUNT(*) FROM information_schema.USER_PRIVILEGES
               WHERE GRANTEE = CONCAT(QUOTE(SUBSTRING_INDEX(CURRENT_USER(), '@', 1)), '@',
                                      QUOTE(SUBSTRING_INDEX(CURRENT_USER(), '@', -1)))
@@ -236,13 +237,12 @@ jobs:
       # and the step fails if it is one. The second server's superuser is used by one test only.
       - name: A PostgreSQL admin with CREATEDB and CREATEROLE, not a superuser, on both servers
         if: matrix.driver == 'postgres'
-        env:
-          PGPASSWORD: tenancy
         run: |
           for port in 5432 5433; do
-            psql -h 127.0.0.1 -p "$port" -U tenancy -d postgres -v ON_ERROR_STOP=1 -c \
-              "CREATE ROLE tenancy_admin LOGIN PASSWORD 'tenancy' CREATEDB CREATEROLE NOSUPERUSER NOREPLICATION NOBYPASSRLS;"
-            checked=$(psql -h 127.0.0.1 -p "$port" -U tenancy_admin -d postgres -v ON_ERROR_STOP=1 -At \
+            if [ "$port" = 5432 ]; then root=tenancy admin=tenancy; else root=second-superuser-c81f4e2a9b admin=second-admin-4d9b20e6f1; fi
+            PGPASSWORD="$root" psql -h 127.0.0.1 -p "$port" -U tenancy -d postgres -v ON_ERROR_STOP=1 -c \
+              "CREATE ROLE tenancy_admin LOGIN PASSWORD '$admin' CREATEDB CREATEROLE NOSUPERUSER NOREPLICATION NOBYPASSRLS;"
+            checked=$(PGPASSWORD="$admin" psql -h 127.0.0.1 -p "$port" -U tenancy_admin -d postgres -v ON_ERROR_STOP=1 -At \
               -c "SELECT version();" \
               -c "SELECT rolname, rolsuper, rolcreatedb, rolcreaterole FROM pg_roles WHERE rolname = current_user;")
             echo "$checked"

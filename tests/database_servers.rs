@@ -431,6 +431,17 @@ async fn with_servers<Fut: Future<Output = ()>>(
     .await;
 }
 
+/// That `out` doesn't show `password`. A short password could turn up in ordinary output (an
+/// account named after it, a path), so the check is only made with a distinctive one.
+fn not_printed(out: &str, password: &str) {
+    assert!(
+        password.len() >= 16,
+        "use a password of 16 characters or more for the second server, so that finding it in \
+         the output means it was printed"
+    );
+    assert!(!out.contains(password), "the password was printed: {out}");
+}
+
 /// On PostgreSQL, that the tenant `key` can execute PostgreSQL's own routines: a grant run as a
 /// bootstrap superuser, which owns them all, must leave them alone.
 async fn builtins_stay_callable(key: &str) {
@@ -478,7 +489,7 @@ async fn a_tenant_lives_on_its_server_with_its_own_account(app: Application) {
         let (code, out) = run(&app, &add_command("second", &server)).await;
         assert_eq!(code, 0, "{out}");
         assert!(out.contains("Registered the server `second`"), "{out}");
-        assert!(!out.contains(&password), "the password was printed: {out}");
+        not_printed(&out, &password);
         // An ordinary admin account: no superuser warning, here or from the check.
         assert!(!out.contains(SUPERUSER_WARNING), "{out}");
         let (code, out) = run(&app, "tenants:server-check").await;
@@ -799,7 +810,7 @@ async fn a_backup_is_taken_from_and_restored_to_the_tenants_server(app: Applicat
         )
         .await;
         assert_eq!(code, 0, "{out}");
-        assert!(!out.contains(&password), "the password was printed: {out}");
+        not_printed(&out, &password);
         let extension = if driver() == TestDriver::Postgres {
             "pgdump"
         } else {
@@ -843,7 +854,7 @@ async fn a_backup_is_taken_from_and_restored_to_the_tenants_server(app: Applicat
         )
         .await;
         assert_eq!(code, 0, "{out}");
-        assert!(!out.contains(&password), "the password was printed: {out}");
+        not_printed(&out, &password);
         assert!(exists_on(&server_admin, &tenant_database(&key)).await);
         assert!(!exists_on(&url, &tenant_database(&key)).await);
         let (user, body) = tenancy::run(&placed(&key), async {
@@ -887,33 +898,33 @@ async fn a_superuser_admin_account_needs_the_flag_and_is_warned_about(app: Appli
     let key = process_key("super");
     let keys = [key.clone()];
     with_servers(&url, &server_admin, "super", &app, &keys, || async {
-        let add = add_command_reading("root", &server, SUPERUSER_PASSWORD_VAR);
+        let add = add_command_reading("super", &server, SUPERUSER_PASSWORD_VAR);
         let (code, out) = run(&app, &add).await;
         assert_ne!(code, 0, "a superuser admin account was registered: {out}");
         assert!(out.contains("--insecure-superuser-admin-account"), "{out}");
         assert!(out.contains(SUPERUSER_WARNING), "{out}");
-        assert!(!out.contains(&password), "the password was printed: {out}");
+        not_printed(&out, &password);
         let (_, out) = run(&app, "tenants:server-list").await;
         assert!(out.contains("No database servers are registered"), "{out}");
 
         let (code, out) = run(&app, &format!("{add} --insecure-superuser-admin-account")).await;
         assert_eq!(code, 0, "{out}");
-        assert!(out.contains("Registered the server `root`"), "{out}");
+        assert!(out.contains("Registered the server `super`"), "{out}");
         assert!(
             out.contains("Warning:") && out.contains(SUPERUSER_WARNING),
             "{out}"
         );
-        assert!(!out.contains(&password), "the password was printed: {out}");
+        not_printed(&out, &password);
 
         // Looked at again on every check.
-        let (code, out) = run(&app, "tenants:server-check root").await;
+        let (code, out) = run(&app, "tenants:server-check super").await;
         assert_eq!(code, 0, "{out}");
         assert!(out.contains(SUPERUSER_WARNING), "{out}");
         let (_, out) = run(&app, "tenants:doctor").await;
         assert!(out.contains(SUPERUSER_WARNING), "{out}");
 
         // Its tenants still connect as accounts of their own.
-        let tenant = place(&key, Some("root"));
+        let tenant = place(&key, Some("super"));
         tenants().await.provision(&tenant).await.unwrap();
         let user = tenancy::run(&placed(&key), async {
             if driver() == TestDriver::Postgres {
