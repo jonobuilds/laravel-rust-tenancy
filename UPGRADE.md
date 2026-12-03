@@ -4,6 +4,7 @@
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.1.0-beta.10 | `=0.1.6` |
 | 0.1.0-beta.9 | `=0.1.5` |
 | 0.1.0-beta.8 | `=0.1.5` |
 | 0.1.0-beta.7 | `=0.1.5` |
@@ -13,6 +14,22 @@
 | 0.1.0-beta.3 | `=0.1.4` |
 | 0.1.0-beta.2 | `=0.1.4` |
 | 0.1.0-beta.1 | `=0.1.4` |
+
+## Upgrading to 0.1.0-beta.10
+
+It pins `laravel-rust` `=0.1.6`, and changes nothing else. Move both together in your `Cargo.toml`:
+
+```toml
+laravel = { package = "laravel-rust", version = "=0.1.6", default-features = false, features = ["database-postgres"] }
+laravel-rust-tenancy = "0.1.0-beta.10"
+```
+
+Keep your own driver feature in place of `database-postgres`.
+
+No package code changed. Two framework changes in 0.1.6 that your application may notice, neither of which the package relies on:
+
+- **`TRUSTED_PROXIES=*`** (and Laravel Cloud) now trusts only the proxy that calls the application, so the reported client address is the last forwarded address before it, not the furthest. Anything you key by client address, such as a rate limit, may see different addresses. The request's host is read as before.
+- **`multer` `=4.0.0-rc.1`**, a pre-release, is now the framework's multipart parser.
 
 ## Upgrading to 0.1.0-beta.9
 

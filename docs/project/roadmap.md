@@ -10,7 +10,7 @@ What's planned, and the [known limits](/project/known-limits) each step closes. 
 
 - **`tenants:restore` with per-tenant accounts**: grant the restored database to the tenant's own MySQL user or PostgreSQL roles under the tenant's lock, as `tenants:db-users` does, so a restore no longer needs `tenant_database_users` off.
 - **A compare-and-set identity store**: provisioning stores a new identity on the row only if the row still holds what the run read, so two runs for one tenant can't leave it refused by its own identity (V5-1). See [Two runs for one tenant at once](/database/creating-and-removing-tenants#two-runs-for-one-tenant-at-once).
-- **Accept the new SQLite URL options in the template check**: `journal_mode`, `synchronous` and `busy_timeout`, which `laravel-rust` 0.1.5 applies and which don't change where a connection goes. The check refuses them today, so a template that sets one doesn't boot (see [SQLite](/database/sqlite)).
+- **Accept the new SQLite URL options in the template check**: `journal_mode`, `synchronous` and `busy_timeout`, which `laravel-rust` applies since 0.1.5 and which don't change where a connection goes. The check refuses them today, so a template that sets one doesn't boot (see [SQLite](/database/sqlite)).
 
 ## 0.2: isolation the database enforces
 

@@ -4,7 +4,7 @@ Working title. Spec written 1st December 2026 against `laravel-rust` 0.1.2 (firs
 
 ## Read this first (for the coding agent)
 
-- **Pin the framework:** `laravel = { package = "laravel-rust", version = "=0.1.5" }` (re-pinned from `=0.1.2` to `=0.1.3` after the third review, to `=0.1.4` before publishing, then to `=0.1.5` for 0.1.0-beta.5; see NOTES.md). It is a beta, and its internal crates change between patch releases.
+- **Pin the framework:** `laravel = { package = "laravel-rust", version = "=0.1.6" }` (re-pinned from `=0.1.2` to `=0.1.3` after the third review, to `=0.1.4` before publishing, to `=0.1.5` for 0.1.0-beta.5, then to `=0.1.6` for 0.1.0-beta.10; see NOTES.md). It is a beta, and its internal crates change between patch releases.
 - **Requires Rust 1.99+.** Check `rustc --version` before anything else.
 - **The framework source is the documentation.** After the first `cargo fetch`, read it under `~/.cargo/registry/src/*/laravel-rust-*-0.1.2/`, and confirm every signature there before using it. Hosted docs are at https://laravel.com/rust/docs.
 - **Depend only on the umbrella crate** (`laravel-rust`, imported as `laravel`). The `laravel-rust-*` crates are internal and say so.

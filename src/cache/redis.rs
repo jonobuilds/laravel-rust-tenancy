@@ -1,6 +1,6 @@
 //! A Redis cache store for [`TenantStore`](super::TenantStore), behind the `redis` feature.
 //!
-//! Laravel Rust 0.1.5 doesn't let a package construct its built-in `redis` store, so this is a
+//! Laravel Rust 0.1.6 doesn't let a package construct its built-in `redis` store, so this is a
 //! small store of the package's own on the framework's Redis connections. It differs from the
 //! built-in store in one way that matters for tenancy: every key carries the store's prefix, and
 //! [`flush`](Store::flush) deletes only keys with that prefix instead of the whole Redis

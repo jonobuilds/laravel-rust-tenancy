@@ -4,8 +4,8 @@ PostgreSQL is the default driver: the `postgres` feature is on unless you turn d
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "=0.1.5", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.1.0-beta.9"
+laravel = { package = "laravel-rust", version = "=0.1.6", default-features = false, features = ["database-postgres"] }
+laravel-rust-tenancy = "0.1.0-beta.10"
 ```
 
 ## Tenant databases

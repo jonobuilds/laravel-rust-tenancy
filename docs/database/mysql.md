@@ -4,8 +4,8 @@ Enable the `mysql` feature, and the framework's MySQL driver:
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "=0.1.5", default-features = false, features = ["database-mysql"] }
-laravel-rust-tenancy = { version = "0.1.0-beta.9", default-features = false, features = ["mysql"] }
+laravel = { package = "laravel-rust", version = "=0.1.6", default-features = false, features = ["database-mysql"] }
+laravel-rust-tenancy = { version = "0.1.0-beta.10", default-features = false, features = ["mysql"] }
 ```
 
 CI tests MySQL 8.4. **MariaDB isn't supported**: it shares the driver but not all of MySQL's SQL. The application refuses to boot on a `mariadb://` connection, and a MariaDB server behind a `mysql://` URL is refused when the package first talks to it (it asks the server's `VERSION()`).

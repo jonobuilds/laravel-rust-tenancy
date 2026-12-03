@@ -28,13 +28,14 @@ An **unofficial** package for [Laravel Rust](https://laravel.com/rust/docs) (`la
 ## Requirements
 
 - Rust 1.99 or newer
-- `laravel-rust` `=0.1.5`
+- `laravel-rust` `=0.1.6`
 - PostgreSQL, MySQL (8.4 is tested; not MariaDB) or SQLite, through the `postgres` (default), `mysql` or `sqlite` feature
 
 Each release of `laravel-rust-tenancy` supports exactly one `laravel-rust` version, and pins it with `=`. The package relies on a few hidden framework APIs and on framework behaviour that can change in a patch release while Laravel Rust is in beta, so a version it hasn't been checked against isn't allowed to build.
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.1.0-beta.10 | 0.1.6 |
 | 0.1.0-beta.9 | 0.1.5 |
 | 0.1.0-beta.8 | 0.1.5 |
 | 0.1.0-beta.7 | 0.1.5 |
@@ -51,8 +52,8 @@ Each release of `laravel-rust-tenancy` supports exactly one `laravel-rust` versi
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "=0.1.5", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.1.0-beta.9"
+laravel = { package = "laravel-rust", version = "=0.1.6", default-features = false, features = ["database-postgres"] }
+laravel-rust-tenancy = "0.1.0-beta.10"
 ```
 
 For MySQL or SQLite, use the framework's `database-mysql` or `database-sqlite` feature, and this package's `mysql` or `sqlite` feature with `default-features = false`.
