@@ -32,7 +32,7 @@ A tenant connection reaches only its own database's rows: PostgreSQL gives a con
 | has `CREATEDB` | create databases |
 | has `CREATEROLE` | create roles, and change other roles |
 | is a superuser | do anything on the server |
-| is any role | change its own defaults (`ALTER ROLE CURRENT_USER SET …`, or `… IN DATABASE`), which every later connection of the role takes, central ones included; end the role's other sessions (`pg_terminate_backend`) |
+| is any role | change its own defaults (`ALTER ROLE CURRENT_USER SET …`, or `… IN DATABASE`), which every later connection of the role takes, central ones included; change its own password (`ALTER ROLE CURRENT_USER PASSWORD …`), so every new connection with the old one fails, and the attacker holds a working password for the role; end the role's other sessions (`pg_terminate_backend`) |
 
 None of these reads or writes another tenant's rows directly. A renamed database can, though, be served under another tenant's name: a tenant that [stores its database identity](/database/database-identity) is then refused (`DatabaseIdentityMismatch`), but an untracked one is served it.
 
@@ -51,7 +51,7 @@ It finds them in any case, with comments or quoted names inside, in any statemen
 
 **This is a text filter, a backstop, not a boundary.** It doesn't see:
 
-- **SQL built at run time**: a `DO` block, or a function a tenant creates, that runs `EXECUTE 'ALTER DATABASE …'`. `DO` isn't refused on PostgreSQL, because tenant migrations use it. From such SQL the role can still rename databases it owns and change their settings and privileges, and change its own defaults. PostgreSQL refuses `CREATE DATABASE` and `DROP DATABASE` inside a function, so creating or dropping a database still needs a plain statement, which is refused.
+- **SQL built at run time**: a `DO` block, or a function a tenant creates, that runs `EXECUTE 'ALTER DATABASE …'`, or `EXECUTE 'ALTER ROLE CURRENT_USER PASSWORD …'`. The refusal catches only the plain statement. Checked on PostgreSQL 18: from a `DO` block, the role's own password changes, so every new connection with the old password fails (the central connection's too, when it uses the same role), and the attacker holds a working password for the shared role. `DO` isn't refused on PostgreSQL, because tenant migrations use it. From such SQL the role can still rename databases it owns and change their settings and privileges, and change its own defaults and its own password. PostgreSQL refuses `CREATE DATABASE` and `DROP DATABASE` inside a function, so creating or dropping a database still needs a plain statement, which is refused.
 - **Functions that act on the server**: `pg_terminate_backend` and `pg_cancel_backend` end or cancel the role's other sessions, in any database.
 - **`dblink` and `postgres_fdw`**, if a superuser installed one in a tenant database: they open connections of their own, which the package never sees. Only a superuser can install them.
 
@@ -69,7 +69,9 @@ The tests `known_limit_a_do_block_runs_server_statements_unseen` and `known_limi
   GRANT USAGE, CREATE ON SCHEMA public TO app;
   ```
 
-  Tables `app` already created stay its own, and `migrate` keeps working. The package's suite doesn't run this (its test role can't create roles), so try it on a copy first.
+  Tables `app` already created stay its own. Checked on PostgreSQL 18, with `app` an ordinary role with `CREATEDB`: afterwards `app` still creates tables in the central database, writes to the ones it had, and creates tenant databases, and altering, renaming or dropping the central database is refused by the server, from a `DO` block too. Try it on a copy first all the same.
+
+  **What it protects: the central database only.** Other tenants' databases are still owned by the shared role, so a `DO` block on a tenant connection can still rename them or change their settings, and the shared role's password can still be changed from one. The runtime role closes those.
 - **Don't give the role `CREATEROLE` or superuser.** It needs `CREATEDB` to provision tenants.
 - **Store the database identity** ([Database identity](/database/database-identity)); the built-in tenant model does. A renamed or swapped database is then refused, never served to the wrong tenant.
 
