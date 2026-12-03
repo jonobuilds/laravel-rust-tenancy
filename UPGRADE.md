@@ -33,6 +33,7 @@ Unreleased; this section grows as the release does.
   ```
 
   Add `AND identity = $expected` (or `AND identity IS NULL` for `None`) to your `UPDATE`, comparing bytes (`COLLATE "C"` on PostgreSQL, `CAST(… AS BINARY)` on MySQL), and return `IdentityWrite::from_rows(affected)`. The Database identity page has a complete example. `tenant_finder!(.., identity = column)` and the built-in model need no change.
+- An SQLite template URL may now set `journal_mode=wal`, `synchronous` and `busy_timeout`; tenant connections take the last two. Any other `journal_mode` is refused at boot, as tenant files are in WAL mode. A template that boots today needs no change.
 - Provisioning, and a claim from the pending pool, can now fail with `TenancyError::IdentityConflict` (`409`) when another run for the same tenant stored its identity first. It created nothing; retry, or treat it as "already being set up".
 
 - **Pending databases are off** until `pending_pool_size` is above `0`; nothing changes without it. To use them, see the Pending databases page (`docs/database/pending-databases.md`): register `pending::migrations()` (and `mysql_users::migrations()`, whose lock table they use on a PostgreSQL or MySQL central database), run `migrate`, schedule `pending::schedule_top_up`, and call `Tenants::provision_from_pending` for new tenants. Pick a `pending_database_prefix` that neither starts with your `database_prefix` nor is started by it: the default `"pending_"` suits the default `"tenant_"`, but a `database_prefix` of `"p"` or `"pending_tenant_"` needs another.

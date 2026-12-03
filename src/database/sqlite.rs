@@ -558,14 +558,29 @@ async fn verify_file(connection: &mut SqliteConnection, expected: &Path) -> lara
 
 /// The connection options for an existing tenant file at `path`: never created on open, so a
 /// pool reopened after the file is deleted fails rather than make a new empty database. Tenants
-/// use write-ahead logging, so readers don't wait for a writer.
-pub(crate) fn tenant_source(path: &Path) -> Source {
-    Source::Sqlite(
-        SqliteConnectOptions::new()
-            .filename(path)
-            .create_if_missing(false)
-            .journal_mode(laravel::db::sqlx::sqlite::SqliteJournalMode::Wal),
-    )
+/// use write-ahead logging, so readers don't wait for a writer. `synchronous` and `busy_timeout`
+/// come from the template URL when it sets them.
+pub(crate) fn tenant_source(path: &Path, pragmas: TemplatePragmas) -> Source {
+    let mut options = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(false)
+        .journal_mode(laravel::db::sqlx::sqlite::SqliteJournalMode::Wal);
+    if let Some(synchronous) = pragmas.synchronous {
+        options = options.synchronous(synchronous);
+    }
+    if let Some(busy_timeout) = pragmas.busy_timeout {
+        options = options.busy_timeout(busy_timeout);
+    }
+    Source::Sqlite(options)
+}
+
+/// The pragmas a template URL sets that tenant connections take too.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TemplatePragmas {
+    /// `synchronous`, when the template sets it.
+    pub(crate) synchronous: Option<laravel::db::sqlx::sqlite::SqliteSynchronous>,
+    /// `busy_timeout`, when the template sets it.
+    pub(crate) busy_timeout: Option<std::time::Duration>,
 }
 
 /// The boot check for an SQLite template: a URL to a file (never in memory, read-only,
@@ -589,12 +604,19 @@ pub(crate) fn check_template(
 
 /// Why an SQLite template source can't be used for tenants, if it can't.
 ///
-/// `laravel-rust` 0.1.5 parses SQLite URLs with `SQLx` 0.9, which accepts four query parameters:
+/// When it can, returns the pragmas tenant connections take from it.
+///
+/// `laravel-rust` parses SQLite URLs with `SQLx` 0.9, which accepts four query parameters:
 /// `mode` (`ro`, `rw`, `rwc`, `memory`), `cache` (`private`, `shared`), `immutable` and `vfs`.
 /// The framework also applies `journal_mode`, `synchronous` and `busy_timeout` itself (new in
-/// 0.1.5), which don't change where a connection goes. Anything else is a configuration error
-/// there already. This check accepts fewer: the three 0.1.5 options are refused as unrecognised.
-pub(crate) fn check_template_source(source: &Source) -> Result<(), &'static str> {
+/// 0.1.5), which don't change where a connection goes. They're accepted here with the values the
+/// framework accepts, spelled in lowercase, with one narrowing: tenant files are made, opened
+/// and restored in WAL mode, so `journal_mode` may only be `wal`; another mode would disagree
+/// with every tenant file and is refused. `synchronous` is one of `off`, `normal`, `full`,
+/// `extra`; `busy_timeout` a whole number of milliseconds. Both apply to tenant connections.
+/// Anything else, a parameter or a value, is refused as unrecognised.
+pub(crate) fn check_template_source(source: &Source) -> Result<TemplatePragmas, &'static str> {
+    use laravel::db::sqlx::sqlite::SqliteSynchronous;
     let Source::Url(url) = source else {
         return Err(
             "an SQLite template must be a URL, so the package can check it isn't in memory",
@@ -608,19 +630,52 @@ pub(crate) fn check_template_source(source: &Source) -> Result<(), &'static str>
     if file.is_empty() || file == ":memory:" {
         return Err("in-memory SQLite databases can't hold tenants");
     }
+    let mut pragmas = TemplatePragmas::default();
     for (key, value) in url::form_urlencoded::parse(params.as_bytes()) {
         match (&*key, &*value) {
             ("mode", "memory") => return Err("in-memory SQLite databases can't hold tenants"),
             ("mode", "ro") => return Err("a read-only SQLite template can't hold tenants"),
             ("mode", "rw" | "rwc")
             | ("cache", "private" | "shared")
-            | ("immutable", "false" | "0") => {}
+            | ("immutable", "false" | "0")
+            | ("journal_mode", "wal") => {}
+            ("journal_mode", "delete" | "truncate" | "persist" | "memory" | "off") => {
+                return Err(
+                    "tenant SQLite files are made and opened in WAL mode, so a template \
+                     `journal_mode` other than `wal` would disagree with every one of them",
+                );
+            }
+            ("synchronous", level @ ("off" | "normal" | "full" | "extra")) => {
+                pragmas.synchronous = Some(match level {
+                    "off" => SqliteSynchronous::Off,
+                    "normal" => SqliteSynchronous::Normal,
+                    "full" => SqliteSynchronous::Full,
+                    _ => SqliteSynchronous::Extra,
+                });
+            }
+            ("busy_timeout", millis) if is_millis(millis) => {
+                let millis = millis.parse().map_err(
+                    |_| "its URL gives an SQLite pragma a value the package doesn't recognise",
+                )?;
+                pragmas.busy_timeout = Some(std::time::Duration::from_millis(millis));
+            }
+            ("journal_mode" | "synchronous" | "busy_timeout", _) => {
+                return Err("its URL gives an SQLite pragma a value the package doesn't recognise");
+            }
             ("immutable", _) => return Err("an immutable SQLite template can't hold tenants"),
             ("vfs", _) => return Err("a custom SQLite VFS can't be checked for tenants"),
             _ => return Err("its URL has a parameter the package doesn't recognise"),
         }
     }
-    Ok(())
+    Ok(pragmas)
+}
+
+/// Whether `value` is a `busy_timeout` the framework reads: 1 to 20 ASCII digits that fit in a
+/// `u64` of milliseconds.
+fn is_millis(value: &str) -> bool {
+    !value.is_empty()
+        && value.bytes().all(|byte| byte.is_ascii_digit())
+        && value.parse::<u64>().is_ok()
 }
 
 #[cfg(test)]
@@ -632,7 +687,48 @@ mod tests {
         let url = |url: &str| check_template_source(&Source::Url(url.into()));
         assert!(url("sqlite:///tmp/central.sqlite").is_ok());
         assert!(url("sqlite://central.sqlite?mode=rwc&cache=private").is_ok());
+        // The pragmas `laravel-rust` applies, with every value the package accepts.
+        for accepted in [
+            "sqlite://a.sqlite?journal_mode=wal",
+            "sqlite://a.sqlite?journal_mode=wal&synchronous=normal",
+            "sqlite://a.sqlite?synchronous=off&synchronous=full&synchronous=extra",
+            "sqlite://a.sqlite?busy_timeout=5000",
+            "sqlite://a.sqlite?busy_timeout=0",
+            "sqlite://a.sqlite?mode=rwc&journal_mode=wal&synchronous=normal&busy_timeout=250",
+        ] {
+            assert!(url(accepted).is_ok(), "{accepted} refused");
+        }
+        // What tenant connections take: the last value given, as the framework applies them.
+        assert_eq!(
+            url("sqlite://a.sqlite?synchronous=full&busy_timeout=9&synchronous=normal"),
+            Ok(TemplatePragmas {
+                synchronous: Some(laravel::db::sqlx::sqlite::SqliteSynchronous::Normal),
+                busy_timeout: Some(std::time::Duration::from_millis(9)),
+            })
+        );
+        assert_eq!(url("sqlite://a.sqlite"), Ok(TemplatePragmas::default()));
+        // Any journal mode but WAL disagrees with the tenant files.
+        for other in ["delete", "truncate", "persist", "memory", "off"] {
+            let refused = format!("sqlite://a.sqlite?journal_mode={other}");
+            assert!(
+                url(&refused).is_err_and(|reason| reason.contains("WAL mode")),
+                "{refused}"
+            );
+        }
         for refused in [
+            "sqlite://a.sqlite?journal_mode=WAL",
+            "sqlite://a.sqlite?journal_mode=wal2",
+            "sqlite://a.sqlite?journal_mode=",
+            "sqlite://a.sqlite?journal_mode=wal&journal_mode=delete",
+            "sqlite://a.sqlite?synchronous=2",
+            "sqlite://a.sqlite?synchronous=Normal",
+            "sqlite://a.sqlite?busy_timeout=-1",
+            "sqlite://a.sqlite?busy_timeout=1.5",
+            "sqlite://a.sqlite?busy_timeout=",
+            "sqlite://a.sqlite?busy_timeout=99999999999999999999",
+            "sqlite://a.sqlite?busy_timeout=%2B5",
+            "sqlite://a.sqlite?locking_mode=exclusive",
+            "sqlite://a.sqlite?journal_mode=wal&vfs=memdb",
             "sqlite::memory:",
             "sqlite://:memory:",
             "sqlite://?mode=memory",

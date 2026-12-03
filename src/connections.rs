@@ -1020,7 +1020,7 @@ fn tenant_config(
     template.source = match (target.driver, template.source) {
         #[cfg(feature = "sqlite")]
         (Driver::Sqlite, source) => {
-            crate::database::sqlite::check_template_source(&source)
+            let pragmas = crate::database::sqlite::check_template_source(&source)
                 .map_err(|reason| unsupported(config, reason))?;
             let path = target.path.as_deref().expect("an SQLite target has a path");
             // Every connection the pool opens checks it opened this file, and fails (so the pool
@@ -1032,7 +1032,7 @@ fn tenant_config(
                         &target.expected,
                     )),
                 ));
-            crate::database::sqlite::tenant_source(path)
+            crate::database::sqlite::tenant_source(path, pragmas)
         }
         (_, Source::Url(url)) if url.starts_with("sqlite:") => {
             return Err(unsupported(config, "its URL doesn't match its driver"));

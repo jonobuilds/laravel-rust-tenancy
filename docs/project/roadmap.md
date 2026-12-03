@@ -26,8 +26,6 @@ Still open:
 - **Moving a tenant between servers**: a command that copies a tenant's database to another registered server while it's down, then switches it. Refused today (see [Database servers](/database/database-servers#moving-a-tenant-between-servers)).
 - **Pending pools on registered servers**: the pool is on the default server only.
 
-- **Accept the new SQLite URL options in the template check**: `journal_mode`, `synchronous` and `busy_timeout`, which `laravel-rust` applies since 0.1.5 and which don't change where a connection goes. The check refuses them today, so a template that sets one doesn't boot (see [SQLite](/database/sqlite)).
-
 ## Later: isolation the database enforces
 
 - **Row-level security on PostgreSQL**, for single-database mode. Each tenant transaction starts with `SELECT set_config('app.tenant_id', $1, true)`, with the key bound, and tenant tables carry `FORCE ROW LEVEL SECURITY` policies on it. The database then refuses another tenant's rows, whatever SQL reaches it. It replaces the single-database write guard on PostgreSQL. See [Planned: row-level security](/project/known-limits#planned-row-level-security-postgresql-only).

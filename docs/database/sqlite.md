@@ -25,7 +25,18 @@ The template connection decides the driver and the pool settings. Its own file i
 - a custom VFS (`vfs=…`), which could put every tenant in one place;
 - typed `SqliteConnectOptions`, which the package can't inspect for any of these.
 
-`laravel-rust` 0.2.0 parses SQLite URLs with `SQLx` 0.9, which accepts `mode`, `cache`, `immutable` and `vfs`, plus `journal_mode`, `synchronous` and `busy_timeout`, which the framework applies itself; none of the last three changes where a connection goes. The package accepts only `mode=rw`/`rwc`, `cache` and `immutable=false` on the template, so a template that sets any other option is refused too. Tenant connections don't take options from the template URL: each opens its own file in WAL mode.
+`laravel-rust` 0.2.0 parses SQLite URLs with `SQLx` 0.9, which accepts `mode`, `cache`, `immutable` and `vfs`, plus `journal_mode`, `synchronous` and `busy_timeout`, which the framework applies itself; none of the last three changes where a connection goes. The template may set:
+
+| Option | Accepted values | On tenant connections |
+|---|---|---|
+| `mode` | `rw`, `rwc` | no: a tenant file is never opened in create mode |
+| `cache` | `private`, `shared` | no |
+| `immutable` | `false`, `0` | no |
+| `journal_mode` | `wal` only | always WAL |
+| `synchronous` | `off`, `normal`, `full`, `extra` | yes |
+| `busy_timeout` | a whole number of milliseconds, digits only | yes |
+
+Values are matched exactly, in lowercase: `journal_mode=WAL` is refused, though `SQLx` would accept it. When an option is given twice, the last one counts, as in the framework. **`journal_mode` may only be `wal`** because every tenant file is made, opened and restored in WAL mode (below): a template asking for `delete`, `truncate`, `persist`, `memory` or `off` would disagree with every tenant file, and switching a file a pool has open out of WAL fails while other connections hold it. Any other option, or any other value, is refused (`UnsupportedTemplate`), so a typo can't slip through.
 
 ```rust
 use std::path::PathBuf;

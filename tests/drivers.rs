@@ -323,7 +323,17 @@ async fn sqlite_creates_checks_and_drops_files_with_their_sidecars() {
 
 /// An SQLite application in `directory`, whatever driver the run selected.
 fn sqlite_app_in(directory: &Path) -> Application {
+    sqlite_app_with_template(directory, "")
+}
+
+/// [`sqlite_app_in`], with `options` added to the template URL's query.
+fn sqlite_app_with_template(directory: &Path, options: &str) -> Application {
     let central = format!("sqlite://{}/central.sqlite?mode=rwc", directory.display());
+    let template = if options.is_empty() {
+        central.clone()
+    } else {
+        format!("{central}&{options}")
+    };
     let directory = directory.to_owned();
     Application::configure()
         .replace_env(Env::from_iter([("APP_ENV", "testing")]))
@@ -337,7 +347,7 @@ fn sqlite_app_in(directory: &Path) -> Application {
                 .add_connection(support::CENTRAL, ConnectionConfig::new(central.clone()));
             config
                 .database
-                .add_connection("tenant_template", ConnectionConfig::new(central));
+                .add_connection("tenant_template", ConnectionConfig::new(template.clone()));
             support::pin_central(config, support::CENTRAL);
             config.cache.add_store(
                 "tenant",
@@ -966,6 +976,84 @@ async fn deprovision_removes_the_sqlite_lock_file(_app: Application) {
         .filter(|name| name.starts_with("tenancy_test_gone"))
         .collect();
     assert_eq!(left, Vec::<String>::new());
+}
+
+// ---------------------------------------------------------------------------------------------
+// The SQLite pragmas the framework applies, on the template: `synchronous` and `busy_timeout`
+// reach tenant connections, and `journal_mode` may only be `wal`, the mode tenant files are in.
+// ---------------------------------------------------------------------------------------------
+
+fn pragmas_directory(label: &str) -> PathBuf {
+    let directory = support::sqlite_dir().join(format!("pragmas_{label}_{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::canonicalize(directory).unwrap()
+}
+
+fn pragmas_app() -> Application {
+    sqlite_app_with_template(
+        &pragmas_directory("taken"),
+        "journal_mode=wal&synchronous=extra&busy_timeout=2500",
+    )
+}
+
+/// A tenant connection opens its file in WAL mode with the template's `synchronous` and
+/// `busy_timeout`.
+#[laravel::test(app = pragmas_app)]
+async fn tenant_connections_take_the_templates_sqlite_pragmas(_app: Application) {
+    let team = Team("pragmas".into());
+    lock_tenants().provision(&team).await.unwrap();
+    tenancy::run(&team, async {
+        let connection = laravel::db::default_connection().unwrap();
+        let mode: Option<String> = connection
+            .query("PRAGMA journal_mode")
+            .scalar()
+            .await
+            .unwrap();
+        assert_eq!(mode.as_deref(), Some("wal"));
+        let synchronous: Option<i64> = connection
+            .query("PRAGMA synchronous")
+            .scalar()
+            .await
+            .unwrap();
+        assert_eq!(synchronous, Some(3), "synchronous=extra");
+        let timeout: Option<i64> = connection
+            .query("PRAGMA busy_timeout")
+            .scalar()
+            .await
+            .unwrap();
+        assert_eq!(timeout, Some(2500));
+    })
+    .await
+    .unwrap();
+    assert!(lock_tenants().deprovision(&team).await.unwrap().dropped);
+}
+
+/// A journal mode other than WAL disagrees with every tenant file and is refused at boot, as is
+/// a value the package doesn't recognise, or another pragma.
+#[laravel::test]
+async fn sqlite_template_pragmas_that_disagree_are_refused_at_boot() {
+    for (options, reason) in [
+        ("journal_mode=delete", "WAL mode"),
+        ("journal_mode=memory", "WAL mode"),
+        ("journal_mode=off", "WAL mode"),
+        ("journal_mode=WAL", "doesn't recognise"),
+        ("synchronous=2", "doesn't recognise"),
+        ("busy_timeout=-1", "doesn't recognise"),
+        ("locking_mode=exclusive", "doesn't recognise"),
+    ] {
+        let error = sqlite_app_with_template(&pragmas_directory("refused"), options)
+            .boot()
+            .await
+            .unwrap_err();
+        assert!(
+            is(&error, |error| matches!(
+                error,
+                TenancyError::UnsupportedTemplate { .. }
+            )),
+            "{options}: {error}"
+        );
+        assert!(error.to_string().contains(reason), "{options}: {error}");
+    }
 }
 
 /// The variable that turns [`sqlite_lock_holder`] into a lock holder.
