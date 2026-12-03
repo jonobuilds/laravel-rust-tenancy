@@ -593,6 +593,17 @@ pub enum TenancyError {
         key: String,
     },
 
+    /// [`InitializeTenancyFromOrigin`](crate::middleware::InitializeTenancyFromOrigin) found the
+    /// request's `Origin` and `Host` naming different tenants, and the route group doesn't allow
+    /// it. Renders as `403`.
+    #[error("the request's Origin names tenant `{origin}` but its Host names tenant `{host}`")]
+    OriginHostMismatch {
+        /// The tenant the `Origin` names.
+        origin: String,
+        /// The tenant the `Host` names.
+        host: String,
+    },
+
     /// On MySQL, the central connection names no database, so the package can't tell the
     /// central database from a tenant's, and won't create, migrate or drop a tenant database.
     /// Name the database in the central connection's URL.
@@ -665,6 +676,7 @@ impl TenancyError {
             | Self::UserTenantMismatch
             | Self::SignedUrlTenantMismatch
             | Self::ImpersonationRefused { .. }
+            | Self::OriginHostMismatch { .. }
             | Self::InvalidSignature => StatusCode::FORBIDDEN,
             Self::TenantNotReady { .. } | Self::TenantInMaintenance { .. } => {
                 StatusCode::SERVICE_UNAVAILABLE

@@ -65,6 +65,7 @@ export default defineConfig({
         text: 'Features',
         items: [
           { text: 'Resolvers and middleware', link: '/features/resolvers-and-middleware' },
+          { text: 'Identify by Origin', link: '/features/identify-by-origin' },
           { text: 'Sessions', link: '/features/sessions' },
           { text: 'Queued jobs', link: '/features/queued-jobs' },
           { text: 'Cache, locks and rate limits', link: '/features/cache' },

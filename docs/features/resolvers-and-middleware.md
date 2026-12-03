@@ -28,6 +28,7 @@ Laravel Rust has no middleware aliases: middleware is attached by value, so its 
 |---|---|
 | `InitializeTenancy::new(resolver, finder)` | Resolves the request's tenant and runs the rest of the stack as that tenant. An invalid key, or one the finder doesn't know, leaves the request unresolved, which responds `404 Not Found` by default |
 | `EnsureCentral` | Keeps routes central: responds `404 Not Found` to requests for any host that isn't a central domain, and runs the rest of the stack with tenancy suspended. Fails closed: with no central domains configured, it responds `500` with `NoCentralDomains` |
+| `InitializeTenancyFromOrigin::new(lookup, finder)` | Identifies the tenant from the browser's `Origin` header, for an API called from tenants' frontends. Identifies, never authorises, and is never central. See [Identify by Origin](./identify-by-origin) |
 | `PreventAccessFromCentralDomains` | Responds `404` to requests for a central domain, so tenant routes aren't reachable there |
 | `BindSessionToTenant` | Binds the session to the tenant it started in. See [Sessions](./sessions) |
 | `ValidateTenantSignature` | Checks a tenant-signed URL. See [Signed URLs](./signed-urls) |
