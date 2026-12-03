@@ -19,6 +19,7 @@
 
 mod support;
 
+use laravel_rust_tenancy::resolvers::IdentityWrite;
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
@@ -121,12 +122,18 @@ impl TenantFinder for Shops {
     async fn store_database_identity(
         &self,
         key: &TenantKey,
+        expected: Option<&str>,
         identity: Option<String>,
-    ) -> laravel::Result<()> {
-        if let Some(row) = rows().get_mut(key.as_str()) {
-            *row = identity;
-        }
-        Ok(())
+    ) -> laravel::Result<IdentityWrite> {
+        // A compare-and-set under the map's lock, as the contract asks.
+        let mut rows = rows();
+        Ok(match rows.get_mut(key.as_str()) {
+            Some(row) if row.as_deref() == expected => {
+                *row = identity;
+                IdentityWrite::Written
+            }
+            _ => IdentityWrite::Conflict,
+        })
     }
 }
 
@@ -2396,8 +2403,9 @@ impl TenantFinder for SlowShops {
     async fn store_database_identity(
         &self,
         key: &TenantKey,
+        expected: Option<&str>,
         identity: Option<String>,
-    ) -> laravel::Result<()> {
+    ) -> laravel::Result<IdentityWrite> {
         let gate = {
             let mut gate = GATE.lock().unwrap_or_else(PoisonError::into_inner);
             if gate.as_ref().is_some_and(|gate| gate.key == key.as_str()) {
@@ -2410,7 +2418,7 @@ impl TenantFinder for SlowShops {
             gate.entered.notify_one();
             gate.release.notified().await;
         }
-        Shops.store_database_identity(key, identity).await
+        Shops.store_database_identity(key, expected, identity).await
     }
 }
 
@@ -2426,8 +2434,8 @@ fn slow_app() -> Application {
         .create()
 }
 
-/// **V5-1. Low, and documented (known limits). Every driver, database-per-tenant mode, tenants
-/// that track identities.**
+/// **V5-1. Low; fixed by the compare-and-set identity store. Every driver, database-per-tenant
+/// mode, tenants that track identities.**
 ///
 /// The identity is stored on the row before the database is created, by a plain write, and a
 /// run that loses the race to create the database leaves the row as it is. Two runs for one
@@ -2441,10 +2449,12 @@ fn slow_app() -> Application {
 ///
 /// It fails closed (nobody else gets in), and the window is narrow: the loser's store has to
 /// take longer than the winner's whole create-and-mark. Here the loser's store is held open to
-/// make the order certain. The known-limits page says this can happen; it doesn't say how to
-/// recover.
+/// make the order certain.
+///
+/// Fixed: the identity is stored by compare-and-set against what the run loaded. The loser's
+/// delayed store finds the winner's identity on the row, writes nothing, and the loser fails
+/// with `IdentityConflict` before creating anything.
 #[laravel::test(app = slow_app)]
-#[ignore = "V5-1: documented with recovery steps (known limits, lifecycle page); a compare-and-set identity store is planned for the next feature release. Fails on PostgreSQL, MySQL and SQLite"]
 async fn v5_1_two_provisioning_runs_leave_a_tenant_refused_by_its_own_identity(app: Application) {
     let Some(url) = database_url("v5_1") else {
         return;
@@ -2474,6 +2484,11 @@ async fn v5_1_two_provisioning_runs_leave_a_tenant_refused_by_its_own_identity(a
             .command(&format!("tenants:record-identity --tenant={key}"))
             .await
             .exit_code();
+        let lost = slow
+            .as_ref()
+            .err()
+            .and_then(|error| error.downcast_ref::<TenancyError>().cloned());
+        let won = fast.is_ok();
         assert!(
             read.is_ok(),
             "the run that created the database returned {:?} and the one that lost returned \
@@ -2482,6 +2497,11 @@ async fn v5_1_two_provisioning_runs_leave_a_tenant_refused_by_its_own_identity(a
             slow.map(|_| "ready").map_err(|error| error.to_string()),
             read.map_err(|error| error.to_string()),
         );
+        assert!(
+            matches!(lost, Some(TenancyError::IdentityConflict { .. })),
+            "the run that lost should fail with IdentityConflict, got {lost:?}"
+        );
+        assert!(won, "the run that created the database should succeed");
     })
     .await;
     rows().remove(&key);

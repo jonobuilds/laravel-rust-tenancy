@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use crate::connections::Purpose;
-use crate::resolvers::TenantFinder;
+use crate::resolvers::{IdentityWrite, TenantFinder};
 use crate::{StoredIdentity, TenancyError, Tenant, TenantKey, tenancy};
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -147,8 +147,9 @@ trait Directory: Send + Sync + 'static {
     fn store_identity<'a>(
         &'a self,
         key: &'a TenantKey,
+        expected: Option<&'a str>,
         identity: Option<String>,
-    ) -> BoxFuture<'a, laravel::Result<()>>;
+    ) -> BoxFuture<'a, laravel::Result<IdentityWrite>>;
 }
 
 impl<F: TenantFinder> Directory for F {
@@ -184,9 +185,12 @@ impl<F: TenantFinder> Directory for F {
     fn store_identity<'a>(
         &'a self,
         key: &'a TenantKey,
+        expected: Option<&'a str>,
         identity: Option<String>,
-    ) -> BoxFuture<'a, laravel::Result<()>> {
-        Box::pin(TenantFinder::store_database_identity(self, key, identity))
+    ) -> BoxFuture<'a, laravel::Result<IdentityWrite>> {
+        Box::pin(TenantFinder::store_database_identity(
+            self, key, expected, identity,
+        ))
     }
 }
 
@@ -391,16 +395,64 @@ impl Tenants {
         .await
     }
 
-    /// Store `identity` as the tenant `key`'s database identity, or clear it with `None`,
-    /// through the finder's
+    /// Replace the tenant `key`'s stored database identity `expected` with `identity` (`None`
+    /// clears it), through the finder's compare-and-set
     /// [`store_database_identity`](TenantFinder::store_database_identity), on the central
-    /// connection.
-    pub(crate) async fn store_identity(
+    /// connection. Nothing is written when they're equal.
+    ///
+    /// After the finder reports [`IdentityWrite::Written`], the tenant is loaded again and its
+    /// [`database_identity`](crate::Tenant::database_identity) compared with `identity` in Rust,
+    /// byte for byte. [`IdentityWrite::Conflict`] fails with
+    /// [`TenancyError::IdentityConflict`]. [`IdentityWrite::Ignored`] (a finder that doesn't
+    /// store identities) succeeds without a check.
+    pub(crate) async fn swap_identity(
         &self,
         key: &TenantKey,
+        expected: Option<&str>,
         identity: Option<String>,
     ) -> laravel::Result<()> {
-        Box::pin(tenancy::central(self.finder.store_identity(key, identity))).await
+        if expected == identity.as_deref() {
+            return self.verify_identity(key, identity.as_deref()).await;
+        }
+        let wrote = Box::pin(tenancy::central(self.finder.store_identity(
+            key,
+            expected,
+            identity.clone(),
+        )))
+        .await?;
+        match wrote {
+            IdentityWrite::Ignored => Ok(()),
+            IdentityWrite::Conflict => Err(TenancyError::IdentityConflict {
+                key: key.to_string(),
+            }
+            .into_error()),
+            IdentityWrite::Written => self.verify_identity(key, identity.as_deref()).await,
+        }
+    }
+
+    /// Fail with [`TenancyError::IdentityConflict`] unless the tenant `key`'s row, loaded again
+    /// on the central connection, stores exactly `identity` (`None`: none stored).
+    pub(crate) async fn verify_identity(
+        &self,
+        key: &TenantKey,
+        identity: Option<&str>,
+    ) -> laravel::Result<()> {
+        let entry = Box::pin(tenancy::central(self.finder.find(key))).await?;
+        let holds = match entry.as_ref().map(TenantEntry::database_identity) {
+            Some(StoredIdentity::Stored(stored)) => identity == Some(stored.as_str()),
+            Some(StoredIdentity::NotStored) => identity.is_none(),
+            // An untracked tenant stores nothing to compare.
+            Some(StoredIdentity::Untracked) => true,
+            None => false,
+        };
+        if holds {
+            Ok(())
+        } else {
+            Err(TenancyError::IdentityConflict {
+                key: key.to_string(),
+            }
+            .into_error())
+        }
     }
 
     /// Wrap the application's finder.

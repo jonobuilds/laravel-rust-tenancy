@@ -231,30 +231,114 @@ pub trait TenantFinder: Send + Sync + 'static {
     }
 
     /// Store `identity` on the row of the tenant `key` as its database identity, or clear it
-    /// with `None`. The value [`Tenant::database_identity`] returns afterwards must be
-    /// [`StoredIdentity::Stored`](crate::StoredIdentity::Stored) with this identity, or
-    /// [`NotStored`](crate::StoredIdentity::NotStored) after `None`.
+    /// with `None`, **only if the row still holds `expected`**: a compare-and-set.
     ///
-    /// The package calls it on the central connection: provisioning, as soon as a new
-    /// database's marker is written (before its migrations run); deprovisioning, with `None`,
+    /// # The contract
+    ///
+    /// - Write in **one conditional statement**: `UPDATE … SET identity = $new WHERE key = $key
+    ///   AND identity = $expected` (or `AND identity IS NULL` when `expected` is `None`). Never
+    ///   read the row and then write it: two provisioning runs for one tenant can interleave
+    ///   between the two, and the later write would leave the row holding an identity no
+    ///   database carries.
+    /// - Compare `expected` with the column **byte for byte**: `COLLATE "C"` on PostgreSQL,
+    ///   `CAST(… AS BINARY)` on MySQL. A case-insensitive comparison would match another
+    ///   identity.
+    /// - Return [`IdentityWrite::Written`] when the statement changed the row, and
+    ///   [`IdentityWrite::Conflict`] when it matched no row (the row holds something else, or is
+    ///   gone). Don't retry or overwrite on a conflict: the package decides.
+    ///
+    /// The package never asks to write the value the row already expects, so "changed one row"
+    /// and "matched one row" are the same on every driver.
+    ///
+    /// After [`Written`](IdentityWrite::Written), the package loads the tenant again with
+    /// [`find`](Self::find) and checks, in Rust and byte for byte, that
+    /// [`Tenant::database_identity`] now returns the new value; it fails otherwise. After
+    /// [`Conflict`](IdentityWrite::Conflict) provisioning stops before creating anything, with
+    /// [`TenancyError::IdentityConflict`]: another run got there first, and a retry continues
+    /// the database that run creates.
+    ///
+    /// The package calls it on the central connection: provisioning, before a new database is
+    /// created (`expected` is what the tenant was loaded with); deprovisioning, with `None`,
     /// before the database is dropped; and `tenants:record-identity`.
     ///
-    /// The default does nothing, for applications that don't track identities or store the one
-    /// in [`ProvisionReport::identity`](crate::provisioning::ProvisionReport::identity)
-    /// themselves. [`tenant_finder!`](crate::tenant_finder) implements it when given an
-    /// identity column.
+    /// The default returns [`IdentityWrite::Ignored`] and writes nothing, for applications that
+    /// don't track identities or store the one in
+    /// [`ProvisionReport::identity`](crate::provisioning::ProvisionReport::identity)
+    /// themselves; those get no protection from concurrent provisioning runs.
+    /// [`tenant_finder!`](crate::tenant_finder) implements the contract when given an identity
+    /// column, and so does the built-in [`TenantRecords`](crate::default_tenant::TenantRecords).
+    ///
+    /// ```no_run
+    /// use laravel::db::{self, col};
+    /// use laravel_rust_tenancy::TenantKey;
+    /// use laravel_rust_tenancy::resolvers::IdentityWrite;
+    ///
+    /// // In `impl TenantFinder for Shops`, for a `shops` table keyed by `slug`, on PostgreSQL:
+    /// async fn store_database_identity(
+    ///     key: &TenantKey,
+    ///     expected: Option<&str>,
+    ///     identity: Option<String>,
+    /// ) -> laravel::Result<IdentityWrite> {
+    ///     let holds = match expected {
+    ///         Some(expected) => {
+    ///             let expected = expected.to_owned();
+    ///             db::raw!("database_identity COLLATE \"C\" = {expected}")
+    ///         }
+    ///         None => db::raw!("database_identity IS NULL"),
+    ///     };
+    ///     let changed = db::table("shops")
+    ///         .filter(col("slug").eq(key.as_str().to_owned()))
+    ///         .filter(holds)
+    ///         .update(db::values! { database_identity: identity })
+    ///         .await?;
+    ///     Ok(IdentityWrite::from_rows(changed))
+    /// }
+    /// ```
     ///
     /// # Errors
     ///
-    /// Returns an error when the row can't be written. Provisioning stops before migrating, and
-    /// deprovisioning before dropping anything.
+    /// Returns an error when the row can't be written. Provisioning stops before creating the
+    /// database, and deprovisioning before dropping anything.
     fn store_database_identity(
         &self,
         key: &TenantKey,
+        expected: Option<&str>,
         identity: Option<String>,
-    ) -> impl Future<Output = laravel::Result<()>> + Send {
-        let _ = (key, identity);
-        std::future::ready(Ok(()))
+    ) -> impl Future<Output = laravel::Result<IdentityWrite>> + Send {
+        let _ = (key, expected, identity);
+        std::future::ready(Ok(IdentityWrite::Ignored))
+    }
+}
+
+/// What [`TenantFinder::store_database_identity`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentityWrite {
+    /// The row held the expected identity, and now holds the new one.
+    Written,
+    /// The row didn't hold the expected identity (or is gone), and wasn't changed.
+    Conflict,
+    /// The finder doesn't store identities: the default.
+    Ignored,
+}
+
+impl IdentityWrite {
+    /// From the number of rows a conditional `UPDATE` changed: one is
+    /// [`Written`](Self::Written), none is [`Conflict`](Self::Conflict). More than one is a
+    /// conflict too: a key must name one row.
+    ///
+    /// ```
+    /// use laravel_rust_tenancy::resolvers::IdentityWrite;
+    ///
+    /// assert_eq!(IdentityWrite::from_rows(1), IdentityWrite::Written);
+    /// assert_eq!(IdentityWrite::from_rows(0), IdentityWrite::Conflict);
+    /// ```
+    #[must_use]
+    pub const fn from_rows(rows: u64) -> Self {
+        if rows == 1 {
+            Self::Written
+        } else {
+            Self::Conflict
+        }
     }
 }
 
@@ -375,17 +459,25 @@ macro_rules! tenant_finder {
             async fn store_database_identity(
                 &self,
                 key: &$crate::TenantKey,
+                expected: ::std::option::Option<&str>,
                 identity: ::std::option::Option<::std::string::String>,
-            ) -> ::laravel::Result<()> {
+            ) -> ::laravel::Result<$crate::resolvers::IdentityWrite> {
+                // A compare-and-set in one statement, comparing bytes whatever the column's
+                // collation; the package checks the row again in Rust afterwards.
+                let holds = $crate::resolvers::__identity_is(
+                    ::std::stringify!($identity),
+                    expected,
+                )?;
                 <$model>::query()
                     .filter(
                         ::laravel::db::col(::std::stringify!($column))
                             .eq(::std::borrow::ToOwned::to_owned(key.as_str())),
                     )
+                    .filter(holds)
                     .update()
                     .$identity(identity)
                     .await
-                    .map(drop)
+                    .map($crate::resolvers::IdentityWrite::from_rows)
             }
         });
     };
@@ -409,6 +501,21 @@ pub fn __byte_ordered(column: &'static str) -> laravel::Result<laravel::db::Raw>
     Ok(laravel::db::Raw::__verbatim(
         laravel::db::sqlx::AssertSqlSafe(sql).into_sql_str(),
     ))
+}
+
+/// The condition "`column` holds `expected`", byte for byte, on the default connection's driver:
+/// `IS NULL` for `None`; otherwise `COLLATE "C"` on PostgreSQL and `CAST(… AS BINARY)` on MySQL,
+/// and the column's own comparison on SQLite, which compares bytes unless the column says
+/// otherwise. For [`tenant_finder!`]; `column` is an identifier from the macro.
+#[doc(hidden)]
+pub fn __identity_is(
+    column: &'static str,
+    expected: Option<&str>,
+) -> laravel::Result<laravel::db::Condition> {
+    let Some(expected) = expected else {
+        return Ok(laravel::db::col(column).is_null());
+    };
+    Ok(laravel::db::Expr::from(__byte_ordered(column)?).eq(expected.to_owned()))
 }
 
 /// A [`TenantFinder`] made from async closures. See [`find_with`] and

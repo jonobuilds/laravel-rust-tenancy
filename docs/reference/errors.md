@@ -2,7 +2,7 @@
 
 Every error the package raises is a `TenancyError`, returned as a `laravel::Error` with the status below through `TenancyError::into_error()`. Check for one with `error.is::<TenancyError>()`.
 
-Most are `500`: they mean the calling code or the configuration is wrong, not that the request was bad. Errors that a client could cause on purpose are `403` or `404`, and `WrongTenant` is a `404` so that a request can't learn that another tenant's row exists. `TenantNotReady` is a `503`, as the tenant will be available once provisioned. `DatabaseExists` and `AlreadyProvisioned` are `409`, and `DomainNotAllowed` is `422`, for signup and onboarding routes to pass on.
+Most are `500`: they mean the calling code or the configuration is wrong, not that the request was bad. Errors that a client could cause on purpose are `403` or `404`, and `WrongTenant` is a `404` so that a request can't learn that another tenant's row exists. `TenantNotReady` is a `503`, as the tenant will be available once provisioned. `DatabaseExists`, `AlreadyProvisioned` and `IdentityConflict` are `409`, and `DomainNotAllowed` is `422`, for signup and onboarding routes to pass on.
 
 ```rust
 let error = TenancyError::NoTenant.into_error();
@@ -66,6 +66,7 @@ assert!(error.is::<TenancyError>());
 | `NotPostgres` | 500 | A PostgreSQL-only operation was given a connection to another database. |
 | `DatabaseExists` | 409 | `Tenants::provision` found the new tenant's database already there (an earlier tenant's, or a concurrent call's). It's left alone: a new tenant never adopts an existing database. |
 | `AlreadyProvisioned` | 409 | `Tenants::resume_provisioning` found the database already marked ready, and wasn't given `IfReady::Migrate`. |
+| `IdentityConflict` | 409 | The finder's compare-and-set `store_database_identity` found the row no longer held the identity the run loaded: another provisioning run, deprovisioning or `tenants:record-identity` changed it first. Nothing was created or dropped; load the tenant again and retry. Also raised when a row, loaded again after a write, doesn't hold what was written. |
 | `TenantUrlUnavailable` | 500 | `urls` can't work out the tenant's host: its primary domain is empty, central or not a host name. See [Tenant URLs](/features/tenant-urls). |
 | `TenantUrlNotSignable` | 500 | `urls::signed_route` was asked for a URL the framework builds on another host. See [Signed](/features/tenant-urls#signed). |
 | `TenantInMaintenance` | 503 | The tenant was taken down with `tenants:down`. Distinct from `TenantNotReady`; carries `retry_after`. See [Maintenance mode](/features/maintenance). |

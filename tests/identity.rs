@@ -15,6 +15,7 @@
 
 mod support;
 
+use laravel_rust_tenancy::resolvers::IdentityWrite;
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
@@ -82,8 +83,9 @@ impl TenantFinder for Shops {
     async fn store_database_identity(
         &self,
         key: &TenantKey,
+        expected: Option<&str>,
         identity: Option<String>,
-    ) -> laravel::Result<()> {
+    ) -> laravel::Result<IdentityWrite> {
         let fails = STORE_FAILS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -93,10 +95,15 @@ impl TenantFinder for Shops {
         }
         // Central: the package calls the finder outside any tenant scope.
         assert_eq!(tenancy::current_key(), None);
-        if let Some(row) = rows().get_mut(key.as_str()) {
-            *row = identity;
-        }
-        Ok(())
+        // A compare-and-set under the map's lock, as the contract asks.
+        let mut rows = rows();
+        Ok(match rows.get_mut(key.as_str()) {
+            Some(row) if row.as_deref() == expected => {
+                *row = identity;
+                IdentityWrite::Written
+            }
+            _ => IdentityWrite::Conflict,
+        })
     }
 }
 

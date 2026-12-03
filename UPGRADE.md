@@ -10,6 +10,25 @@
 | 0.1.0-beta.2 | `=0.1.4` |
 | 0.1.0-beta.1 | `=0.1.4` |
 
+## Upgrading to the next release (unreleased)
+
+### A finder that implements `store_database_identity` by hand
+
+The method is now a compare-and-set, and its signature changed, so your implementation stops compiling until you update it:
+
+```rust ignore
+// Before
+async fn store_database_identity(&self, key: &TenantKey, identity: Option<String>)
+    -> laravel::Result<()>;
+// After
+async fn store_database_identity(&self, key: &TenantKey, expected: Option<&str>, identity: Option<String>)
+    -> laravel::Result<IdentityWrite>;
+```
+
+Add `AND identity = $expected` (or `AND identity IS NULL` for `None`) to your `UPDATE`, comparing bytes (`COLLATE "C"` on PostgreSQL, `CAST(… AS BINARY)` on MySQL), and return `IdentityWrite::from_rows(affected)`. The Database identity page has a complete example. `tenant_finder!(.., identity = column)` and the built-in model need no change.
+
+Provisioning can now fail with `TenancyError::IdentityConflict` (`409`) when another run for the same tenant stored its identity first. It created nothing; retry, or treat it as "already being set up".
+
 ## Upgrading to 0.1.0-beta.5
 
 It pins `laravel-rust` `=0.1.5`, and changes nothing else: the package's code is the same as 0.1.0-beta.4. Move both together in your `Cargo.toml`:

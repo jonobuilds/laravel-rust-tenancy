@@ -76,33 +76,14 @@ In single-database mode there are no tenant databases, and `provision`, `resume_
 
 ### Two runs for one tenant at once
 
-Runs for one tenant take turns on its migration lock, but a tenant that [stores its database identity](/database/database-identity) stores a new identity on its row **before** it creates the database, outside the lock. Two runs started together for a tenant with no database (a signup route and a `ProvisionTenant` job, say) can, rarely, leave the row holding the losing run's identity: the loser's write lands after the winner has created the database, written its marker and stored its own identity. The tenant is ready, and refused on every path with `DatabaseIdentityMismatch`, `tenants:record-identity` included, which reports that a different identity is stored. It fails closed: no other tenant is served anything. A compare-and-set store is planned for the next feature release (V5-1 on [Security reviews](/project/security-reviews)).
+Runs for one tenant take turns on its migration lock, but a tenant that [stores its database identity](/database/database-identity) stores a new identity on its row **before** it creates the database, outside the lock. That store is a **compare-and-set**: it writes only if the row still holds what the run loaded the tenant with. Of two runs started together for a tenant with no database (a signup route and a `ProvisionTenant` job, say), the first to store its identity creates the database; the other finds the row changed, creates nothing, and fails with **`TenancyError::IdentityConflict`** (`409`). The tenant ends up with one database, carrying the identity on its row.
 
-To recover, either:
+`IdentityConflict` is safe to retry: load the tenant again and call `resume_provisioning`, which continues the other run's database once its marker carries the identity the row now holds. The queue retries the `ProvisionTenant` job on it: the retry continues the other run's database, or stops with `AlreadyProvisioned` if that run has already made it ready. A signup route can treat it as "already being set up" (see [Database identity](/database/database-identity#when-another-run-got-there-first) for an example).
 
-- **Start again**, if the database holds nothing yet:
+This needs a finder whose `store_database_identity` keeps the [compare-and-set contract](/database/database-identity#the-compare-and-set-contract). `tenant_finder!(.., identity = column)` and the built-in model do. A finder that doesn't store identities at all (the default, which returns `IdentityWrite::Ignored`) gets no protection here: in releases up to 0.1.0-beta.5, two runs could leave such a tenant's row holding the losing run's identity, refused on every path with `DatabaseIdentityMismatch`. If a tenant ever ends up that way (from an older release, or a hand-written finder that doesn't compare), recover by either:
 
-  ```bash
-  cargo run -- tenants:drop-database --tenant=KEY --force
-  ```
-
-  then provision the tenant again (`Tenants::provision`, or dispatch `ProvisionTenant`).
-
-- **Or keep the database**, giving the row the identity its marker carries. Clear the row's identity, so the tenant has none stored, then let `tenants:record-identity` check the database and record it:
-
-  ```sql
-  -- On the central database, with the built-in model (on MySQL, quote `key` with backticks):
-  UPDATE tenants SET database_identity = NULL WHERE "key" = 'KEY';
-  ```
-
-  ```bash
-  cargo run -- tenants:record-identity --tenant=KEY --dry-run   # should say it would record the marker's identity
-  cargo run -- tenants:record-identity --tenant=KEY
-  ```
-
-  With your own model, clear whichever column `Tenant::database_identity` reads. Do this only for a tenant you've just seen fail this way: clearing the identity of a tenant whose database might not be its own is exactly what the identity exists to prevent.
-
-To avoid it, provision each tenant from one place: either the request or the job, not both.
+- **Starting again**, if the database holds nothing yet: `tenants:drop-database --tenant=KEY --force`, then provision the tenant again.
+- **Keeping the database**: clear the row's identity (`UPDATE tenants SET database_identity = NULL WHERE "key" = 'KEY'` with the built-in model; on MySQL quote `key` with backticks), check with `tenants:record-identity --tenant=KEY --dry-run` that it would record the marker's identity, then run it without `--dry-run`. Do this only for a tenant you've just seen fail this way.
 
 ### From a queued job
 

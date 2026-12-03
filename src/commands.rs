@@ -575,8 +575,16 @@ async fn fresh(tenant: &TenantEntry, tenants: &Tenants) -> laravel::Result<Strin
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
+    // Loaded again: dropping cleared the row's identity, and the new database's identity is
+    // stored by compare-and-set against what the row holds now.
+    let tenant = tenants.find(tenant.key()).await?.ok_or_else(|| {
+        laravel::Error::msg(format!(
+            "tenant `{}`'s row was deleted while its database was dropped; nothing recreated",
+            tenant.key()
+        ))
+    })?;
     let report = crate::provisioning::provision_keeping(
-        tenant,
+        &tenant,
         crate::provisioning::Steps {
             create: true,
             existing: crate::provisioning::Existing::Refuse,

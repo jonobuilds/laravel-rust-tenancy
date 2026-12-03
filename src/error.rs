@@ -577,6 +577,22 @@ pub enum TenancyError {
         database: String,
     },
 
+    /// The tenant's stored database identity wasn't what this run loaded it with: another
+    /// provisioning run, `tenants:record-identity` or a deprovisioning changed it first, and the
+    /// compare-and-set ([`TenantFinder::store_database_identity`]) wrote nothing. Or the row,
+    /// loaded again after a write, doesn't hold what was written. Nothing was created or
+    /// dropped. Load the tenant again and retry: a retry continues the database the other run
+    /// created, when its marker carries the identity now stored. Renders as `409`.
+    ///
+    /// [`TenantFinder::store_database_identity`]: crate::resolvers::TenantFinder::store_database_identity
+    #[error(
+        "tenant `{key}`'s database identity was changed by another run first (a concurrent provisioning, deprovisioning or `tenants:record-identity`); nothing was created or dropped. Load the tenant again and retry"
+    )]
+    IdentityConflict {
+        /// The tenant's key.
+        key: String,
+    },
+
     /// On MySQL, the central connection names no database, so the package can't tell the
     /// central database from a tenant's, and won't create, migrate or drop a tenant database.
     /// Name the database in the central connection's URL.
@@ -653,7 +669,9 @@ impl TenancyError {
             Self::TenantNotReady { .. } | Self::TenantInMaintenance { .. } => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
-            Self::DatabaseExists { .. } | Self::AlreadyProvisioned { .. } => StatusCode::CONFLICT,
+            Self::DatabaseExists { .. }
+            | Self::AlreadyProvisioned { .. }
+            | Self::IdentityConflict { .. } => StatusCode::CONFLICT,
             Self::DomainNotAllowed { .. } | Self::InvalidRedirectPath { .. } => {
                 StatusCode::UNPROCESSABLE_ENTITY
             }
