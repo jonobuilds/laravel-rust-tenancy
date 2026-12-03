@@ -580,3 +580,133 @@ fn scope_response_cookies(
         headers.append(laravel::http::header::SET_COOKIE, value);
     }
 }
+
+/// Redirects a tenant's requests to its [primary domain](crate::Tenant::primary_domain), so
+/// every page of the tenant is served from one host.
+///
+/// Add it among the tenant routes, after [`InitializeTenancy`], naming the application's tenant
+/// type:
+///
+/// ```no_run
+/// use laravel::routing::Router;
+/// use laravel_rust_tenancy::default_tenant::{TenantRecord, TenantRecords};
+/// use laravel_rust_tenancy::middleware::{InitializeTenancy, RedirectToPrimaryDomain};
+/// use laravel_rust_tenancy::resolvers::{DomainResolver, SubdomainResolver};
+///
+/// fn routes(route: &mut Router) {
+///     route
+///         .middleware(InitializeTenancy::new(SubdomainResolver::new(), TenantRecords))
+///         .middleware(RedirectToPrimaryDomain::<TenantRecord>::new().except("/.well-known/"))
+///         .group(|route| {
+///             route.get("/dashboard", || async { "Dashboard" });
+///         });
+/// }
+/// ```
+///
+/// - **A tenant without a primary domain**, and a request already on it, pass through.
+/// - **A `GET` or `HEAD` request on any other host** is redirected to the same path and query on
+///   the primary domain, with `302 Found`, or `301 Moved Permanently` after
+///   [`permanent`](Self::permanent). Browsers keep a `301` even after the primary domain
+///   changes, so use it only for a domain that won't.
+/// - **Other methods pass through**, so a form's body is never lost to a redirect.
+/// - Paths starting with an [`except`](Self::except) prefix pass through.
+///
+/// The target is the tenant's [`urls::origin`](crate::urls::origin), which refuses a primary
+/// domain that is a central domain or another tenant's subdomain. When it refuses, the request
+/// passes through on the host that resolved the tenant, and a warning is logged: a primary
+/// domain that can't be used never redirects anywhere else.
+///
+/// Outside a tenant scope it fails with [`TenancyError::NoTenant`], and with a tenant of another
+/// type with [`TenancyError::WrongTenantType`].
+#[derive(Debug, Clone)]
+pub struct RedirectToPrimaryDomain<T> {
+    permanent: bool,
+    except: Vec<String>,
+    tenant: std::marker::PhantomData<fn() -> T>,
+}
+
+impl<T: crate::Tenant> RedirectToPrimaryDomain<T> {
+    /// Redirect with `302 Found`.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            permanent: false,
+            except: Vec::new(),
+            tenant: std::marker::PhantomData,
+        }
+    }
+
+    /// Redirect with `301 Moved Permanently` instead.
+    #[must_use]
+    pub const fn permanent(mut self) -> Self {
+        self.permanent = true;
+        self
+    }
+
+    /// Never redirect a path starting with `prefix`, such as `/.well-known/` for certificate
+    /// challenges on every domain. Repeat it for several.
+    #[must_use]
+    pub fn except(mut self, prefix: impl Into<String>) -> Self {
+        self.except.push(prefix.into());
+        self
+    }
+
+    /// Where `request` should go instead, if anywhere.
+    fn target(&self, request: &Request, tenant: &T) -> laravel::Result<Option<String>> {
+        let Some(primary) = tenant.primary_domain() else {
+            return Ok(None);
+        };
+        let method = request.method();
+        if method != laravel::http::Method::GET && method != laravel::http::Method::HEAD {
+            return Ok(None);
+        }
+        let path = request
+            .uri()
+            .path_and_query()
+            .map_or("/", |path| path.as_str());
+        if self
+            .except
+            .iter()
+            .any(|prefix| path.starts_with(prefix.as_str()))
+        {
+            return Ok(None);
+        }
+        let host = crate::resolvers::request_host(request)?;
+        if crate::resolvers::normalize_host(&host) == crate::resolvers::normalize_host(&primary) {
+            return Ok(None);
+        }
+        match crate::urls::origin(tenant) {
+            Ok(origin) => Ok(Some(format!("{origin}{path}"))),
+            Err(error) => {
+                tracing::warn!(
+                    target: "laravel_rust_tenancy",
+                    %error,
+                    "the tenant's primary domain can't be used; not redirecting"
+                );
+                Ok(None)
+            }
+        }
+    }
+}
+
+impl<T: crate::Tenant> Default for RedirectToPrimaryDomain<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: crate::Tenant + Clone + Send + Sync + 'static> Middleware for RedirectToPrimaryDomain<T> {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let tenant = tenancy::current::<T>()?;
+        let Some(target) = self.target(&request, &tenant)? else {
+            return Ok(next.run(request).await);
+        };
+        let redirect = laravel::http::Redirect::to(target);
+        let redirect = if self.permanent {
+            redirect.permanent()
+        } else {
+            redirect
+        };
+        Ok(laravel::http::IntoResponse::into_response(redirect))
+    }
+}
