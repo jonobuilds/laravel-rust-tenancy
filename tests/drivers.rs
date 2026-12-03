@@ -358,7 +358,13 @@ async fn sqlite_refuses_a_tenant_whose_file_resolves_outside_the_directory(_app:
 }
 
 fn in_memory_template_app() -> Application {
-    let directory = fresh_directory("in_memory");
+    sqlite_template_app("in_memory", |_| "sqlite::memory:".to_owned())
+}
+
+/// An SQLite application whose template URL `template` builds from the test's directory.
+fn sqlite_template_app(label: &str, template: impl Fn(&Path) -> String) -> Application {
+    let directory = fresh_directory(label);
+    let template = template(&directory);
     let central = format!("sqlite://{}/central.sqlite?mode=rwc", directory.display());
     Application::configure()
         .replace_env(Env::from_iter([("APP_ENV", "testing")]))
@@ -372,7 +378,7 @@ fn in_memory_template_app() -> Application {
                 .add_connection(support::CENTRAL, ConnectionConfig::new(central));
             config
                 .database
-                .add_connection("tenant_template", ConnectionConfig::new("sqlite::memory:"));
+                .add_connection("tenant_template", ConnectionConfig::new(template));
             support::pin_central(config, support::CENTRAL);
             config.cache.add_store(
                 "tenant",
@@ -385,6 +391,58 @@ fn in_memory_template_app() -> Application {
             tenancy.sqlite_directory = Some(directory);
         })
         .create()
+}
+
+/// Feature: the SQLite pragmas `laravel-rust` 0.1.5 applies are accepted on the template, which
+/// boots and opens with them; an unrecognised value is still refused at boot.
+fn pragmas_app() -> Application {
+    sqlite_template_app("pragmas", |directory| {
+        format!(
+            "sqlite://{}/template.sqlite?mode=rwc&journal_mode=wal&synchronous=normal&busy_timeout=2500",
+            directory.display()
+        )
+    })
+}
+
+#[laravel::test(app = pragmas_app)]
+async fn sqlite_template_accepts_the_framework_pragmas(_app: Application) {
+    let template = laravel::db::connection("tenant_template").unwrap();
+    let mode: Option<String> = template
+        .query("PRAGMA journal_mode")
+        .scalar()
+        .await
+        .unwrap();
+    assert_eq!(mode.as_deref(), Some("wal"));
+    let timeout: Option<i64> = template
+        .query("PRAGMA busy_timeout")
+        .scalar()
+        .await
+        .unwrap();
+    assert_eq!(timeout, Some(2500));
+
+    for refused in [
+        "journal_mode=WAL",
+        "synchronous=2",
+        "busy_timeout=-1",
+        "locking_mode=exclusive",
+    ] {
+        let error = sqlite_template_app("pragma_refused", |directory| {
+            format!(
+                "sqlite://{}/template.sqlite?mode=rwc&{refused}",
+                directory.display()
+            )
+        })
+        .boot()
+        .await
+        .unwrap_err();
+        assert!(
+            is(&error, |error| matches!(
+                error,
+                TenancyError::UnsupportedTemplate { .. }
+            )),
+            "{refused}: {error}"
+        );
+    }
 }
 
 #[laravel::test]

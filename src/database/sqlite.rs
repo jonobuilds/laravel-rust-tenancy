@@ -468,8 +468,11 @@ pub(crate) fn check_template(
 /// `laravel-rust` 0.1.5 parses SQLite URLs with `SQLx` 0.9, which accepts four query parameters:
 /// `mode` (`ro`, `rw`, `rwc`, `memory`), `cache` (`private`, `shared`), `immutable` and `vfs`.
 /// The framework also applies `journal_mode`, `synchronous` and `busy_timeout` itself (new in
-/// 0.1.5), which don't change where a connection goes. Anything else is a configuration error
-/// there already. This check accepts fewer: the three 0.1.5 options are refused as unrecognised.
+/// 0.1.5), which don't change where a connection goes, and are accepted here with the values the
+/// framework accepts, spelled in lowercase: `journal_mode` one of `delete`, `truncate`,
+/// `persist`, `memory`, `wal`, `off`; `synchronous` one of `off`, `normal`, `full`, `extra`;
+/// `busy_timeout` a whole number of milliseconds. Anything else, a parameter or a value, is
+/// refused as unrecognised.
 pub(crate) fn check_template_source(source: &Source) -> Result<(), &'static str> {
     let Source::Url(url) = source else {
         return Err(
@@ -490,13 +493,27 @@ pub(crate) fn check_template_source(source: &Source) -> Result<(), &'static str>
             ("mode", "ro") => return Err("a read-only SQLite template can't hold tenants"),
             ("mode", "rw" | "rwc")
             | ("cache", "private" | "shared")
-            | ("immutable", "false" | "0") => {}
+            | ("immutable", "false" | "0")
+            | ("journal_mode", "delete" | "truncate" | "persist" | "memory" | "wal" | "off")
+            | ("synchronous", "off" | "normal" | "full" | "extra") => {}
+            ("busy_timeout", millis) if is_millis(millis) => {}
+            ("journal_mode" | "synchronous" | "busy_timeout", _) => {
+                return Err("its URL gives an SQLite pragma a value the package doesn't recognise");
+            }
             ("immutable", _) => return Err("an immutable SQLite template can't hold tenants"),
             ("vfs", _) => return Err("a custom SQLite VFS can't be checked for tenants"),
             _ => return Err("its URL has a parameter the package doesn't recognise"),
         }
     }
     Ok(())
+}
+
+/// Whether `value` is a `busy_timeout` the framework reads: 1 to 20 ASCII digits that fit in a
+/// `u64` of milliseconds.
+fn is_millis(value: &str) -> bool {
+    !value.is_empty()
+        && value.bytes().all(|byte| byte.is_ascii_digit())
+        && value.parse::<u64>().is_ok()
 }
 
 #[cfg(test)]
@@ -508,6 +525,18 @@ mod tests {
         let url = |url: &str| check_template_source(&Source::Url(url.into()));
         assert!(url("sqlite:///tmp/central.sqlite").is_ok());
         assert!(url("sqlite://central.sqlite?mode=rwc&cache=private").is_ok());
+        // The pragmas `laravel-rust` 0.1.5 applies, with every value it accepts.
+        for accepted in [
+            "sqlite://a.sqlite?journal_mode=wal",
+            "sqlite://a.sqlite?journal_mode=delete&synchronous=normal",
+            "sqlite://a.sqlite?journal_mode=truncate&journal_mode=persist&journal_mode=memory&journal_mode=off",
+            "sqlite://a.sqlite?synchronous=off&synchronous=full&synchronous=extra",
+            "sqlite://a.sqlite?busy_timeout=5000",
+            "sqlite://a.sqlite?busy_timeout=0",
+            "sqlite://a.sqlite?mode=rwc&journal_mode=wal&synchronous=normal&busy_timeout=250",
+        ] {
+            assert!(url(accepted).is_ok(), "{accepted} refused");
+        }
         for refused in [
             "sqlite::memory:",
             "sqlite://:memory:",
@@ -517,6 +546,18 @@ mod tests {
             "sqlite://a.sqlite?immutable=true",
             "sqlite://a.sqlite?vfs=memdb",
             "sqlite://a.sqlite?unknown=1",
+            "sqlite://a.sqlite?journal_mode=WAL",
+            "sqlite://a.sqlite?journal_mode=wal2",
+            "sqlite://a.sqlite?journal_mode=",
+            "sqlite://a.sqlite?synchronous=2",
+            "sqlite://a.sqlite?synchronous=Normal",
+            "sqlite://a.sqlite?busy_timeout=-1",
+            "sqlite://a.sqlite?busy_timeout=1.5",
+            "sqlite://a.sqlite?busy_timeout=",
+            "sqlite://a.sqlite?busy_timeout=99999999999999999999",
+            "sqlite://a.sqlite?busy_timeout=%2B5",
+            "sqlite://a.sqlite?locking_mode=exclusive",
+            "sqlite://a.sqlite?journal_mode=wal&vfs=memdb",
             "sqlite:",
             "postgres://localhost/a",
         ] {

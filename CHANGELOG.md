@@ -8,6 +8,10 @@ All notable changes to `laravel-rust-tenancy` are recorded here. The format foll
 
 - **Breaking: `TenantFinder::store_database_identity` is a compare-and-set.** It now takes the identity the row is expected to hold (`expected: Option<&str>`) and returns an `IdentityWrite` (`Written`, `Conflict` or `Ignored`, the default). It must write in one conditional statement that compares bytes; `IdentityWrite::from_rows` turns an affected-row count into the outcome. After `Written`, the package loads the tenant again and checks the new identity in Rust. `tenant_finder!(.., identity = column)` and the built-in `TenantRecords` implement it. Provisioning, deprovisioning and `tenants:record-identity` all store through it. See the upgrade guide.
 
+### Added
+
+- **The SQLite template accepts `journal_mode`, `synchronous` and `busy_timeout`**, the options `laravel-rust` 0.1.5 applies itself, with exactly the values the framework accepts, in lowercase. Anything else is still refused with `UnsupportedTemplate`. Tenant connections still open their own files in WAL mode.
+
 ### Security
 
 - **V5-1 fixed: two provisioning runs for one tenant can no longer leave it refused by its own identity.** The run that stores its identity second finds the row changed, creates nothing, and fails with the new `TenancyError::IdentityConflict` (`409`), which is safe to retry. A run whose `CREATE DATABASE` fails puts the row back by compare-and-set too, and deprovisioning clears the identity only if it is still the one it read. The V5-1 test is no longer ignored, and passes on PostgreSQL, MySQL and SQLite.

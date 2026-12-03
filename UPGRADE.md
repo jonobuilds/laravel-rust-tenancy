@@ -27,6 +27,12 @@ async fn store_database_identity(&self, key: &TenantKey, expected: Option<&str>,
 
 Add `AND identity = $expected` (or `AND identity IS NULL` for `None`) to your `UPDATE`, comparing bytes (`COLLATE "C"` on PostgreSQL, `CAST(… AS BINARY)` on MySQL), and return `IdentityWrite::from_rows(affected)`. The Database identity page has a complete example. `tenant_finder!(.., identity = column)` and the built-in model need no change.
 
+### SQLite templates
+
+A template URL may now set `journal_mode`, `synchronous` and `busy_timeout` (lowercase values, as the SQLite page lists). A template that boots today needs no change.
+
+### Provisioning
+
 Provisioning can now fail with `TenancyError::IdentityConflict` (`409`) when another run for the same tenant stored its identity first. It created nothing; retry, or treat it as "already being set up".
 
 ## Upgrading to 0.1.0-beta.5

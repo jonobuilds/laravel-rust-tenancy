@@ -4,7 +4,7 @@ What's planned, and the [known limits](/project/known-limits) each step closes. 
 
 ## Next feature release
 
-- **Accept the new SQLite URL options in the template check**: `journal_mode`, `synchronous` and `busy_timeout`, which `laravel-rust` 0.1.5 applies and which don't change where a connection goes. The check refuses them today, so a template that sets one doesn't boot (see [SQLite](/database/sqlite)).
+In progress: see the changelog's Unreleased section.
 
 ## 0.2: isolation the database enforces
 

@@ -25,7 +25,18 @@ The template connection decides the driver and the pool settings. Its own file i
 - a custom VFS (`vfs=…`), which could put every tenant in one place;
 - typed `SqliteConnectOptions`, which the package can't inspect for any of these.
 
-`laravel-rust` 0.1.5 parses SQLite URLs with `SQLx` 0.9, which accepts `mode`, `cache`, `immutable` and `vfs`, plus `journal_mode`, `synchronous` and `busy_timeout`, which the framework applies itself; none of the last three changes where a connection goes. The package accepts only `mode=rw`/`rwc`, `cache` and `immutable=false` on the template, so a template that sets any other option is refused too. Tenant connections don't take options from the template URL: each opens its own file in WAL mode.
+`laravel-rust` 0.1.5 parses SQLite URLs with `SQLx` 0.9, which accepts `mode`, `cache`, `immutable` and `vfs`, plus `journal_mode`, `synchronous` and `busy_timeout`, which the framework applies itself; none of the last three changes where a connection goes. The template may set:
+
+| Option | Accepted values |
+|---|---|
+| `mode` | `rw`, `rwc` |
+| `cache` | `private`, `shared` |
+| `immutable` | `false`, `0` |
+| `journal_mode` | `delete`, `truncate`, `persist`, `memory`, `wal`, `off` |
+| `synchronous` | `off`, `normal`, `full`, `extra` |
+| `busy_timeout` | a whole number of milliseconds, digits only |
+
+Values are matched exactly, in lowercase: `journal_mode=WAL` is refused, though `SQLx` would accept it. Any other option, or any other value, is refused (`UnsupportedTemplate`), so a typo can't slip through. Tenant connections don't take options from the template URL: each opens its own file in WAL mode.
 
 ```rust
 use std::path::PathBuf;
