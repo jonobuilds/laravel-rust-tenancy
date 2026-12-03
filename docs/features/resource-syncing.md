@@ -1,5 +1,9 @@
 # Syncing central rows into tenants
 
+::: danger Experimental
+Resource syncing is experimental. It writes into every tenant that holds a copy, and has not had an independent review. Its API may change in a later beta.
+:::
+
 Some rows live centrally but also need a copy in each tenant that uses them. A common case is a user who signs in centrally and belongs to several teams, each with its own `members` table. The `syncing` module keeps those copies in step with the central row.
 
 **The central row is the source of truth.** Syncing goes one way: a copy changed in a tenant is overwritten by the next push. A tenant can't change the central row, which other tenants see.

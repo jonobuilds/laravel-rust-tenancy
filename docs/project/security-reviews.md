@@ -8,6 +8,8 @@ The package was reviewed three times before its first release, a fourth time bef
 
 **0.1.0-beta.7 was reviewed by REVIEW-7**, before release. It adds [a PostgreSQL role per tenant](/database/postgresql#a-postgresql-role-per-tenant), the server-side fix for 0.1.0-beta.6's finding. Each statement from that finding was sent raw on a tenant connection, with the package's refusal switched off, on PostgreSQL 18.6, and the server refused each one that reaches beyond the tenant's own data; see [What the server refuses](/database/postgresql#what-the-server-refuses). The review then attacked the roles themselves: see [Seventh review](#seventh-review).
 
+**0.1.0-beta.9 wasn't independently reviewed.** Like 0.1.0-beta.8, it adds features beside the isolation code without changing it. Resource syncing, which writes into every tenant holding a copy, is marked experimental for that reason. Its writes happen inside each tenant's scope, through the application's own tenant models.
+
 **0.1.0-beta.8 wasn't independently reviewed.** It adds features beside the isolation code without changing it: the tenant guards, connections, provisioning, per-tenant accounts, locks and database managers are as reviewed for 0.1.0-beta.7. Its new commands enter tenants only through the existing scope, and `tenants:restore`, which drops and recreates a tenant's database, is marked experimental for that reason.
 
 **0.1.0-beta.5 wasn't reviewed again.** It changes no package code: it pins `laravel-rust` 0.1.5, whose changes were compared file by file against what the package relies on (NOTES.md, "Re-pin to 0.1.5").

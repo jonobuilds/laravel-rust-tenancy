@@ -1,5 +1,8 @@
 //! Resource syncing: a central row copied into the tenants that use it, and kept up to date.
 //!
+//! **Experimental.** It writes into every tenant that holds a copy, and has not had an
+//! independent review. Its API may change in a later beta.
+//!
 //! An application with central accounts that also need a row in each tenant they belong to,
 //! such as a user who signs in centrally and appears in each team's own `users` table,
 //! implements [`SyncedResource`] for that row. The central row is the source of truth:
@@ -469,7 +472,8 @@ impl SyncedResources {
     }
 }
 
-/// Push every recorded copy of the registered synced resources again.
+/// Experimental: push every recorded copy of the registered synced resources again.
+/// It writes into every tenant that holds a copy, and has not had an independent review.
 #[derive(Debug, clap::Parser)]
 #[command(name = "tenants:sync")]
 pub struct SyncTenants {

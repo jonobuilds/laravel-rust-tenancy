@@ -35,6 +35,7 @@ Each release of `laravel-rust-tenancy` supports exactly one `laravel-rust` versi
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.1.0-beta.9 | 0.1.5 |
 | 0.1.0-beta.8 | 0.1.5 |
 | 0.1.0-beta.7 | 0.1.5 |
 | 0.1.0-beta.6 | 0.1.5 |
@@ -51,7 +52,7 @@ Each release of `laravel-rust-tenancy` supports exactly one `laravel-rust` versi
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.1.5", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.1.0-beta.8"
+laravel-rust-tenancy = "0.1.0-beta.9"
 ```
 
 For MySQL or SQLite, use the framework's `database-mysql` or `database-sqlite` feature, and this package's `mysql` or `sqlite` feature with `default-features = false`.

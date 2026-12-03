@@ -26,7 +26,7 @@ export default defineConfig({
       { text: 'Reference', link: '/reference/configuration', activeMatch: '/reference/' },
       { text: 'Changelog', link: '/project/changelog' },
       {
-        text: '0.1.0-beta.8',
+        text: '0.1.0-beta.9',
         items: [
           { text: 'Upgrade guide', link: '/project/upgrade-guide' },
           { text: 'crates.io', link: 'https://crates.io/crates/laravel-rust-tenancy' },
@@ -76,7 +76,7 @@ export default defineConfig({
           { text: 'Tenant storage', link: '/features/storage' },
           { text: 'Maintenance mode', link: '/features/maintenance' },
           { text: 'Backing up and restoring tenants', link: '/features/backups' },
-          { text: 'Syncing central rows into tenants', link: '/features/resource-syncing' },
+          { text: 'Syncing central rows into tenants (experimental)', link: '/features/resource-syncing' },
           { text: 'Commands, code and schedules for tenants', link: '/features/running-commands' },
           { text: 'Custom domains', link: '/features/custom-domains' },
           { text: 'Testing', link: '/features/testing' },
