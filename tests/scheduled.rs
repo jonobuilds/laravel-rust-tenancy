@@ -191,6 +191,16 @@ async fn scheduled_tenant_work_reaches_each_tenants_database(app: Application) {
         return;
     };
     with_keys(&url, server_keys(), |teams| async move {
+        // `with_keys` marks each database ready over a plain connection, so on SQLite the files
+        // are still in rollback-journal mode. Two connections opening such a file at once, both
+        // switching it to WAL, can fail with `SQLITE_BUSY` (reported, with a fix in the SQLite
+        // manager, outside this test). Tenants provisioned by `tenants:create-database
+        // --migrate` are already in WAL mode: enter each once, so these are too.
+        for team in &teams {
+            tenancy::run(team, async { support::scalar("SELECT 1").await })
+                .await
+                .unwrap();
+        }
         app.command("schedule:run").await.assert_successful();
         let keys: Vec<String> = teams.iter().map(|team| team.0.clone()).collect();
         let mut expected = Vec::new();
