@@ -614,8 +614,9 @@ pub enum TenancyError {
     },
 
     /// On a tenant connection, a statement that reaches, or may reach, outside the tenant's own
-    /// database (MySQL, SQLite), or manages the database server (PostgreSQL, also inside a
-    /// tenant's scope in single-database mode), was refused. This is a backstop, not a boundary:
+    /// database (MySQL, SQLite), or manages the database server (PostgreSQL), was refused. In
+    /// single-database mode, inside a tenant's scope: a server-wide statement (PostgreSQL), `USE`
+    /// or a database statement (MySQL), or `ATTACH` or `DETACH` (SQLite). This is a backstop, not a boundary:
     /// see the database pages of the documentation.
     #[error("refused on tenant connection `{connection}`: {reason}")]
     OutsideTenantDatabase {

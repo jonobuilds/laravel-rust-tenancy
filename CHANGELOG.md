@@ -16,7 +16,8 @@ A security fix for PostgreSQL in database-per-tenant mode, and nothing else. Sti
 
 ### Changed
 
-- **PostgreSQL tenant connections refuse statements the package can't read** (a control character, a character outside ASCII outside quotes, a `U&` string or name), as MySQL and SQLite tenant connections already did. An ASCII alias or a quoted name avoids it.
+- **On PostgreSQL, in database-per-tenant mode, a tenant connection now refuses any statement the package can't read**, with `OutsideTenantDatabase` ("the statement has something the package can't read"). MySQL and SQLite tenant connections already did this. "Can't read" means the package's SQL reader can't be sure where words begin and end, so it can't tell what the statement does. That covers: a control character other than tab, line feed or carriage return outside a string (a vertical tab between `DROP` and `DATABASE`, for one); a character outside ASCII outside quotes (`SELECT année FROM notes`); a `U&` string or name (`SELECT U&"d\0061ta" FROM notes`). To keep such a statement working, quote the name (`SELECT "année" FROM notes`) or use an ASCII one. Single-database mode already refused these inside a tenant scope, and still does, with `UncheckedTenantWrite`.
+- **Single-database mode on MySQL and SQLite refuses, inside a tenant scope, what a tenant connection refuses for reaching other databases**, with `OutsideTenantDatabase`. On MySQL that's `USE` and `CREATE`, `ALTER`, `DROP` or `RENAME` of a database or schema, which ran before: the central user could create or drop databases from tenant code. On SQLite it's `ATTACH` and `DETACH`, which reached SQLite before (the package didn't refuse them). `VACUUM INTO '…'` was already refused there, as a statement the guard can't read (`UncheckedTenantWrite`). Central code isn't checked.
 
 ### Documentation
 

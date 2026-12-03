@@ -145,7 +145,7 @@ What counts as unreadable: a NUL byte anywhere; another control character (other
 | Single-database mode, any statement inside a tenant scope | `UncheckedTenantWrite` |
 | Database per tenant, the central connection, where the [central-connection rule](/database/tenant-tables#the-central-connection-rule) applies (inside a tenant scope by default) | `TenantTableOnCentral` |
 | Database per tenant, a tenant connection | `OutsideTenantDatabase` |
-| Single-database mode on PostgreSQL, a server-wide statement inside a tenant scope | `OutsideTenantDatabase` |
+| Single-database mode, inside a tenant scope: on PostgreSQL a server-wide statement, on MySQL `USE` or a database statement, on SQLite `ATTACH` or `DETACH` | `OutsideTenantDatabase` |
 
 On a PostgreSQL tenant connection the server keeps reads and writes in the tenant's own database, so the package reads statements only for **server-wide statements**: on databases, roles, tablespaces and server settings, which the server doesn't bind to one database. It refuses them as text, not as a boundary: SQL a `DO` block or a function runs isn't seen, and `DO` isn't refused there, because tenant migrations use it. See [What a tenant connection's role can do](/database/postgresql#what-a-tenant-connection-s-role-can-do).
 

@@ -36,7 +36,7 @@ A tenant connection reaches only its own database's rows: PostgreSQL gives a con
 
 None of these reads or writes another tenant's rows directly. A renamed database can, though, be served under another tenant's name: a tenant that [stores its database identity](/database/database-identity) is then refused (`DatabaseIdentityMismatch`), but an untracked one is served it.
 
-At boot, the package logs a warning when this role is a superuser, has `CREATEDB` or `CREATEROLE`, or owns the central database, and `tenants:doctor` prints the same warning without failing. The suite's own role has `CREATEDB`, so expect it in development.
+At boot, the package logs a warning when this role is a superuser, has `CREATEDB` or `CREATEROLE`, or owns the central database, and `tenants:doctor` prints the same warning without failing. **It isn't a misconfiguration you can fix today**: provisioning needs `CREATEDB`, and tenant connections use the template's role until the runtime role arrives. The one change worth making now is the central database's owner, below; the rest of the warning stays until then.
 
 ### What the package refuses
 

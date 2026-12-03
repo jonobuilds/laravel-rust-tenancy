@@ -256,9 +256,12 @@ pub(crate) async fn postgres_role_warning(
     Ok(Some(format!(
         "tenant connections on PostgreSQL log in as role `{role}`, which {}. The package refuses \
          these statements on tenant connections, but as text, not as a boundary: SQL run inside \
-         a `DO` block or a function isn't seen. Have the central database owned by another role, \
-         and see \"What a tenant connection's role can do\" on the PostgreSQL database page of \
-         the documentation.",
+         a `DO` block or a function isn't seen. This isn't a misconfiguration you can fix in the \
+         package's settings today: provisioning needs `CREATEDB`, and tenant connections use the \
+         template's role until the separate runtime role planned for the next feature release. \
+         The one thing to do now is have the central database owned by another role. See \
+         \"What a tenant connection's role can do\" on the PostgreSQL database page of the \
+         documentation.",
         risks.join("; it ")
     )))
 }

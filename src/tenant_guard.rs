@@ -27,6 +27,11 @@
 //! On SQLite a tenant connection's statement is refused when the lexer can't classify it, or it
 //! holds `ATTACH`, `DETACH` or `VACUUM … INTO`.
 //!
+//! In single-database mode, inside a tenant's scope, [`check_in_tenant_scope`] refuses the
+//! statement-level forms: `USE` and database statements on MySQL, `ATTACH`, `DETACH` and
+//! `VACUUM … INTO` on SQLite, and the server-wide statements below on PostgreSQL. What the lexer
+//! can't read is left to the single-database write guard, which refuses it there.
+//!
 //! On PostgreSQL a tenant connection's statement is refused when the lexer can't classify it, or
 //! any statement in it ([`postgres_server_reason`]):
 //!
@@ -122,22 +127,33 @@ pub(crate) fn check(
     }
 }
 
-/// In single-database mode, inside a tenant's scope: refuse the PostgreSQL server-wide
-/// statements [`check`] refuses on a tenant connection. Central code isn't checked.
+/// In single-database mode, inside a tenant's scope: refuse what [`check`] refuses on a tenant
+/// connection for managing the server or reaching other databases: on PostgreSQL the
+/// server-wide statements, on MySQL `USE` and database statements, on SQLite `ATTACH`,
+/// `DETACH` and `VACUUM INTO`. Central code isn't checked.
 pub(crate) fn check_in_tenant_scope(
     connection: &str,
     driver: Driver,
     sql: &str,
 ) -> laravel::Result<()> {
-    if driver != Driver::Postgres || matches!(crate::tenancy::checked_key(), Ok(None)) {
+    if matches!(crate::tenancy::checked_key(), Ok(None)) {
         return Ok(());
     }
-    // A statement the lexer can't read is the write guard's to refuse, which it does for every
-    // statement in a tenant scope (`UncheckedTenantWrite`), so its error stays the same.
-    if has_unreadable(sql, Dialect::Postgres) {
+    // A statement the lexer can't read, and dynamic SQL, are the write guard's to refuse, which
+    // it does for every statement in a tenant scope (`UncheckedTenantWrite`), so their error
+    // stays the same.
+    let dialect = Dialect::of(driver);
+    if has_unreadable(sql, dialect) {
         return Ok(());
     }
-    match postgres_server_reason(&crate::sql::tokens(sql, Dialect::Postgres)) {
+    let reason = match driver {
+        Driver::Postgres => postgres_server_reason(&crate::sql::tokens(sql, dialect)),
+        Driver::MySql | Driver::MariaDb => lexings(sql, dialect)
+            .iter()
+            .find_map(|tokens| mysql_statement_reason(tokens)),
+        Driver::Sqlite => sqlite_file_reason(sql),
+    };
+    match reason {
         Some(reason) => Err(TenancyError::OutsideTenantDatabase {
             connection: connection.to_owned(),
             reason,
@@ -218,6 +234,11 @@ fn sqlite_reason(sql: &str) -> Option<&'static str> {
     if crate::sql::runs_dynamic_sql(sql, Dialect::Sqlite) {
         return Some(DYNAMIC);
     }
+    sqlite_file_reason(sql)
+}
+
+/// `ATTACH`, `DETACH` and `VACUUM … INTO`: statements that reach other database files.
+fn sqlite_file_reason(sql: &str) -> Option<&'static str> {
     for tokens in lexings(sql, Dialect::Sqlite) {
         let words = || tokens.iter().filter_map(word);
         if words().any(|word| word == "attach" || word == "detach") {
@@ -265,7 +286,14 @@ fn mysql_reason(sql: &str, database: &str, others: &Others) -> Option<&'static s
 }
 
 fn mysql_tokens_reason(tokens: &[Token], database: &str, others: &Others) -> Option<&'static str> {
-    // Statement-level verbs.
+    if let Some(reason) = mysql_statement_reason(tokens) {
+        return Some(reason);
+    }
+    mysql_names_reason(tokens, database, others)
+}
+
+/// Statement-level verbs: `USE`, and creating, dropping, altering or renaming a database.
+fn mysql_statement_reason(tokens: &[Token]) -> Option<&'static str> {
     let mut first = true;
     for (index, token) in tokens.iter().enumerate() {
         if *token == Token::Punct(';') {
@@ -285,7 +313,11 @@ fn mysql_tokens_reason(tokens: &[Token], database: &str, others: &Others) -> Opt
             return Some("tenant connections don't manage databases");
         }
     }
+    None
+}
 
+/// Names of other databases, in table positions, dotted names and `SHOW … FROM`.
+fn mysql_names_reason(tokens: &[Token], database: &str, others: &Others) -> Option<&'static str> {
     let own = |part: &str| {
         part.eq_ignore_ascii_case(database) || part.eq_ignore_ascii_case("information_schema")
     };
