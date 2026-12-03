@@ -578,7 +578,7 @@ async fn build_one(
 async fn build_in(config: &TenancyConfig, name: &str, identity: &str) -> laravel::Result<()> {
     let roles = crate::postgres_roles::enabled(config);
     if roles {
-        Box::pin(crate::postgres_roles::close_pending(name)).await?;
+        Box::pin(crate::postgres_roles::close_database(name)).await?;
     }
     let connection = crate::connections::pending_connection(name)?;
     let migrated = async {

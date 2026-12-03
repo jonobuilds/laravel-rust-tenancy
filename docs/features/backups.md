@@ -57,11 +57,15 @@ If loading fails, the tenant's database is left empty or partly restored. Reques
 
 ## Per-tenant accounts
 
-With `tenant_database_users` on, `tenants:restore` refuses to run. Those are [a user per tenant on MySQL](/database/mysql#a-mysql-user-per-tenant) and [a role per tenant on PostgreSQL](/database/postgresql#a-postgresql-role-per-tenant). A restored database has to be granted to the tenant's own account under the tenant's lock, and the restore doesn't do that yet. `tenants:backup` works with them.
+With `tenant_database_users` on ([a user per tenant on MySQL](/database/mysql#a-mysql-user-per-tenant), [a role per tenant on PostgreSQL](/database/postgresql#a-postgresql-role-per-tenant)), `tenants:restore` grants the restored database to the tenant's own account, as `tenants:db-users` does:
+
+- **Under the tenant's lock.** It takes the tenant's row in the central `tenant_database_user_locks` table before anything is dropped, and holds it until the grant is done, so no rotation, `tenants:db-users` or deprovisioning for the tenant runs in between. If another process holds it past `migration_lock_timeout`, the restore fails having dropped nothing.
+- **On PostgreSQL**, the forced drop ends the tenant's login roles' sessions, as deprovisioning does. The new database is made closed to `PUBLIC`, the backup is loaded, and then a grant run checks whatever the backup brought in. `EXECUTE` is taken from `PUBLIC` and the tenant's group on every routine first. Then a [`SECURITY DEFINER` routine](/database/postgresql#functions-that-run-as-the-admin-account) whose `search_path` isn't pinned, or an object another role owns, is refused, and nothing is granted. Otherwise the tenant's group gets what a grant run gives. A refused restore leaves the restored database closed to the tenant: fix what it names (pin the routine, say), then run `tenants:db-users --tenant=KEY`. A role missing from the server is made again first.
+- **On MySQL**, the tenant's user is granted the database again (its grant names the database, so it also outlived the drop), and its stored password is logged in with. A tenant with no user yet gets one. Stored routines, views and triggers come back with the definer the dump recorded, the admin account, as your tenant migrations made them.
 
 ## Tenants on a registered server
 
-A tenant on a [registered database server](/database/database-servers) is backed up from that server, logging in as its admin account, with the TLS the server requires. Every tenant on a registered server has its own account there, so `tenants:restore` refuses it, whatever `tenant_database_users` says. The exception is a server registered with `--insecure-shared-admin-account`.
+A tenant on a [registered database server](/database/database-servers) is backed up from that server, and restored to it, logging in as its admin account, with the TLS the server requires. Every tenant on a registered server has its own account there, so the restore grants it as above, whatever `tenant_database_users` says. The exception is a server registered with `--insecure-shared-admin-account`, whose tenants have none.
 
 ## The client tools
 

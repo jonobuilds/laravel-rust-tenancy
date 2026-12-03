@@ -96,7 +96,7 @@ Nothing is copied or dropped. To move a tenant, copy its database to the new ser
 
 ## Backups
 
-`tenants:backup` dumps a tenant on a registered server from that server, logging in as its admin account, with the TLS the server requires. `tenants:restore` refuses such a tenant, because it has its own account there. See [Backing up and restoring tenants](/features/backups#tenants-on-a-registered-server).
+`tenants:backup` dumps a tenant on a registered server from that server, logging in as its admin account, with the TLS the server requires. `tenants:restore` restores it to that server the same way, then grants it to the tenant's own account there under the tenant's lock. See [Backing up and restoring tenants](/features/backups#tenants-on-a-registered-server).
 
 ## Pending databases
 

@@ -411,38 +411,330 @@ fn accounts_on() -> Option<String> {
     }
 }
 
+fn accounts_central() -> String {
+    format!("{PREFIX}{}", process_key("backup_accounts"))
+}
+
+async fn create_notes(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+    tx.query(support::q(
+        "CREATE TABLE notes (id BIGINT PRIMARY KEY, body VARCHAR(100) NOT NULL)",
+    ))
+    .statement()
+    .await?;
+    Ok(())
+}
+
 fn accounts_app() -> Application {
     let url = accounts_on();
     let on = url.is_some();
     let url = url.unwrap_or_else(url_or_unreachable);
     database_builder_on(
         &url,
-        &with_database_name(&url, &format!("{PREFIX}{}", process_key("backup_accounts"))),
+        &with_database_name(&url, &accounts_central()),
         move |config| {
             config.tenant_database_users = on;
             config.mysql_tenant_user_prefix = format!("{PREFIX}u");
+            config.mysql_tenant_user_host = "%".into();
+            config.migration_lock_timeout = std::time::Duration::from_secs(2);
         },
     )
+    .replace_env(laravel::config::Env::from_iter([
+        ("APP_ENV", "testing"),
+        ("APP_KEY", APP_KEY),
+    ]))
+    .with_config(|config, _env| {
+        if let Some(tools) = tools("accounts_app") {
+            config.set(tools);
+        }
+    })
     .with_migrations(laravel_rust_tenancy::mysql_users::migrations())
     .with_services(|app| {
-        app.instance(directory(keys()));
+        app.instance(directory(vec![process_key("backup_acct")]));
+        app.instance(
+            laravel_rust_tenancy::migrations::TenantMigrations::new().add(
+                "2026_12_08_000001_notes",
+                laravel_rust_tenancy::tenant_migration!(create_notes),
+            ),
+        );
     })
     .create()
 }
 
+/// A connection of its own to the central database holding the tenant's lock row
+/// (`roles:{key}` in `tenant_database_user_locks`) in an open transaction, as another process
+/// changing the tenant's account would.
+enum LockHolder {
+    Postgres(laravel::db::sqlx::PgConnection),
+    MySql(laravel::db::sqlx::MySqlConnection),
+}
+
+impl LockHolder {
+    async fn hold(url: &str, central: &str, key: &str) -> Self {
+        use laravel::db::sqlx::{AssertSqlSafe, Connection as _};
+        let central_url = with_database_name(url, central);
+        let row = format!("roles:{key}");
+        if driver() == TestDriver::Postgres {
+            let mut connection = laravel::db::sqlx::PgConnection::connect(&central_url)
+                .await
+                .unwrap();
+            laravel::db::sqlx::raw_sql(AssertSqlSafe(format!(
+                "BEGIN; INSERT INTO tenant_database_user_locks (name) VALUES ('{row}') \
+                 ON CONFLICT (name) DO NOTHING; \
+                 SELECT name FROM tenant_database_user_locks WHERE name = '{row}' FOR UPDATE"
+            )))
+            .execute(&mut connection)
+            .await
+            .unwrap();
+            Self::Postgres(connection)
+        } else {
+            let mut connection = laravel::db::sqlx::MySqlConnection::connect(&central_url)
+                .await
+                .unwrap();
+            for sql in [
+                "START TRANSACTION".to_owned(),
+                format!("INSERT IGNORE INTO tenant_database_user_locks (name) VALUES ('{row}')"),
+                format!(
+                    "SELECT name FROM tenant_database_user_locks WHERE name = '{row}' FOR UPDATE"
+                ),
+            ] {
+                laravel::db::sqlx::raw_sql(AssertSqlSafe(sql))
+                    .execute(&mut connection)
+                    .await
+                    .unwrap();
+            }
+            Self::MySql(connection)
+        }
+    }
+
+    async fn release(self) {
+        use laravel::db::sqlx::Connection as _;
+        match self {
+            Self::Postgres(mut connection) => {
+                laravel::db::sqlx::raw_sql("COMMIT")
+                    .execute(&mut connection)
+                    .await
+                    .unwrap();
+                connection.close().await.unwrap();
+            }
+            Self::MySql(mut connection) => {
+                laravel::db::sqlx::raw_sql("COMMIT")
+                    .execute(&mut connection)
+                    .await
+                    .unwrap();
+                connection.close().await.unwrap();
+            }
+        }
+    }
+}
+
+/// Run `sql` in the tenant's database as the admin account (the URL's), outside the package.
+async fn as_admin(url: &str, database: &str, sql: &str) -> String {
+    let connection = support::direct_connection(url, database);
+    let value = connection
+        .query(support::q(sql))
+        .scalar::<String>()
+        .await
+        .unwrap();
+    connection.close().await;
+    value.unwrap_or_default()
+}
+
+/// Run the statement `sql` in the tenant's database as the admin account.
+async fn admin_run(url: &str, database: &str, sql: &str) {
+    let connection = support::direct_connection(url, database);
+    connection.query(support::q(sql)).statement().await.unwrap();
+    connection.close().await;
+}
+
+/// PostgreSQL, after a restore with roles: the backup's routine lost `PUBLIC`'s `EXECUTE` and
+/// the group has it; then a backup with an unpinned `SECURITY DEFINER` routine is loaded but left
+/// closed to the tenant, until it's pinned and `tenants:db-users` grants it.
+async fn restored_routines_are_checked(
+    app: &Application,
+    url: &str,
+    database: &str,
+    team: &Team,
+    dir: &Path,
+) {
+    let key = &team.0;
+    // The backup's routine: `EXECUTE` taken from `PUBLIC`, given to the tenant's group.
+    let acl = as_admin(
+        url,
+        database,
+        "SELECT coalesce(proacl::text, 'unset') FROM pg_proc WHERE proname = 'plain'",
+    )
+    .await;
+    assert!(
+        !acl.contains("{=X") && !acl.contains(",=X"),
+        "PUBLIC may execute: {acl}"
+    );
+    assert!(acl != "unset", "{acl}");
+    let one = tenancy::run(team, async {
+        support::scalar("SELECT plain()::text").await
+    })
+    .await
+    .unwrap();
+    assert_eq!(one, "1");
+
+    // A backup with an unpinned SECURITY DEFINER routine of the admin account's: loaded,
+    // refused by the grant run, closed to the tenant.
+    admin_run(
+        url,
+        database,
+        "CREATE FUNCTION risky() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT 1'",
+    )
+    .await;
+    let second = dir.join("second");
+    app.command(&format!(
+        "tenants:backup --tenant={key} --to={}",
+        second.display()
+    ))
+    .await
+    .assert_successful();
+    app.command(&format!(
+        "tenants:restore --tenant={key} --from={} --force",
+        second.join(format!("{key}.{}", extension())).display()
+    ))
+    .await
+    .assert_exit_code(1)
+    .assert_error_output_contains("SECURITY DEFINER")
+    .assert_error_output_contains(&format!("tenants:db-users --tenant={key}"));
+    let refused = tenancy::run(team, async {
+        Ok::<_, laravel::Error>(support::scalar("SELECT 1::text").await)
+    })
+    .await;
+    assert!(refused.is_err(), "the tenant reached the refused database");
+    let acl = as_admin(
+        url,
+        database,
+        "SELECT coalesce(proacl::text, 'unset') FROM pg_proc WHERE proname = 'risky'",
+    )
+    .await;
+    assert!(
+        !acl.contains("{=X") && !acl.contains(",=X") && !acl.contains(&format!("{PREFIX}u")),
+        "PUBLIC or a tenant role may execute risky(): {acl}"
+    );
+    let public_connect = as_admin(
+        url,
+        database,
+        "SELECT has_database_privilege('public', current_database(), 'CONNECT')::text",
+    )
+    .await;
+    assert_eq!(public_connect, "false");
+
+    // Pinned, `tenants:db-users` grants it, and the tenant is back.
+    admin_run(
+        url,
+        database,
+        "ALTER FUNCTION risky() SET search_path = public, pg_temp",
+    )
+    .await;
+    app.command(&format!("tenants:db-users --tenant={key}"))
+        .await
+        .assert_successful();
+    assert_eq!(notes_in(team).await, "kept");
+}
+
+/// With an account per tenant (PostgreSQL roles, a MySQL user), `tenants:restore` takes the
+/// tenant's lock before dropping anything and grants the restored database to the tenant's own
+/// account under it. On PostgreSQL the grant run checks what the backup brought in: `EXECUTE`
+/// is taken from `PUBLIC`, and a backup with an unpinned `SECURITY DEFINER` routine is loaded but
+/// left closed to the tenant until `tenants:db-users` succeeds.
 #[laravel::test(app = accounts_app)]
-async fn restore_is_refused_with_per_tenant_accounts(app: Application) {
-    if accounts_on().is_none() {
+async fn restore_regrants_to_the_tenants_own_account_under_its_lock(app: Application) {
+    let test = "restore_regrants_to_the_tenants_own_account_under_its_lock";
+    let Some(url) = accounts_on() else {
         let _ = writeln!(
             std::io::stderr(),
-            "SKIPPED restore_is_refused_with_per_tenant_accounts: no per-tenant accounts on {:?} \
-             (PostgreSQL needs TENANCY_TEST_ROLES_URL)",
+            "SKIPPED {test}: no per-tenant accounts on {:?} (PostgreSQL needs \
+             TENANCY_TEST_ROLES_URL)",
             driver()
         );
         return;
+    };
+    if tools(test).is_none() {
+        return;
     }
-    app.command("tenants:restore --tenant=anyone --from=/nonexistent --force")
-        .await
-        .assert_exit_code(1)
-        .assert_error_output_contains("`tenant_database_users` is on");
+    let postgres = driver() == TestDriver::Postgres;
+    let central = accounts_central();
+    let key = process_key("backup_acct");
+    let dir = backup_dir("accounts");
+    support::with_database(&url, &central, async {
+        app.command("migrate").await.assert_successful();
+        support::with_cleanup(&url, std::slice::from_ref(&key), async {
+            let team = Team(key.clone());
+            let tenants = laravel::resolve::<Tenants>().await.unwrap();
+            tenants.provision(&team).await.unwrap();
+            let database = {
+                let config = laravel::config();
+                support::database_name(config.section(), &key)
+            };
+            in_tenant(&team, "INSERT INTO notes (id, body) VALUES (1, 'kept')").await;
+            if postgres {
+                admin_run(
+                    &url,
+                    &database,
+                    "CREATE FUNCTION plain() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+                )
+                .await;
+            }
+            let first = dir.join("first");
+            app.command(&format!(
+                "tenants:backup --tenant={key} --to={}",
+                first.display()
+            ))
+            .await
+            .assert_successful();
+            let file = first.join(format!("{key}.{}", extension()));
+            in_tenant(&team, "DELETE FROM notes").await;
+            in_tenant(&team, "INSERT INTO notes (id, body) VALUES (2, 'lost')").await;
+
+            // Another process holds the tenant's lock: the restore waits for it, gives up at
+            // `migration_lock_timeout`, and has dropped nothing.
+            let holder = LockHolder::hold(&url, &central, &key).await;
+            app.command(&format!(
+                "tenants:restore --tenant={key} --from={} --force",
+                file.display()
+            ))
+            .await
+            .assert_exit_code(1)
+            .assert_error_output_contains("another process is changing");
+            holder.release().await;
+            assert_eq!(notes_in(&team).await, "lost", "nothing was dropped");
+
+            // Restored, and granted to the tenant's own account.
+            app.command(&format!(
+                "tenants:restore --tenant={key} --from={} --force",
+                file.display()
+            ))
+            .await
+            .assert_successful();
+            assert_eq!(notes_in(&team).await, "kept");
+            let user = tenancy::run(&team, async {
+                support::scalar(if postgres {
+                    "SELECT current_user::text"
+                } else {
+                    "SELECT SUBSTRING_INDEX(CURRENT_USER(), '@', 1)"
+                })
+                .await
+            })
+            .await
+            .unwrap();
+            assert!(
+                user.starts_with(&format!("{PREFIX}u")),
+                "connected as {user}"
+            );
+            if postgres {
+                Box::pin(restored_routines_are_checked(
+                    &app, &url, &database, &team, &dir,
+                ))
+                .await;
+            }
+        })
+        .await;
+        let tenants = laravel::resolve::<Tenants>().await.unwrap();
+        let _ = tenants.deprovision(&Team(key.clone())).await;
+    })
+    .await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

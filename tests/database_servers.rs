@@ -691,8 +691,8 @@ fn backup_app() -> Application {
 }
 
 #[laravel::test(app = backup_app)]
-async fn a_backup_is_taken_from_the_tenants_server_and_restore_refuses_it(app: Application) {
-    let test = "a_backup_is_taken_from_the_tenants_server_and_restore_refuses_it";
+async fn a_backup_is_taken_from_and_restored_to_the_tenants_server(app: Application) {
+    let test = "a_backup_is_taken_from_and_restored_to_the_tenants_server";
     let Some(url) = support::database_url(test) else {
         return;
     };
@@ -755,7 +755,16 @@ async fn a_backup_is_taken_from_the_tenants_server_and_restore_refuses_it(app: A
             "the backup lacks the tenant's row"
         );
 
-        // The tenant's server has an account per tenant, which a restore doesn't grant yet.
+        // Restored on the tenant's server, as its admin account, and granted to the tenant's
+        // own account there; the default server never gets the database.
+        tenancy::run(&placed(&key), async {
+            support::query("DELETE FROM notes")
+                .statement()
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
         let (code, out) = run(
             &app,
             &format!(
@@ -764,9 +773,25 @@ async fn a_backup_is_taken_from_the_tenants_server_and_restore_refuses_it(app: A
             ),
         )
         .await;
-        assert_eq!(code, 1, "{out}");
-        assert!(out.contains("account per tenant"), "{out}");
+        assert_eq!(code, 0, "{out}");
+        assert!(!out.contains(&password), "the password was printed: {out}");
         assert!(exists_on(&server_admin, &tenant_database(&key)).await);
+        assert!(!exists_on(&url, &tenant_database(&key)).await);
+        let (user, body) = tenancy::run(&placed(&key), async {
+            let user = if driver() == TestDriver::Postgres {
+                support::scalar("SELECT current_user::text").await
+            } else {
+                support::scalar("SELECT CURRENT_USER()").await
+            };
+            (
+                user,
+                support::scalar("SELECT body FROM notes WHERE id = 7").await,
+            )
+        })
+        .await
+        .unwrap();
+        assert!(user.starts_with("tenancy_test_u"), "connected as {user}");
+        assert_eq!(body, "on the second server");
     })
     .await;
     let _ = std::fs::remove_dir_all(&directory);

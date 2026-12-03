@@ -14,6 +14,7 @@ Also done on the next release's branch:
 
 - **Done: pending tenant databases.** Databases made and migrated ahead of time, claimed by a rename, on PostgreSQL and SQLite. See [Pending databases](/database/pending-databases).
 - **Done: a tenant on its own database server.** `Tenant::database_server` names a server in a central registry, with an admin account per server, an account per tenant, TLS off loopback and a checked fingerprint, on PostgreSQL and MySQL. See [Database servers](/database/database-servers).
+- **Done: `tenants:restore` with per-tenant accounts and on registered servers.** The restored database is granted to the tenant's own MySQL user or PostgreSQL roles under the tenant's lock, after a grant run's checks. See [Backing up and restoring tenants](/features/backups#per-tenant-accounts).
 - **Done: lifecycle events.** `TenantProvisioned`, `TenantDeprovisioned`, maintenance and `DatabaseAccountRotated`, dispatched centrally once the operation's locks are released. See [Lifecycle events](/features/lifecycle-events).
 
 Still open:
@@ -22,7 +23,6 @@ Still open:
 - **Bounded per-tenant lock connections**: lock connections drawn from a pool of their own with a configurable size, so a burst of account changes can't exhaust the server's connections (V7-6).
 - **An expired PostgreSQL password named as such**: `tenants:doctor` and `--rotate` read `VALID UNTIL` and say a password has expired, instead of treating it as one the tenant changed.
 
-- **`tenants:restore` with per-tenant accounts**: grant the restored database to the tenant's own MySQL user or PostgreSQL roles under the tenant's lock, as `tenants:db-users` does, so a restore no longer needs `tenant_database_users` off.
 - **Moving a tenant between servers**: a command that copies a tenant's database to another registered server while it's down, then switches it. Refused today (see [Database servers](/database/database-servers#moving-a-tenant-between-servers)).
 - **Pending pools on registered servers**: the pool is on the default server only.
 

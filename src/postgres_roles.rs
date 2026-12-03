@@ -884,9 +884,11 @@ pub(crate) async fn claim_lock(key: &TenantKey) -> laravel::Result<CentralLock> 
     lock(key).await
 }
 
-/// A pending database just made (see [`pending`](crate::pending)): nothing for `PUBLIC` on it,
-/// `CONNECT` and `TEMPORARY` included. It has no tenant roles yet; they're made at claim.
-pub(crate) async fn close_pending(database: &str) -> laravel::Result<()> {
+/// A database just made, with no tenant role granted it yet: nothing for `PUBLIC` on it,
+/// `CONNECT` and `TEMPORARY` included. A pending database (see [`pending`](crate::pending)),
+/// whose roles are made at claim, or one `tenants:restore` is about to load, granted to the
+/// tenant's roles once it's loaded and checked.
+pub(crate) async fn close_database(database: &str) -> laravel::Result<()> {
     crate::database::check_database_name(database, Driver::Postgres)?;
     let mut admin = Admin::open().await?;
     let closed = async {
@@ -1565,7 +1567,57 @@ pub(crate) async fn before_drop(key: &TenantKey) -> laravel::Result<Option<Dropp
     }
 }
 
+/// Before `tenants:restore` drops `key`'s database to load a backup: [`before_drop`], so the
+/// tenant's lock is held until [`Dropping::after_restore`] and the forced drop can end its login
+/// roles' sessions. `None` when it has no roles.
+pub(crate) async fn before_restore(key: &TenantKey) -> laravel::Result<Option<Dropping>> {
+    before_drop(key).await
+}
+
+/// After `tenants:restore` loaded a backup into `database` for a tenant that had no roles: make
+/// them, then grant on what the backup brought in, as `tenants:db-users` does.
+pub(crate) async fn restored_without_roles(key: &TenantKey, database: &str) -> laravel::Result<()> {
+    create(key, database).await?;
+    let lock = lock(key).await?;
+    let granted = async {
+        restore_locked(key, database).await?;
+        grant(key, database).await
+    }
+    .await;
+    lock.release().await;
+    granted
+}
+
 impl Dropping {
+    /// After `tenants:restore` loaded `database` (`loaded`) or failed to: revoke the membership
+    /// [`before_restore`] granted, then, when it loaded, make any missing role again and run a
+    /// grant run on whatever the backup brought in: `EXECUTE` taken from `PUBLIC` and the group
+    /// on every routine first, then a refusal, granting nothing, for an unpinned
+    /// `SECURITY DEFINER` routine or an object another role owns, and the grants. All under the
+    /// tenant's lock, which it then releases. Until the grant run succeeds the database stays
+    /// closed to the tenant's roles ([`close_database`]).
+    pub(crate) async fn after_restore(
+        mut self,
+        database: &str,
+        loaded: bool,
+    ) -> laravel::Result<()> {
+        let names: Vec<&str> = self.logins.iter().map(String::as_str).collect();
+        let revoked = self.admin.disinherit(&names).await;
+        self.admin.close().await;
+        let granted = if loaded && revoked.is_ok() {
+            async {
+                restore_locked(&self.key, database).await?;
+                grant_in(&self.key, database, &self.group).await
+            }
+            .await
+        } else {
+            Ok(())
+        };
+        self.lock.release().await;
+        revoked?;
+        granted
+    }
+
     /// After the drop: when the database went, drop the roles, forget the credentials and the
     /// tenant's lock row; otherwise revoke the membership [`before_drop`] granted. Releases the
     /// lock.

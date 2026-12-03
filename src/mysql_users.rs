@@ -635,6 +635,38 @@ async fn create_locked(
     Ok(true)
 }
 
+/// Before `tenants:restore` drops `key`'s database to load a backup: the tenant's lock, held
+/// until [`after_restore`].
+pub(crate) async fn before_restore(
+    key: &TenantKey,
+) -> laravel::Result<crate::tenant_lock::CentralLock> {
+    lock(key).await
+}
+
+/// After `tenants:restore` loaded a backup into `database`, under the tenant's lock
+/// ([`before_restore`]): grant the database to the tenant's user again and log in with what's
+/// stored, or make its user when it has none. The user's grant names the database, so it
+/// outlived the drop; granting it again makes that so whatever was done to it meanwhile.
+pub(crate) async fn after_restore(key: &TenantKey, database: &str) -> laravel::Result<()> {
+    let config = with_config(Clone::clone)?;
+    check_settings(&config)?;
+    crate::database::check_database_name(database, laravel::db::Driver::MySql)?;
+    let Some(username) = username(key).await? else {
+        return create_locked(key, database, &config).await.map(|_| ());
+    };
+    let account = account(&username, &config.mysql_tenant_user_host);
+    let mut admin = Admin::open().await?;
+    let granted = admin
+        .run(format!(
+            "GRANT ALL PRIVILEGES ON {} TO {account}",
+            grant_target(database)
+        ))
+        .await;
+    admin.close().await;
+    granted?;
+    prove(key, database).await
+}
+
 /// Undo a half-made account: drop it, and if that fails, see that it's not open.
 async fn abandon(
     admin: &mut Admin,

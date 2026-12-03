@@ -13,6 +13,12 @@
 //! A restore keeps the tenant's maintenance state from before it, not the backup's. Take the
 //! tenant down first (`tenants:down`), check the restored data, then bring it up.
 //!
+//! With an account per tenant (`tenant_database_users`, or a tenant on a registered server), a
+//! restore takes the tenant's lock before dropping anything and grants the restored database to
+//! the tenant's own account under it: on PostgreSQL with a grant run's checks on what the backup
+//! brought in (`EXECUTE` default-deny, and a refusal for an unpinned `SECURITY DEFINER` routine
+//! or an object another role owns, leaving the database closed to the tenant).
+//!
 //! **A backup holds the tenant's data.** The files are created readable by their owner only
 //! (`0600`); keep them as you keep the database. Anyone with the application's key can make a
 //! manifest, so the key is what a restore trusts.
@@ -232,28 +238,15 @@ impl RestoreTenant {
             return Ok(1);
         }
         let config = with_config(Clone::clone)?;
-        if accounts_enabled(&config)? {
-            console.error(
-                "Refusing to restore while `tenant_database_users` is on: a restored database \
-                 must be granted to the tenant's own account, which tenants:restore doesn't do yet.",
-            );
-            return Ok(1);
-        }
         let key = TenantKey::parse(&self.tenant)?;
         let Some(entry) = tenants.find(&key).await? else {
             console.error(format!("{key}: no such tenant"));
             return Ok(1);
         };
 
-        // On the tenant's server, where its accounts may be on whatever the default server's
-        // setting says.
+        // On the tenant's server: its database, the server's admin account, and the tenant's
+        // own account there.
         let restored = Box::pin(crate::servers::scoped(entry.database_server(), async {
-            if accounts_enabled(&config)? {
-                return Err(failure(
-                    "the tenant's server has an account per tenant: a restored database must be \
-                     granted to the tenant's own account, which tenants:restore doesn't do yet",
-                ));
-            }
             Box::pin(restore(&entry, &self.from, &config)).await
         }))
         .await
@@ -269,10 +262,6 @@ impl RestoreTenant {
             }
         }
     }
-}
-
-fn accounts_enabled(config: &TenancyConfig) -> laravel::Result<bool> {
-    Ok(crate::postgres_roles::enabled(config) || crate::provisioning::uses_mysql_users(config)?)
 }
 
 /// Create `directory` readable by its owner only, if it doesn't exist.
@@ -554,55 +543,41 @@ async fn restore(
             entry.connection_name(),
         ));
     };
-    forget();
+    // The tenant's own account, when it has one: its lock is taken now and held until the
+    // restored database is granted to it, so no account change for the tenant runs meanwhile.
     let exists = manager.exists(&database).await?;
+    let held = Box::pin(Held::take(config, key)).await?;
+    let roles = held.roles();
+    forget();
     // The tenant keeps the maintenance state it has now, not the backup's. If it can't be read
     // (a database that isn't the tenant's own, say), the backup's state stands.
-    let before = if exists {
-        crate::maintenance::status(entry).await.ok()
-    } else {
-        None
-    };
-    if exists {
-        manager.drop(&database).await?;
-    }
+    let mut before = None;
     let loaded = async {
-        match &manager {
-            #[cfg(feature = "sqlite")]
-            AnyDatabaseManager::Sqlite(sqlite) => {
-                let target = sqlite.path(&database)?;
-                sqlite_restore(file, &target).await
-            }
-            #[cfg_attr(
-                not(any(feature = "postgres", feature = "mysql")),
-                allow(
-                    unreachable_patterns,
-                    reason = "a server driver's arm, in a SQLite-only build"
-                )
-            )]
-            _ => {
-                manager.create(&database).await?;
-                let login = login.as_ref().expect("a login for a server driver");
-                let invocation = match driver {
-                    Driver::Postgres => login.pg_restore(&tools().pg_restore, &database, file),
-                    _ => login.mysql(&tools().mysql, &database)?,
-                };
-                let input = match driver {
-                    Driver::Postgres => None,
-                    _ => Some(file),
-                };
-                invocation.run(input).await
-            }
+        if exists {
+            before = crate::maintenance::status(entry).await.ok();
+            manager.drop(&database).await?;
         }
+        Box::pin(load(&manager, &database, file, login.as_ref(), roles)).await
     }
     .await;
     forget();
+    let granted = Box::pin(held.release(key, &database, loaded.is_ok())).await;
     if let Err(error) = loaded {
         return Err(failure(format!(
             "{error}. The tenant's database is now empty or partly restored, and requests for it \
-             are refused until a restore succeeds"
+             are refused until a restore succeeds{}",
+            granted.err().map_or_else(String::new, |undone| format!(
+                "; and its account's preparation couldn't be undone ({undone})"
+            ))
         )));
     }
+    granted.map_err(|error| {
+        failure(format!(
+            "restored, but the database couldn't be granted to the tenant's own account \
+             ({error}). It's closed to the tenant, and its requests are refused, until \
+             `tenants:db-users --tenant={key}` succeeds"
+        ))
+    })?;
 
     // Put back the maintenance state first, so a tenant that was down is up for as short a time
     // as possible: from loading the backup's marker to here.
@@ -630,6 +605,104 @@ async fn restore(
         ))
     })?;
     Ok(format!("restored from {}{state}", file.display()))
+}
+
+/// Load `file` into the tenant's `database`, which was dropped: SQLite's file copied into place,
+/// or a new database (closed to every role, with PostgreSQL `roles`) loaded by the client tools.
+async fn load(
+    manager: &AnyDatabaseManager,
+    database: &str,
+    file: &Path,
+    login: Option<&Login>,
+    roles: bool,
+) -> laravel::Result<()> {
+    let driver = manager.driver();
+    match manager {
+        #[cfg(feature = "sqlite")]
+        AnyDatabaseManager::Sqlite(sqlite) => {
+            let target = sqlite.path(database)?;
+            sqlite_restore(file, &target).await
+        }
+        #[cfg_attr(
+            not(any(feature = "postgres", feature = "mysql")),
+            allow(
+                unreachable_patterns,
+                reason = "a server driver's arm, in a SQLite-only build"
+            )
+        )]
+        _ => {
+            manager.create(database).await?;
+            if roles {
+                // Closed to every role until the backup's contents are checked and granted.
+                Box::pin(crate::postgres_roles::close_database(database)).await?;
+            }
+            let login = login.expect("a login for a server driver");
+            let invocation = match driver {
+                Driver::Postgres => login.pg_restore(&tools().pg_restore, database, file),
+                _ => login.mysql(&tools().mysql, database)?,
+            };
+            let input = match driver {
+                Driver::Postgres => None,
+                _ => Some(file),
+            };
+            invocation.run(input).await
+        }
+    }
+}
+
+/// A tenant's own database account while `tenants:restore` replaces its database: the tenant's
+/// lock in the central table, held from before the drop until the restored database is granted.
+enum Held {
+    /// No account of its own: the template's account, or SQLite.
+    Nothing,
+    /// A role per tenant on PostgreSQL; `None` when the tenant has no roles yet.
+    Roles(Option<crate::postgres_roles::Dropping>),
+    /// A MySQL user per tenant.
+    User(crate::tenant_lock::CentralLock),
+}
+
+impl Held {
+    /// Take the tenant's lock when it has, or should have, an account of its own on the server in
+    /// scope.
+    async fn take(config: &TenancyConfig, key: &TenantKey) -> laravel::Result<Self> {
+        if crate::postgres_roles::enabled(config) {
+            Ok(Self::Roles(
+                Box::pin(crate::postgres_roles::before_restore(key)).await?,
+            ))
+        } else if crate::provisioning::uses_mysql_users(config)? {
+            Ok(Self::User(
+                Box::pin(crate::mysql_users::before_restore(key)).await?,
+            ))
+        } else {
+            Ok(Self::Nothing)
+        }
+    }
+
+    /// Whether the restored database is granted to PostgreSQL roles, so it's made closed.
+    const fn roles(&self) -> bool {
+        matches!(self, Self::Roles(_))
+    }
+
+    /// After the load (`loaded` when it succeeded): grant the restored database to the tenant's
+    /// account, with every check a grant run makes, then release the lock.
+    async fn release(self, key: &TenantKey, database: &str, loaded: bool) -> laravel::Result<()> {
+        match self {
+            Self::Roles(Some(dropping)) => Box::pin(dropping.after_restore(database, loaded)).await,
+            Self::Roles(None) if loaded => {
+                Box::pin(crate::postgres_roles::restored_without_roles(key, database)).await
+            }
+            Self::Nothing | Self::Roles(None) => Ok(()),
+            Self::User(lock) => {
+                let granted = if loaded {
+                    Box::pin(crate::mysql_users::after_restore(key, database)).await
+                } else {
+                    Ok(())
+                };
+                lock.release().await;
+                granted
+            }
+        }
+    }
 }
 
 /// Copy `file` over the tenant's SQLite file, through a file beside it renamed into place, in
