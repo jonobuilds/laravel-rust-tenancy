@@ -14,7 +14,7 @@ It works in both modes and on every driver.
 
 ## Setting up
 
-Register the central table's migration, and run `migrate`:
+Register the central table's migration, and run `migrate` (again after upgrading from 0.1.0-beta.10 or earlier, for the `purpose` column):
 
 ```rust no_run
 use laravel::Application;
@@ -124,7 +124,7 @@ Every refusal is `ImpersonationRefused` (`403`), with nothing more in the respon
 
 1. The request's host is a central domain, or no tenant is in scope.
 2. The token is malformed, unknown, or its secret doesn't match the stored hash.
-3. It was made for another tenant, another guard, or another database of this tenant.
+3. It was made for another purpose (a [login handoff](./login-handoff)), another tenant, another guard, or another database of this tenant.
 4. It has expired, or was already used. It's marked used by one conditional `UPDATE … WHERE consumed_at IS NULL AND expires_at > now`, so of two requests racing with the same token, exactly one gets through.
 5. The loader finds no user with the stored ID in this tenant, or, in single-database mode, the user belongs to another tenant.
 6. An `ImpersonationStarted` listener fails.

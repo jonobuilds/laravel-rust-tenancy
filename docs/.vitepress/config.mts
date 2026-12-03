@@ -73,6 +73,7 @@ export default defineConfig({
           { text: 'Tenant URLs', link: '/features/tenant-urls' },
           { text: 'Broadcasting', link: '/features/broadcasting' },
           { text: 'Impersonation', link: '/features/impersonation' },
+          { text: 'Login handoff', link: '/features/login-handoff' },
           { text: 'Tenant storage', link: '/features/storage' },
           { text: 'Tenant settings', link: '/features/settings' },
           { text: 'Maintenance mode', link: '/features/maintenance' },

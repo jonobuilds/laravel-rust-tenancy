@@ -57,6 +57,7 @@ mod directory;
 mod driver;
 mod error;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
+pub mod handoff;
 pub mod impersonation;
 pub mod jobs;
 mod key;

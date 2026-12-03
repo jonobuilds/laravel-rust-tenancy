@@ -109,6 +109,27 @@ pub struct ImpersonationTokenRecord {
     pub consumed_at: Option<Timestamp>,
     /// When the token was made.
     pub created_at: Timestamp,
+    /// What the token is for: `impersonation`, or `handoff` for a
+    /// [login handoff](crate::handoff). Each is redeemed only by its own function.
+    pub purpose: String,
+}
+
+/// What a token is for. Stored in `purpose`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    /// [`consume`] redeems it, and the session is marked impersonated.
+    Impersonation,
+    /// [`handoff::consume`](crate::handoff::consume) redeems it: a plain sign-in.
+    Handoff,
+}
+
+impl Purpose {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Impersonation => "impersonation",
+            Self::Handoff => "handoff",
+        }
+    }
 }
 
 /// The migration that creates the central `tenant_impersonation_tokens` table. Register it with
@@ -131,6 +152,7 @@ pub struct Impersonation {
     redirect: String,
     lifetime: Duration,
     started_by: String,
+    purpose: Purpose,
 }
 
 impl Impersonation {
@@ -153,7 +175,14 @@ impl Impersonation {
             redirect: "/".to_owned(),
             lifetime: DEFAULT_LIFETIME,
             started_by: String::new(),
+            purpose: Purpose::Impersonation,
         }
+    }
+
+    /// The same token, for another purpose: a [login handoff](crate::handoff).
+    pub(crate) const fn for_purpose(mut self, purpose: Purpose) -> Self {
+        self.purpose = purpose;
+        self
     }
 
     /// Where to send the browser once signed in: a path on the tenant's host, such as
@@ -229,6 +258,7 @@ impl Impersonation {
                 .started_by(self.started_by)
                 .expires_at(expires_at)
                 .created_at(now.timestamp())
+                .purpose(self.purpose.as_str().to_owned())
                 .await
         }))
         .await?;
@@ -313,8 +343,9 @@ pub struct ImpersonationEnded {
 ///
 /// 1. the request's host is a central domain, or no tenant is in scope;
 /// 2. the token is malformed, unknown, or its secret doesn't match the stored hash;
-/// 3. it was made for another tenant, another guard (user type), or, for a tenant that stores
-///    its database identity, another database;
+/// 3. it was made for another purpose (a [login handoff](crate::handoff)), another tenant,
+///    another guard (user type), or, for a tenant that stores its database identity, another
+///    database;
 /// 4. it has expired or was already used: it's marked used with one conditional update, so of
 ///    two requests racing, exactly one gets through;
 /// 5. `find_user`, called with the stored user ID inside the tenant's scope, finds nobody, or in
@@ -339,12 +370,67 @@ where
     F: FnOnce(String) -> Fut + Send,
     Fut: Future<Output = laravel::Result<Option<U>>> + Send,
 {
+    let Redeemed {
+        user,
+        record,
+        tenant,
+        now,
+    } = redeem::<U, F, Fut>(&request, token, find_user, Purpose::Impersonation).await?;
+
+    let impersonated = Impersonated {
+        tenant: tenant.to_string(),
+        user_id: record.user_id,
+        started_by: record.started_by,
+        started_at: now,
+    };
+    // Centrally: listeners are audit trails, kept with the central application.
+    let started = ImpersonationStarted {
+        impersonation: impersonated.clone(),
+    };
+    Box::pin(tenancy::central(started.dispatch())).await?;
+
+    let session = request.session()?.clone();
+    let (mut parts, _body) = request.into_http().into_parts();
+    let auth = Auth::<U>::from_request_parts(&mut parts, &()).await?;
+    auth.login(&user).await?;
+    session.put(SESSION_KEY, &impersonated);
+
+    Ok(Redirect::to(record.redirect_path))
+}
+
+/// A token that passed every check of [`redeem`] and is now used.
+pub(crate) struct Redeemed<U> {
+    pub(crate) user: U,
+    pub(crate) record: ImpersonationTokenRecord,
+    pub(crate) tenant: TenantKey,
+    pub(crate) now: Timestamp,
+}
+
+/// Every check [`consume`] makes, for a token of `purpose`, then mark it used and find its user.
+/// Steps 1 to 5 of [`consume`]'s list; a token made for another purpose is refused before it's
+/// marked used.
+pub(crate) async fn redeem<U, F, Fut>(
+    request: &Request,
+    token: &str,
+    find_user: F,
+    purpose: Purpose,
+) -> laravel::Result<Redeemed<U>>
+where
+    U: Authenticatable + TenantUser,
+    F: FnOnce(String) -> Fut + Send,
+    Fut: Future<Output = laravel::Result<Option<U>>> + Send,
+{
     let refused = |reason: &'static str| {
-        tracing::info!(target: "laravel_rust_tenancy", reason, "impersonation refused");
+        tracing::info!(
+            target: "laravel_rust_tenancy",
+            reason,
+            purpose = purpose.as_str(),
+            "one-time sign-in refused"
+        );
         TenancyError::ImpersonationRefused { reason }.into_error()
     };
 
-    let host = crate::resolvers::request_host(&request)?;
+    let host = crate::resolvers::request_host(request)?;
     if with_config(|config| config.is_central_domain(&host))? {
         return Err(refused("consumed on a central domain"));
     }
@@ -371,6 +457,9 @@ where
     if !laravel::hash::check(verifier, &record.verifier_hash).await {
         return Err(refused("the token's secret doesn't match"));
     }
+    if record.purpose != purpose.as_str() {
+        return Err(refused("made for another purpose"));
+    }
     if record.tenant_key != tenant.as_str() {
         return Err(refused("made for another tenant"));
     }
@@ -387,10 +476,12 @@ where
     // Once: a conditional update, so of two racing requests exactly one changes the row.
     let now = laravel::now().timestamp();
     let id = record.id;
+    let stored_purpose = purpose.as_str().to_owned();
     // Built inside the central scope: a query takes its connection when it's built.
     let marked = Box::pin(tenancy::central(async move {
         ImpersonationTokenRecord::query()
             .filter(ImpersonationTokenRecord::id.eq(id))
+            .filter(ImpersonationTokenRecord::purpose.eq(stored_purpose))
             .filter(ImpersonationTokenRecord::consumed_at.is_null())
             .filter(ImpersonationTokenRecord::expires_at.gt(now))
             .update()
@@ -410,26 +501,12 @@ where
     {
         return Err(refused("the user belongs to another tenant"));
     }
-
-    let impersonated = Impersonated {
-        tenant: tenant.to_string(),
-        user_id: record.user_id,
-        started_by: record.started_by,
-        started_at: now,
-    };
-    // Centrally: listeners are audit trails, kept with the central application.
-    let started = ImpersonationStarted {
-        impersonation: impersonated.clone(),
-    };
-    Box::pin(tenancy::central(started.dispatch())).await?;
-
-    let session = request.session()?.clone();
-    let (mut parts, _body) = request.into_http().into_parts();
-    let auth = Auth::<U>::from_request_parts(&mut parts, &()).await?;
-    auth.login(&user).await?;
-    session.put(SESSION_KEY, &impersonated);
-
-    Ok(Redirect::to(record.redirect_path))
+    Ok(Redeemed {
+        user,
+        record,
+        tenant,
+        now,
+    })
 }
 
 /// The impersonation the session records, if it's impersonated.
