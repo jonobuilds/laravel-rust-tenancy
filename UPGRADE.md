@@ -4,12 +4,44 @@
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.1.0-beta.7 | `=0.1.5` |
 | 0.1.0-beta.6 | `=0.1.5` |
 | 0.1.0-beta.5 | `=0.1.5` |
 | 0.1.0-beta.4 | `=0.1.4` |
 | 0.1.0-beta.3 | `=0.1.4` |
 | 0.1.0-beta.2 | `=0.1.4` |
 | 0.1.0-beta.1 | `=0.1.4` |
+
+## Upgrading to 0.1.0-beta.7
+
+It still pins `laravel-rust` `=0.1.5`:
+
+```toml
+laravel-rust-tenancy = "0.1.0-beta.7"
+```
+
+**Nothing changes until you turn on `tenant_database_users`.** There's no migration to run for the upgrade itself. One thing applies to every PostgreSQL install: the provisioning marker is now read as `public.tenant_provisioning`, so a tenant database whose marker is in another schema on the `search_path` isn't found. The package always creates it in `public`.
+
+`tenant_database_users` is the new name of the per-tenant account switch, for both drivers. On MySQL, `mysql_tenant_users = true` still works and means the same; you may rename it. On PostgreSQL only `tenant_database_users` turns it on.
+
+### Turning on a role per tenant (PostgreSQL)
+
+It needs **PostgreSQL 16 or later**: below 16 the application refuses to boot with it on. Read [A PostgreSQL role per tenant](https://jonobuilds.github.io/laravel-rust-tenancy/database/postgresql#a-postgresql-role-per-tenant) first, then:
+
+1. **Give the template connection's role `CREATEROLE`**, as a superuser: `ALTER ROLE app CREATEROLE;`. It keeps `CREATEDB`, and needn't be a superuser. Boot checks both.
+2. **Move request-time DDL into tenant migrations.** Requests then log in as the tenant's role, which owns no table: `CREATE`, `ALTER` and `DROP TABLE` from a request fail. Tenant migrations run as the admin account, and seeders as the tenant's role. If tenant code creates temporary tables, set `tenant_temporary_tables = true`.
+3. **Register `mysql_users::migrations()`** (the central `tenant_database_users` table; skip it if you already use MySQL users), set `tenant_database_users = true`, deploy, and run `migrate`.
+4. **Give existing tenants their roles**, straight after deploying, since until then their requests are refused with `PostgresTenantRoles`:
+
+   ```bash
+   cargo run -- tenants:db-users --dry-run
+   cargo run -- tenants:db-users
+   ```
+
+   This also revokes `PUBLIC`'s `CONNECT` on the central database when the admin account owns it; when another role does, it prints the statement for that owner to run.
+5. **Run `tenants:doctor`.** It lists every database a tenant role can still connect to. For `postgres` and `template1` that takes a superuser: `REVOKE CONNECT ON DATABASE postgres, template1 FROM PUBLIC;`, after granting `CONNECT` back to the roles that need it. Recommended, not required; some managed services don't allow it.
+
+To turn it off again, set it to `false`: tenant connections use the template's role again, as in 0.1.0-beta.6, and the roles stay until you drop them.
 
 ## Upgrading to 0.1.0-beta.6
 

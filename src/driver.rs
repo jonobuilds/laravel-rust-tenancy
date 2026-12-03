@@ -107,9 +107,10 @@ pub(crate) fn check_drivers(
     require_enabled(central, central_driver)?;
     let users = |reason: String| Err(TenancyError::MySqlTenantUsers { reason }.into_error());
     if config.mode != Mode::Database {
-        if config.mysql_tenant_users || !config.sql_backstop {
+        if config.mysql_tenant_users || config.tenant_database_users || !config.sql_backstop {
             return users(
-                "`mysql_tenant_users` and `sql_backstop` apply to database-per-tenant mode only"
+                "`tenant_database_users` (`mysql_tenant_users`) and `sql_backstop` apply to \
+                 database-per-tenant mode only"
                     .to_owned(),
             );
         }
@@ -134,13 +135,26 @@ pub(crate) fn check_drivers(
     }
     if config.mysql_tenant_users && tenant_driver != Driver::MySql {
         return users(format!(
-            "`mysql_tenant_users` needs MySQL tenant connections; they use {tenant_driver}"
+            "`mysql_tenant_users` needs MySQL tenant connections; they use {tenant_driver}. \
+             `tenant_database_users` covers PostgreSQL too"
         ));
     }
-    crate::mysql_users::check_settings(config)?;
-    if !config.sql_backstop && !config.mysql_tenant_users {
+    let accounts = config.mysql_tenant_users || config.tenant_database_users;
+    match tenant_driver {
+        Driver::MySql => crate::mysql_users::check_settings(config)?,
+        Driver::Postgres if accounts => crate::postgres_roles::check_settings(config)?,
+        Driver::Sqlite if accounts => {
+            return users(
+                "`tenant_database_users` needs MySQL or PostgreSQL tenant connections; SQLite \
+                 has no accounts"
+                    .to_owned(),
+            );
+        }
+        _ => {}
+    }
+    if !config.sql_backstop && (!accounts || tenant_driver != Driver::MySql) {
         return users(
-            "`sql_backstop` can be turned off only with `mysql_tenant_users` on MySQL, where the server refuses other databases itself"
+            "`sql_backstop` can be turned off only with `tenant_database_users` (or `mysql_tenant_users`) on MySQL, where the server refuses other databases itself"
                 .to_owned(),
         );
     }
@@ -217,6 +231,10 @@ pub(crate) async fn postgres_role_warning(
 ) -> laravel::Result<Option<String>> {
     let template = laravel::db::connection(&config.template_connection)?;
     if template.driver() != Driver::Postgres || config.mode != Mode::Database {
+        return Ok(None);
+    }
+    // With per-tenant roles, tenant connections don't log in as the template's role.
+    if config.tenant_database_users {
         return Ok(None);
     }
     let central = crate::connections::database_of(&central_connection_name(config));

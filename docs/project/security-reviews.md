@@ -6,6 +6,8 @@ The package was reviewed three times before its first release, a fourth time bef
 
 **0.1.0-beta.6 fixes a finding in released code, made outside the reviews.** On PostgreSQL in database-per-tenant mode, a tenant connection could run server-wide statements its role allowed, such as dropping another tenant's database. The reviews had taken PostgreSQL's per-database connections as the boundary, and that holds for rows only. See the changelog's Security section for 0.1.0-beta.6, and [What a tenant connection's role can do](/database/postgresql#what-a-tenant-connection-s-role-can-do).
 
+**0.1.0-beta.7 wasn't reviewed by a separate review.** It adds [a PostgreSQL role per tenant](/database/postgresql#a-postgresql-role-per-tenant), the server-side fix for 0.1.0-beta.6's finding. Each statement from that finding was sent raw on a tenant connection, with the package's refusal switched off, on PostgreSQL 18.6, and the server refused each one that reaches beyond the tenant's own data; see [What the server refuses](/database/postgresql#what-the-server-refuses).
+
 **0.1.0-beta.5 wasn't reviewed again.** It changes no package code: it pins `laravel-rust` 0.1.5, whose changes were compared file by file against what the package relies on (NOTES.md, "Re-pin to 0.1.5").
 
 The full reviews, with every finding, its evidence and the author's record of each fix, are in the repository:

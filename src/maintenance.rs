@@ -156,10 +156,13 @@ pub(crate) async fn read(connection: &AnyConnection) -> laravel::Result<Option<M
     // The columns by name, not `*`: SQLx's SQLite statement cache keeps a `SELECT *`'s column
     // list from before a column was added.
     let row = connection
-        .query(
+        .query(if connection.driver() == laravel::db::Driver::Postgres {
             "SELECT maintenance_since, maintenance_message, maintenance_retry_after \
-             FROM tenant_provisioning WHERE id = 1",
-        )
+             FROM public.tenant_provisioning WHERE id = 1"
+        } else {
+            "SELECT maintenance_since, maintenance_message, maintenance_retry_after \
+             FROM tenant_provisioning WHERE id = 1"
+        })
         .select_one()
         .await;
     let row = match row {
@@ -238,7 +241,7 @@ pub(crate) async fn write(
         .retry_after
         .map(|seconds| i64::try_from(seconds).unwrap_or(i64::MAX));
     let sql = if connection.driver() == laravel::db::Driver::Postgres {
-        "UPDATE tenant_provisioning SET maintenance_since = $1, maintenance_message = $2, \
+        "UPDATE public.tenant_provisioning SET maintenance_since = $1, maintenance_message = $2, \
          maintenance_retry_after = $3 WHERE id = 1"
     } else {
         "UPDATE tenant_provisioning SET maintenance_since = ?, maintenance_message = ?, \
@@ -269,7 +272,11 @@ pub async fn up(tenant: &crate::TenantEntry) -> laravel::Result<bool> {
             if read(&connection).await?.is_some() {
                 noted.store(true, std::sync::atomic::Ordering::SeqCst);
                 connection
-                    .query("UPDATE tenant_provisioning SET maintenance_since = NULL WHERE id = 1")
+                    .query(if connection.driver() == laravel::db::Driver::Postgres {
+                        "UPDATE public.tenant_provisioning SET maintenance_since = NULL WHERE id = 1"
+                    } else {
+                        "UPDATE tenant_provisioning SET maintenance_since = NULL WHERE id = 1"
+                    })
                     .statement()
                     .await?;
             }

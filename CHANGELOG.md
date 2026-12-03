@@ -2,6 +2,35 @@
 
 All notable changes to `laravel-rust-tenancy` are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/). Until 1.0, a minor version may change the public API. [UPGRADE.md](UPGRADE.md) says what to change when you upgrade.
 
+## [0.1.0-beta.7] - 2026-12-03
+
+A PostgreSQL role per tenant, so the server refuses what 0.1.0-beta.6 refused only as text. Off by default: an existing install sees no change until `tenant_database_users` is turned on. Still requires `laravel-rust` `=0.1.5` and Rust 1.99. See the upgrade guide (`UPGRADE.md`).
+
+### Added
+
+- **A PostgreSQL role per tenant** (`tenant_database_users`, off by default; PostgreSQL 16 or later). Each tenant gets a group role, which holds `CONNECT` on its own database, `USAGE` on its schemas, `SELECT`, `INSERT`, `UPDATE` and `DELETE` on its tables, sequences and routines, and `SELECT` only on its provisioning marker, and two login roles that are members of it, which rotation alternates between. Tenant connections log in as the stored login role. It owns nothing and can create nothing, so the server refuses server-wide statements however they're sent, from a `DO` block or a function too: creating, altering, renaming or dropping databases; creating and changing other roles; `ALTER SYSTEM`; ending other tenants' or the central database's sessions; writing the marker or `tenant_migrations`; creating, altering or dropping tables. Checked on PostgreSQL 18.6 with the package's refusal switched off (`tests/postgres_runtime_roles.rs`). The beta.6 refusal stays as a second layer.
+  - The template connection's role is the admin account: it needs `CREATEDB` and `CREATEROLE`, and need not be a superuser. Boot refuses the switch on a server older than 16, or without either attribute (`PostgresTenantRoles`).
+  - Passwords are 40 random letters and digits. The server is sent a SCRAM-SHA-256 verifier computed by the package, never the password, and each new password is logged in with before it's stored, encrypted with the application key, in the central `tenant_database_users` table (`mysql_users::migrations()`). New dependencies, with the `postgres` feature: `sha2`, `hmac` and `pbkdf2`.
+  - `CONNECT` and `TEMPORARY` on each tenant database, and `CREATE` on its `public` schema, are revoked from `PUBLIC`. `tenant_temporary_tables` (off by default) grants tenant roles `TEMPORARY`.
+  - Tenant migrations, the marker and maintenance state go through the admin account, on a connection of their own; tenant seeders run as the tenant's role.
+  - **`tenants:db-users`** works on PostgreSQL: it creates roles for tenants provisioned before the switch was on, or grants them what their database holds again; `--rotate` gives the idle login role a new password and switches to it; `--discard-old` gives the previous one a password nothing stores and ends its sessions; `--dry-run` says what it would do. When a tenant's role changed its own password, `--rotate` repairs it without the old one, and resets both login roles' own settings (`ALTER ROLE … RESET ALL`).
+  - **The central database is closed to tenant roles** by `tenants:db-users`: it revokes `PUBLIC`'s `CONNECT` on it when the admin account owns it (`--dry-run` shows it), or prints the statement for its owner to run.
+  - **The admin account holds no standing privileges of a tenant's roles.** To end a login role's sessions it grants itself membership in that role, ends them and revokes it, under a per-tenant lock (a session advisory lock, as the migration lock, bounded by `migration_lock_timeout`), so two processes acting on one tenant wait for each other. Creating, rotating, dropping a tenant's database and undoing a half-made tenant take the same lock.
+  - **`tenants:doctor`**, with roles on, reports tenants whose stored credential is missing or doesn't log in, tenant roles that can read too little or own something, roles that outlived their tenant, settings a tenant's roles gave themselves, and memberships the admin account still holds in a tenant role (left by a crash; `--revoke-admin-memberships` revokes them, as does the next rotation on that tenant). It warns, without failing, about every database a tenant role can connect to besides its own: `postgres` and `template1` grant `CONNECT` to `PUBLIC` by default, and only their owner can revoke it. That step is recommended, not required; the PostgreSQL page says what it affects.
+- **`tenant_database_users` is the switch for both drivers.** On MySQL it turns on a user per tenant, as `mysql_tenant_users` does; `mysql_tenant_users` still works, on MySQL only.
+
+### Changed
+
+- **With `tenant_database_users` on PostgreSQL, requests can't change the schema.** The tenant's role owns no table, so request-time `CREATE TABLE`, `ALTER TABLE` and `DROP TABLE` fail with "permission denied" or "must be owner". Move them into tenant migrations. Temporary tables are refused too, unless `tenant_temporary_tables` is on. Nothing changes with the switch off.
+- **The provisioning marker is read schema-qualified on PostgreSQL** (`public.tenant_provisioning`), everywhere, so a temporary table of the same name can't stand in for it.
+- **The PostgreSQL role warning** (beta.6) isn't logged with `tenant_database_users` on: tenant connections no longer use the template's role.
+
+### Documentation
+
+- The PostgreSQL page has a new section, "A PostgreSQL role per tenant": what it needs, the setup steps, the roles, what the server refuses and allows, rotation, the databases every role can connect to and who can close them, and what it costs, measured on PostgreSQL 18.6: provisioning a tenant took a median of 107 to 108 ms with 10 tenants and 151 to 161 ms with 2,000 tenants' roles on the server. **Role statements slow as the tenant count grows**, because of the `ADMIN` memberships PostgreSQL 16 gives a role's creator. Nothing beyond 2,000 tenants was measured.
+- PostgreSQL database per tenant is **Supported with `tenant_database_users` on**, and **Supported, with the limit linked**, without it. The roadmap no longer lists the runtime role; Known limits says what a role per tenant leaves.
+- CI runs the PostgreSQL tests on PostgreSQL 16 and 18, as an ordinary role with `CREATEDB` and `CREATEROLE`, and checks it isn't a superuser.
+
 ## [0.1.0-beta.6] - 2026-12-03
 
 A security fix for PostgreSQL in database-per-tenant mode, and nothing else. Still requires `laravel-rust` `=0.1.5` and Rust 1.99. See the upgrade guide (`UPGRADE.md`).

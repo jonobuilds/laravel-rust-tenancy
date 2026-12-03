@@ -48,24 +48,40 @@ jobs:
           RUSTDOCFLAGS: -D warnings
 
   tests:
-    name: Tests (${{ matrix.driver }})
+    name: Tests (${{ matrix.name }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        driver: [postgres, mysql, sqlite]
         include:
-          - driver: postgres
-            database_url: postgres://tenancy:tenancy@127.0.0.1:5432/postgres
-          - driver: mysql
+          # PostgreSQL tests connect as `tenancy_admin`, an ordinary role with CREATEDB and
+          # CREATEROLE (not a superuser), which is what per-tenant roles
+          # (`tenant_database_users`) need; they need PostgreSQL 16 or later.
+          - name: postgres 16
+            driver: postgres
+            postgres: "16"
+            database_url: postgres://tenancy_admin:tenancy@127.0.0.1:5432/postgres
+            roles_url: postgres://tenancy_admin:tenancy@127.0.0.1:5432/postgres
+          - name: postgres 18
+            driver: postgres
+            postgres: "18"
+            database_url: postgres://tenancy_admin:tenancy@127.0.0.1:5432/postgres
+            roles_url: postgres://tenancy_admin:tenancy@127.0.0.1:5432/postgres
+          - name: mysql
+            driver: mysql
+            postgres: "18"
             database_url: mysql://tenancy:tenancy@127.0.0.1:3306/information_schema
+            roles_url: ""
           # SQLite needs no server: the tests use a fresh temporary directory.
-          - driver: sqlite
+          - name: sqlite
+            driver: sqlite
+            postgres: "18"
             database_url: ""
+            roles_url: ""
 
     services:
       postgres:
-        image: postgres:18
+        image: postgres:${{ matrix.postgres }}
         env:
           POSTGRES_USER: tenancy
           POSTGRES_PASSWORD: tenancy
@@ -102,6 +118,7 @@ jobs:
       # GitHub sets CI=true, so database and Redis tests fail rather than skip if these are missing.
       TENANCY_TEST_DRIVER: ${{ matrix.driver }}
       TENANCY_TEST_DATABASE_URL: ${{ matrix.database_url }}
+      TENANCY_TEST_ROLES_URL: ${{ matrix.roles_url }}
       TENANCY_TEST_REDIS_URL: redis://127.0.0.1:6379/15
 
     steps:
@@ -122,13 +139,28 @@ jobs:
             SET PERSIST log_bin_trust_function_creators = 1;
             SHOW GRANTS FOR 'tenancy'@'%';"
 
+      # The image's own user is a superuser; the tests use this one instead, and the step fails
+      # if it is one.
+      - name: A PostgreSQL admin with CREATEDB and CREATEROLE, not a superuser
+        if: matrix.driver == 'postgres'
+        env:
+          PGPASSWORD: tenancy
+        run: |
+          psql -h 127.0.0.1 -U tenancy -d postgres -v ON_ERROR_STOP=1 -c \
+            "CREATE ROLE tenancy_admin LOGIN PASSWORD 'tenancy' CREATEDB CREATEROLE NOSUPERUSER NOREPLICATION NOBYPASSRLS;"
+          checked=$(PGPASSWORD=tenancy psql -h 127.0.0.1 -U tenancy_admin -d postgres -v ON_ERROR_STOP=1 -At \
+            -c "SELECT version();" \
+            -c "SELECT rolname, rolsuper, rolcreatedb, rolcreaterole FROM pg_roles WHERE rolname = current_user;")
+          echo "$checked"
+          grep -qx 'tenancy_admin|f|t|t' <<<"$checked"
+
       - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.driver }}
+          key: ${{ matrix.name }}
 
       - name: Tests
         run: cargo test --all-features --tests

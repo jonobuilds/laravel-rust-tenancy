@@ -6,7 +6,7 @@ Enable the `testing` feature in your dev-dependencies for two helpers:
 
 ```toml
 [dev-dependencies]
-laravel-rust-tenancy = { version = "0.1.0-beta.6", features = ["testing"] }
+laravel-rust-tenancy = { version = "0.1.0-beta.7", features = ["testing"] }
 ```
 
 - **`testing::as_tenant(&tenant, future)`** runs anything awaitable as a tenant, like `tenancy::run`, and boxes it so large framework futures don't overflow a test's stack.

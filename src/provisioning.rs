@@ -52,6 +52,39 @@ use crate::{Mode, StoredIdentity, TenancyError, TenantEntry, TenantKey, Tenants,
 /// The marker table in each tenant database.
 pub const TABLE: &str = "tenant_provisioning";
 
+/// The marker table as PostgreSQL statements name it, schema-qualified, so a temporary table of
+/// the same name (searched before every other schema) is never read or written in its place.
+pub(crate) const QUALIFIED_TABLE: &str = "public.tenant_provisioning";
+
+/// The marker table's name in `driver`'s statements: [`QUALIFIED_TABLE`] on PostgreSQL.
+const fn marker_table(driver: Driver) -> &'static str {
+    match driver {
+        Driver::Postgres => QUALIFIED_TABLE,
+        _ => TABLE,
+    }
+}
+
+/// `SELECT <column> FROM <marker> WHERE id = 1` for `driver`.
+const fn select_marker(driver: Driver, column: Column) -> &'static str {
+    match (driver, column) {
+        (Driver::Postgres, Column::Status) => {
+            "SELECT status FROM public.tenant_provisioning WHERE id = 1"
+        }
+        (Driver::Postgres, Column::Identity) => {
+            "SELECT identity FROM public.tenant_provisioning WHERE id = 1"
+        }
+        (_, Column::Status) => "SELECT status FROM tenant_provisioning WHERE id = 1",
+        (_, Column::Identity) => "SELECT identity FROM tenant_provisioning WHERE id = 1",
+    }
+}
+
+/// A marker column read on its own.
+#[derive(Clone, Copy)]
+enum Column {
+    Status,
+    Identity,
+}
+
 /// What a tenant database's marker says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Readiness {
@@ -77,16 +110,16 @@ pub(crate) struct Marker {
 /// The current database's marker.
 pub(crate) async fn marker(connection: &AnyConnection) -> laravel::Result<Marker> {
     let driver = connection.driver();
-    if table_exists(connection, driver, TABLE).await? {
+    if table_exists(connection, driver, marker_table(driver)).await? {
         // Columns by name, never `*`: SQLx's SQLite statement cache keeps a `SELECT *`'s column
         // list from before a column was added.
         let status = connection
-            .query("SELECT status FROM tenant_provisioning WHERE id = 1")
+            .query(select_marker(driver, Column::Status))
             .scalar::<String>()
             .await?;
         // A marker table from before the identity column has none.
         let identity = match connection
-            .query("SELECT identity FROM tenant_provisioning WHERE id = 1")
+            .query(select_marker(driver, Column::Identity))
             .scalar::<Option<String>>()
             .await
         {
@@ -163,7 +196,7 @@ pub(crate) async fn has_column(
     let sql = match connection.driver() {
         Driver::Postgres => {
             "SELECT CAST(count(*) AS BIGINT) FROM information_schema.columns \
-             WHERE table_schema = current_schema() AND table_name = 'tenant_provisioning' \
+             WHERE table_schema = 'public' AND table_name = 'tenant_provisioning' \
              AND column_name = $1"
         }
         Driver::MySql | Driver::MariaDb => {
@@ -191,7 +224,10 @@ pub(crate) async fn add_column_if_missing(
     definition: &'static str,
 ) -> laravel::Result<()> {
     if !has_column(connection, column).await? {
-        let sql = format!("ALTER TABLE tenant_provisioning ADD COLUMN {column} {definition}");
+        let sql = format!(
+            "ALTER TABLE {} ADD COLUMN {column} {definition}",
+            marker_table(connection.driver())
+        );
         connection
             .query(laravel::db::sqlx::AssertSqlSafe(sql))
             .statement()
@@ -207,7 +243,7 @@ async fn ensure_identity(connection: &AnyConnection) -> laravel::Result<()> {
     add_column_if_missing(connection, "identity", "VARCHAR(64)").await?;
     crate::maintenance::add_columns(connection).await?;
     let fill = if driver == Driver::Postgres {
-        "UPDATE tenant_provisioning SET identity = $1 WHERE id = 1 AND identity IS NULL"
+        "UPDATE public.tenant_provisioning SET identity = $1 WHERE id = 1 AND identity IS NULL"
     } else {
         "UPDATE tenant_provisioning SET identity = ? WHERE id = 1 AND identity IS NULL"
     };
@@ -224,6 +260,7 @@ async fn table_exists(
     driver: Driver,
     table: &'static str,
 ) -> laravel::Result<bool> {
+    // On PostgreSQL `table` may be schema-qualified; unqualified, it's found on the search path.
     let sql = match driver {
         Driver::Postgres => {
             "SELECT CAST(count(*) AS BIGINT) FROM pg_catalog.pg_class WHERE oid = to_regclass($1)"
@@ -246,7 +283,7 @@ async fn table_exists(
 async fn create_table(connection: &AnyConnection) -> laravel::Result<()> {
     let sql = match connection.driver() {
         Driver::Postgres => {
-            "CREATE TABLE IF NOT EXISTS tenant_provisioning (\
+            "CREATE TABLE IF NOT EXISTS public.tenant_provisioning (\
              id INTEGER PRIMARY KEY CHECK (id = 1), \
              status VARCHAR(16) NOT NULL, \
              identity VARCHAR(64), \
@@ -286,7 +323,7 @@ async fn mark_provisioning(connection: &AnyConnection) -> laravel::Result<()> {
     create_table(connection).await?;
     let sql = match connection.driver() {
         Driver::Postgres => {
-            "INSERT INTO tenant_provisioning (id, status) VALUES (1, 'provisioning') \
+            "INSERT INTO public.tenant_provisioning (id, status) VALUES (1, 'provisioning') \
              ON CONFLICT (id) DO NOTHING"
         }
         Driver::MySql | Driver::MariaDb => {
@@ -305,7 +342,8 @@ async fn mark_provisioning(connection: &AnyConnection) -> laravel::Result<()> {
 async fn write_new_marker(connection: &AnyConnection, identity: &str) -> laravel::Result<()> {
     create_table(connection).await?;
     let sql = if connection.driver() == Driver::Postgres {
-        "INSERT INTO tenant_provisioning (id, status, identity) VALUES (1, 'provisioning', $1)"
+        "INSERT INTO public.tenant_provisioning (id, status, identity) \
+         VALUES (1, 'provisioning', $1)"
     } else {
         "INSERT INTO tenant_provisioning (id, status, identity) VALUES (1, 'provisioning', ?)"
     };
@@ -338,7 +376,7 @@ pub async fn mark_ready(connection: &AnyConnection) -> laravel::Result<()> {
 async fn write_ready(connection: &AnyConnection) -> laravel::Result<()> {
     let sql = match connection.driver() {
         Driver::Postgres => {
-            "INSERT INTO tenant_provisioning (id, status) VALUES (1, 'ready') \
+            "INSERT INTO public.tenant_provisioning (id, status) VALUES (1, 'ready') \
              ON CONFLICT (id) DO UPDATE SET status = 'ready', updated_at = now()"
         }
         Driver::MySql | Driver::MariaDb => {
@@ -407,8 +445,9 @@ pub struct DeprovisionReport {
     /// The disks whose tenant directory this call deleted:
     /// [`TenancyConfig::delete_storage_on_deprovision`](crate::TenancyConfig::delete_storage_on_deprovision).
     pub deleted_storage: Vec<String>,
-    /// With [per-tenant MySQL users](crate::mysql_users): why the tenant's account couldn't be
-    /// dropped, when the database was. The account and its credentials row are left, and
+    /// With [per-tenant MySQL users](crate::mysql_users) or
+    /// [PostgreSQL roles](crate::postgres_roles): why the tenant's account (or roles) couldn't
+    /// be dropped, when the database was. The account and its credentials row are left, and
     /// `tenants:doctor` lists them; deprovisioning again drops them. `None` when there was
     /// nothing to drop or it was dropped.
     pub mysql_user_left: Option<String>,
@@ -431,8 +470,8 @@ impl std::fmt::Display for DeprovisionReport {
         if let Some(reason) = &self.mysql_user_left {
             write!(
                 f,
-                "; its MySQL account was NOT dropped ({reason}): `tenants:doctor` lists it, and \
-                 deprovisioning again drops it"
+                "; its database account was NOT dropped ({reason}): `tenants:doctor` lists it, \
+                 and deprovisioning again drops it"
             )?;
         }
         Ok(())
@@ -664,18 +703,10 @@ pub(crate) async fn provision_keeping(
     };
     let fresh = prepare_database(&database, steps, &owner).await?;
     let created = fresh.is_some();
-    // Its own MySQL user before anything connects to it as the tenant.
-    let made_user = uses_mysql_users(&config)?
-        && Box::pin(crate::mysql_users::create(tenant.key(), &database)).await?;
-
-    let migrations = if steps.migrate {
-        laravel::resolve::<TenantMigrations>()
-            .await
-            .ok()
-            .map(Arc::<TenantMigrations>::from)
-    } else {
-        None
-    };
+    let made = Box::pin(make_accounts(&config, tenant.key(), &database)).await?;
+    let roles = crate::postgres_roles::enabled(&config);
+    let granted_key = tenant.key().clone();
+    let migrations = registered_migrations(steps.migrate).await;
     let ran = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&ran);
     let migrate = steps.migrate;
@@ -711,6 +742,11 @@ pub(crate) async fn provision_keeping(
                         .unwrap_or_else(PoisonError::into_inner)
                         .extend(applied);
                 }
+                if roles {
+                    // What the migrations made, granted to the tenant's role before it's ready;
+                    // the marker read-only to it.
+                    Box::pin(crate::postgres_roles::grant(&granted_key, &checked)).await?;
+                }
                 if migrate {
                     write_ready(&connection).await?;
                 }
@@ -729,9 +765,16 @@ pub(crate) async fn provision_keeping(
     let (identity, maintenance) = now.map_or((None, None), |now| (now.identity, now.maintenance));
     match result {
         Ok(()) => {
-            if migrate && let Some(generation) = generation {
-                let name = tenant.connection_name();
-                connections.mark_ready(name, generation, identity.clone(), maintenance);
+            if let Some(generation) = generation {
+                settled(
+                    &connections,
+                    tenant,
+                    &config,
+                    generation,
+                    migrate,
+                    identity.as_ref(),
+                    maintenance,
+                );
             }
             let migrated = std::mem::take(&mut *ran.lock().unwrap_or_else(PoisonError::into_inner));
             Ok(ProvisionReport {
@@ -744,15 +787,123 @@ pub(crate) async fn provision_keeping(
         }
         Err(error) => {
             if let Some(generation) = generation {
-                connections.forget_unready(tenant.connection_name(), generation);
+                forget_run(&connections, tenant, &config, generation);
             }
-            if made_user {
-                // A user made for a database this run was refused, such as an orphan.
-                let _ = Box::pin(crate::mysql_users::drop(tenant.key())).await;
-            }
+            Box::pin(drop_accounts(tenant.key(), made)).await;
             Err(error)
         }
     }
+}
+
+/// Which accounts [`make_accounts`] made: a MySQL user, PostgreSQL roles.
+#[derive(Clone, Copy)]
+struct Made {
+    user: bool,
+    roles: bool,
+}
+
+/// The tenant's own MySQL user, or PostgreSQL roles, before anything connects to its database
+/// as the tenant. Each is made only where it's missing.
+async fn make_accounts(
+    config: &crate::TenancyConfig,
+    key: &TenantKey,
+    database: &str,
+) -> laravel::Result<Made> {
+    let user =
+        uses_mysql_users(config)? && Box::pin(crate::mysql_users::create(key, database)).await?;
+    let roles = crate::postgres_roles::enabled(config)
+        && Box::pin(crate::postgres_roles::create(key, database)).await?;
+    Ok(Made { user, roles })
+}
+
+/// Drop the accounts a refused run made, for a database such as an orphan.
+async fn drop_accounts(key: &TenantKey, made: Made) {
+    if made.user {
+        let _ = Box::pin(crate::mysql_users::drop(key)).await;
+    }
+    if made.roles {
+        let _ = Box::pin(crate::postgres_roles::drop(key)).await;
+    }
+}
+
+/// The registered tenant migrations, when the run migrates.
+async fn registered_migrations(migrate: bool) -> Option<Arc<TenantMigrations>> {
+    if migrate {
+        laravel::resolve::<TenantMigrations>()
+            .await
+            .ok()
+            .map(Arc::<TenantMigrations>::from)
+    } else {
+        None
+    }
+}
+
+/// After a provisioning run that succeeded: [`finished`] when it made the tenant ready;
+/// otherwise its admin registration (per-tenant PostgreSQL roles) is forgotten, as no request
+/// would use it.
+fn settled(
+    connections: &TenantConnections,
+    tenant: &TenantEntry,
+    config: &crate::TenancyConfig,
+    generation: u64,
+    ready: bool,
+    identity: Option<&String>,
+    maintenance: Option<crate::maintenance::Maintenance>,
+) {
+    if ready {
+        finished(
+            connections,
+            tenant,
+            config,
+            generation,
+            identity,
+            maintenance,
+        );
+    } else if crate::postgres_roles::enabled(config) {
+        forget_run(connections, tenant, config, generation);
+    }
+}
+
+/// After a provisioning run that made the tenant ready: this process's registration may serve
+/// requests, with the marker's identity and maintenance. An admin registration (per-tenant
+/// PostgreSQL roles) never serves requests: it's forgotten, and requests register the tenant's
+/// own role.
+fn finished(
+    connections: &TenantConnections,
+    tenant: &TenantEntry,
+    config: &crate::TenancyConfig,
+    generation: u64,
+    identity: Option<&String>,
+    maintenance: Option<crate::maintenance::Maintenance>,
+) {
+    let name = tenant.connection_name();
+    let registered = crate::connections::registered_name(
+        name,
+        config,
+        crate::connections::Purpose::Provisioning,
+    );
+    if registered == name {
+        connections.mark_ready(name, generation, identity.cloned(), maintenance);
+    } else {
+        connections.forget_unready(&registered, generation);
+    }
+}
+
+/// After a provisioning run that didn't make the tenant ready, or a command that only ran on its
+/// database: forget the registration it made, if it never became ready and nothing else uses it,
+/// so requests register the tenant afresh.
+fn forget_run(
+    connections: &TenantConnections,
+    tenant: &TenantEntry,
+    config: &crate::TenancyConfig,
+    generation: u64,
+) {
+    let registered = crate::connections::registered_name(
+        tenant.connection_name(),
+        config,
+        crate::connections::Purpose::Provisioning,
+    );
+    connections.forget_unready(&registered, generation);
 }
 
 /// Whether tenants get their own MySQL user: the setting is on and tenants are on MySQL.
@@ -827,13 +978,20 @@ pub(crate) async fn mark_existing_ready(tenant: &TenantEntry) -> laravel::Result
         (Ok(()), Some(generation)) => {
             let (identity, maintenance) =
                 now.map_or((None, None), |now| (now.identity, now.maintenance));
-            connections.mark_ready(tenant.connection_name(), generation, identity, maintenance);
+            finished(
+                &connections,
+                tenant,
+                &config,
+                generation,
+                identity.as_ref(),
+                maintenance,
+            );
             Ok(format!("marked {database} ready"))
         }
         (Ok(()), None) => Ok(format!("marked {database} ready")),
         (Err(error), generation) => {
             if let Some(generation) = generation {
-                connections.forget_unready(tenant.connection_name(), generation);
+                forget_run(&connections, tenant, &config, generation);
             }
             Err(error)
         }
@@ -889,7 +1047,7 @@ where
     if let Some(generation) = generation {
         let connections: Arc<TenantConnections> =
             laravel::resolve::<TenantConnections>().await?.into();
-        connections.forget_unready(tenant.connection_name(), generation);
+        forget_run(&connections, tenant, &config, generation);
     }
     result
 }
@@ -959,7 +1117,7 @@ pub(crate) async fn record_identity(
     if let Some(generation) = generation {
         let connections: Arc<TenantConnections> =
             laravel::resolve::<TenantConnections>().await?.into();
-        connections.forget_unready(tenant.connection_name(), generation);
+        forget_run(&connections, tenant, &config, generation);
     }
     result?;
     let adopted = adopted.ok_or_else(|| laravel::Error::msg("the marker wasn't read"))?;
@@ -1038,10 +1196,10 @@ async fn adoption(
     // No identity this package could have made. Refuse a marker that carries something else,
     // the empty string included; give one that carries nothing (NULL, or no column) a new one.
     let driver = connection.driver();
-    let has_marker = table_exists(connection, driver, TABLE).await?;
+    let has_marker = table_exists(connection, driver, marker_table(driver)).await?;
     if has_marker && has_column(connection, "identity").await? {
         let raw = connection
-            .query("SELECT identity FROM tenant_provisioning WHERE id = 1")
+            .query(select_marker(driver, Column::Identity))
             .scalar::<Option<String>>()
             .await?
             .flatten();
@@ -1124,14 +1282,36 @@ pub(crate) async fn drop_database(
     // again before the drop is forgotten again after it, so later requests find the database
     // missing and get `TenantNotReady`.
     let connections: Arc<TenantConnections> = laravel::resolve::<TenantConnections>().await?.into();
+    let admin = crate::connections::admin_connection_name(connection);
     connections.forget(connection);
-    let dropped = if manager.exists(&database).await? {
-        manager.drop(&database).await?;
-        true
+    connections.forget(&admin);
+    // Per-tenant PostgreSQL roles: the admin may end their sessions only while it holds their
+    // privileges, granted here under the tenant's lock and gone with the roles.
+    let roles = if crate::postgres_roles::enabled(&config) {
+        Box::pin(crate::postgres_roles::before_drop(key)).await?
     } else {
-        false
+        None
+    };
+    let dropped = async {
+        Ok::<_, laravel::Error>(if manager.exists(&database).await? {
+            manager.drop(&database).await?;
+            true
+        } else {
+            false
+        })
+    }
+    .await;
+    let dropped = match dropped {
+        Ok(dropped) => dropped,
+        Err(error) => {
+            if let Some(roles) = roles {
+                let _ = Box::pin(roles.finish(false)).await;
+            }
+            return Err(error);
+        }
     };
     connections.forget(connection);
+    connections.forget(&admin);
     // The account and its grants go whether or not its password still decrypts. A failure here
     // is reported, not returned: the database is gone, and the rest still has to happen.
     let mysql_user_left = if uses_mysql_users(&config)? {
@@ -1142,6 +1322,19 @@ pub(crate) async fn drop_database(
                     target: "laravel_rust_tenancy",
                     tenant = %key,
                     "the tenant's MySQL account wasn't dropped: {error}"
+                );
+                Some(error.to_string())
+            }
+        }
+    } else if let Some(roles) = roles {
+        // After the database: its grants went with it, so the roles can be dropped.
+        match Box::pin(roles.finish(true)).await {
+            Ok(()) => None,
+            Err(error) => {
+                tracing::error!(
+                    target: "laravel_rust_tenancy",
+                    tenant = %key,
+                    "the tenant's PostgreSQL roles weren't dropped: {error}"
                 );
                 Some(error.to_string())
             }

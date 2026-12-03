@@ -183,7 +183,7 @@ impl TenantConnections {
             return Err(TenancyError::TenantIsCentral { database }.into_error());
         }
         let target = Target::new(driver, &database, config)?;
-        let credentials = Box::pin(credentials_for(driver, key, config)).await?;
+        let credentials = Box::pin(credentials_for(driver, key, config, purpose)).await?;
         let tenant = tenant_config(template, &target, config, credentials.as_ref())?;
         let Checked {
             identity,
@@ -611,18 +611,46 @@ impl Target {
     }
 }
 
-/// With per-tenant MySQL users, the tenant's own user, which it logs in as or not at all;
-/// otherwise `None`, and it logs in as the template's user.
+/// With per-tenant MySQL users, the tenant's own user, which it logs in as or not at all. With
+/// per-tenant PostgreSQL roles, a request's connection logs in as the tenant's login role, or
+/// not at all, and provisioning's (an [admin registration](admin_connection_name)) as the
+/// template's role. Otherwise `None`, and it logs in as the template's user.
 async fn credentials_for(
     driver: Driver,
     key: &TenantKey,
     config: &TenancyConfig,
+    purpose: Purpose,
 ) -> laravel::Result<Option<crate::mysql_users::Credentials>> {
     if driver == Driver::MySql && crate::mysql_users::enabled(config) {
         Ok(Some(crate::mysql_users::require(key).await?))
+    } else if driver == Driver::Postgres
+        && purpose == Purpose::Request
+        && crate::postgres_roles::enabled(config)
+    {
+        Ok(Some(crate::postgres_roles::require(key).await?))
     } else {
         Ok(None)
     }
+}
+
+/// The suffix of an admin registration's connection name.
+const ADMIN_SUFFIX: &str = "__admin";
+
+/// The connection name `name`, a tenant's, is registered under for `purpose`. With per-tenant
+/// PostgreSQL roles, provisioning (migrations, the marker, maintenance) runs on a connection of
+/// its own that logs in as the template's role, the admin account, never shared with requests,
+/// which log in as the tenant's role under `name`.
+pub(crate) fn registered_name(name: &str, config: &TenancyConfig, purpose: Purpose) -> String {
+    if purpose == Purpose::Provisioning && crate::postgres_roles::enabled(config) {
+        admin_connection_name(name)
+    } else {
+        name.to_owned()
+    }
+}
+
+/// The admin registration's name for the tenant connection `name`.
+pub(crate) fn admin_connection_name(name: &str) -> String {
+    format!("{name}{ADMIN_SUFFIX}")
 }
 
 /// What a new registration learnt from the tenant's marker.
@@ -1006,7 +1034,13 @@ fn tenant_config(
             })
         }
         #[cfg(feature = "postgres")]
-        (_, Source::Postgres(options)) => Source::Postgres(options.database(database)),
+        (_, Source::Postgres(options)) => Source::Postgres(match credentials {
+            Some(credentials) => options
+                .database(database)
+                .username(&credentials.username)
+                .password(&credentials.password),
+            None => options.database(database),
+        }),
         #[cfg(feature = "mysql")]
         (_, Source::MySql(options)) => Source::MySql(match credentials {
             Some(credentials) => options
@@ -1052,6 +1086,42 @@ pub(crate) fn mysql_login_options(
             .password(&credentials.password)),
         _ => Err(unsupported(&config, "it isn't a MySQL connection")),
     }
+}
+
+/// How to log in to `database` on its own, outside every pool: the template connection's
+/// settings with the database swapped, and with `credentials` the role and password too. For
+/// the admin account's statements inside a tenant database, and for checking a tenant role's
+/// password.
+#[cfg(feature = "postgres")]
+pub(crate) fn postgres_login_options(
+    database: &str,
+    credentials: Option<&crate::mysql_users::Credentials>,
+) -> laravel::Result<laravel::db::sqlx::postgres::PgConnectOptions> {
+    let config = with_config(Clone::clone)?;
+    let template = laravel::db::manager()
+        .configuration(&config.template_connection)
+        .map_err(|_| unsupported(&config, "it isn't defined"))?;
+    let options = match template.source {
+        Source::Url(url) if url.starts_with("postgres:") || url.starts_with("postgresql:") => {
+            let url =
+                with_database(&url, database).map_err(|reason| unsupported(&config, reason))?;
+            let url = match credentials {
+                Some(credentials) => with_credentials(&url, credentials)
+                    .map_err(|reason| unsupported(&config, reason))?,
+                None => url,
+            };
+            url.parse::<laravel::db::sqlx::postgres::PgConnectOptions>()
+                .map_err(|_| unsupported(&config, "its URL can't be parsed"))?
+        }
+        Source::Postgres(options) => options.database(database),
+        _ => return Err(unsupported(&config, "it isn't a PostgreSQL connection")),
+    };
+    Ok(match credentials {
+        Some(credentials) => options
+            .username(&credentials.username)
+            .password(&credentials.password),
+        None => options,
+    })
 }
 
 /// `url` with its user and password replaced by `credentials`'. The user name is letters, digits

@@ -92,6 +92,16 @@ impl ServiceProvider for TenancyServiceProvider {
             .clone()
             .unwrap_or_else(|| app.config().database.default.clone());
         crate::driver::check_drivers(&manager, &central, &tenancy)?;
+        // Per-tenant PostgreSQL roles need PostgreSQL 16 and a template role with CREATEROLE:
+        // asked once, here, so an application that can't use them doesn't start.
+        #[cfg(feature = "postgres")]
+        if tenancy.tenant_database_users
+            && tenancy.mode == Mode::Database
+            && let Ok(template) = manager.connection(&tenancy.template_connection)
+            && template.driver() == laravel::db::Driver::Postgres
+        {
+            crate::postgres_roles::check_server(&template).await?;
+        }
         match tenancy.mode {
             Mode::SingleDatabase => {
                 manager.before_executing(|query| {

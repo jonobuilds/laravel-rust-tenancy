@@ -466,6 +466,16 @@ pub enum TenancyError {
         reason: String,
     },
 
+    /// A problem with [per-tenant PostgreSQL roles](crate::postgres_roles): the server is older
+    /// than PostgreSQL 16, the template's role lacks `CREATEROLE`, a tenant has no role yet, its
+    /// password can't be decrypted, a role statement failed, or a tenant database isn't owned
+    /// by the template's role.
+    #[error("PostgreSQL tenant roles: {reason}")]
+    PostgresTenantRoles {
+        /// What's wrong.
+        reason: String,
+    },
+
     /// [`urls`](crate::urls) can't work out the tenant's host: its primary domain is empty, a
     /// central domain or not a host name, or no domain is configured.
     #[error("can't build a URL for tenant `{key}`: {reason}")]
@@ -712,6 +722,7 @@ impl TenancyError {
             | Self::DatabaseIdentityMismatch { .. }
             | Self::OutsideTenantStorage { .. }
             | Self::MySqlTenantUsers { .. }
+            | Self::PostgresTenantRoles { .. }
             | Self::TenantUrlUnavailable { .. }
             | Self::TenantUrlNotSignable { .. }
             | Self::TenantStorageMismatch { .. }

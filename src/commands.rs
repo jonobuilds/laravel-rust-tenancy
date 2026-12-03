@@ -598,21 +598,37 @@ async fn fresh(tenant: &TenantEntry, tenants: &Tenants) -> laravel::Result<Strin
     })
 }
 
-/// Per-tenant MySQL users (`mysql_tenant_users`): create a user for each selected tenant that has
-/// none (tenants provisioned before the setting was on), or with `--rotate` give each user a new
-/// password. After a rotation the previous password keeps working, so connections other
-/// processes open meanwhile still log in, until `--discard-old` stops it.
+/// Per-tenant database accounts (`tenant_database_users`, or `mysql_tenant_users` on MySQL):
+/// create them for each selected tenant that has none (tenants provisioned before the setting
+/// was on), or with `--rotate` give each a new password. After a rotation the previous password
+/// keeps working, so connections other processes open meanwhile still log in, until
+/// `--discard-old` stops it.
+///
+/// On MySQL that's a user per tenant, with `RETAIN CURRENT PASSWORD`. On PostgreSQL it's a group
+/// role and two login roles per tenant: `--rotate` gives the idle login role a new password and
+/// switches the tenant to it, and `--discard-old` gives the previous one a password nothing
+/// stores and ends its sessions. Creating also grants the tenant's role what its database
+/// already holds, and is safe to run again. When a tenant's stored password no longer logs in
+/// (its role changed its own password), `--rotate` repairs it without the old one, and it resets
+/// any settings the tenant's roles gave themselves.
+///
+/// Without `--rotate` or `--discard-old` on PostgreSQL it first revokes `PUBLIC`'s `CONNECT` on
+/// the central database when the admin account owns it (`--dry-run` shows it); when another
+/// role owns it, it prints the statement for that owner to run.
 #[derive(Debug, clap::Parser)]
 #[command(name = "tenants:db-users")]
 pub struct TenantDatabaseUsers {
     #[command(flatten)]
     selection: Selection,
-    /// Give each user a new password, keeping the previous one working.
+    /// Give each account a new password, keeping the previous one working.
     #[arg(long)]
     rotate: bool,
-    /// Stop each user's previous password working.
+    /// Stop each account's previous password working.
     #[arg(long, conflicts_with = "rotate")]
     discard_old: bool,
+    /// Say what would be done for each tenant, and change nothing.
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[command]
@@ -620,48 +636,153 @@ impl TenantDatabaseUsers {
     async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
         require_database_mode("tenants:db-users")?;
         let config = with_config(Clone::clone)?;
-        if !crate::provisioning::uses_mysql_users(&config)? {
-            console.error("`mysql_tenant_users` is off, or tenants aren't on MySQL.");
+        let postgres = crate::postgres_roles::enabled(&config);
+        if !postgres && !crate::provisioning::uses_mysql_users(&config)? {
+            console
+                .error("`tenant_database_users` is off, or tenants aren't on MySQL or PostgreSQL.");
             return Ok(1);
         }
         let connections: Arc<crate::connections::TenantConnections> =
             laravel::resolve::<crate::connections::TenantConnections>()
                 .await?
                 .into();
+        if postgres && !self.rotate && !self.discard_old {
+            Box::pin(self.close_central(console)).await?;
+        }
         let mut targets = Targets::new(&tenants, &self.selection)?;
         let mut summary = Summary::default();
         while let Some(chunk) = targets.next_chunk().await? {
             for tenant in chunk {
                 let key = tenant.key();
-                let result = if self.rotate {
-                    Box::pin(crate::mysql_users::rotate(key))
-                        .await
-                        .map(|()| "rotated its password".to_owned())
-                } else if self.discard_old {
-                    Box::pin(crate::mysql_users::discard_old(key))
-                        .await
-                        .map(|()| "discarded its previous password".to_owned())
+                let result = if self.dry_run {
+                    self.planned(key, postgres).await
+                } else if postgres {
+                    self.postgres(key).await
                 } else {
-                    match database_name(key) {
-                        Ok(database) => Box::pin(crate::mysql_users::create(key, &database))
-                            .await
-                            .map(|made| {
-                                if made {
-                                    "created its user"
-                                } else {
-                                    "has a user"
-                                }
-                                .to_owned()
-                            }),
-                        Err(error) => Err(error),
-                    }
+                    self.mysql(key).await
                 };
-                // Register it afresh in this process, with the current password.
-                connections.forget(tenant.connection_name());
+                if !self.dry_run {
+                    // Register it afresh in this process, with the current password.
+                    connections.forget(tenant.connection_name());
+                    connections.forget(&crate::connections::admin_connection_name(
+                        tenant.connection_name(),
+                    ));
+                }
                 summary.record(console, key, result);
             }
         }
-        Ok(summary.finish(console, "Checked"))
+        Ok(summary.finish(
+            console,
+            if self.dry_run {
+                "Would check"
+            } else {
+                "Checked"
+            },
+        ))
+    }
+}
+
+impl TenantDatabaseUsers {
+    /// The setup step on PostgreSQL: when `PUBLIC` may connect to the central database, revoke
+    /// that if the admin account owns it, or else say what its owner should run.
+    async fn close_central(&self, console: &mut Console) -> laravel::Result<()> {
+        let Some(central) = crate::postgres_roles::central_connect().await? else {
+            return Ok(());
+        };
+        if !central.owned() {
+            console.warn(format!(
+                "Tenant roles can connect to the central database {}: it is owned by `{}`, not \
+                 the admin account `{}`, so as `{}` or a superuser run: {};",
+                central.database,
+                central.owner,
+                central.admin,
+                central.owner,
+                central.statement()
+            ));
+        } else if self.dry_run {
+            console.info(format!(
+                "Would revoke CONNECT on the central database {} from PUBLIC: {};",
+                central.database,
+                central.statement()
+            ));
+        } else {
+            crate::postgres_roles::revoke_central_connect(&central).await?;
+            console.success(format!(
+                "Revoked CONNECT on the central database {} from PUBLIC.",
+                central.database
+            ));
+        }
+        Ok(())
+    }
+
+    async fn mysql(&self, key: &TenantKey) -> laravel::Result<String> {
+        if self.rotate {
+            Box::pin(crate::mysql_users::rotate(key))
+                .await
+                .map(|()| "rotated its password".to_owned())
+        } else if self.discard_old {
+            Box::pin(crate::mysql_users::discard_old(key))
+                .await
+                .map(|()| "discarded its previous password".to_owned())
+        } else {
+            let database = database_name(key)?;
+            Box::pin(crate::mysql_users::create(key, &database))
+                .await
+                .map(|made| {
+                    if made {
+                        "created its user"
+                    } else {
+                        "has a user"
+                    }
+                    .to_owned()
+                })
+        }
+    }
+
+    async fn postgres(&self, key: &TenantKey) -> laravel::Result<String> {
+        if self.rotate {
+            Box::pin(crate::postgres_roles::rotate(key)).await
+        } else if self.discard_old {
+            Box::pin(crate::postgres_roles::discard_old(key)).await
+        } else {
+            let database = database_name(key)?;
+            let made = Box::pin(crate::postgres_roles::create(key, &database)).await?;
+            if !made {
+                // Grants on what its database holds now, for a tenant that already had roles.
+                Box::pin(crate::postgres_roles::grant(key, &database)).await?;
+            }
+            Ok(if made {
+                "created its roles and granted them its database"
+            } else {
+                "has roles; granted them what its database holds"
+            }
+            .to_owned())
+        }
+    }
+
+    async fn planned(&self, key: &TenantKey, postgres: bool) -> laravel::Result<String> {
+        let has = if postgres {
+            crate::postgres_roles::listed()
+                .await?
+                .iter()
+                .any(|(stored, _)| stored == key.as_str())
+        } else {
+            crate::mysql_users::listed()
+                .await?
+                .iter()
+                .any(|(stored, _)| stored == key.as_str())
+        };
+        let account = if postgres { "roles" } else { "user" };
+        Ok(match (has, self.rotate, self.discard_old) {
+            (false, false, false) => format!("would create its {account}"),
+            (false, _, _) => format!("has no {account}: would fail"),
+            (true, true, _) => "would rotate its password".to_owned(),
+            (true, _, true) => "would discard its previous password".to_owned(),
+            (true, false, false) if postgres => {
+                "has roles: would grant them what its database holds".to_owned()
+            }
+            (true, false, false) => "has a user: nothing to do".to_owned(),
+        })
     }
 }
 
@@ -883,10 +1004,23 @@ impl DropTenantDatabase {
 /// connections log in as is a superuser, has `CREATEDB` or `CREATEROLE`, or owns the central
 /// database: see the PostgreSQL database page, "What a tenant connection's role can do".
 ///
-/// It exits with status 1 if any table isn't in `shared_tables` or any orphan is found.
+/// With per-tenant PostgreSQL roles (`tenant_database_users`) it also checks each tenant's
+/// stored credential logs in, that its role can read its tables and owns nothing, and that no
+/// tenant role carries settings it gave itself (`ALTER ROLE CURRENT_USER SET`); it lists roles
+/// left behind and any membership the admin account still holds in a tenant role (left by a
+/// crash; `--revoke-admin-memberships` removes them); and it warns, without failing, about every
+/// database a tenant role can connect to besides its own, the central database included.
+///
+/// It exits with status 1 if any table isn't in `shared_tables`, any orphan is found, or any of
+/// the tenant-role problems above (other than the warnings) is.
 #[derive(Debug, clap::Parser)]
 #[command(name = "tenants:doctor")]
-pub struct Doctor;
+pub struct Doctor {
+    /// With per-tenant PostgreSQL roles: revoke every membership the admin account holds in a
+    /// tenant role, which only a crash between granting and revoking one leaves.
+    #[arg(long)]
+    revoke_admin_memberships: bool,
+}
 
 #[command]
 impl Doctor {
@@ -964,7 +1098,7 @@ impl Doctor {
         }
 
         if with_config(|config| config.mode == crate::Mode::Database)? {
-            failed |= Box::pin(report_orphans(console)).await?;
+            failed |= Box::pin(report_orphans(console, self.revoke_admin_memberships)).await?;
             // A warning, not a failure, in 0.1.0-beta.6.
             #[cfg(feature = "postgres")]
             if let Some(warning) =
@@ -979,7 +1113,7 @@ impl Doctor {
 
 /// In database-per-tenant mode: list databases under the tenant prefix whose key has no tenant.
 /// Returns whether any was found.
-async fn report_orphans(console: &mut Console) -> laravel::Result<bool> {
+async fn report_orphans(console: &mut Console, revoke_memberships: bool) -> laravel::Result<bool> {
     let tenants = match laravel::container::resolve::<Tenants>().await {
         Ok(tenants) => tenants,
         Err(error) => {
@@ -994,7 +1128,9 @@ async fn report_orphans(console: &mut Console) -> laravel::Result<bool> {
     let mut orphans = Vec::new();
     let mut unrecorded = Vec::new();
     let mut credentials = Vec::new();
-    let check_credentials = with_config(crate::provisioning::uses_mysql_users)??;
+    let mut privileges = Vec::new();
+    let postgres = with_config(crate::postgres_roles::enabled)?;
+    let check_credentials = postgres || with_config(crate::provisioning::uses_mysql_users)??;
     for database in manager.prefixed_databases().await? {
         let rest = database.get(prefix.len()..).unwrap_or_default();
         let (key, owned) = match TenantKey::parse(rest) {
@@ -1005,12 +1141,22 @@ async fn report_orphans(console: &mut Console) -> laravel::Result<bool> {
                 }) {
                     unrecorded.push([database.clone(), key.to_string()]);
                 }
-                if tenant.is_some()
-                    && check_credentials
-                    && let Some(problem) =
+                if tenant.is_some() && check_credentials {
+                    let problem = if postgres {
+                        Box::pin(crate::postgres_roles::credential_problem(&key, &database)).await
+                    } else {
                         Box::pin(crate::mysql_users::credential_problem(&key, &database)).await
-                {
-                    credentials.push([key.to_string(), problem]);
+                    };
+                    if let Some(problem) = problem {
+                        credentials.push([key.to_string(), problem]);
+                    }
+                    if postgres
+                        && let Some(problem) =
+                            Box::pin(crate::postgres_roles::privilege_problem(&key, &database))
+                                .await
+                    {
+                        privileges.push([key.to_string(), problem]);
+                    }
                 }
                 (key.to_string(), tenant.is_some())
             }
@@ -1029,8 +1175,15 @@ async fn report_orphans(console: &mut Console) -> laravel::Result<bool> {
     }
 
     let mut failed = report_unrecorded(console, unrecorded);
-    failed |= report_credentials(console, credentials);
+    failed |= report_credentials(console, credentials, postgres);
+    failed |= report_privileges(console, privileges);
     failed |= Box::pin(report_leftover_mysql_users(console, &manager)).await?;
+    if postgres {
+        failed |= Box::pin(report_leftover_roles(console, &manager)).await?;
+        failed |= Box::pin(report_admin_memberships(console, revoke_memberships)).await?;
+        failed |= Box::pin(report_role_settings(console)).await?;
+        Box::pin(report_connectable_databases(console)).await?;
+    }
     if orphans.is_empty() {
         console.success(format!("No orphaned database under the prefix `{prefix}`."));
         return Ok(failed);
@@ -1044,15 +1197,17 @@ async fn report_orphans(console: &mut Console) -> laravel::Result<bool> {
 }
 
 /// With per-tenant MySQL users: list tenants whose MySQL credential is missing or empty, or
-/// whose account accepts an empty password. Returns whether any was found.
-fn report_credentials(console: &mut Console, problems: Vec<[String; 2]>) -> bool {
+/// whose account accepts an empty password. With per-tenant PostgreSQL roles (`postgres`): list
+/// tenants without roles, or whose stored password can't be read or doesn't log in. Returns
+/// whether any was found.
+fn report_credentials(console: &mut Console, problems: Vec<[String; 2]>, postgres: bool) -> bool {
     if problems.is_empty() {
         return false;
     }
     let count = problems.len();
     let rows = problems.into_iter().map(|[key, problem]| {
-        let advice = if problem.starts_with("no MySQL user") {
-            format!("`tenants:db-users --tenant={key}` creates one")
+        let advice = if problem.starts_with("no MySQL user") || problem.starts_with("no PostgreSQL role") {
+            format!("`tenants:db-users --tenant={key}` creates one; until then its requests are refused")
         } else if problem.starts_with("its stored credentials can't be read") {
             "restore the application key they were encrypted with (`APP_PREVIOUS_KEYS`), then check again".to_owned()
         } else {
@@ -1062,11 +1217,180 @@ fn report_credentials(console: &mut Console, problems: Vec<[String; 2]>) -> bool
         };
         [key, problem, advice]
     });
-    console.table(["Tenant", "MySQL credential", "Advice"], rows);
+    if postgres {
+        console.table(["Tenant", "PostgreSQL role", "Advice"], rows);
+        console.error(format!(
+            "{count} tenant(s) have no PostgreSQL role, or a stored password that doesn't log in."
+        ));
+    } else {
+        console.table(["Tenant", "MySQL credential", "Advice"], rows);
+        console.error(format!(
+            "{count} tenant(s) have an empty or missing MySQL credential."
+        ));
+    }
+    true
+}
+
+/// With per-tenant PostgreSQL roles: list tenants whose role can't read a table in their
+/// database, or owns something there. Returns whether any was found.
+fn report_privileges(console: &mut Console, problems: Vec<[String; 2]>) -> bool {
+    if problems.is_empty() {
+        return false;
+    }
+    let count = problems.len();
+    let rows = problems.into_iter().map(|[key, problem]| {
+        [
+            key.clone(),
+            problem,
+            format!(
+                "`tenants:db-users --tenant={key}` grants on what its database holds; an object the role owns was made by tenant code before the roles existed: reassign it to the admin account"
+            ),
+        ]
+    });
+    console.table(["Tenant", "Tenant role's privileges", "Advice"], rows);
     console.error(format!(
-        "{count} tenant(s) have an empty or missing MySQL credential."
+        "{count} tenant(s) have a role that can't use their tables, or owns objects."
     ));
     true
+}
+
+/// With per-tenant PostgreSQL roles: list credentials rows whose database is gone, and roles
+/// under the prefix that no row names: what a deprovisioning couldn't drop. Returns whether any
+/// was found.
+async fn report_leftover_roles(
+    console: &mut Console,
+    manager: &AnyDatabaseManager,
+) -> laravel::Result<bool> {
+    let mut left = Vec::new();
+    let mut stored = Vec::new();
+    for (key, login) in crate::postgres_roles::listed().await? {
+        let gone = match TenantKey::parse(&key) {
+            Ok(parsed) => !manager.exists(&database_name(&parsed)?).await?,
+            Err(_) => true,
+        };
+        if gone {
+            left.push([
+                login.clone(),
+                key.clone(),
+                format!(
+                    "its database is gone: drop the roles with `tenants:drop-database --tenant={key} --force` (add `--orphan` if no tenant has the key)"
+                ),
+            ]);
+        }
+        stored.push(login);
+    }
+    for role in crate::postgres_roles::leftover_roles(&stored).await? {
+        left.push([
+            role,
+            String::new(),
+            "no stored credential names it: if no tenant uses it, `DROP OWNED BY` it in any database it has privileges in, then `DROP ROLE` it".to_owned(),
+        ]);
+    }
+    if left.is_empty() {
+        return Ok(false);
+    }
+    let count = left.len();
+    console.table(["Leftover PostgreSQL role", "Tenant", "Advice"], left);
+    console.error(format!(
+        "{count} PostgreSQL role(s) outlived their tenant database."
+    ));
+    Ok(true)
+}
+
+/// With per-tenant PostgreSQL roles: list the admin account's memberships in tenant roles, and
+/// with `revoke` revoke them. Returns whether any is left.
+async fn report_admin_memberships(console: &mut Console, revoke: bool) -> laravel::Result<bool> {
+    let held = crate::postgres_roles::admin_memberships().await?;
+    if held.is_empty() {
+        return Ok(false);
+    }
+    if revoke {
+        crate::postgres_roles::revoke_admin_memberships(&held).await?;
+        console.success(format!(
+            "Revoked the admin account's membership in {} tenant role(s): {}.",
+            held.len(),
+            held.join(", ")
+        ));
+        return Ok(false);
+    }
+    let count = held.len();
+    let rows = held.into_iter().map(|role| {
+        [
+            role,
+            "left by a process that stopped between granting and revoking it: `tenants:doctor --revoke-admin-memberships` revokes it, as does the next `--discard-old` or `--rotate` on the tenant".to_owned(),
+        ]
+    });
+    console.table(
+        ["Tenant role the admin account is a member of", "Advice"],
+        rows,
+    );
+    console.error(format!(
+        "The admin account holds the privileges of {count} tenant role(s)."
+    ));
+    Ok(true)
+}
+
+/// With per-tenant PostgreSQL roles: list settings tenant roles gave themselves. Returns whether
+/// any was found.
+async fn report_role_settings(console: &mut Console) -> laravel::Result<bool> {
+    let found = crate::postgres_roles::role_settings().await?;
+    if found.is_empty() {
+        return Ok(false);
+    }
+    let count = found.len();
+    let rows = found.into_iter().map(|(role, scope, settings)| {
+        [
+            role,
+            scope,
+            settings,
+            "set from inside the tenant (`ALTER ROLE CURRENT_USER SET`): `tenants:db-users --rotate --tenant=KEY` resets both its login roles".to_owned(),
+        ]
+    });
+    console.table(["Tenant role", "In", "Its own settings", "Advice"], rows);
+    console.error(format!("{count} tenant role setting(s) found."));
+    Ok(true)
+}
+
+/// With per-tenant PostgreSQL roles: warn about every database a tenant login role can connect
+/// to besides its own. A warning, not a failure: revoking `PUBLIC`'s `CONNECT` on `postgres` and
+/// `template1` is recommended, not required.
+async fn report_connectable_databases(console: &mut Console) -> laravel::Result<()> {
+    let found = crate::postgres_roles::connectable_databases().await?;
+    let central = crate::postgres_roles::central_connect().await?;
+    if found.is_empty() {
+        console.success("No tenant role can connect to a database other than its own.");
+        return Ok(());
+    }
+    let rows = found.into_iter().map(|(database, who)| {
+        let advice = if let Some(central) = central.as_ref().filter(|central| central.database == database && who == "PUBLIC") {
+            if central.owned() {
+                "the central database, which the admin account owns: `tenants:db-users` revokes PUBLIC's CONNECT on it".to_owned()
+            } else {
+                format!(
+                    "the central database, owned by `{}`, not the admin account `{}`: as `{}` or a superuser, `{}`",
+                    central.owner,
+                    central.admin,
+                    central.owner,
+                    central.statement()
+                )
+            }
+        } else if who == "PUBLIC" {
+            format!(
+                "every role, tenant roles included, may connect: as its owner or a superuser, `REVOKE CONNECT ON DATABASE \"{database}\" FROM PUBLIC` (see the PostgreSQL database page first: other applications and tools may rely on it)"
+            )
+        } else {
+            format!("granted to a tenant role that isn't this database's: `REVOKE CONNECT ON DATABASE \"{database}\" FROM \"{who}\"`")
+        };
+        [database, who, advice]
+    });
+    console.table(
+        ["Database a tenant role can connect to", "Through", "Advice"],
+        rows,
+    );
+    console.warn(
+        "Warning: tenant roles can connect to these databases. They can't create anything in them on PostgreSQL 15 or later, but they can read what PUBLIC may read. A dedicated server for tenants avoids the question.",
+    );
+    Ok(())
 }
 
 /// With per-tenant MySQL users: list credentials rows whose tenant database is gone, the

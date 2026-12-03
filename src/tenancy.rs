@@ -249,9 +249,12 @@ async fn tenant_connection<T: Tenant>(
         return Ok(None);
     }
 
-    let name = tenant.connection_name();
-    if laravel::config().database.connections.contains_key(&name) {
-        return Err(TenancyError::ConnectionNameTaken { name }.into_error());
+    let base = tenant.connection_name();
+    let name = crate::connections::registered_name(&base, &config, purpose);
+    for name in [&base, &name] {
+        if laravel::config().database.connections.contains_key(name) {
+            return Err(TenancyError::ConnectionNameTaken { name: name.clone() }.into_error());
+        }
     }
     let connections: Arc<TenantConnections> = laravel::resolve::<TenantConnections>().await?.into();
     // Boxed: first registration runs a query, and its future is large.

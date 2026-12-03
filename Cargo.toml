@@ -1,6 +1,6 @@
 [package]
 name = "laravel-rust-tenancy"
-version = "0.1.0-beta.6"
+version = "0.1.0-beta.7"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -24,9 +24,10 @@ all-features = true
 
 [features]
 default = ["postgres"]
-## PostgreSQL support: `PostgresDatabaseManager`, the migrator's advisory lock, and the PostgreSQL
-## SQL dialect for the query guards.
-postgres = ["laravel/database-postgres"]
+## PostgreSQL support: `PostgresDatabaseManager`, the migrator's advisory lock, the PostgreSQL
+## SQL dialect for the query guards, and per-tenant runtime roles (`tenant_database_users`), whose
+## SCRAM-SHA-256 password verifiers need `sha2`, `hmac` and `pbkdf2`.
+postgres = ["laravel/database-postgres", "dep:sha2", "dep:hmac", "dep:pbkdf2"]
 ## MySQL support: `MySqlDatabaseManager`, the migrator's `GET_LOCK` lock, and the MySQL SQL dialect.
 mysql = ["laravel/database-mysql"]
 ## SQLite support: `SqliteDatabaseManager` (one file per tenant in a directory), the migrator's
@@ -54,6 +55,11 @@ futures-util = { version = "0.3", optional = true }
 # Same range as laravel-rust 0.1.5 (`tokio = "1"`), so both resolve to one tokio. Only the
 # task-local scope and `time::sleep` (retrying a drop) are used directly.
 tokio = { version = "1", features = ["rt", "time"] }
+# SCRAM-SHA-256 verifiers for PostgreSQL runtime roles, computed here so a password never appears
+# in a statement. The same `sha2` and `hmac` releases laravel-rust 0.1.5 already uses.
+sha2 = { version = "0.11", optional = true, default-features = false }
+hmac = { version = "0.13", optional = true, default-features = false }
+pbkdf2 = { version = "0.13", optional = true, default-features = false, features = ["hmac"] }
 
 [dev-dependencies]
 futures-util = "0.3"

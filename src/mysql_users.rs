@@ -63,7 +63,8 @@ impl std::fmt::Debug for Credentials {
 
 /// Whether tenant connections use their own MySQL user.
 pub(crate) fn enabled(config: &TenancyConfig) -> bool {
-    config.mysql_tenant_users && config.mode == crate::Mode::Database
+    (config.mysql_tenant_users || config.tenant_database_users)
+        && config.mode == crate::Mode::Database
 }
 
 /// Fail unless the settings can work: MySQL tenant connections, a valid prefix and host.

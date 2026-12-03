@@ -5,16 +5,16 @@ Enable the `mysql` feature, and the framework's MySQL driver:
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.1.5", default-features = false, features = ["database-mysql"] }
-laravel-rust-tenancy = { version = "0.1.0-beta.6", default-features = false, features = ["mysql"] }
+laravel-rust-tenancy = { version = "0.1.0-beta.7", default-features = false, features = ["mysql"] }
 ```
 
 CI tests MySQL 8.4. **MariaDB isn't supported**: it shares the driver but not all of MySQL's SQL. The application refuses to boot on a `mariadb://` connection, and a MariaDB server behind a `mysql://` URL is refused when the package first talks to it (it asks the server's `VERSION()`).
 
-**Database per tenant on MySQL is supported with [a MySQL user per tenant](#a-mysql-user-per-tenant) (`mysql_tenant_users`), and experimental without it.** Without it, every tenant connection logs in as one user and the isolation is the application's; read [Isolation between tenants](#isolation-between-tenants).
+**Database per tenant on MySQL is supported with [a MySQL user per tenant](#a-mysql-user-per-tenant) (`tenant_database_users`, or `mysql_tenant_users`), and experimental without it.** Without it, every tenant connection logs in as one user and the isolation is the application's; read [Isolation between tenants](#isolation-between-tenants).
 
 ## A MySQL user per tenant
 
-Turn on `mysql_tenant_users`, and each tenant database gets its own MySQL user, granted that database and nothing else. The tenant's connection logs in as it, so **the server itself refuses any other database**, the central one included, whatever the SQL: a qualified name, `USE`, a view, a stored routine, `information_schema` (which lists only the databases a user can see). This is what makes MySQL database-per-tenant mode supported.
+Turn on `tenant_database_users` (or `mysql_tenant_users`, its name before 0.1.0-beta.7, which still works on MySQL), and each tenant database gets its own MySQL user, granted that database and nothing else. The tenant's connection logs in as it, so **the server itself refuses any other database**, the central one included, whatever the SQL: a qualified name, `USE`, a view, a stored routine, `information_schema` (which lists only the databases a user can see). This is what makes MySQL database-per-tenant mode supported.
 
 ```rust no_run
 use laravel::Application;

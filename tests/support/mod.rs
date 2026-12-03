@@ -400,6 +400,13 @@ pub async fn sweep(url: &str) {
                     .await
                     .expect("dropping a leftover test database");
             }
+            // On PostgreSQL, per-tenant roles (`tenant_database_users`) a test didn't get to
+            // drop: only `tenancy_test_u…`, as the tests name them, and only once their
+            // databases are gone, so they hold nothing. A server whose test role can't create
+            // roles has none.
+            if let (Some(admin), TestDriver::Postgres) = (&admin, driver()) {
+                drop_leftover_postgres_roles(admin).await;
+            }
             if !leftovers.is_empty() {
                 let _ = writeln!(
                     std::io::stderr(),
@@ -492,6 +499,29 @@ async fn drop_listed_users(admin: &laravel::db::AnyConnection, database: &str) {
             .unprepared()
             .await;
         let _ = writeln!(std::io::stderr(), "swept leftover test MySQL user {user}");
+    }
+}
+
+/// Drop the `tenancy_test_u…` roles a run left on a PostgreSQL server, logins first.
+async fn drop_leftover_postgres_roles(admin: &laravel::db::AnyConnection) {
+    let roles = names(
+        admin,
+        "SELECT rolname::text AS name FROM pg_roles WHERE rolname LIKE 'tenancy\\_test\\_u%' \
+         ORDER BY length(rolname) DESC, rolname",
+    )
+    .await;
+    for role in &roles {
+        let _ = admin
+            .query(AssertSqlSafe(format!("DROP ROLE IF EXISTS \"{role}\"")))
+            .unprepared()
+            .await;
+    }
+    if !roles.is_empty() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "swept {} leftover test roles",
+            roles.len()
+        );
     }
 }
 

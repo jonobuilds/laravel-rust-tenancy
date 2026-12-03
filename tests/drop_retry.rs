@@ -8,8 +8,8 @@
 //!
 //! This needs a second, non-superuser PostgreSQL role that may connect to the test databases:
 //! set `TENANCY_TEST_POSTGRES_OTHER_ROLE_URL`, such as `postgres://other@127.0.0.1:5432/postgres`.
-//! Without it the test is skipped (the default test role can't create one, and CI's test role
-//! is a superuser, which terminates any session). The retry itself is unit-tested in
+//! Without it the test is skipped (the default test role can't create one, and CI doesn't set
+//! one). The retry itself is unit-tested in
 //! `src/database/postgres.rs` with an injected failure.
 
 // Tests stay async so `#[laravel::test]` runs them inside the application's context.
