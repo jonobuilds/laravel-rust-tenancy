@@ -46,6 +46,10 @@ A PostgreSQL role per tenant, so the server refuses what 0.1.0-beta.6 refused on
 
 A security fix for PostgreSQL in database-per-tenant mode, and nothing else. Still requires `laravel-rust` `=0.1.5` and Rust 1.99. See the upgrade guide (`UPGRADE.md`).
 
+### Repository
+
+- **The daily re-pin check opens a pull request when it passes.** Against a `laravel-rust` newer than the pin, with every driver passing, it opens or updates a pull request that bumps the pin, the version, the pairing tables and the CHANGELOG (saying no package code changed, with a link to the framework's release), and closes the "Framework re-pin needed" issue when merged. It never merges, tags or publishes. A failure still opens or updates the issue. `scripts/repin_bump.py` does the edits.
+
 ### Security
 
 - **PostgreSQL, database per tenant: a tenant connection could manage the server.** Affects 0.1.0-beta.1 to 0.1.0-beta.5 on PostgreSQL in database-per-tenant mode. **MySQL is not affected**: there the package already refused these statements on tenant connections, and with `mysql_tenant_users` the server refuses them too. SQLite has no server.
