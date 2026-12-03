@@ -44,7 +44,7 @@ fn configure(config: &mut Config) {
 }
 ```
 
-Tenant connections open the file with write-ahead logging, and **never in create mode**: a pool that reopens after the file is deleted fails rather than make a new, empty database.
+A tenant file is **made in write-ahead-logging (WAL) mode**, which SQLite keeps in the file, so every connection to it uses WAL, a tool's or the migrator's included, and a restored file is put back in WAL mode before anything opens it. Tenant connections open the file with write-ahead logging too, and **never in create mode**: a pool that reopens after the file is deleted fails rather than make a new, empty database.
 
 ## The path check
 

@@ -715,6 +715,15 @@ pub fn database_name(tenancy: &TenancyConfig, key: &str) -> String {
         .expect("a valid database name")
 }
 
+/// Whether the SQLite database `name` in [`sqlite_dir`] is in write-ahead-logging mode, as its
+/// file header says (format versions 2 and 2, bytes 18 and 19), whatever any connection asks.
+#[allow(dead_code, reason = "used by some test targets only")]
+pub fn sqlite_file_is_wal(name: &str) -> bool {
+    let path = sqlite_dir().join(format!("{name}.sqlite"));
+    let bytes = std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    bytes.get(18..20) == Some(&[2, 2][..])
+}
+
 /// `sql`, written for PostgreSQL, in the selected driver's dialect. Translates what the tests
 /// use and nothing more: `$N` placeholders, `BIGSERIAL PRIMARY KEY`, `TEXT` on MySQL (which
 /// can't index it), double-quoted identifiers on MySQL, `::text` casts, `current_database()`,

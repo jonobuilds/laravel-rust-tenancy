@@ -504,6 +504,14 @@ async fn claims_a_migrated_database(app: &Application, roles: bool, test: &str) 
         assert_eq!(code, 0, "{said}");
         let made = pending_on_server(url).await;
         assert_eq!(made.len(), 2, "{made:?}");
+        if driver() == TestDriver::Sqlite {
+            for name in &made {
+                assert!(
+                    support::sqlite_file_is_wal(name),
+                    "{name} isn't in WAL mode"
+                );
+            }
+        }
         let (_, listed) = run(app, "tenants:pending-list").await;
         assert!(listed.contains("2 available"), "{listed}");
         // A second top-up has nothing to do.

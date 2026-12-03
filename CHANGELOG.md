@@ -13,6 +13,7 @@ All notable changes to `laravel-rust-tenancy` are recorded here. The format foll
 
 ### Changed
 
+- **SQLite tenant files are made in WAL mode.** `SqliteDatabaseManager::create` (provisioning and pending databases) switches the new file to write-ahead logging, which SQLite keeps in the file, so a connection that asks for no journal mode uses WAL too and no tenant connection switches a busy file on its first open. `tenants:restore` puts a restored file back in WAL mode before it's moved into place (`VACUUM INTO` writes backups in rollback-journal mode). Existing tenant files are unchanged; tenant connections already open them in WAL mode, as before (`tests/drivers.rs`, a unit test in `src/backup.rs`, and a check in `tests/pending_tenants.rs`).
 - `tenants:list` shows each tenant's server, and `tenants:doctor` checks every registered server: reachable, with an accepted fingerprint, then orphans, credentials and leftover accounts on each.
 - `tenant_database_users` gains a `server` column: run `migrate` before deploying (see the upgrade guide).
 

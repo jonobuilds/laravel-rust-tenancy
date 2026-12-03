@@ -255,9 +255,13 @@ impl TenantDatabaseManager for SqliteDatabaseManager {
                 }
             })?;
 
+        // Write-ahead logging from the start: the mode is kept in the file, so every connection
+        // to it (the migrator's, a backup's, a tool's) uses it, and no tenant connection has to
+        // switch a busy file over on its first open.
         let options = SqliteConnectOptions::new()
             .filename(&path)
-            .create_if_missing(false);
+            .create_if_missing(false)
+            .journal_mode(laravel::db::sqlx::sqlite::SqliteJournalMode::Wal);
         let mut connection = SqliteConnection::connect_with(&options).await?;
         let verified = verify_file(&mut connection, &path).await;
         let closed = connection.close().await;

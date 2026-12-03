@@ -571,7 +571,7 @@ async fn restore(
             #[cfg(feature = "sqlite")]
             AnyDatabaseManager::Sqlite(sqlite) => {
                 let target = sqlite.path(&database)?;
-                sqlite_restore(file, &target)
+                sqlite_restore(file, &target).await
             }
             #[cfg_attr(
                 not(any(feature = "postgres", feature = "mysql")),
@@ -632,9 +632,11 @@ async fn restore(
     Ok(format!("restored from {}{state}", file.display()))
 }
 
-/// Copy `file` over the tenant's SQLite file, through a file beside it renamed into place.
+/// Copy `file` over the tenant's SQLite file, through a file beside it renamed into place, in
+/// write-ahead-logging mode as the package creates tenant files (`VACUUM INTO` writes a backup
+/// in rollback-journal mode).
 #[cfg(feature = "sqlite")]
-fn sqlite_restore(file: &Path, target: &Path) -> laravel::Result<()> {
+async fn sqlite_restore(file: &Path, target: &Path) -> laravel::Result<()> {
     use std::io::Read as _;
     let mut header = [0u8; 16];
     std::fs::File::open(file)
@@ -648,6 +650,20 @@ fn sqlite_restore(file: &Path, target: &Path) -> laravel::Result<()> {
     std::fs::copy(file, &partial)
         .and_then(|_| make_private(&partial))
         .map_err(|error| failure(format!("couldn't copy the backup: {error}")))?;
+    {
+        use laravel::db::sqlx::{ConnectOptions as _, Connection as _};
+        let connection = laravel::db::sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&partial)
+            .create_if_missing(false)
+            .journal_mode(laravel::db::sqlx::sqlite::SqliteJournalMode::Wal)
+            .connect()
+            .await
+            .map_err(|error| failure(format!("couldn't open the restored copy: {error}")))?;
+        connection
+            .close()
+            .await
+            .map_err(|error| failure(format!("couldn't close the restored copy: {error}")))?;
+    }
     for suffix in ["-wal", "-shm"] {
         let mut side = target.as_os_str().to_owned();
         side.push(suffix);
@@ -1019,6 +1035,53 @@ impl Drop for Invocation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A backup `VACUUM INTO` wrote is in rollback-journal mode; restored, it's in WAL mode as
+    /// a new tenant file is, before any tenant connection opens it.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_restored_sqlite_file_is_in_wal_mode() {
+        use laravel::db::sqlx::{ConnectOptions as _, Connection as _};
+
+        let dir =
+            std::env::temp_dir().join(format!("tenancy_test_restore_wal_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (source, backup, target) = (
+            dir.join("source.sqlite"),
+            dir.join("backup.sqlite"),
+            dir.join("target.sqlite"),
+        );
+        let mut connection = laravel::db::sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&source)
+            .create_if_missing(true)
+            .journal_mode(laravel::db::sqlx::sqlite::SqliteJournalMode::Wal)
+            .connect()
+            .await
+            .unwrap();
+        laravel::db::sqlx::raw_sql("CREATE TABLE notes (id INTEGER PRIMARY KEY)")
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        connection.close().await.unwrap();
+        sqlite_backup(&source, &backup).await.unwrap();
+        let versions = |path: &Path| std::fs::read(path).unwrap()[18..20].to_vec();
+        assert_eq!(
+            versions(&backup),
+            [1, 1],
+            "VACUUM INTO writes rollback-journal mode"
+        );
+
+        sqlite_restore(&backup, &target).await.unwrap();
+        assert_eq!(versions(&target), [2, 2], "restored in WAL mode");
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with("target") && name != "target.sqlite")
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn all_text(invocation: &Invocation) -> String {
         invocation

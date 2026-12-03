@@ -160,6 +160,44 @@ fn outside(error: &laravel::Error) -> bool {
     })
 }
 
+/// A tenant file is made in write-ahead-logging mode, which the file keeps: a connection that
+/// asks for no journal mode (a tool's, the migrator's) uses WAL too, and nothing is left beside it.
+#[laravel::test]
+async fn sqlite_tenant_files_are_made_in_wal_mode() {
+    use laravel::db::sqlx::{ConnectOptions as _, Connection as _};
+
+    let directory = fresh_directory("wal");
+    let manager = SqliteDatabaseManager::new(&directory).unwrap();
+    manager.create("tenancy_test_wal").await.unwrap();
+    let path = manager.path("tenancy_test_wal").unwrap();
+    let header = std::fs::read(&path).unwrap();
+    assert_eq!(
+        &header[18..20],
+        &[2, 2],
+        "the header's format versions say WAL"
+    );
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut side = path.clone().into_os_string();
+        side.push(suffix);
+        assert!(
+            !std::path::Path::new(&side).exists(),
+            "{suffix} left beside it"
+        );
+    }
+    let mut connection = laravel::db::sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&path)
+        .connect()
+        .await
+        .unwrap();
+    let mode: String = laravel::db::sqlx::query_scalar("PRAGMA journal_mode")
+        .fetch_one(&mut connection)
+        .await
+        .unwrap();
+    connection.close().await.unwrap();
+    assert_eq!(mode, "wal");
+    manager.drop("tenancy_test_wal").await.unwrap();
+}
+
 #[laravel::test]
 async fn sqlite_refuses_traversal_and_absolute_names() {
     let directory = fresh_directory("traversal");
