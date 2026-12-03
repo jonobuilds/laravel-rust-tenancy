@@ -20,6 +20,9 @@
 //! | `tenants:db-users [--tenant=KEY] [--rotate [--repair] \| --discard-old] [--dry-run]` | Create, repair or rotate per-tenant database accounts |
 //! | `tenants:seed [--tenant=KEY] [--seeder=NAME] [--force]` | Run the registered tenant seeders |
 //! | `tenants:migrate-fresh [--tenant=KEY] --force [--production] [--seed]` | Drop, recreate and migrate tenant databases |
+//! | `tenants:pending-create COUNT \| --fill` | Make pending tenant databases ahead of time (PostgreSQL and SQLite; MySQL refuses) |
+//! | `tenants:pending-clear [--stale=MINUTES] [--unrecorded]` | Drop pending tenant databases |
+//! | `tenants:pending-list` | Pending tenant databases by state |
 //! | `tenants:doctor` | List tenant tables that also exist in the central database, and orphaned tenant databases; on PostgreSQL, warn when the tenant connections' role can manage the server |
 //!
 //! `tenants:create-database --migrate` is safe to run again after a partial failure: databases
@@ -1377,6 +1380,7 @@ impl Doctor {
 
         if with_config(|config| config.mode == Mode::Database)? {
             failed |= Box::pin(report_orphans(console, self.revoke_admin_memberships)).await?;
+            Box::pin(report_pending(console)).await?;
             // A warning, not a failure, in 0.1.0-beta.6.
             #[cfg(feature = "postgres")]
             if let Some(warning) =
@@ -1781,4 +1785,183 @@ async fn central_table_matches(
         .scalar::<Option<String>>()
         .await?
         .flatten())
+}
+
+/// Make pending tenant databases ahead of time: see [`pending`](crate::pending).
+///
+/// With a count, makes that many; with `--fill`, as many as
+/// [`pending_pool_size`](crate::TenancyConfig::pending_pool_size) lacks, the line
+/// [`schedule_top_up`](crate::pending::schedule_top_up) schedules.
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:pending-create")]
+pub struct CreatePendingDatabases {
+    /// How many to make.
+    #[arg(
+        value_name = "COUNT",
+        conflicts_with = "fill",
+        required_unless_present = "fill"
+    )]
+    count: Option<usize>,
+    /// Make as many as the pool lacks.
+    #[arg(long)]
+    fill: bool,
+}
+
+#[command]
+impl CreatePendingDatabases {
+    async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
+        require_database_mode("tenants:pending-create")?;
+        // The scheduled top-up runs whether or not the pool is on: off, it has nothing to do.
+        if self.fill && with_config(|config| config.pending_pool_size == 0)? {
+            console.info("The pending pool is off (`pending_pool_size` is 0): nothing to fill.");
+            return Ok(0);
+        }
+        let made = crate::pending::create(if self.fill { None } else { self.count }).await?;
+        if made.is_empty() {
+            console.success("The pool is full: nothing to make.");
+        } else {
+            for name in &made {
+                console.info(format!("Made pending database {name}"));
+            }
+            console.success(format!("Made {} pending database(s).", made.len()));
+        }
+        Ok(0)
+    }
+}
+
+/// Drop pending tenant databases: every one not being claimed, and with `--stale` the claims
+/// older than that which never finished, and with `--unrecorded` every database under the
+/// pending prefix that no row records.
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:pending-clear")]
+pub struct ClearPendingDatabases {
+    /// Also clear claims that started more than this many minutes ago and never finished.
+    #[arg(long, value_name = "MINUTES")]
+    stale: Option<u64>,
+    /// Also drop databases under the pending prefix that no row records.
+    #[arg(long)]
+    unrecorded: bool,
+}
+
+#[command]
+impl ClearPendingDatabases {
+    async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
+        require_database_mode("tenants:pending-clear")?;
+        let said = crate::pending::clear(
+            self.stale
+                .map(|minutes| std::time::Duration::from_secs(minutes.saturating_mul(60))),
+            self.unrecorded,
+        )
+        .await?;
+        if said.is_empty() {
+            console.success("Nothing to clear.");
+        } else {
+            for line in &said {
+                console.info(line);
+            }
+            console.success(format!("Cleared {} pending database(s).", said.len()));
+        }
+        Ok(0)
+    }
+}
+
+/// List pending tenant databases by state.
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:pending-list")]
+pub struct ListPendingDatabases {}
+
+#[command]
+impl ListPendingDatabases {
+    async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
+        require_database_mode("tenants:pending-list")?;
+        let report = crate::pending::report().await?;
+        print_pending(console, &report);
+        Ok(0)
+    }
+}
+
+/// The pool's rows as a table, then a line per state, then what's wrong: a row whose database is
+/// missing, one built with migrations that aren't the start of today's, and a database under the
+/// pending prefix that no row records. Pending databases are never orphans: no tenant key names
+/// one.
+fn print_pending(console: &mut Console, report: &crate::pending::Report) {
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    let mut rows = Vec::new();
+    for (row, exists, current) in &report.rows {
+        match counts.iter_mut().find(|(state, _)| *state == row.state) {
+            Some((_, count)) => *count += 1,
+            None => counts.push((&row.state, 1)),
+        }
+        let note = match (exists, current) {
+            (false, _) if row.state == "claiming" => format!(
+                "claimed by `{}`; its database was renamed or never made",
+                row.claimed_by.as_deref().unwrap_or("?")
+            ),
+            (false, _) => "its database is missing: `tenants:pending-clear` removes the row".to_owned(),
+            (true, false) => "stale: built with migrations that aren't the start of today's; a claim drops it, or `tenants:pending-clear`".to_owned(),
+            (true, true) => match &row.claimed_by {
+                Some(key) => format!("being claimed by `{key}`"),
+                None => String::new(),
+            },
+        };
+        rows.push([
+            row.name.clone(),
+            row.state.clone(),
+            row.created_at.clone(),
+            note,
+        ]);
+    }
+    if rows.is_empty() {
+        console.info("No pending database is recorded.");
+    } else {
+        console.table(["Pending database", "State", "Created", "Note"], rows);
+        let summary: Vec<String> = counts
+            .iter()
+            .map(|(state, count)| format!("{count} {state}"))
+            .collect();
+        console.info(format!("Pending databases: {}.", summary.join(", ")));
+    }
+    let missing = report
+        .rows
+        .iter()
+        .filter(|(row, exists, _)| !exists && row.state != "claiming")
+        .count();
+    if missing > 0 {
+        console.warn(format!(
+            "{missing} pending row(s) have no database: `tenants:pending-clear` removes them."
+        ));
+    }
+    let stale = report
+        .rows
+        .iter()
+        .filter(|(_, exists, current)| *exists && !current)
+        .count();
+    if stale > 0 {
+        console.warn(format!(
+            "{stale} pending database(s) were built with migrations that aren't the start of today's: a claim drops them; `tenants:pending-clear` and `tenants:pending-create --fill` rebuild the pool."
+        ));
+    }
+    if !report.unrecorded.is_empty() {
+        console.warn(format!(
+            "Database(s) under the pending prefix that no row records: {}. Check them, then `tenants:pending-clear --unrecorded`.",
+            report.unrecorded.join(", ")
+        ));
+    }
+}
+
+/// `tenants:doctor`'s section on pending databases: with the pool on, the pool by state and
+/// what's wrong with it; with it off, only databases or rows it left behind. Warnings only.
+async fn report_pending(console: &mut Console) -> laravel::Result<()> {
+    let on = with_config(|config| config.pending_pool_size > 0)?;
+    match crate::pending::report().await {
+        Ok(report) if on => print_pending(console, &report),
+        Ok(report) if !report.rows.is_empty() || !report.unrecorded.is_empty() => {
+            console.warn("The pending pool is off (`pending_pool_size` is 0), but it left these behind: `tenants:pending-clear --unrecorded` drops them.");
+            print_pending(console, &report);
+        }
+        Err(error) if on => console.warn(format!("Pending databases weren't checked: {error}")),
+        // Nothing left behind, or off and not set up here: nothing to report.
+        _ => {}
+    }
+    Ok(())
 }

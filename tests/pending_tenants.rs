@@ -1,0 +1,953 @@
+//! Pending tenant databases (`laravel_rust_tenancy::pending`), on real servers: made ahead of
+//! time by `tenants:pending-create`, claimed by `Tenants::provision_from_pending`.
+//!
+//! PostgreSQL and SQLite run every test; MySQL runs only the refusal. The tests with per-tenant
+//! roles need `TENANCY_TEST_ROLES_URL` (as `tests/review7.rs` does) and are skipped without it.
+//! Tenant databases are named `tenancy_test_t_…` and pending ones `tenancy_test_p_…`, so neither
+//! prefix starts with the other and both stay under the suite's `tenancy_test_` prefix.
+
+#![allow(
+    clippy::unused_async,
+    clippy::unused_async_trait_impl,
+    clippy::large_futures,
+    missing_docs
+)]
+
+mod support;
+
+use std::io::Write as _;
+use std::num::NonZeroUsize;
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use laravel::Application;
+use laravel::config::database::ConnectionConfig;
+use laravel::db::sqlx::AssertSqlSafe;
+use laravel::event::Event;
+use laravel::testing::MakesConsoleRequests as _;
+use laravel_rust_tenancy::database::TenantDatabaseManager as _;
+use laravel_rust_tenancy::migrations::TenantMigrations;
+use laravel_rust_tenancy::pending::PendingDatabaseDiscarded;
+use laravel_rust_tenancy::provisioning::IfReady;
+use laravel_rust_tenancy::{
+    StoredIdentity, TenancyConfig, TenancyError, Tenant, TenantKey, Tenants, tenancy,
+    tenant_migration,
+};
+use support::{PREFIX, TestDriver, database_builder_on, driver, process_key, with_database_name};
+
+const ROLES_VAR: &str = "TENANCY_TEST_ROLES_URL";
+const TENANT_PREFIX: &str = "tenancy_test_t_";
+const PENDING_PREFIX: &str = "tenancy_test_p_";
+
+/// One test at a time: they share the pool's prefix, and clean up everything under it.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Every `PendingDatabaseDiscarded` seen, as `database|reason`.
+static DISCARDED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+// Tenants ---------------------------------------------------------------------------------------
+
+/// A tenant whose identity is tracked in `ROWS` when its key starts with `tracked`.
+#[derive(Clone, Debug)]
+struct Shop {
+    key: String,
+    identity: Option<String>,
+}
+
+impl Tenant for Shop {
+    fn tenant_key(&self) -> String {
+        self.key.clone()
+    }
+
+    fn database_identity(&self) -> StoredIdentity {
+        if self.key.starts_with("tracked") {
+            StoredIdentity::from_column(self.identity.clone())
+        } else {
+            StoredIdentity::Untracked
+        }
+    }
+}
+
+static ROWS: LazyLock<Mutex<std::collections::BTreeMap<String, Option<String>>>> =
+    LazyLock::new(Mutex::default);
+
+fn rows() -> MutexGuard<'static, std::collections::BTreeMap<String, Option<String>>> {
+    ROWS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn shop(key: &str) -> Shop {
+    let identity = rows().entry(key.to_owned()).or_default().clone();
+    Shop {
+        key: key.to_owned(),
+        identity,
+    }
+}
+
+struct Shops;
+
+impl laravel_rust_tenancy::resolvers::TenantFinder for Shops {
+    type Tenant = Shop;
+
+    async fn find(&self, key: &TenantKey) -> laravel::Result<Option<Shop>> {
+        let identity = rows().get(key.as_str()).cloned();
+        Ok(identity.map(|identity| Shop {
+            key: key.to_string(),
+            identity,
+        }))
+    }
+
+    async fn chunk(
+        &self,
+        after: Option<&TenantKey>,
+        limit: NonZeroUsize,
+    ) -> laravel::Result<Vec<Shop>> {
+        let rows = rows().clone();
+        Ok(rows
+            .into_iter()
+            .filter(|(key, _)| after.is_none_or(|after| key.as_str() > after.as_str()))
+            .take(limit.get())
+            .map(|(key, identity)| Shop { key, identity })
+            .collect())
+    }
+
+    async fn store_database_identity(
+        &self,
+        key: &TenantKey,
+        identity: Option<String>,
+    ) -> laravel::Result<()> {
+        if let Some(row) = rows().get_mut(key.as_str()) {
+            *row = identity;
+        }
+        Ok(())
+    }
+}
+
+// Tenant migrations -----------------------------------------------------------------------------
+
+async fn create_notes(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+    tx.query(support::q(
+        "CREATE TABLE notes (id BIGINT PRIMARY KEY, body TEXT NOT NULL)",
+    ))
+    .statement()
+    .await?;
+    Ok(())
+}
+
+/// Needs a tenant: fails outside a tenant scope, as a pending database's build is.
+async fn needs_a_tenant(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+    let key = tenancy::require_key()?;
+    tx.query(support::q("CREATE TABLE owner (key TEXT)"))
+        .statement()
+        .await?;
+    let _ = key;
+    Ok(())
+}
+
+/// An unpinned `SECURITY DEFINER` routine (PostgreSQL only).
+async fn unpinned_definer(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+    tx.query(support::q(
+        "CREATE FUNCTION bump() RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS \
+         $f$ BEGIN PERFORM 1; END $f$",
+    ))
+    .statement()
+    .await?;
+    Ok(())
+}
+
+/// Ignores its transaction and writes through the central connection.
+async fn writes_centrally(_tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+    laravel::db::connection(support::CENTRAL)?
+        .query(support::q("CREATE TABLE tenancy_probe (id INT)"))
+        .statement()
+        .await?;
+    Ok(())
+}
+
+// Applications ----------------------------------------------------------------------------------
+
+/// The server for a test, or `None` (after saying why) to skip it. With `roles`, PostgreSQL's
+/// `TENANCY_TEST_ROLES_URL`.
+fn url_for(test: &str, roles: bool) -> Option<String> {
+    match (driver(), roles) {
+        (TestDriver::MySql, _) | (TestDriver::Sqlite, true) => None,
+        (TestDriver::Postgres, true) => match std::env::var(ROLES_VAR) {
+            Ok(url) if !url.is_empty() => Some(url),
+            _ => {
+                let _ = writeln!(std::io::stderr(), "SKIPPED {test}: set {ROLES_VAR}");
+                None
+            }
+        },
+        _ => support::database_url(test),
+    }
+}
+
+fn central_for(label: &str) -> String {
+    format!("{PREFIX}{}", process_key(&format!("pd{label}")))
+}
+
+/// What the tenant migrations are.
+#[derive(Clone, Copy)]
+enum Set {
+    Notes,
+    NeedsTenant,
+    WritesCentrally,
+    UnpinnedDefiner,
+}
+
+fn pool_app(label: &str, roles: bool, set: Set) -> Application {
+    let url = match (driver(), roles) {
+        (TestDriver::Postgres, true) => std::env::var(ROLES_VAR)
+            .ok()
+            .filter(|url| !url.is_empty())
+            .unwrap_or_else(support::unreachable_url),
+        _ => support::url_or_unreachable(),
+    };
+    // MySQL boots only with the pool off: it refuses pending databases.
+    let size = if driver() == TestDriver::MySql { 0 } else { 2 };
+    database_builder_on(
+        &url,
+        &with_database_name(&url, &central_for(label)),
+        move |config: &mut TenancyConfig| {
+            config.database_prefix = TENANT_PREFIX.into();
+            config.pending_database_prefix = PENDING_PREFIX.into();
+            config.pending_pool_size = size;
+            config.tenant_database_users = roles && driver() == TestDriver::Postgres;
+            config.mysql_tenant_user_prefix = "tenancy_test_u".into();
+            config.migration_lock_timeout = Duration::from_secs(10);
+        },
+    )
+    .replace_env(laravel::config::Env::from_iter([
+        ("APP_ENV", "testing"),
+        (
+            "APP_KEY",
+            "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+        ),
+    ]))
+    .with_migrations(laravel_rust_tenancy::mysql_users::migrations())
+    .with_migrations(laravel_rust_tenancy::pending::migrations())
+    .with_events(|events, _config| {
+        events.listen(async |event: Event<PendingDatabaseDiscarded>| {
+            DISCARDED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(format!("{}|{}", event.database, event.reason));
+        });
+    })
+    .with_services(move |app| {
+        app.instance(Tenants::new(Shops));
+        let migrations =
+            TenantMigrations::new().add("2026_12_06_000001_notes", tenant_migration!(create_notes));
+        app.instance(match set {
+            Set::Notes => migrations,
+            Set::NeedsTenant => {
+                migrations.add("2026_12_06_000002_owner", tenant_migration!(needs_a_tenant))
+            }
+            Set::UnpinnedDefiner => migrations.add(
+                "2026_12_06_000002_bump",
+                tenant_migration!(unpinned_definer),
+            ),
+            Set::WritesCentrally => migrations.add(
+                "2026_12_06_000002_probe",
+                tenant_migration!(writes_centrally),
+            ),
+        });
+    })
+    .create()
+}
+
+async fn tenants() -> laravel::container::Inject<Tenants> {
+    laravel::resolve::<Tenants>().await.unwrap()
+}
+
+/// A connection to `database` as `url`'s user, outside every pool.
+fn direct(url: &str, database: &str) -> laravel::db::AnyConnection {
+    let target = if driver() == TestDriver::Sqlite {
+        format!(
+            "sqlite://{}/{database}.sqlite",
+            support::sqlite_dir().display()
+        )
+    } else {
+        with_database_name(url, database)
+    };
+    laravel::db::manager()
+        .connect(ConnectionConfig::new(target))
+        .unwrap()
+}
+
+/// Every database under the pending prefix, as the server or the directory lists them.
+async fn pending_on_server(url: &str) -> Vec<String> {
+    let mut names: Vec<String> = if driver() == TestDriver::Sqlite {
+        std::fs::read_dir(support::sqlite_dir())
+            .unwrap()
+            .filter_map(|entry| {
+                let name = entry.ok()?.file_name().into_string().ok()?;
+                name.strip_suffix(".sqlite").map(str::to_owned)
+            })
+            .filter(|name| name.starts_with(PENDING_PREFIX))
+            .collect()
+    } else {
+        let admin = direct(url, "postgres");
+        let found = admin
+            .query(support::q(
+                "SELECT datname AS name FROM pg_database WHERE datname LIKE 'tenancy\\_test\\_p\\_%'",
+            ))
+            .select()
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.try_get::<String>("name").unwrap())
+            .collect();
+        admin.close().await;
+        found
+    };
+    names.sort();
+    names
+}
+
+/// The pool's rows as `name|state`, oldest first.
+async fn pool_rows() -> Vec<(String, String)> {
+    laravel::db::connection(support::CENTRAL)
+        .unwrap()
+        .query(support::q(
+            "SELECT name, state FROM tenant_pending_databases ORDER BY id",
+        ))
+        .select()
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row.try_get::<String>("name").unwrap(),
+                row.try_get::<String>("state").unwrap(),
+            )
+        })
+        .collect()
+}
+
+async fn run(app: &Application, command: &str) -> (u8, String) {
+    let ran = app.command(command).await;
+    (
+        ran.exit_code(),
+        format!("{}{}", ran.output(), ran.error_output()),
+    )
+}
+
+/// A tenant's database name.
+fn tenant_database(key: &str) -> String {
+    format!("{TENANT_PREFIX}{key}")
+}
+
+/// Set up `label`'s central database, run `body`, then drop every pending database, the
+/// tenants' databases (with their roles) and the central database, whatever `body` did.
+async fn with_pool<Fut: Future<Output = ()>>(
+    url: &str,
+    label: &str,
+    app: &Application,
+    keys: &[String],
+    body: impl FnOnce() -> Fut,
+) {
+    let _serial = SERIAL.lock().await;
+    DISCARDED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+    support::with_database(url, &central_for(label), async {
+        app.command("migrate").await.assert_successful();
+        let outcome = {
+            use futures_util::FutureExt as _;
+            std::panic::AssertUnwindSafe(Box::pin(body()))
+                .catch_unwind()
+                .await
+        };
+        for key in keys {
+            let _ = tenants().await.deprovision(&shop(key)).await;
+        }
+        let (manager, admin) = support::admin_manager(url);
+        for key in keys {
+            let name = tenant_database(key);
+            if manager.exists(&name).await.unwrap_or(false) {
+                let _ = manager.drop(&name).await;
+            }
+        }
+        for name in pending_on_server(url).await {
+            let _ = manager.drop(&name).await;
+        }
+        if let Some(admin) = admin {
+            admin.close().await;
+        }
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+    })
+    .await;
+}
+
+fn discarded() -> Vec<String> {
+    DISCARDED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+// Tests -----------------------------------------------------------------------------------------
+
+fn claim_app() -> Application {
+    pool_app("claim", false, Set::Notes)
+}
+
+fn claim_roles_app() -> Application {
+    pool_app("claimroles", true, Set::Notes)
+}
+
+fn race_app() -> Application {
+    pool_app("race", false, Set::Notes)
+}
+
+fn spoiled_app() -> Application {
+    pool_app("spoiled", false, Set::Notes)
+}
+
+fn stale_app() -> Application {
+    pool_app("stale", false, Set::Notes)
+}
+
+fn exists_app() -> Application {
+    pool_app("exists", false, Set::Notes)
+}
+
+fn needs_app() -> Application {
+    pool_app("needs", false, Set::NeedsTenant)
+}
+
+fn probe_app() -> Application {
+    pool_app("probe", false, Set::WritesCentrally)
+}
+
+fn marker_app() -> Application {
+    pool_app("marker", false, Set::Notes)
+}
+
+fn doctor_app() -> Application {
+    pool_app("doctor", false, Set::Notes)
+}
+
+fn definer_app() -> Application {
+    pool_app("definer", true, Set::UnpinnedDefiner)
+}
+
+fn mysql_app() -> Application {
+    pool_app("mysql", false, Set::Notes)
+}
+
+/// With roles: `PUBLIC` can't connect to any of `made`, and no tenant has an account yet.
+async fn assert_pool_closed(url: &str, made: &[String]) {
+    let admin = direct(url, "postgres");
+    for name in made {
+        let connect = admin
+            .query(AssertSqlSafe(format!(
+                "SELECT has_database_privilege('public', '{name}', 'CONNECT')::text"
+            )))
+            .scalar::<String>()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(connect, "false", "PUBLIC may connect to {name}");
+    }
+    admin.close().await;
+    let accounts = laravel::db::connection(support::CENTRAL)
+        .unwrap()
+        .query(support::q("SELECT COUNT(*) FROM tenant_database_users"))
+        .scalar::<i64>()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(accounts, 0, "a pending database has no tenant roles");
+}
+
+/// With roles: `key` has a stored login role, and its queries run as it.
+async fn assert_logs_in_as_its_role(key: &str) {
+    let login = laravel::db::connection(support::CENTRAL)
+        .unwrap()
+        .query(support::q(
+            "SELECT username FROM tenant_database_users WHERE tenant_key = $1",
+        ))
+        .bind(key)
+        .scalar::<String>()
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(login.starts_with("tenancy_test_u"), "{login}");
+    let user = tenancy::run(&shop(key), async {
+        support::query("SELECT current_user::text")
+            .scalar::<String>()
+            .await
+    })
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    assert_eq!(user, login, "the tenant's requests log in as its own role");
+}
+
+async fn claims_a_migrated_database(app: &Application, roles: bool, test: &str) {
+    let Some(url) = url_for(test, roles) else {
+        return;
+    };
+    let label = if roles { "claimroles" } else { "claim" };
+    let keys: Vec<String> = ["tracked_a", "plain_b", "tracked_c"]
+        .iter()
+        .map(|key| support::unique_key(key))
+        .collect();
+    let (url, keys_ref) = (&url, &keys);
+    with_pool(url, label, app, &keys, || async move {
+        let (code, said) = run(app, "tenants:pending-create --fill").await;
+        assert_eq!(code, 0, "{said}");
+        let made = pending_on_server(url).await;
+        assert_eq!(made.len(), 2, "{made:?}");
+        let (_, listed) = run(app, "tenants:pending-list").await;
+        assert!(listed.contains("2 available"), "{listed}");
+        // A second top-up has nothing to do.
+        let (code, said) = run(app, "tenants:pending-create --fill").await;
+        assert_eq!(code, 0, "{said}");
+        assert_eq!(pending_on_server(url).await.len(), 2);
+
+        if roles {
+            assert_pool_closed(url, &made).await;
+        }
+
+        // A tracked tenant: from the pool, migrated, ready, with a new identity stored.
+        let tracked = shop(&keys_ref[0]);
+        let report = tenants()
+            .await
+            .provision_from_pending(&tracked)
+            .await
+            .unwrap();
+        assert!(report.from_pool, "{report}; discarded: {:?}", discarded());
+        assert!(report.ready);
+        assert!(report.to_string().contains("claimed a pending database"));
+        let identity = report.identity.clone().unwrap();
+        assert_eq!(
+            rows().get(&keys_ref[0]).cloned().flatten(),
+            Some(identity.clone())
+        );
+        assert!(!made.contains(&identity));
+        assert_eq!(pending_on_server(url).await.len(), 1);
+        let notes = tenancy::run(&shop(&keys_ref[0]), async {
+            support::query("SELECT COUNT(*) FROM notes")
+                .scalar::<i64>()
+                .await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(notes, Some(0));
+        if roles {
+            assert_logs_in_as_its_role(&keys_ref[0]).await;
+        }
+
+        // An untracked tenant takes the last one.
+        let report = tenants()
+            .await
+            .provision_from_pending(&shop(&keys_ref[1]))
+            .await
+            .unwrap();
+        assert!(report.from_pool);
+        assert_eq!(pending_on_server(url).await, Vec::<String>::new());
+        assert_eq!(pool_rows().await, Vec::<(String, String)>::new());
+
+        // An empty pool falls back to ordinary provisioning.
+        let report = tenants()
+            .await
+            .provision_from_pending(&shop(&keys_ref[2]))
+            .await
+            .unwrap();
+        assert!(!report.from_pool, "{report}");
+        assert!(report.ready);
+        assert!(rows().get(&keys_ref[2]).cloned().flatten().is_some());
+
+        // A tenant that has an identity isn't new.
+        let error = tenants()
+            .await
+            .provision_from_pending(&shop(&keys_ref[0]))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("isn't new"), "{error}");
+    })
+    .await;
+}
+
+#[laravel::test(app = claim_app)]
+async fn a_claimed_database_is_migrated_and_carries_a_new_identity(app: Application) {
+    claims_a_migrated_database(
+        &app,
+        false,
+        "a_claimed_database_is_migrated_and_carries_a_new_identity",
+    )
+    .await;
+}
+
+#[laravel::test(app = claim_roles_app)]
+async fn with_roles_a_claim_makes_the_tenants_roles_and_closes_the_pool(app: Application) {
+    claims_a_migrated_database(
+        &app,
+        true,
+        "with_roles_a_claim_makes_the_tenants_roles_and_closes_the_pool",
+    )
+    .await;
+}
+
+#[laravel::test(app = race_app)]
+async fn concurrent_claims_get_different_databases(app: Application) {
+    let Some(url) = url_for("concurrent_claims_get_different_databases", false) else {
+        return;
+    };
+    let keys: Vec<String> = (0..4).map(|_| support::unique_key("race")).collect();
+    let (app, url, keys_ref) = (&app, &url, &keys);
+    with_pool(url, "race", app, &keys, || async move {
+        let (code, said) = run(app, "tenants:pending-create 3").await;
+        assert_eq!(code, 0, "{said}");
+        let all = tenants().await;
+        let claims = futures_util::future::join_all(keys_ref.iter().map(|key| {
+            let tenant = shop(key);
+            let all = &all;
+            async move { all.provision_from_pending(&tenant).await }
+        }))
+        .await;
+        let mut from_pool = 0;
+        for claim in claims {
+            let report = claim.unwrap();
+            assert!(report.ready);
+            from_pool += usize::from(report.from_pool);
+        }
+        assert_eq!(from_pool, 3, "three pending databases, four tenants");
+        assert_eq!(pending_on_server(url).await, Vec::<String>::new());
+        assert_eq!(pool_rows().await, Vec::<(String, String)>::new());
+        for key in keys_ref {
+            let notes = tenancy::run(&shop(key), async {
+                support::query("SELECT COUNT(*) FROM notes")
+                    .scalar::<i64>()
+                    .await
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(notes, Some(0), "{key}");
+        }
+    })
+    .await;
+}
+
+#[laravel::test(app = spoiled_app)]
+async fn a_spoiled_candidate_is_dropped_with_an_event(app: Application) {
+    let Some(url) = url_for("a_spoiled_candidate_is_dropped_with_an_event", false) else {
+        return;
+    };
+    let keys = vec![support::unique_key("tracked_spoil")];
+    let (app, url, keys_ref) = (&app, &url, &keys);
+    with_pool(url, "spoiled", app, &keys, || async move {
+        let (code, said) = run(app, "tenants:pending-create 1").await;
+        assert_eq!(code, 0, "{said}");
+        let name = pending_on_server(url).await.remove(0);
+        let pending = direct(url, &name);
+        pending
+            .query(support::q(
+                "UPDATE tenant_provisioning SET identity = 'someone else'",
+            ))
+            .statement()
+            .await
+            .unwrap();
+        pending.close().await;
+
+        let report = tenants()
+            .await
+            .provision_from_pending(&shop(&keys_ref[0]))
+            .await
+            .unwrap();
+        assert!(!report.from_pool, "a spoiled candidate isn't claimed");
+        assert!(report.ready);
+        assert_eq!(
+            pending_on_server(url).await,
+            Vec::<String>::new(),
+            "it's dropped"
+        );
+        assert_eq!(pool_rows().await, Vec::<(String, String)>::new());
+        let seen = discarded();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(seen[0].starts_with(&format!("{name}|spoiled")), "{seen:?}");
+    })
+    .await;
+}
+
+#[laravel::test(app = stale_app)]
+async fn a_stale_candidate_is_dropped(app: Application) {
+    let Some(url) = url_for("a_stale_candidate_is_dropped", false) else {
+        return;
+    };
+    let keys = vec![support::unique_key("plain_stale")];
+    let (app, url, keys_ref) = (&app, &url, &keys);
+    with_pool(url, "stale", app, &keys, || async move {
+        let (code, said) = run(app, "tenants:pending-create 1").await;
+        assert_eq!(code, 0, "{said}");
+        // As if it was built with a migration that has since been removed.
+        laravel::db::connection(support::CENTRAL)
+            .unwrap()
+            .query(support::q(
+                "UPDATE tenant_pending_databases SET migrations = 'a_removed_migration'",
+            ))
+            .statement()
+            .await
+            .unwrap();
+        let (_, doctor) = run(app, "tenants:doctor").await;
+        assert!(doctor.contains("stale"), "{doctor}");
+        assert!(!doctor.contains("Orphaned database"), "{doctor}");
+
+        let report = tenants()
+            .await
+            .provision_from_pending(&shop(&keys_ref[0]))
+            .await
+            .unwrap();
+        assert!(!report.from_pool);
+        assert_eq!(pending_on_server(url).await, Vec::<String>::new());
+        let seen = discarded();
+        assert!(seen.len() == 1 && seen[0].contains("|stale"), "{seen:?}");
+    })
+    .await;
+}
+
+#[laravel::test(app = exists_app)]
+async fn an_existing_target_is_refused_and_never_adopted(app: Application) {
+    let Some(url) = url_for("an_existing_target_is_refused_and_never_adopted", false) else {
+        return;
+    };
+    let keys = vec![support::unique_key("tracked_exists")];
+    let (app, url, keys_ref) = (&app, &url, &keys);
+    with_pool(url, "exists", app, &keys, || async move {
+        let (code, said) = run(app, "tenants:pending-create 1").await;
+        assert_eq!(code, 0, "{said}");
+        let (manager, admin) = support::admin_manager(url);
+        manager
+            .create(&tenant_database(&keys_ref[0]))
+            .await
+            .unwrap();
+        if let Some(admin) = admin {
+            admin.close().await;
+        }
+
+        let error = tenants()
+            .await
+            .provision_from_pending(&shop(&keys_ref[0]))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<TenancyError>(),
+                Some(TenancyError::DatabaseExists { .. })
+            ),
+            "{error}"
+        );
+        assert_eq!(rows().get(&keys_ref[0]).cloned().flatten(), None);
+        assert_eq!(
+            pool_rows()
+                .await
+                .into_iter()
+                .map(|(_, state)| state)
+                .collect::<Vec<_>>(),
+            ["available"],
+            "the pool is untouched"
+        );
+    })
+    .await;
+}
+
+#[laravel::test(app = needs_app)]
+async fn a_migration_that_needs_a_tenant_refuses_the_pool(app: Application) {
+    let Some(url) = url_for("a_migration_that_needs_a_tenant_refuses_the_pool", false) else {
+        return;
+    };
+    let (app_ref, url_ref) = (&app, &url);
+    with_pool(&url, "needs", &app, &[], || async move {
+        let (code, said) = run(app_ref, "tenants:pending-create 1").await;
+        assert_ne!(code, 0);
+        assert!(said.contains("needs a tenant"), "{said}");
+        assert_eq!(pending_on_server(url_ref).await, Vec::<String>::new());
+        assert_eq!(pool_rows().await, Vec::<(String, String)>::new());
+    })
+    .await;
+}
+
+#[laravel::test(app = probe_app)]
+async fn a_migration_cant_reach_another_connection_while_a_pending_database_is_built(
+    app: Application,
+) {
+    let Some(url) = url_for(
+        "a_migration_cant_reach_another_connection_while_a_pending_database_is_built",
+        false,
+    ) else {
+        return;
+    };
+    let (app_ref, url_ref) = (&app, &url);
+    with_pool(&url, "probe", &app, &[], || async move {
+        let (code, said) = run(app_ref, "tenants:pending-create 1").await;
+        assert_ne!(code, 0);
+        assert!(
+            said.contains("while a pending database was built"),
+            "{said}"
+        );
+        assert!(!support::table_exists("tenancy_probe").await);
+        assert_eq!(pending_on_server(url_ref).await, Vec::<String>::new());
+        assert_eq!(pool_rows().await, Vec::<(String, String)>::new());
+    })
+    .await;
+}
+
+/// With roles, the checks a grant run makes first run on a pending database once it's migrated:
+/// an unpinned `SECURITY DEFINER` routine refuses the pool.
+#[laravel::test(app = definer_app)]
+async fn with_roles_an_unpinned_definer_refuses_the_pool(app: Application) {
+    let Some(url) = url_for("with_roles_an_unpinned_definer_refuses_the_pool", true) else {
+        return;
+    };
+    let (app_ref, url_ref) = (&app, &url);
+    with_pool(&url, "definer", &app, &[], || async move {
+        let (code, said) = run(app_ref, "tenants:pending-create 1").await;
+        assert_ne!(code, 0);
+        assert!(
+            said.contains("SECURITY DEFINER") && said.contains("bump()"),
+            "{said}"
+        );
+        assert_eq!(pending_on_server(url_ref).await, Vec::<String>::new());
+        assert_eq!(pool_rows().await, Vec::<(String, String)>::new());
+    })
+    .await;
+}
+
+/// A pending database renamed to a tenant's by hand, bypassing the claim, is never served and
+/// never made ready.
+#[laravel::test(app = marker_app)]
+async fn a_pending_marker_is_never_ready(app: Application) {
+    let Some(url) = url_for("a_pending_marker_is_never_ready", false) else {
+        return;
+    };
+    let keys = vec![support::unique_key("plain_marker")];
+    let (app, url, keys_ref) = (&app, &url, &keys);
+    with_pool(url, "marker", app, &keys, || async move {
+        let (code, said) = run(app, "tenants:pending-create 1").await;
+        assert_eq!(code, 0, "{said}");
+        let name = pending_on_server(url).await.remove(0);
+        let target = tenant_database(&keys_ref[0]);
+        if driver() == TestDriver::Sqlite {
+            let dir = support::sqlite_dir();
+            std::fs::rename(
+                dir.join(format!("{name}.sqlite")),
+                dir.join(format!("{target}.sqlite")),
+            )
+            .unwrap();
+        } else {
+            let admin = direct(url, "postgres");
+            admin
+                .query(AssertSqlSafe(format!(
+                    "ALTER DATABASE \"{name}\" RENAME TO \"{target}\""
+                )))
+                .statement()
+                .await
+                .unwrap();
+            admin.close().await;
+        }
+        let key = &keys_ref[0];
+        let _ = shop(key);
+
+        let served = tenancy::run(&shop(key), async {
+            support::query("SELECT COUNT(*) FROM notes")
+                .scalar::<i64>()
+                .await
+        })
+        .await;
+        assert!(
+            matches!(&served, Err(error) if error.to_string().contains("pending")
+                || matches!(error.downcast_ref::<TenancyError>(), Some(TenancyError::TenantNotReady { .. }))),
+            "{served:?}"
+        );
+        let (code, said) = run(app, &format!("tenants:migrate --tenant={key}")).await;
+        assert_ne!(code, 0, "{said}");
+        let (code, said) = run(app, &format!("tenants:mark-ready --tenant={key}")).await;
+        assert_ne!(code, 0, "{said}");
+        let resumed = tenants()
+            .await
+            .resume_provisioning(&shop(key), IfReady::Migrate)
+            .await;
+        assert!(resumed.is_err(), "{resumed:?}");
+        let marker = direct(url, &target);
+        let status = marker
+            .query(support::q("SELECT status FROM tenant_provisioning"))
+            .scalar::<String>()
+            .await
+            .unwrap()
+            .unwrap();
+        marker.close().await;
+        assert_eq!(status, "pending");
+    })
+    .await;
+}
+
+#[laravel::test(app = doctor_app)]
+async fn doctor_lists_the_pool_by_state_and_clear_empties_it(app: Application) {
+    let Some(url) = url_for("doctor_lists_the_pool_by_state_and_clear_empties_it", false) else {
+        return;
+    };
+    let (app_ref, url_ref) = (&app, &url);
+    with_pool(&url, "doctor", &app, &[], || async move {
+        let (code, said) = run(app_ref, "tenants:pending-create --fill").await;
+        assert_eq!(code, 0, "{said}");
+        let (_, doctor) = run(app_ref, "tenants:doctor").await;
+        assert!(
+            doctor.contains("Pending databases: 2 available"),
+            "{doctor}"
+        );
+        assert!(!doctor.contains("Orphaned database"), "{doctor}");
+
+        // A database under the pending prefix that no row records.
+        let (manager, admin) = support::admin_manager(url_ref);
+        let stray = format!("{PENDING_PREFIX}stray");
+        let _ = manager;
+        if let Some(admin) = admin {
+            admin
+                .query(AssertSqlSafe(format!("CREATE DATABASE \"{stray}\"")))
+                .statement()
+                .await
+                .unwrap();
+            admin.close().await;
+        } else {
+            std::fs::File::create(support::sqlite_dir().join(format!("{stray}.sqlite"))).unwrap();
+        }
+        let (_, doctor) = run(app_ref, "tenants:doctor").await;
+        assert!(doctor.contains(&stray), "{doctor}");
+
+        let (code, said) = run(app_ref, "tenants:pending-clear").await;
+        assert_eq!(code, 0, "{said}");
+        assert_eq!(pool_rows().await, Vec::<(String, String)>::new());
+        assert_eq!(
+            pending_on_server(url_ref).await,
+            std::slice::from_ref(&stray)
+        );
+        let (code, said) = run(app_ref, "tenants:pending-clear --unrecorded").await;
+        assert_eq!(code, 0, "{said}");
+        assert_eq!(pending_on_server(url_ref).await, Vec::<String>::new());
+    })
+    .await;
+}
+
+#[laravel::test(app = mysql_app)]
+async fn mysql_refuses_pending_databases(app: Application) {
+    if driver() != TestDriver::MySql {
+        return;
+    }
+    if support::database_url("mysql_refuses_pending_databases").is_none() {
+        return;
+    }
+    let (code, said) = run(&app, "tenants:pending-create 1").await;
+    assert_ne!(code, 0);
+    assert!(said.contains("PostgreSQL and SQLite"), "{said}");
+    let (code, said) = run(&app, "tenants:pending-list").await;
+    assert_ne!(code, 0);
+    assert!(said.contains("PostgreSQL and SQLite"), "{said}");
+}

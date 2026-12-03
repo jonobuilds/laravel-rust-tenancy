@@ -50,6 +50,7 @@ export default defineConfig({
         text: 'Database per tenant',
         items: [
           { text: 'Creating and removing tenants', link: '/database/creating-and-removing-tenants' },
+          { text: 'Pending databases', link: '/database/pending-databases' },
           { text: 'Database identity', link: '/database/database-identity' },
           { text: 'Connections', link: '/database/connections' },
           { text: 'Pinning central drivers', link: '/database/pinning-central-drivers' },

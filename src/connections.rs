@@ -1062,6 +1062,22 @@ fn tenant_config(
     Ok(template)
 }
 
+/// A connection to the pending database `database`, outside every tenant scope and registry:
+/// the template's configuration pointed at it, as provisioning's would be, logging in as the
+/// template's user. For building and claiming pending databases. Close it when done.
+pub(crate) fn pending_connection(database: &str) -> laravel::Result<laravel::db::AnyConnection> {
+    let config = with_config(Clone::clone)?;
+    let manager = laravel::db::manager();
+    let template = manager
+        .configuration(&config.template_connection)
+        .map_err(|_| unsupported(&config, "it isn't defined"))?;
+    let driver = crate::driver::tenant_driver(&config)?;
+    crate::database::check_database_name(database, driver)?;
+    let target = Target::new(driver, database, &config)?;
+    let pending = tenant_config(template, &target, &config, None)?;
+    Ok(manager.connect(pending)?.outside_transaction())
+}
+
 /// How to log in to `database` as `credentials`' user on its own, outside every pool: the
 /// template connection's settings with the database, user and password swapped, as a tenant
 /// connection would get them. For checking a MySQL account's password before it's stored.

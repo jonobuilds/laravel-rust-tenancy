@@ -851,6 +851,80 @@ pub(crate) async fn create(key: &TenantKey, database: &str) -> laravel::Result<b
     made
 }
 
+/// [`create`] for a caller that already holds `key`'s lock (`roles:{key}`): a pending
+/// database's claim, which creates the tenant's roles inside its own hold of the lock.
+pub(crate) async fn create_holding(key: &TenantKey, database: &str) -> laravel::Result<bool> {
+    let config = with_config(Clone::clone)?;
+    check_settings(&config)?;
+    crate::database::check_database_name(database, Driver::Postgres)?;
+    create_locked(key, database, &config).await
+}
+
+/// The tenant's lock, `roles:{key}`, for a pending database's claim: held across choosing the
+/// database, renaming it and creating the tenant's roles.
+pub(crate) async fn claim_lock(key: &TenantKey) -> laravel::Result<CentralLock> {
+    lock(key).await
+}
+
+/// A pending database just made (see [`pending`](crate::pending)): nothing for `PUBLIC` on it,
+/// `CONNECT` and `TEMPORARY` included. It has no tenant roles yet; they're made at claim.
+pub(crate) async fn close_pending(database: &str) -> laravel::Result<()> {
+    crate::database::check_database_name(database, Driver::Postgres)?;
+    let mut admin = Admin::open().await?;
+    let closed = async {
+        admin.require_owner(database).await?;
+        admin
+            .run(format!("REVOKE ALL ON DATABASE \"{database}\" FROM PUBLIC"))
+            .await
+    }
+    .await;
+    admin.close().await;
+    closed
+}
+
+/// After a pending database's migrations: what a grant run does before granting anything, with
+/// no tenant role yet. `PUBLIC` loses `CREATE` on `public` and `EXECUTE` on the admin account's
+/// routines, now and by default; then it fails, naming them, on an unpinned `SECURITY DEFINER`
+/// routine or an object another role owns, as a grant run would. The claim's grant run checks
+/// all of it again.
+pub(crate) async fn check_pending(database: &str) -> laravel::Result<()> {
+    let mut admin = Admin::in_database(database).await?;
+    let checked = async {
+        admin.require_owner(database).await?;
+        let user = current_user(&mut admin).await?;
+        let mut sql = "REVOKE CREATE ON SCHEMA public FROM PUBLIC; \
+                       ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON ROUTINES FROM PUBLIC"
+            .to_owned();
+        let mut routines = admin.public_routine_names(&user).await?;
+        routines.extend(admin.routine_names(&user).await?);
+        routines.sort();
+        routines.dedup();
+        for chunk in routines.chunks(500) {
+            let _ = write!(
+                sql,
+                "; REVOKE EXECUTE ON ROUTINE {} FROM PUBLIC",
+                chunk.join(", ")
+            );
+        }
+        admin.run(sql).await?;
+        let unpinned = unpinned_definers(&mut admin).await?;
+        if !unpinned.is_empty() {
+            return Err(refusal(format!(
+                "the pending database {database} has SECURITY DEFINER routines owned by the \
+                 admin account `{user}` whose search_path doesn't end with pg_temp as a schema \
+                 of its own: {}. Pin each in the tenant migration that makes it (`ALTER ROUTINE \
+                 … SET search_path = public, pg_temp`); no pending database is made until then",
+                unpinned.join(", ")
+            )));
+        }
+        let pending = TenantKey::parse("pending").map_err(|_| refusal("a key"))?;
+        refuse_foreign_objects(&mut admin, &pending, &user).await
+    }
+    .await;
+    admin.close().await;
+    checked
+}
+
 async fn create_locked(
     key: &TenantKey,
     database: &str,

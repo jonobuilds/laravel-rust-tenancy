@@ -48,6 +48,8 @@ There are two entry points, one for each situation:
 - **`Tenants::provision(&tenant)` provisions a new tenant.** It creates the tenant's database, marks it `provisioning` with a random identity, runs the tenant migrations (when the application registers a `TenantMigrations` service), and marks it `ready`. **The database must not exist**: when it does, `provision` fails with `TenancyError::DatabaseExists` (`409`) and leaves it alone. A new tenant never adopts an existing database, or the data in it.
 - **`Tenants::resume_provisioning(&tenant, if_ready)` continues or repairs an existing tenant's provisioning**: it creates the database if it's missing, runs the pending migrations and marks it ready. A database that's already marked `ready` is refused with `AlreadyProvisioned` unless `if_ready` is `IfReady::Migrate`: only the caller knows whether a ready database belongs to this tenant or was left behind by an earlier owner of the key. For a tenant that [tracks database identities](/database/database-identity), an existing database is continued only when its marker carries the identity stored on the row, whatever `if_ready` says.
 
+- **`Tenants::provision_from_pending(&tenant)` provisions a new tenant from the [pending pool](/database/pending-databases)** on PostgreSQL and SQLite: a database made and migrated ahead of time, renamed to the tenant's. With the pool off or empty it's `provision`, and the report's `from_pool` is `false`. It refuses an existing database just as `provision` does.
+
 On SQLite the database is the tenant's file; see [SQLite](/database/sqlite). Each run holds the tenant's migration lock, so runs for one tenant take turns. Both return a `ProvisionReport` with what they did.
 
 ```rust

@@ -99,6 +99,15 @@ impl TenantEntry {
         })
     }
 
+    /// This entry with `identity` as its stored identity: for continuing a claim, which has just
+    /// stored it.
+    pub(crate) fn with_identity(&self, identity: StoredIdentity) -> Self {
+        Self {
+            identity,
+            ..self.clone()
+        }
+    }
+
     /// The database identity the application stored for the tenant, as
     /// [`Tenant::database_identity`] returned it when the tenant was loaded.
     #[must_use]
@@ -261,6 +270,55 @@ impl Tenants {
     ) -> laravel::Result<crate::provisioning::ProvisionReport> {
         let tenant = TenantEntry::new(tenant.clone())?;
         self.provision_entry(&tenant).await
+    }
+
+    /// Provision a **new** tenant from the pending pool (see [`pending`](crate::pending)):
+    /// claim a database made and migrated ahead of time, rename it to the tenant's, run the
+    /// migrations added since, and mark it ready. PostgreSQL and SQLite, database-per-tenant
+    /// mode.
+    ///
+    /// When the pool is off or empty, or every candidate was stale or spoiled (each dropped with
+    /// a warning and a [`PendingDatabaseDiscarded`](crate::pending::PendingDatabaseDiscarded)
+    /// event), it provisions as [`provision`](Self::provision) does, and the report's
+    /// [`from_pool`](crate::provisioning::ProvisionReport::from_pool) is `false`.
+    ///
+    /// ```no_run
+    /// # use laravel_rust_tenancy::{Tenant, Tenants};
+    /// # #[derive(Clone)] struct Team(String);
+    /// # impl Tenant for Team { fn tenant_key(&self) -> String { self.0.clone() } }
+    /// # async fn example(tenants: &Tenants) -> laravel::Result<()> {
+    /// let report = tenants.provision_from_pending(&Team("acme".into())).await?;
+    /// println!("{report}; from the pool: {}", report.from_pool);
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`TenancyError::DatabaseExists`] when the tenant's database already exists (it's never
+    /// adopted, and nothing falls back), [`TenancyError::PendingDatabases`] on MySQL, in
+    /// single-database mode, with clashing prefixes or for a tenant with an identity already
+    /// stored, and what [`provision`](Self::provision) returns.
+    #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
+    pub async fn provision_from_pending<T: Tenant>(
+        &self,
+        tenant: &T,
+    ) -> laravel::Result<crate::provisioning::ProvisionReport> {
+        let tenant = TenantEntry::new(tenant.clone())?;
+        self.provision_from_pending_entry(&tenant).await
+    }
+
+    /// [`provision_from_pending`](Self::provision_from_pending) for a tenant from
+    /// [`find`](Self::find) or [`chunk`](Self::chunk).
+    ///
+    /// # Errors
+    ///
+    /// As [`provision_from_pending`](Self::provision_from_pending).
+    #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
+    pub async fn provision_from_pending_entry(
+        &self,
+        tenant: &TenantEntry,
+    ) -> laravel::Result<crate::provisioning::ProvisionReport> {
+        Box::pin(crate::pending::provision(tenant, self)).await
     }
 
     /// [`provision`](Self::provision) for a tenant from [`find`](Self::find) or

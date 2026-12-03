@@ -4,6 +4,10 @@ All notable changes to `laravel-rust-tenancy` are recorded here. The format foll
 
 ## [Unreleased]
 
+### Added
+
+- **Pending tenant databases** (PostgreSQL and SQLite, database-per-tenant mode): databases made and migrated ahead of time, so a new tenant gets one by a rename. `pending_pool_size` (default `0`, off) and `pending_database_prefix` (default `"pending_"`); the central table `pending::migrations()`; `tenants:pending-create COUNT | --fill`, `tenants:pending-clear [--stale=MINUTES] [--unrecorded]` and `tenants:pending-list`; `pending::schedule_top_up`, one line that schedules the top-up; `Tenants::provision_from_pending`, which falls back to `Tenants::provision` with `ProvisionReport::from_pool` `false` when the pool is empty; the `PendingDatabaseDiscarded` event; and the `PendingDatabases` error. A stale database (built with tenant migrations that aren't the start of today's) or a spoiled one (its marker changed) is dropped instead of claimed; an existing target database is `DatabaseExists` and never adopted; a tenant migration that needs a tenant refuses the pool; a `pending` marker is never ready. With a role per tenant, a pending database is closed to `PUBLIC` and has no tenant roles until it's claimed, and the grant run's checks run when it's migrated and again at claim. `tenants:doctor` lists pending databases by state. MySQL refuses: it can't rename a database. See the Pending databases page (`docs/database/pending-databases.md`) (`tests/pending_tenants.rs`).
+
 ### Security
 
 - **PostgreSQL, with a role per tenant: `TEMPORARY` is revoked on every path.** A tenant migration run that fails, and one that refuses the tenant for an unpinned `SECURITY DEFINER` routine, now revoke `TEMPORARY` from the tenant's group and login roles before anything else, as a successful run did. In 0.1.0-beta.7 a `TEMPORARY` granted by hand survived those runs until the next successful one (`tests/review7_followups.rs`).

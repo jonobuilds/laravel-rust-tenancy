@@ -37,7 +37,9 @@ pub struct NewTeam {
 /// the team stays unavailable; `tenants:migrate --tenant=…`, or the `ProvisionTenant` job,
 /// carries on from where it stopped.
 ///
-/// `Tenants::provision` creates a new database and never adopts one that exists. When the slug's
+/// `Tenants::provision_from_pending` takes a pending database when the pool has one (renamed to
+/// the team's), and otherwise creates one as `Tenants::provision` does. Either way it never
+/// adopts a database that exists. When the slug's
 /// database is already there (an earlier team with the slug was deleted without deprovisioning
 /// it first), the signup is refused with `409`, the new row is removed, and the old database is
 /// left alone for an operator (`tenants:drop-database --orphan`).
@@ -61,7 +63,8 @@ pub async fn signup(
         .slug(slug.to_string())
         .name(input.name)
         .await?;
-    match tenants.provision(&team).await {
+    // From the pending pool when it's on and has one; otherwise created and migrated now.
+    match tenants.provision_from_pending(&team).await {
         Ok(report) => Ok(format!("signed up {}: {report}\n", team.slug)),
         Err(error)
             if matches!(

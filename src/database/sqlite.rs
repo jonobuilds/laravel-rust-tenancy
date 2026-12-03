@@ -32,6 +32,11 @@ pub(crate) const EXTENSION: &str = "sqlite";
 /// The files SQLite keeps beside a database, removed with it.
 const SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
 
+/// How long a pending database's rename waits for SQLite to release a file its claim just
+/// closed, and how often it looks, in milliseconds.
+const SIDECAR_WAIT_MS: u64 = 2_000;
+const SIDECAR_POLL_MS: u64 = 20;
+
 /// The suffix of the migrator's lock file, beside the database. See `migrations::lock`.
 pub(crate) const LOCK_SUFFIX: &str = "-lock";
 
@@ -55,6 +60,8 @@ pub(crate) const LOCK_SUFFIX: &str = "-lock";
 pub struct SqliteDatabaseManager {
     directory: PathBuf,
     prefix: Option<String>,
+    /// The pending pool's prefix, allowed as a second prefix only on the manager the pool uses.
+    pending_prefix: Option<String>,
 }
 
 impl SqliteDatabaseManager {
@@ -68,6 +75,7 @@ impl SqliteDatabaseManager {
         Ok(Self {
             directory: canonical_directory(directory.as_ref())?,
             prefix: None,
+            pending_prefix: None,
         })
     }
 
@@ -135,8 +143,94 @@ impl SqliteDatabaseManager {
 
     fn check(&self, action: &'static str, database: &str) -> laravel::Result<PathBuf> {
         check_database_name(database, Driver::Sqlite)?;
-        check_prefix(action, database, self.prefix.as_deref())?;
+        let pending = self
+            .pending_prefix
+            .as_deref()
+            .is_some_and(|pending| database.starts_with(pending));
+        if !pending {
+            check_prefix(action, database, self.prefix.as_deref())?;
+        }
         self.path(database)
+    }
+
+    /// Also allow creating and dropping databases under `pending`, the pending pool's prefix:
+    /// for the pool's own manager, never the one requests and commands use.
+    pub(crate) fn allow_pending_prefix(mut self, pending: &str) -> laravel::Result<Self> {
+        check_database_prefix(pending)?;
+        if pending.is_empty() {
+            return Err(TenancyError::InvalidDatabasePrefix {
+                prefix: pending.to_owned(),
+            }
+            .into_error());
+        }
+        self.pending_prefix = Some(pending.to_owned());
+        Ok(self)
+    }
+
+    /// Rename the pending database `from` to the tenant database `to`: refused while SQLite
+    /// keeps a file beside `from` (an open connection's write-ahead log or journal), then a
+    /// hard link to the new name, which fails if anything is there, so two claims can't both
+    /// take it, then the old name removed. Fails with [`TenancyError::DatabaseExists`] when
+    /// `to` exists. The file keeps its device and inode.
+    pub(crate) async fn rename_pending(&self, from: &str, to: &str) -> laravel::Result<()> {
+        super::check_pending_rename(
+            from,
+            to,
+            self.prefix.as_deref(),
+            self.pending_prefix.as_deref(),
+            Driver::Sqlite,
+        )?;
+        let source = self.path(from)?;
+        let target = self.path(to)?;
+        if !exists(&source)? {
+            return Err(laravel::Error::msg(format!(
+                "the SQLite database `{}` doesn't exist",
+                source.display()
+            )));
+        }
+        // The claim's own connection has just closed, and SQLite releases the file (removing
+        // its `-wal` and `-shm`) on its worker thread a moment after the pool says it's closed:
+        // wait for that, briefly. A file still open after that is someone else's.
+        for suffix in SIDECARS {
+            let sidecar = checked_file(&self.directory, &file_name(from, suffix))?;
+            let mut waited = 0;
+            while exists(&sidecar)? {
+                if waited >= SIDECAR_WAIT_MS {
+                    return Err(laravel::Error::msg(format!(
+                        "`{}` is still open (SQLite keeps `{}` beside it), so it isn't renamed",
+                        source.display(),
+                        sidecar.display()
+                    )));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(SIDECAR_POLL_MS)).await;
+                waited += SIDECAR_POLL_MS;
+            }
+        }
+        if let Err(error) = std::fs::hard_link(&source, &target) {
+            return Err(if error.kind() == std::io::ErrorKind::AlreadyExists {
+                TenancyError::DatabaseExists {
+                    database: to.to_owned(),
+                }
+                .into_error()
+            } else {
+                io_error(&target, &error)
+            });
+        }
+        std::fs::remove_file(&source).map_err(|error| io_error(&source, &error))?;
+        for suffix in [LOCK_SUFFIX.to_owned(), format!("{LOCK_SUFFIX}-journal")] {
+            remove_if_present(&self.directory, &file_name(from, &suffix))?;
+        }
+        checked_file(&self.directory, &file_name(to, ""))?;
+        Ok(())
+    }
+
+    /// Every `{pending prefix}….sqlite` file, as database names, in name order. Empty when the
+    /// manager has no pending prefix.
+    pub(crate) fn pending_databases(&self) -> laravel::Result<Vec<String>> {
+        let Some(pending) = &self.pending_prefix else {
+            return Ok(Vec::new());
+        };
+        self.databases_starting(pending)
     }
 }
 
@@ -201,6 +295,11 @@ impl SqliteDatabaseManager {
         let Some(prefix) = &self.prefix else {
             return Ok(Vec::new());
         };
+        self.databases_starting(prefix)
+    }
+
+    /// Every `{prefix}….sqlite` file, as database names, in name order.
+    fn databases_starting(&self, prefix: &str) -> laravel::Result<Vec<String>> {
         let suffix = format!(".{EXTENSION}");
         let entries = std::fs::read_dir(&self.directory)
             .map_err(|error| io_error(&self.directory, &error))?;
@@ -209,7 +308,7 @@ impl SqliteDatabaseManager {
             let entry = entry.map_err(|error| io_error(&self.directory, &error))?;
             if let Some(name) = entry.file_name().to_str()
                 && let Some(database) = name.strip_suffix(&suffix)
-                && database.starts_with(prefix.as_str())
+                && database.starts_with(prefix)
             {
                 names.push(database.to_owned());
             }

@@ -594,6 +594,16 @@ pub enum TenancyError {
         database: String,
     },
 
+    /// Pending tenant databases ([`pending`](crate::pending)) can't be used as configured, or a
+    /// pending-database command or claim was refused: MySQL tenants, single-database mode,
+    /// clashing prefixes, a tenant migration that needs a tenant, a tenant with an identity
+    /// already stored. The reason says which, and what to do.
+    #[error("pending tenant databases: {reason}")]
+    PendingDatabases {
+        /// What's wrong.
+        reason: String,
+    },
+
     /// [`Tenants::resume_provisioning`](crate::Tenants::resume_provisioning) found the tenant's
     /// database already marked ready, and wasn't told to adopt a ready database. Renders as
     /// `409`.
@@ -791,6 +801,7 @@ impl TenancyError {
             | Self::CentralConnectionsUnset { .. }
             | Self::SharedDefaultCacheStore { .. }
             | Self::SignedUrlParameterReserved
+            | Self::PendingDatabases { .. }
             | Self::RequiresDatabaseMode { .. }
             | Self::TestDatabaseExists { .. }
             | Self::TenantConnectionOutsideScope { .. }

@@ -10,6 +10,10 @@ Done on the next release's branch (the follow-ups to the seventh review's verifi
 - **Done: routines whose access list is unset.** Every grant run takes `EXECUTE` from `PUBLIC` on each routine the admin account owns whose access list is unset or grants `PUBLIC`, in any schema, so a routine a superuser hands the admin account is covered.
 - **Done (it already held): a routine that loses its pin loses the tenant's grant.** `tenants:migrate` runs the check with nothing pending too; the test shows the run fails naming the routine and the tenant's `EXECUTE` is gone.
 
+Also done on the next release's branch:
+
+- **Done: pending tenant databases.** Databases made and migrated ahead of time, claimed by a rename, on PostgreSQL and SQLite. See [Pending databases](/database/pending-databases).
+
 Still open:
 
 - **Large objects made before the switch to a role per tenant**: `tenants:db-users` gives the admin account's large objects in a tenant's database to the tenant's group, and `tenants:doctor` reports any left (V7-5).

@@ -52,6 +52,9 @@ use crate::{Mode, StoredIdentity, TenancyError, TenantEntry, TenantKey, Tenants,
 /// The marker table in each tenant database.
 pub const TABLE: &str = "tenant_provisioning";
 
+/// The marker status of a pending database.
+pub(crate) const PENDING: &str = "pending";
+
 /// The marker table as PostgreSQL statements name it, schema-qualified, so a temporary table of
 /// the same name (searched before every other schema) is never read or written in its place.
 pub(crate) const QUALIFIED_TABLE: &str = "public.tenant_provisioning";
@@ -93,6 +96,10 @@ pub(crate) enum Readiness {
     Ready,
     /// The marker says provisioning started and hasn't finished.
     Provisioning,
+    /// A pending database, made ahead of time for a tenant not yet chosen (see
+    /// [`pending`](crate::pending)). Never ready, on any path: requests refuse it, provisioning
+    /// and `tenants:mark-ready` won't continue it, and only a claim turns it into a tenant's.
+    Pending,
     /// Neither a marker nor tenant migrations.
     Unprovisioned,
 }
@@ -131,10 +138,10 @@ pub(crate) async fn marker(connection: &AnyConnection) -> laravel::Result<Marker
         };
         let maintenance = crate::maintenance::read(connection).await?;
         return Ok(Marker {
-            readiness: if status.as_deref() == Some("ready") {
-                Readiness::Ready
-            } else {
-                Readiness::Provisioning
+            readiness: match status.as_deref() {
+                Some("ready") => Readiness::Ready,
+                Some(PENDING) => Readiness::Pending,
+                _ => Readiness::Provisioning,
             },
             identity,
             maintenance,
@@ -175,7 +182,7 @@ async fn all_migrations_applied(connection: &AnyConnection) -> laravel::Result<b
 /// cryptographically secure generator (`getrandom`), and panics only when the operating system
 /// can't provide random bytes. It isn't a secret; it tells one database from another made later
 /// under the same name, so it must not be predictable.
-fn new_identity() -> String {
+pub(crate) fn new_identity() -> String {
     laravel::str::random(IDENTITY_LENGTH)
 }
 
@@ -372,24 +379,95 @@ pub async fn mark_ready(connection: &AnyConnection) -> laravel::Result<()> {
     write_ready(connection).await
 }
 
-/// Write `ready` to an existing marker table.
+/// Write `ready` to an existing marker table. A `pending` marker is never made ready: the
+/// statement leaves it as it is, and the call fails.
 async fn write_ready(connection: &AnyConnection) -> laravel::Result<()> {
     let sql = match connection.driver() {
         Driver::Postgres => {
             "INSERT INTO public.tenant_provisioning (id, status) VALUES (1, 'ready') \
-             ON CONFLICT (id) DO UPDATE SET status = 'ready', updated_at = now()"
+             ON CONFLICT (id) DO UPDATE SET status = 'ready', updated_at = now() \
+             WHERE public.tenant_provisioning.status <> 'pending'"
         }
         Driver::MySql | Driver::MariaDb => {
             "INSERT INTO tenant_provisioning (id, status) VALUES (1, 'ready') \
-             ON DUPLICATE KEY UPDATE status = 'ready', updated_at = CURRENT_TIMESTAMP"
+             ON DUPLICATE KEY UPDATE \
+             updated_at = IF(status = 'pending', updated_at, CURRENT_TIMESTAMP), \
+             status = IF(status = 'pending', status, 'ready')"
         }
         Driver::Sqlite => {
             "INSERT INTO tenant_provisioning (id, status) VALUES (1, 'ready') \
-             ON CONFLICT (id) DO UPDATE SET status = 'ready', updated_at = CURRENT_TIMESTAMP"
+             ON CONFLICT (id) DO UPDATE SET status = 'ready', updated_at = CURRENT_TIMESTAMP \
+             WHERE tenant_provisioning.status <> 'pending'"
         }
     };
     connection.query(sql).statement().await?;
+    let status = connection
+        .query(select_marker(connection.driver(), Column::Status))
+        .scalar::<String>()
+        .await?;
+    if status.as_deref() == Some(PENDING) {
+        return Err(pending_refusal("the database"));
+    }
     ensure_identity(connection).await
+}
+
+/// Fail when `marker` is a pending database's: nothing but a claim continues one.
+fn refuse_pending(marker: &Marker, database: &str) -> laravel::Result<()> {
+    if marker.readiness == Readiness::Pending {
+        return Err(pending_refusal(database));
+    }
+    Ok(())
+}
+
+fn pending_refusal(database: &str) -> laravel::Error {
+    TenancyError::PendingDatabases {
+        reason: format!(
+            "{database}'s marker says `pending`: it's a pending database, made for a tenant not \
+             yet chosen, and is never marked ready or continued; only a claim \
+             (`Tenants::provision_from_pending`) turns one into a tenant's"
+        ),
+    }
+    .into_error()
+}
+
+/// Create the marker of a pending database: `pending`, with `identity`, the one its central row
+/// records.
+pub(crate) async fn write_pending_marker(
+    connection: &AnyConnection,
+    identity: &str,
+) -> laravel::Result<()> {
+    create_table(connection).await?;
+    let sql = if connection.driver() == Driver::Postgres {
+        "INSERT INTO public.tenant_provisioning (id, status, identity) VALUES (1, 'pending', $1)"
+    } else {
+        "INSERT INTO tenant_provisioning (id, status, identity) VALUES (1, 'pending', ?)"
+    };
+    connection.query(sql).bind(identity).statement().await?;
+    Ok(())
+}
+
+/// Turn a pending database's marker into a tenant's: `provisioning`, with `identity`, only if it
+/// still says `pending` with exactly `pending_identity` (compared by bytes). Returns whether it
+/// did.
+pub(crate) async fn claim_marker(
+    connection: &AnyConnection,
+    pending_identity: &str,
+    identity: &str,
+) -> laravel::Result<bool> {
+    let sql = if connection.driver() == Driver::Postgres {
+        "UPDATE public.tenant_provisioning SET status = 'provisioning', identity = $1 \
+         WHERE id = 1 AND status = 'pending' AND identity COLLATE \"C\" = $2"
+    } else {
+        "UPDATE tenant_provisioning SET status = 'provisioning', identity = ? \
+         WHERE id = 1 AND status = 'pending' AND identity = ?"
+    };
+    let changed = connection
+        .query(sql)
+        .bind(identity)
+        .bind(pending_identity)
+        .update()
+        .await?;
+    Ok(changed == 1)
 }
 
 /// What [`Tenants::provision`](crate::Tenants::provision) did.
@@ -413,11 +491,17 @@ pub struct ProvisionReport {
     /// [`store_database_identity`](crate::resolvers::TenantFinder::store_database_identity) has
     /// already stored it.
     pub identity: Option<String>,
+    /// Whether the database came from the pending pool:
+    /// [`Tenants::provision_from_pending`](crate::Tenants::provision_from_pending) sets it, and
+    /// leaves it `false` when it fell back to ordinary provisioning. Always `false` elsewhere.
+    pub from_pool: bool,
 }
 
 impl std::fmt::Display for ProvisionReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.created {
+        if self.from_pool {
+            write!(f, "claimed a pending database as {}", self.database)?;
+        } else if self.created {
             write!(f, "created database {}", self.database)?;
         } else {
             write!(f, "database {} exists", self.database)?;
@@ -656,6 +740,7 @@ async fn write_start(
         return owner.store(Some(identity)).await;
     }
     let was = marker(connection).await?;
+    refuse_pending(&was, database)?;
     owner.check(&was)?;
     if refuse_ready && was.readiness == Readiness::Ready {
         return Err(TenancyError::AlreadyProvisioned {
@@ -674,7 +759,10 @@ async fn write_start(
 
 /// Before provisioning or deprovisioning `database`: refused when it's protected, or when
 /// per-tenant accounts are on and the central lock table is missing.
-async fn may_change(config: &crate::TenancyConfig, database: &str) -> laravel::Result<()> {
+pub(crate) async fn may_change(
+    config: &crate::TenancyConfig,
+    database: &str,
+) -> laravel::Result<()> {
     Box::pin(crate::protected::refuse(config, database)).await?;
     crate::tenant_lock::require_table(config).await
 }
@@ -787,6 +875,7 @@ pub(crate) async fn provision_keeping(
                 migrated,
                 ready: migrate,
                 identity,
+                from_pool: false,
             })
         }
         Err(error) => {
@@ -989,7 +1078,9 @@ pub(crate) async fn mark_existing_ready(tenant: &TenantEntry) -> laravel::Result
             let connection = laravel::db::default_connection()?.outside_transaction();
             let lock = Lock::acquire(&connection).await?;
             let outcome = async {
-                owner.check(&marker(&connection).await?)?;
+                let was = marker(&connection).await?;
+                refuse_pending(&was, &owner.database)?;
+                owner.check(&was)?;
                 if let Some(migrations) = &migrations {
                     let pending: Vec<_> = migrations
                         .status(&connection)

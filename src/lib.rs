@@ -69,6 +69,8 @@ pub mod middleware;
 pub mod migrations;
 pub mod models;
 pub mod mysql_users;
+#[cfg(any(feature = "postgres", feature = "sqlite", feature = "mysql"))]
+pub mod pending;
 pub mod postgres_roles;
 mod protected;
 mod provider;

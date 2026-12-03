@@ -21,6 +21,8 @@
 
 Unreleased; this section grows as the release does.
 
+- **Pending databases are off** until `pending_pool_size` is above `0`; nothing changes without it. To use them, see the Pending databases page (`docs/database/pending-databases.md`): register `pending::migrations()` (and `mysql_users::migrations()`, whose lock table they use on a PostgreSQL or MySQL central database), run `migrate`, schedule `pending::schedule_top_up`, and call `Tenants::provision_from_pending` for new tenants. Pick a `pending_database_prefix` that neither starts with your `database_prefix` nor is started by it: the default `"pending_"` suits the default `"tenant_"`, but a `database_prefix` of `"p"` or `"pending_tenant_"` needs another.
+- `ProvisionReport` has a new field, `from_pool`. It's `#[non_exhaustive]`, so nothing that reads it breaks.
 - **PostgreSQL with `tenant_database_users` on:** the next grant run (`tenants:migrate` or `tenants:db-users`) revokes `PUBLIC`'s `EXECUTE` on every routine the admin account owns whose access list is unset, in any schema, not only the tenant's own. If something other than tenant code relied on calling such a routine through `PUBLIC`, grant `EXECUTE` to that role by name.
 
 ## Upgrading to 0.2.0-beta.2
