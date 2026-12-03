@@ -146,14 +146,12 @@ fn is_valid_host(value: &str) -> bool {
 /// use laravel::http::Request;
 /// use laravel_rust_tenancy::resolvers::TenantResolver;
 ///
-/// /// Reads the tenant from a `?tenant=` query parameter.
-/// struct QueryResolver;
+/// /// Reads the tenant from an `X-Team` request header.
+/// struct TeamHeader;
 ///
-/// impl TenantResolver for QueryResolver {
+/// impl TenantResolver for TeamHeader {
 ///     async fn resolve(&self, request: &Request) -> laravel::Result<Option<String>> {
-///         Ok(request.uri().query().and_then(|query| {
-///             query.split('&').find_map(|pair| pair.strip_prefix("tenant=").map(str::to_owned))
-///         }))
+///         Ok(request.header("X-Team").map(str::to_owned))
 ///     }
 /// }
 /// ```
@@ -788,6 +786,93 @@ impl TenantResolver for HeaderResolver {
             .map(str::to_owned);
 
         std::future::ready(Ok(key))
+    }
+}
+
+/// Resolves the tenant from a query parameter of the request's URL, `tenant` by default:
+/// `/projects?tenant=acme` is tenant `acme`.
+///
+/// Like [`HeaderResolver`], it reads what the client sends: authorise access to the tenant
+/// separately. Unlike a header, the parameter is part of the URL, so Laravel's URL signature
+/// covers it.
+///
+/// It reads the parameter exactly as the URL carries it. The name must match byte for byte, and
+/// the value isn't percent-decoded (`%61cme` and `ac+me` aren't valid keys, so they leave the
+/// request unresolved). An empty value names no tenant. **A parameter given more than once**
+/// (`?tenant=acme&tenant=globex`) fails the request with
+/// [`TenancyError::AmbiguousTenantParameter`] (`400`) instead of choosing one.
+///
+/// ```
+/// use laravel_rust_tenancy::resolvers::QueryResolver;
+///
+/// assert_eq!(QueryResolver::new().key_for_query("tenant=acme&page=2")?, Some("acme".into()));
+/// assert_eq!(QueryResolver::named("team").key_for_query("team=globex")?, Some("globex".into()));
+/// assert_eq!(QueryResolver::new().key_for_query("page=2")?, None);
+/// assert!(QueryResolver::new().key_for_query("tenant=a&tenant=b").is_err());
+/// # Ok::<_, laravel::Error>(())
+/// ```
+#[derive(Debug, Clone)]
+pub struct QueryResolver {
+    name: String,
+}
+
+impl QueryResolver {
+    /// The parameter [`new`](Self::new) reads.
+    pub const DEFAULT: &'static str = "tenant";
+
+    /// A resolver for the `tenant` query parameter.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::named(Self::DEFAULT)
+    }
+
+    /// A resolver for the query parameter `name`.
+    #[must_use]
+    pub fn named(name: impl Into<String>) -> Self {
+        Self { name: name.into() }
+    }
+
+    /// The key a URL's query string (without the `?`) names, if it names one.
+    ///
+    /// # Errors
+    ///
+    /// [`TenancyError::AmbiguousTenantParameter`] when the parameter appears more than once.
+    pub fn key_for_query(&self, query: &str) -> laravel::Result<Option<String>> {
+        let mut found = None;
+        for pair in query.split('&') {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            if name != self.name {
+                continue;
+            }
+            if found.is_some() {
+                return Err(TenancyError::AmbiguousTenantParameter {
+                    name: self.name.clone(),
+                }
+                .into_error());
+            }
+            found = Some(value);
+        }
+        Ok(found.filter(|value| !value.is_empty()).map(str::to_owned))
+    }
+}
+
+impl Default for QueryResolver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TenantResolver for QueryResolver {
+    fn resolve(
+        &self,
+        request: &Request,
+    ) -> impl Future<Output = laravel::Result<Option<String>>> + Send {
+        let key = request
+            .uri()
+            .query()
+            .map_or(Ok(None), |query| self.key_for_query(query));
+
+        std::future::ready(key)
     }
 }
 

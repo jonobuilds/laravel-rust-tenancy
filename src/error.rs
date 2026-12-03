@@ -59,6 +59,14 @@ pub enum TenancyError {
         header: &'static str,
     },
 
+    /// [`QueryResolver`](crate::resolvers::QueryResolver) found its query parameter more than
+    /// once in the request's URL, so the package won't choose a tenant. Renders as `400`.
+    #[error("the request's URL carries the `{name}` query parameter more than once")]
+    AmbiguousTenantParameter {
+        /// The parameter.
+        name: String,
+    },
+
     /// A central-only route was reached, but no central domains are configured, so the package
     /// can't tell central requests apart.
     #[error("`EnsureCentral` needs `TenancyConfig::central_domains` to be set")]
@@ -684,7 +692,9 @@ impl TenancyError {
             Self::DomainNotAllowed { .. } | Self::InvalidRedirectPath { .. } => {
                 StatusCode::UNPROCESSABLE_ENTITY
             }
-            Self::AmbiguousHost { .. } => StatusCode::BAD_REQUEST,
+            Self::AmbiguousHost { .. } | Self::AmbiguousTenantParameter { .. } => {
+                StatusCode::BAD_REQUEST
+            }
             Self::InvalidKey { .. }
             | Self::ReservedKey { .. }
             | Self::TenantNotFound

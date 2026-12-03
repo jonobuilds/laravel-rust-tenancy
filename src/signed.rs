@@ -1,7 +1,8 @@
 //! Signed URLs that belong to one tenant.
 //!
 //! Laravel's signature covers a URL's scheme, host, path and query. That binds a signed URL to its
-//! tenant when the tenant is in the host or path, but not when it comes from a header
+//! tenant when the tenant is in the host, path or query (
+//! [`QueryResolver`](crate::resolvers::QueryResolver)), but not when it comes from a header
 //! ([`HeaderResolver`](crate::resolvers::HeaderResolver)) or anywhere else outside the URL: a URL
 //! signed for one tenant would open the same route as another.
 //!
