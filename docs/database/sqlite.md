@@ -4,8 +4,8 @@ Enable the `sqlite` feature, and the framework's SQLite driver:
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "=0.1.4", default-features = false, features = ["database-sqlite"] }
-laravel-rust-tenancy = { version = "0.1.0-beta.4", default-features = false, features = ["sqlite"] }
+laravel = { package = "laravel-rust", version = "=0.1.5", default-features = false, features = ["database-sqlite"] }
+laravel-rust-tenancy = { version = "0.1.0-beta.5", default-features = false, features = ["sqlite"] }
 ```
 
 **Database per tenant on SQLite is experimental: application-level isolation.** Read [Isolation between tenants](#isolation-between-tenants) before relying on it.
@@ -25,7 +25,7 @@ The template connection decides the driver and the pool settings. Its own file i
 - a custom VFS (`vfs=…`), which could put every tenant in one place;
 - typed `SqliteConnectOptions`, which the package can't inspect for any of these.
 
-`laravel-rust` 0.1.4 parses SQLite URLs with `SQLx` 0.9, which accepts only `mode`, `cache`, `immutable` and `vfs`, so nothing else can change where a connection goes.
+`laravel-rust` 0.1.5 parses SQLite URLs with `SQLx` 0.9, which accepts `mode`, `cache`, `immutable` and `vfs`, plus `journal_mode`, `synchronous` and `busy_timeout`, which the framework applies itself; none of the last three changes where a connection goes. The package accepts only `mode=rw`/`rwc`, `cache` and `immutable=false` on the template, so a template that sets any other option is refused too. Tenant connections don't take options from the template URL: each opens its own file in WAL mode.
 
 ```rust
 use std::path::PathBuf;

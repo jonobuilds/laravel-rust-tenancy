@@ -16,7 +16,7 @@ name = "saas"
 path = "src/main.rs"
 
 [dependencies]
-laravel = { package = "laravel-rust", version = "=0.1.4", default-features = false, features = ["database-postgres"] }
+laravel = { package = "laravel-rust", version = "=0.1.5", default-features = false, features = ["database-postgres"] }
 laravel-rust-tenancy = { path = "../.." }
 serde = { version = "1", features = ["derive"] }
 

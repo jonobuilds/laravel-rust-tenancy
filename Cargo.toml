@@ -1,6 +1,6 @@
 [package]
 name = "laravel-rust-tenancy"
-version = "0.1.0-beta.4"
+version = "0.1.0-beta.5"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -43,7 +43,7 @@ default-tenant = []
 testing = ["dep:futures-util"]
 
 [dependencies]
-laravel = { version = "=0.1.4", package = "laravel-rust", default-features = false, features = ["database"] }
+laravel = { version = "=0.1.5", package = "laravel-rust", default-features = false, features = ["database"] }
 url = "2"
 inventory = "0.3"
 serde = { version = "1", features = ["derive"] }
@@ -51,7 +51,7 @@ thiserror = "2"
 # Logging, as the framework does: Laravel Rust's log channels are `tracing` subscribers.
 tracing = "0.1"
 futures-util = { version = "0.3", optional = true }
-# Same range as laravel-rust 0.1.4 (`tokio = "1"`), so both resolve to one tokio. Only the
+# Same range as laravel-rust 0.1.5 (`tokio = "1"`), so both resolve to one tokio. Only the
 # task-local scope and `time::sleep` (retrying a drop) are used directly.
 tokio = { version = "1", features = ["rt", "time"] }
 

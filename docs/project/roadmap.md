@@ -2,13 +2,11 @@
 
 What's planned, and the [known limits](/project/known-limits) each step closes. Nothing here is in a released version yet.
 
-## 0.1.0-beta.4 (in preparation)
+## 0.1.0-beta.5 (in preparation)
 
-- **The database identity on the tenant row**, closing [orphaned databases](/database/creating-and-removing-tenants#orphaned-databases) and the [revalidation window](/database/creating-and-removing-tenants#readiness-is-per-process) for tenants that store it. See [Database identity](/database/database-identity).
-- **A MySQL user per tenant**, making MySQL database-per-tenant mode supported. See [MySQL](/database/mysql#a-mysql-user-per-tenant).
-- [Impersonation](/features/impersonation), [tenant storage](/features/storage), [maintenance mode](/features/maintenance), [seeding and `tenants:migrate-fresh`](/database/seeding-and-fresh), and [tenant URLs](/features/tenant-urls).
+- **Pinned to `laravel-rust` `=0.1.5`.** No change to the package's behaviour; see the [changelog](/project/changelog).
 
-## 0.1.0-beta.5
+## 0.1.0-beta.6
 
 - **A compare-and-set identity store**: provisioning stores a new identity on the row only if the row still holds what the run read, so two runs for one tenant can't leave it refused by its own identity (V5-1). See [Two runs for one tenant at once](/database/creating-and-removing-tenants#two-runs-for-one-tenant-at-once).
 

@@ -2,6 +2,28 @@
 
 All notable changes to `laravel-rust-tenancy` are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/). Until 1.0, a minor version may change the public API. [UPGRADE.md](UPGRADE.md) says what to change when you upgrade.
 
+## [0.1.0-beta.5] - Unreleased
+
+Pins `laravel-rust` `=0.1.5`. **No code in the package had to change**: the library behaves exactly as 0.1.0-beta.4, built against the new framework version. The only edits under `src/` are comments that name the framework version. Requires `laravel-rust` `=0.1.5` and Rust 1.99. Move both versions together (see the upgrade guide, `UPGRADE.md`).
+
+### Changed
+
+- **Requires `laravel-rust` `=0.1.5`** (was `=0.1.4`). Its changes were compared file by file with what the package relies on: the query hook still sees every statement, `Context` capture and restore carry the same values, job restoring, job middleware and inline dispatch are unchanged, and the request host keeps its precedence behind trusted proxies. None of it changes the package's behaviour (NOTES.md, "Re-pin to 0.1.5").
+
+### Security
+
+- **Fixed upstream: a `truncate` on a query that chooses rows.** `laravel-rust` 0.1.5 refuses `truncate` on a query with a filter, join, `having`, order, limit or offset ([laravel/rust-framework#423](https://github.com/laravel/rust-framework/pull/423)), the framework behaviour behind R2-4, where a scoped `truncate` emptied every tenant's rows. The package keeps its own refusal of `truncate` on tenant tables in single-database mode as a second layer, which also covers an unfiltered `truncate` and raw `TRUNCATE`. A new test, `r2_4_the_guard_still_refuses_a_truncate_the_framework_allows`, checks both layers on every driver.
+
+### Fixed
+
+- **The daily re-pin check's MySQL job** created its test user without the privileges per-tenant MySQL users need, so it failed against every framework version and opened "Framework re-pin needed" for the wrong reason. It now sets the user up as CI does. This affects only the repository's workflow.
+
+### Documentation
+
+- The re-pin checklist in `UPGRADE.md`, used for the first time, now starts from the workflow's log, diffs manifests as well as sources, runs the suite on every driver and the example's tests, and lists every place a version lives. The hidden-API table's line numbers are current, and the documentation's copy matches NOTES.md's again.
+- The compare-and-set identity store for V5-1, planned for 0.1.0-beta.5, is now planned for 0.1.0-beta.6.
+- The SQLite page says which URL options `laravel-rust` 0.1.5 accepts, and that the package refuses the new ones on the template connection.
+
 ## [0.1.0-beta.4] - 2026-12-03
 
 The database identity on the tenant row, a MySQL user per tenant, impersonation, tenant storage, per-tenant maintenance mode, `tenants:seed` and `tenants:migrate-fresh`, and tenant URLs. Requires `laravel-rust` `=0.1.4` and Rust 1.99. The upgrade guide (`UPGRADE.md`) lists what to change.

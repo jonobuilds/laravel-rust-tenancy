@@ -1,6 +1,6 @@
 # Introduction
 
-`laravel-rust-tenancy` is an **unofficial** multi-tenancy package for [Laravel Rust](https://laravel.com/rust/docs) (`laravel-rust` 0.1.4, beta), not affiliated with or endorsed by Laravel. Each tenant gets its own database (PostgreSQL, MySQL or SQLite), and everything a request, job or command does for a tenant runs against that database. The package **fails closed**: when no tenant is set, or the tenant and the connection disagree, tenant work errors instead of running unscoped or against the central database.
+`laravel-rust-tenancy` is an **unofficial** multi-tenancy package for [Laravel Rust](https://laravel.com/rust/docs) (`laravel-rust` 0.1.5, beta), not affiliated with or endorsed by Laravel. Each tenant gets its own database (PostgreSQL, MySQL or SQLite), and everything a request, job or command does for a tenant runs against that database. The package **fails closed**: when no tenant is set, or the tenant and the connection disagree, tenant work errors instead of running unscoped or against the central database.
 
 ## Drivers and modes
 

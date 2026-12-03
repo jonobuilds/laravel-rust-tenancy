@@ -465,9 +465,11 @@ pub(crate) fn check_template(
 
 /// Why an SQLite template source can't be used for tenants, if it can't.
 ///
-/// `laravel-rust` 0.1.4 parses SQLite URLs with `SQLx` 0.9, which accepts exactly four query
-/// parameters: `mode` (`ro`, `rw`, `rwc`, `memory`), `cache` (`private`, `shared`), `immutable`
-/// and `vfs`. Anything else is a configuration error there already.
+/// `laravel-rust` 0.1.5 parses SQLite URLs with `SQLx` 0.9, which accepts four query parameters:
+/// `mode` (`ro`, `rw`, `rwc`, `memory`), `cache` (`private`, `shared`), `immutable` and `vfs`.
+/// The framework also applies `journal_mode`, `synchronous` and `busy_timeout` itself (new in
+/// 0.1.5), which don't change where a connection goes. Anything else is a configuration error
+/// there already. This check accepts fewer: the three 0.1.5 options are refused as unrecognised.
 pub(crate) fn check_template_source(source: &Source) -> Result<(), &'static str> {
     let Source::Url(url) = source else {
         return Err(

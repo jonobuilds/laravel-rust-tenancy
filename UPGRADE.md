@@ -4,10 +4,24 @@
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.1.0-beta.5 | `=0.1.5` |
 | 0.1.0-beta.4 | `=0.1.4` |
 | 0.1.0-beta.3 | `=0.1.4` |
 | 0.1.0-beta.2 | `=0.1.4` |
 | 0.1.0-beta.1 | `=0.1.4` |
+
+## Upgrading to 0.1.0-beta.5
+
+It pins `laravel-rust` `=0.1.5`, and changes nothing else: the package's code is the same as 0.1.0-beta.4. Move both together in your `Cargo.toml`:
+
+```toml
+laravel = { package = "laravel-rust", version = "=0.1.5", default-features = false, features = ["database-postgres"] }
+laravel-rust-tenancy = "0.1.0-beta.5"
+```
+
+Keep your own driver feature in place of `database-postgres`. There's no migration to run.
+
+What 0.1.5 changes that you might notice: `truncate` on a query with a filter, join, `having`, order, limit or offset now fails in the framework rather than emptying the table, and an SQLite connection URL may set `journal_mode`, `synchronous` and `busy_timeout`. The package still refuses those three options on the SQLite **template** connection (`UnsupportedTemplate`); tenant connections set WAL themselves.
 
 ## Upgrading to 0.1.0-beta.4
 
@@ -120,16 +134,20 @@ Name the pre-release version in full. A requirement of `"0.1"`, which earlier in
 
 A daily workflow (`.github/workflows/repin.yml`) builds and tests against the newest `laravel-rust` with the pin relaxed, including the `UserProvider` tripwire. When it fails, it opens or updates the issue "Framework re-pin needed". That is the signal to start this checklist. It never blocks CI.
 
-Do this for every new `laravel-rust` version, before releasing a `laravel-rust-tenancy` that pins it.
+Do this for every new `laravel-rust` version, before releasing a `laravel-rust-tenancy` that pins it. Work on a branch.
 
-1. **Diff the framework source.** Compare every crate's `src/` between the old and new version in `~/.cargo/registry/src/*/`. The 0.1.2 → 0.1.3 diff was empty (0.1.3 only ships the guides); 0.1.3 → 0.1.4 changed seven files (NOTES.md). Don't assume the next one is small.
-2. **Check the behaviour the safety model rests on.** These would fail unsafely and silently if they changed, so check them first:
+1. **Triage the workflow's run.** Open its log, not just the issue: a failure can be the workflow rather than the framework. Its service setup (the MySQL user's grants especially) must match `ci.yml`'s; the first real run, for 0.1.5, failed on MySQL only because it didn't.
+2. **Get the new source and diff it.** Bump the pin (step 6) and run `cargo update -p laravel-rust` so every framework crate is in `~/.cargo/registry/src/*/`. Compare every crate's `src/` between the old and new version, **and** each crate's `Cargo.toml` (a dependency's features unify into this package's build: 0.1.5 swapped `serde_json`'s `arbitrary_precision` for `raw_value`). The 0.1.2 → 0.1.3 diff was empty (0.1.3 only ships the guides); 0.1.3 → 0.1.4 changed seven files; 0.1.4 → 0.1.5 changed 72 (NOTES.md). Don't assume the next one is small.
+3. **Check the behaviour the safety model rests on.** These would fail unsafely and silently if they changed, so check them first, and stop before changing package code if one did:
    - `DatabaseManager::before_executing` is called for every builder and raw `query` statement, with its final SQL text and connection name, including any new bulk, cursor or unprepared API. Both query guards and the execution-time scope check are built on it.
    - `Context::current()` captures the database defaults and `Context::scope` restores them. `tenancy::stream` and the scope check depend on it.
    - Inline jobs (`dispatch_sync`, the `sync` queue) still run in a fresh context, and job model fields are still reloaded before job middleware.
+   - Trusted proxies run before the request's host is read, and `Request::host` keeps its precedence (`X-Forwarded-Host`, then `Host`).
    - Every database-backed framework driver still appears in the boot check (`src/boot_check.rs`): compare it with every config field that names a connection (session, cache stores and locks, queue connections, failed jobs, batches, features, workflow, and anything new). Do the same for every place the framework picks a cache store.
-3. **Check the hidden APIs** in NOTES.md's table (`Raw::__verbatim`, used by `for_tenant()` and by the finder macro `tenant_finder!` through `resolvers::__byte_ordered`; `UserProvider::__id_column` and `__resolve`; the `laravel::axum` re-export). `the_generated_finder_walks_a_linguistic_column_in_byte_order` in `tests/review4_fixes.rs` and `holds_the_generated_finder_walks_awkward_keys_in_byte_order` in `tests/review4_verify.rs` fail if the finder's byte ordering breaks. `tests/tripwire.rs` fails if the `UserProvider` trait's items change: review `TenantUsers` in `src/auth.rs` before updating its snapshot.
-4. **Re-read the upstream drafts** in UPSTREAM_ISSUE.md. Where the framework now offers what an issue asked for (an exported migrator, a hook for queued mail, wrappable cache stores, middleware around `failed`), plan to adopt it.
-5. **Bump the pin** in `Cargo.toml`, `examples/saas/Cargo.toml`, this file's table, and the version references in README.md, the documentation site (`docs/`), SPEC.md and the source comments.
-6. **Run everything:** the quality bar (`cargo fmt --check`, clippy with `-D warnings`, `cargo test --all-features` against PostgreSQL, and with `TENANCY_TEST_REDIS_URL` set, `cargo test --doc`, rustdoc with `-D warnings`) and the example's `smoke.sh`.
-7. **Read the new guides** that ship in the crate (`laravel-rust-*/docs/`), especially `packages.md`, and update NOTES.md's list of departures from it.
+   - Anything the framework now accepts that the package allowlists or refuses (0.1.5's new SQLite URL options against `check_template_source`, say).
+4. **Check the hidden APIs** in NOTES.md's table (`Raw::__verbatim`, used by `for_tenant()` and by the finder macro `tenant_finder!` through `resolvers::__byte_ordered`; `UserProvider::__id_column` and `__resolve`; the `laravel::axum` re-export). Update the line numbers on both sides, and copy the table to `docs/reference/version-pairing.md`, which must match it. `the_generated_finder_walks_a_linguistic_column_in_byte_order` in `tests/review4_fixes.rs` and `holds_the_generated_finder_walks_awkward_keys_in_byte_order` in `tests/review4_verify.rs` fail if the finder's byte ordering breaks. `tests/tripwire.rs` fails if the `UserProvider` trait's items change: review `TenantUsers` in `src/auth.rs` before updating its snapshot.
+5. **Re-read the upstream drafts** in UPSTREAM_ISSUE.md, and update each draft's **Version** line. Where the framework now offers what an issue asked for (an exported migrator, a hook for queued mail, wrappable cache stores, middleware around `failed`), plan to adopt it. Check too whether the framework pull requests NOTES.md waits on (`WithoutOverlapping`, laravel/rust-framework#388) have shipped.
+6. **Bump the pin and the version** in `Cargo.toml` (the pin and the package's own `version`), `examples/saas/Cargo.toml` (then `cargo update -p laravel-rust` there), this file's table and a new "Upgrading to" section, the pairing tables in README.md and `docs/reference/version-pairing.md`, the version in `docs/.vitepress/config.mts`, the install snippets in README.md and `docs/`, SPEC.md, and source comments that describe the current framework ("Laravel Rust 0.1.4 doesn't…"). Leave history as it is ("since 0.1.0-beta.4", "in 0.1.4"). Check the roadmap and the documents for anything promised for the version number this release takes.
+7. **Run everything,** as CI does, with `CI=true` so missing databases fail rather than skip: `cargo fmt --check`; clippy with `-D warnings` on `--all-features` and on each driver alone; `cargo test --doc --all-features`; rustdoc with `-D warnings`; `cargo test --all-features --tests` on PostgreSQL, MySQL and SQLite, with `TENANCY_TEST_REDIS_URL` set; and in `examples/saas`, `cargo fmt --check`, clippy, `cargo test` and `smoke.sh`.
+8. **Read the new guides** that ship in the crate (`laravel-rust-*/docs/`), especially `packages.md`, and update NOTES.md's list of departures from it.
+9. **Record it:** a "Re-pin to …" section in NOTES.md, a CHANGELOG entry (say plainly when no package code changed), and the security reviews page if a finding's behaviour changed upstream. Close the "Framework re-pin needed" issue when the release is published.
