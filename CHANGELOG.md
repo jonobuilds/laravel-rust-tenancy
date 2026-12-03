@@ -2,7 +2,7 @@
 
 All notable changes to `laravel-rust-tenancy` are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/). Until 1.0, a minor version may change the public API. [UPGRADE.md](UPGRADE.md) says what to change when you upgrade.
 
-## [0.1.0-beta.4] - Unreleased
+## [0.1.0-beta.4] - 2026-12-03
 
 The database identity on the tenant row, a MySQL user per tenant, impersonation, tenant storage, per-tenant maintenance mode, `tenants:seed` and `tenants:migrate-fresh`, and tenant URLs. Requires `laravel-rust` `=0.1.4` and Rust 1.99. The upgrade guide (`UPGRADE.md`) lists what to change.
 
