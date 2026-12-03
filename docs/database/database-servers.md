@@ -66,6 +66,13 @@ Per-tenant locks stay in the central lock table, `tenant_database_user_locks`, w
 
 A server that isn't on loopback is reached with TLS, and its certificate and host name are verified: `sslmode=verify-full` on PostgreSQL, `ssl-mode=VERIFY_IDENTITY` on MySQL. This applies to the admin connection and to tenant connections alike, whatever the template's URL says.
 
+Both are checked: the certificate must chain to a CA the connection trusts, and must name the host the server was registered with (`--host`, a name or an address). A certificate that's only encrypted, or that names another host, is refused. Which CAs are trusted depends on who connects:
+
+- **The package's own connections** (requests, provisioning, the admin account, `tenants:doctor`) go through SQLx. SQLx trusts the CA file the template's URL names (`sslrootcert=` on PostgreSQL, `ssl-ca=` on MySQL) and the public CAs it bundles (Mozilla's list). It doesn't read the operating system's trust store.
+- **`tenants:backup` and `tenants:restore`** run `pg_dump`, `pg_restore`, `mysqldump` and `mysql`, with the same mode and CA file, and trust only that file. Without one, the PostgreSQL tools read `~/.postgresql/root.crt`, and the MySQL tools refuse `VERIFY_IDENTITY`.
+
+So for a server whose certificate a private CA signed, put the CA in the template's URL. One file serves every server registered from that template; it may hold several CAs. A server with a certificate from a public CA connects without one, but backups and restores need the CA file too. Either way, nothing falls back to an unverified connection: a connection that can't verify is refused.
+
 `--insecure-plaintext` turns that off for one server. The name says what it does: passwords and tenant data cross the network in clear text. `tenants:doctor` and `tenants:server-check` warn about such a server off loopback on every run.
 
 ## Fingerprints

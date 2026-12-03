@@ -990,6 +990,34 @@ mod tests {
         assert!(url.contains("application_name=x"), "{url}");
     }
 
+    /// The template's trusted CA (`sslrootcert`, `ssl-ca`) is kept: with `verify-full` and
+    /// `VERIFY_IDENTITY`, `SQLx` trusts only it and the Mozilla roots it bundles, and the client
+    /// tools only it.
+    #[test]
+    fn the_templates_trusted_ca_is_kept() {
+        let remote = server("db.example.com", false);
+        for (template, kept, mode) in [
+            (
+                "postgres://app@127.0.0.1/t?sslmode=require&sslrootcert=%2Fetc%2Fdb%2Fca.pem",
+                "sslrootcert=%2Fetc%2Fdb%2Fca.pem",
+                "sslmode=verify-full",
+            ),
+            (
+                "mysql://app@127.0.0.1/t?ssl-mode=REQUIRED&ssl-ca=%2Fetc%2Fdb%2Fca.pem",
+                "ssl-ca=%2Fetc%2Fdb%2Fca.pem",
+                "ssl-mode=VERIFY_IDENTITY",
+            ),
+        ] {
+            let url = url_pointed_at(template, &remote, true).unwrap();
+            assert!(url.contains(kept), "{url}");
+            assert!(url.contains(mode), "{url}");
+            assert!(
+                !url.contains("require") && !url.contains("REQUIRED"),
+                "{url}"
+            );
+        }
+    }
+
     #[test]
     fn loopback_and_opted_out_servers_keep_the_templates_tls() {
         for (host, plaintext) in [
