@@ -63,6 +63,7 @@ pub mod middleware;
 pub mod migrations;
 pub mod models;
 pub mod mysql_users;
+pub mod postgres_roles;
 mod protected;
 mod provider;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
@@ -76,6 +77,7 @@ pub mod storage;
 pub mod tenancy;
 mod tenant;
 mod tenant_guard;
+mod tenant_lock;
 #[cfg(all(
     feature = "testing",
     any(feature = "postgres", feature = "mysql", feature = "sqlite")
@@ -119,4 +121,7 @@ mod doc_pages {
 
     #[doc = include_str!("../docs/database/mysql.md")]
     struct MySql;
+
+    #[doc = include_str!("../docs/database/postgresql.md")]
+    struct Postgres;
 }

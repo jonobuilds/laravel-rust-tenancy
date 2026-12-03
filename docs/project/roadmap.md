@@ -4,13 +4,19 @@ What's planned, and the [known limits](/project/known-limits) each step closes. 
 
 ## Next feature release
 
-- **A runtime role for PostgreSQL tenant connections**: tenant connections log in as a role without `CREATEDB` that owns no database, so the server refuses server-wide statements (altering, renaming or dropping databases, changing role defaults) whatever SQL reaches it, `DO` blocks and functions included. The package's text refusal, added in 0.1.0-beta.6, stays as a second layer. See [What a tenant connection's role can do](/database/postgresql#what-a-tenant-connection-s-role-can-do).
+- **Large objects made before the switch to a role per tenant**: `tenants:db-users` gives the admin account's large objects in a tenant's database to the tenant's group, and `tenants:doctor` reports any left (V7-5).
+- **Bounded per-tenant lock connections**: lock connections drawn from a pool of their own with a configurable size, so a burst of account changes can't exhaust the server's connections (V7-6).
+- **An expired PostgreSQL password named as such**: `tenants:doctor` and `--rotate` read `VALID UNTIL` and say a password has expired, instead of treating it as one the tenant changed.
+
 - **A compare-and-set identity store**: provisioning stores a new identity on the row only if the row still holds what the run read, so two runs for one tenant can't leave it refused by its own identity (V5-1). See [Two runs for one tenant at once](/database/creating-and-removing-tenants#two-runs-for-one-tenant-at-once).
 - **Accept the new SQLite URL options in the template check**: `journal_mode`, `synchronous` and `busy_timeout`, which `laravel-rust` 0.1.5 applies and which don't change where a connection goes. The check refuses them today, so a template that sets one doesn't boot (see [SQLite](/database/sqlite)).
 
 ## 0.2: isolation the database enforces
 
 - **Row-level security on PostgreSQL**, for single-database mode. Each tenant transaction starts with `SELECT set_config('app.tenant_id', $1, true)`, with the key bound, and tenant tables carry `FORCE ROW LEVEL SECURITY` policies on it. The database then refuses another tenant's rows, whatever SQL reaches it. It replaces the single-database write guard on PostgreSQL. See [Row-level security in 0.2](/project/known-limits#row-level-security-in-0-2-postgresql-only).
+- **A per-tenant owner role on PostgreSQL**, beside row-level security, which revisits ownership too. With [a role per tenant](/database/postgresql#a-postgresql-role-per-tenant), what tenant migrations create would belong to a `NOLOGIN` role of the tenant's own instead of the admin account, so a `SECURITY DEFINER` routine runs with no more than that tenant's own privileges. The [unpinned-routine check](/database/postgresql#functions-that-run-as-the-admin-account) and default-deny `EXECUTE` stay beside it. See [Known limits](/project/known-limits).
+- **Temporary tables for tenant roles on PostgreSQL**, with the owner role. 0.1.0-beta.7 grants tenant roles no `TEMPORARY`, because a temporary object can shadow what a routine owned by the admin account looks up; once migrations no longer create such routines as the admin account, `TEMPORARY` can be granted again.
+- **Opaque tenant database names**: a database name that doesn't carry the tenant's key, so [listing the server's databases](/database/postgresql#what-every-tenant-role-can-see) doesn't list every tenant's key.
 - **`tenants:run`**, running another command for each tenant.
 
 On MySQL and SQLite in single-database mode, and on SQLite in database per tenant, no database-enforced isolation is planned.

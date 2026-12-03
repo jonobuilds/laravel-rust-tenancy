@@ -1489,11 +1489,10 @@ async fn credentials(key: &str) -> (String, String) {
 
 /// A connection to `database` as `user`, outside the package.
 fn connect_as(url: &str, user: &str, password: &str, database: &str) -> laravel::db::AnyConnection {
-    let mut parsed = url::Url::parse(&with_database_name(url, database)).unwrap();
-    parsed.set_username(user).unwrap();
-    parsed.set_password(Some(password)).unwrap();
     laravel::db::manager()
-        .connect(ConnectionConfig::new(parsed.to_string()))
+        .connect(ConnectionConfig::new(support::url_logging_in(
+            url, database, user, password,
+        )))
         .unwrap()
 }
 
@@ -3370,7 +3369,8 @@ async fn fixed_v5_2_ten_tenants_provisioned_in_one_process_each_log_in(app: Appl
 ///   and `tenants:db-users --rotate` gives it only a new password: afterwards the stored one
 ///   logs in, an empty one doesn't, and the doctor has nothing to report.
 /// - An account statement that fails outright (the account was dropped behind the package's
-///   back) is reported with the account's state, and makes no account.
+///   back) is reported with the account's state, and makes no account. Since 0.1.0-beta.7 it
+///   runs only with `--rotate --repair`; plain `--rotate` refuses first.
 #[laravel::test(app = failed_rotation_app)]
 async fn fixed_v5_2_a_failed_rotation_leaves_the_old_password_and_no_empty_one(app: Application) {
     if driver() != TestDriver::MySql {
@@ -3459,14 +3459,28 @@ async fn fixed_v5_2_a_failed_rotation_leaves_the_old_password_and_no_empty_one(a
                 "{said}"
             );
 
-            // An account statement that fails outright.
+            // An account statement that fails outright. Since 0.1.0-beta.7 (R7-3) a password
+            // the server refuses is repaired only with `--repair`: plain `--rotate` changes
+            // nothing and says so, and `--rotate --repair` runs the statements.
             central
                 .query(AssertSqlSafe(format!("DROP USER {account}")))
                 .unprepared()
                 .await
                 .unwrap();
-            let failed = app
+            let refused = app
                 .command(&format!("tenants:db-users --rotate --tenant={key}"))
+                .await;
+            refused.assert_exit_code(1);
+            assert!(
+                refused.error_output().contains("--rotate --repair")
+                    && refused.error_output().contains("nothing was changed"),
+                "{}",
+                refused.error_output()
+            );
+            let failed = app
+                .command(&format!(
+                    "tenants:db-users --rotate --repair --tenant={key}"
+                ))
                 .await;
             failed.assert_exit_code(1);
             assert!(

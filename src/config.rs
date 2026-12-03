@@ -109,12 +109,12 @@ pub struct TenancyConfig {
     /// checked on every entry. The default is 30 seconds. See
     /// [`provisioning`](crate::provisioning).
     pub readiness_revalidate_interval: std::time::Duration,
-    /// On MySQL, how long tenant migrations wait for a tenant's migration lock before failing
-    /// with [`TenancyError::MigrationLockTimeout`]. MySQL's named locks are shared by the whole
-    /// server, so any session (another tenant's, through raw SQL) can hold one; the wait must
-    /// end. The default is 30 seconds. PostgreSQL's advisory lock belongs to the tenant's own
-    /// database and SQLite's lock file sits beside the tenant's file, so they wait as long as
-    /// another migration of the same tenant runs.
+    /// How long tenant migrations wait for a tenant's migration lock before failing with
+    /// [`TenancyError::MigrationLockTimeout`], which names the session holding it when the
+    /// server says; and, with per-tenant database accounts
+    /// ([`tenant_database_users`](Self::tenant_database_users)), how long creating, rotating,
+    /// discarding or dropping a tenant's account waits for that tenant's lock. Every driver
+    /// (0.1.0-beta.7; MySQL only before). The default is 30 seconds.
     pub migration_lock_timeout: std::time::Duration,
     /// Keys that never name a tenant: names a subdomain or a database shouldn't take, such as
     /// `www` or `admin`. [`TenantKey::parse`](crate::TenantKey::parse) refuses them with
@@ -145,12 +145,38 @@ pub struct TenancyConfig {
     /// granted that database only, and connect tenants as it: see
     /// [`mysql_users`](crate::mysql_users). Off by default. Needs the central connection's user
     /// to have `CREATE USER` and `GRANT OPTION` on the tenant databases.
+    ///
+    /// [`tenant_database_users`](Self::tenant_database_users) is the same switch under the name
+    /// that covers both drivers; either one turns it on.
     pub mysql_tenant_users: bool,
+    /// In database-per-tenant mode, give each tenant its own database account and connect
+    /// tenants as it. Off by default; nothing changes until it's turned on.
+    ///
+    /// - On MySQL: a user per tenant, as [`mysql_tenant_users`](Self::mysql_tenant_users) (an
+    ///   alias of this switch) describes.
+    /// - On PostgreSQL 16 or later: a `NOLOGIN` group role per tenant holding the tenant's
+    ///   privileges, and two login roles in it that rotation alternates between: see
+    ///   [`postgres_roles`](crate::postgres_roles). The template connection's role becomes the
+    ///   admin account: it needs `CREATEDB` and `CREATEROLE`, and must not be a superuser for
+    ///   anything but setup. Tenant migrations run as it, seeders and requests as the tenant's
+    ///   role. The application refuses to boot on an older server or without `CREATEROLE`.
+    ///
+    /// Not available on SQLite, which has no accounts.
+    pub tenant_database_users: bool,
+    /// Not available in this release: the application refuses to boot with it on. Tenant
+    /// roles are never granted `TEMPORARY`, because a temporary object can shadow what a
+    /// `SECURITY DEFINER` routine owned by the admin account looks up. Temporary tables are
+    /// planned with a per-tenant owner role, which takes the admin account out of what tenant
+    /// migrations make.
+    #[doc(hidden)]
+    pub tenant_temporary_tables: bool,
     /// The host part of tenants' MySQL accounts, such as `%`, `10.0.%` or `localhost`. The
     /// default is `%`.
     pub mysql_tenant_user_host: String,
     /// The start of tenants' MySQL user names, followed by 12 random letters and digits: 1 to
-    /// 20 lowercase letters, digits or `_`. The default is `tnt_`.
+    /// 20 lowercase letters, digits or `_`. The default is `tnt_`. On PostgreSQL it starts
+    /// tenants' role names the same way, and may be 1 to 18 characters, since the login roles
+    /// add `_1` or `_2`.
     pub mysql_tenant_user_prefix: String,
     /// Whether the SQL backstop runs on MySQL and SQLite tenant connections (refusing statements
     /// that name another database). On by default. It can be turned off only with
@@ -209,6 +235,8 @@ impl Default for TenancyConfig {
             tenant_url_scheme: None,
             tenant_url_domain: None,
             mysql_tenant_users: false,
+            tenant_database_users: false,
+            tenant_temporary_tables: false,
             mysql_tenant_user_host: "%".into(),
             mysql_tenant_user_prefix: "tnt_".into(),
             sql_backstop: true,

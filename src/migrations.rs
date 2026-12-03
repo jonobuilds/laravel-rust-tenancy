@@ -193,8 +193,10 @@ impl TenantMigrations {
         mut starting: impl FnMut(&str) + Send,
     ) -> laravel::Result<Vec<&'static str>> {
         let connection = connection.clone().outside_transaction();
-        let lock = lock::Lock::acquire(&connection).await?;
-        let result = self.run_pending(&connection, &mut starting).await;
+        let mut lock = lock::Lock::acquire(&connection).await?;
+        let result = self
+            .run_pending(&connection, &mut lock, &mut starting)
+            .await;
         let released = lock.release().await;
 
         let ran = result?;
@@ -202,9 +204,13 @@ impl TenantMigrations {
         Ok(ran)
     }
 
+    /// Run the pending migrations under `lock`, which is checked before each one and after the
+    /// last: a run whose lock was lost (its session ended, by `idle_session_timeout` or an
+    /// administrator, say) stops there and says so, since another run may then be running too.
     pub(crate) async fn run_pending(
         &self,
         connection: &AnyConnection,
+        lock: &mut lock::Lock,
         starting: &mut (impl FnMut(&str) + Send),
     ) -> laravel::Result<Vec<&'static str>> {
         let dialect = Dialect::of(connection.driver())?;
@@ -228,6 +234,7 @@ impl TenantMigrations {
             .iter()
             .filter(|(name, _)| !ran.contains_key(**name))
         {
+            lock.check(Some(name)).await?;
             starting(name);
             let result = match dialect {
                 Dialect::MySql => run_recorded(connection, name, step, batch).await,
@@ -244,6 +251,9 @@ impl TenantMigrations {
             };
             result.map_err(|error| error.context(format!("tenant migration `{name}` failed")))?;
             applied.push(name);
+        }
+        if !applied.is_empty() {
+            lock.check(None).await?;
         }
 
         Ok(applied)
@@ -466,21 +476,53 @@ async fn recorded(connection: &AnyConnection, dialect: Dialect) -> laravel::Resu
 }
 
 pub(crate) mod lock {
+    use std::time::Duration;
+    #[cfg(feature = "sqlite")]
+    use std::time::Instant;
+
     use laravel::db::{AnyConnection, Driver};
 
     use crate::TenancyError;
+
+    /// The table the migrator locks in a PostgreSQL tenant database when tenants have their own
+    /// roles. Every privilege on it is revoked from everyone but its owner, the admin account,
+    /// so a tenant's role can't lock it in any mode.
+    pub(crate) const POSTGRES_TABLE: &str = "public.tenant_migration_lock";
+
+    /// Revokes every privilege on [`POSTGRES_TABLE`] from everyone but its owner, whatever
+    /// default privileges granted when it was made. Run as its owner, in the transaction that
+    /// makes it, and again after every grant sweep.
+    pub(crate) const POSTGRES_TABLE_CLOSED: &str = "REVOKE ALL ON TABLE public.tenant_migration_lock FROM PUBLIC; \
+         DO $tenancy$ DECLARE grantee oid; BEGIN \
+         FOR grantee IN SELECT DISTINCT a.grantee FROM pg_catalog.pg_class c, \
+         pg_catalog.aclexplode(c.relacl) a \
+         WHERE c.oid = 'public.tenant_migration_lock'::regclass AND a.grantee <> c.relowner LOOP \
+         EXECUTE format('REVOKE ALL ON TABLE public.tenant_migration_lock FROM %s', \
+         CASE WHEN grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_catalog.pg_get_userbyid(grantee)) END); \
+         END LOOP; END $tenancy$";
 
     /// The per-tenant lock the migrator holds, on its own connection outside the pool.
     ///
     /// The connection is detached, so a lock that isn't released, for example after a panic, is
     /// released when the connection closes. It never returns to a pool still holding the lock.
+    /// Every wait ends at [`migration_lock_timeout`](crate::TenancyConfig::migration_lock_timeout)
+    /// with [`TenancyError::MigrationLockTimeout`], naming the session that held it.
     pub(crate) enum Lock {
-        /// `pg_advisory_lock`, scoped to the tenant's database.
+        /// `pg_advisory_lock`, scoped to the tenant's database: without per-tenant roles, where
+        /// tenant connections log in as the admin account anyway.
         #[cfg(feature = "postgres")]
         Postgres(laravel::db::sqlx::PgConnection),
-        /// `GET_LOCK`, whose names are server-wide, so the name is derived from the database.
+        /// With per-tenant roles: [`POSTGRES_TABLE`] locked `IN EXCLUSIVE MODE`, in a
+        /// transaction. An advisory lock can be taken by any role that connects.
+        #[cfg(feature = "postgres")]
+        PostgresTable(laravel::db::sqlx::PgConnection),
+        /// `GET_LOCK`, whose names are server-wide, so the name is derived from the database:
+        /// without per-tenant users, where every tenant connection is the same account.
         #[cfg(feature = "mysql")]
         MySql(laravel::db::sqlx::MySqlConnection),
+        /// With per-tenant MySQL users: a central row, which no tenant user can lock.
+        #[cfg(feature = "mysql")]
+        Central(crate::tenant_lock::CentralLock),
         /// `BEGIN IMMEDIATE` on a lock table in the tenant's lock file.
         #[cfg(feature = "sqlite")]
         Sqlite(laravel::db::sqlx::SqliteConnection),
@@ -490,6 +532,15 @@ pub(crate) mod lock {
     /// characters and shared by every database on the server.
     #[cfg(feature = "mysql")]
     const MYSQL_LOCK_NAME: &str = "CONCAT('tenancy_migrate:', LEFT(SHA2(DATABASE(), 256), 40))";
+
+    fn timed_out(database: &str, waited: Duration, blocking: &str) -> laravel::Error {
+        TenancyError::MigrationLockTimeout {
+            database: database.to_owned(),
+            seconds: waited.as_secs(),
+            blocking: blocking.to_owned(),
+        }
+        .into_error()
+    }
 
     impl Lock {
         pub(crate) async fn acquire(connection: &AnyConnection) -> laravel::Result<Self> {
@@ -509,6 +560,77 @@ pub(crate) mod lock {
             }
         }
 
+        /// Fail unless the lock is still held: its session is alive, and on PostgreSQL with
+        /// per-tenant roles its transaction too. `next` is the migration about to run, or `None`
+        /// after the last.
+        #[cfg_attr(
+            not(any(feature = "postgres", feature = "mysql")),
+            allow(
+                clippy::unused_async,
+                clippy::unused_async_trait_impl,
+                reason = "SQLite's lock lasts as long as its connection, which nothing else ends"
+            )
+        )]
+        pub(crate) async fn check(&mut self, next: Option<&str>) -> laravel::Result<()> {
+            #[cfg(any(feature = "postgres", feature = "mysql"))]
+            use laravel::db::sqlx;
+            let held: Result<(), String> = match self {
+                #[cfg(feature = "postgres")]
+                Self::Postgres(connection) => sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_locks WHERE locktype = 'advisory' \
+                     AND pid = pg_catalog.pg_backend_pid() AND granted \
+                     AND database = (SELECT oid FROM pg_catalog.pg_database \
+                       WHERE datname = current_database()) \
+                     AND ((classid::bigint << 32) | objid::bigint) = $1)",
+                )
+                .bind(super::LOCK_KEY)
+                .persistent(false)
+                .fetch_one(connection)
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|held| held.then_some(()).ok_or_else(|| "it isn't held".to_owned())),
+                #[cfg(feature = "postgres")]
+                Self::PostgresTable(connection) => sqlx::query("SELECT 1")
+                    .persistent(false)
+                    .execute(connection)
+                    .await
+                    .map(drop)
+                    .map_err(|error| error.to_string()),
+                #[cfg(feature = "mysql")]
+                Self::MySql(connection) => {
+                    sqlx::query_scalar::<_, Option<i64>>(sqlx::AssertSqlSafe(format!(
+                        "SELECT IS_USED_LOCK({MYSQL_LOCK_NAME}) = CONNECTION_ID()"
+                    )))
+                    .fetch_one(connection)
+                    .await
+                    .map_err(|error| error.to_string())
+                    .and_then(|held| {
+                        (held == Some(1))
+                            .then_some(())
+                            .ok_or_else(|| "it isn't held".to_owned())
+                    })
+                }
+                #[cfg(feature = "mysql")]
+                Self::Central(lock) => lock.check().await.map_err(|error| error.to_string()),
+                #[cfg(feature = "sqlite")]
+                Self::Sqlite(_) => Ok(()),
+            };
+            held.map_err(|why| {
+                laravel::Error::msg(match next {
+                    Some(name) => format!(
+                        "the tenant migration lock was lost before `{name}` ({why}), so another \
+                         run may be migrating this tenant too; this run stopped, and `{name}` \
+                         and the migrations after it didn't run"
+                    ),
+                    None => format!(
+                        "the tenant migration lock was lost while the last migration ran \
+                         ({why}); its changes are committed, but another run may have been \
+                         migrating this tenant at the same time"
+                    ),
+                })
+            })
+        }
+
         pub(crate) async fn release(self) -> laravel::Result<()> {
             use laravel::db::sqlx::{self, Connection as _};
             match self {
@@ -523,6 +645,14 @@ pub(crate) mod lock {
                     unlocked?;
                     closed?;
                 }
+                #[cfg(feature = "postgres")]
+                Self::PostgresTable(mut connection) => {
+                    let ended = sqlx::raw_sql("ROLLBACK").execute(&mut connection).await;
+                    // Closing ends the transaction, and the lock, even if the rollback failed.
+                    let closed = connection.close().await;
+                    ended?;
+                    closed?;
+                }
                 #[cfg(feature = "mysql")]
                 Self::MySql(mut connection) => {
                     let unlocked = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -534,6 +664,8 @@ pub(crate) mod lock {
                     unlocked?;
                     closed?;
                 }
+                #[cfg(feature = "mysql")]
+                Self::Central(lock) => lock.release().await,
                 #[cfg(feature = "sqlite")]
                 Self::Sqlite(mut connection) => {
                     let rolled_back = sqlx::query("ROLLBACK").execute(&mut connection).await;
@@ -547,29 +679,147 @@ pub(crate) mod lock {
         }
     }
 
+    /// Whether `error` is PostgreSQL's `lock_timeout` (55P03, `lock_not_available`).
+    #[cfg(feature = "postgres")]
+    fn is_lock_timeout(error: &laravel::db::sqlx::Error) -> bool {
+        error
+            .as_database_error()
+            .and_then(laravel::db::sqlx::error::DatabaseError::code)
+            .is_some_and(|code| code == "55P03")
+    }
+
     #[cfg(feature = "postgres")]
     async fn postgres(connection: &AnyConnection) -> laravel::Result<Lock> {
-        use laravel::db::sqlx::{self, Postgres};
+        use laravel::db::sqlx::{self, Connection as _, Postgres};
+        let roles = crate::config::with_config(crate::postgres_roles::enabled).unwrap_or(false);
         let typed = connection.typed::<Postgres>()?;
-        let mut connection = typed.acquire().await?.detach();
-        sqlx::query("SELECT pg_advisory_lock($1)")
-            .bind(super::LOCK_KEY)
-            .execute(&mut connection)
-            .await?;
-        Ok(Lock::Postgres(connection))
+        let mut held = typed.acquire().await?.detach();
+        let (pid, database): (i32, String) =
+            sqlx::query_as("SELECT pg_catalog.pg_backend_pid(), current_database()::text")
+                .persistent(false)
+                .fetch_one(&mut held)
+                .await?;
+        if roles && let Err(error) = postgres_table(&mut held).await {
+            let _ = held.close().await;
+            return Err(error);
+        }
+        let timeout = crate::tenant_lock::timeout();
+        let wait = format!("{}", timeout.as_millis().max(1));
+        let lock = async {
+            if roles {
+                sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                    "BEGIN; SET LOCAL lock_timeout = {wait}; \
+                     SET LOCAL idle_in_transaction_session_timeout = 0; \
+                     LOCK TABLE {POSTGRES_TABLE} IN EXCLUSIVE MODE"
+                )))
+                .execute(&mut held)
+                .await
+                .map(drop)
+            } else {
+                sqlx::raw_sql(sqlx::AssertSqlSafe(format!("SET lock_timeout = {wait}")))
+                    .execute(&mut held)
+                    .await?;
+                // The session sits idle while the migrations run on another; PostgreSQL 14 and
+                // later would end it after `idle_session_timeout`. Older servers lack the
+                // setting, and end no idle session.
+                let _ = sqlx::raw_sql("SET idle_session_timeout = 0")
+                    .execute(&mut held)
+                    .await;
+                sqlx::query("SELECT pg_advisory_lock($1)")
+                    .bind(super::LOCK_KEY)
+                    .execute(&mut held)
+                    .await?;
+                sqlx::raw_sql("SET lock_timeout = 0")
+                    .execute(&mut held)
+                    .await
+                    .map(drop)
+            }
+        };
+        let (locked, blocking) = crate::tenant_lock::naming(lock, timeout, || async {
+            match typed.acquire().await {
+                Ok(mut probe) => crate::tenant_lock::postgres_blockers(&mut probe, pid).await,
+                Err(error) => format!("{} ({error})", crate::tenant_lock::UNNAMED),
+            }
+        })
+        .await;
+        match locked {
+            Ok(()) if roles => Ok(Lock::PostgresTable(held)),
+            Ok(()) => Ok(Lock::Postgres(held)),
+            Err(error) => {
+                let _ = held.close().await;
+                if is_lock_timeout(&error) {
+                    Err(timed_out(
+                        &database,
+                        timeout,
+                        &blocking.unwrap_or_else(|| crate::tenant_lock::UNNAMED.to_owned()),
+                    ))
+                } else {
+                    Err(error.into())
+                }
+            }
+        }
+    }
+
+    /// Make [`POSTGRES_TABLE`] if it's missing, closed to everyone but the admin account in the
+    /// transaction that makes it. Another migrator making it at the same moment is fine.
+    #[cfg(feature = "postgres")]
+    async fn postgres_table(held: &mut laravel::db::sqlx::PgConnection) -> laravel::Result<()> {
+        use laravel::db::sqlx::{self, Row as _};
+        let exists: bool =
+            sqlx::query("SELECT to_regclass('public.tenant_migration_lock') IS NOT NULL")
+                .persistent(false)
+                .fetch_one(&mut *held)
+                .await?
+                .try_get(0)?;
+        if exists {
+            return Ok(());
+        }
+        let made = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "BEGIN; \
+             CREATE TABLE IF NOT EXISTS {POSTGRES_TABLE} (id integer PRIMARY KEY CHECK (id = 1)); \
+             {POSTGRES_TABLE_CLOSED}; \
+             COMMIT"
+        )))
+        .execute(&mut *held)
+        .await;
+        match made {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                let _ = sqlx::raw_sql("ROLLBACK").execute(&mut *held).await;
+                // 23505 or 42P07: another migrator made it first.
+                let raced = error
+                    .as_database_error()
+                    .and_then(sqlx::error::DatabaseError::code)
+                    .is_some_and(|code| code == "23505" || code == "42P07");
+                if raced { Ok(()) } else { Err(error.into()) }
+            }
+        }
     }
 
     #[cfg(feature = "mysql")]
     async fn mysql(connection: &AnyConnection) -> laravel::Result<Lock> {
         use laravel::db::sqlx::{self, MySql};
+        let users = crate::config::with_config(crate::provisioning::uses_mysql_users)??;
         let typed = connection.typed::<MySql>()?;
+        if users {
+            // `GET_LOCK` names are open to every account on the server, tenant users included:
+            // with per-tenant users the lock is a central row instead.
+            let database: Option<String> = sqlx::query_scalar("SELECT DATABASE()")
+                .persistent(false)
+                .fetch_one(&mut *typed.acquire().await?)
+                .await?;
+            let database = database.unwrap_or_default();
+            return crate::tenant_lock::acquire(crate::tenant_lock::migrate(&database))
+                .await
+                .map(Lock::Central)
+                .map_err(|error| {
+                    error.into_error(|blocking, waited| timed_out(&database, waited, blocking))
+                });
+        }
         let mut connection = typed.acquire().await?.detach();
         // MySQL's named locks are server-wide: any session can take this one, so the wait is
         // finite. `GET_LOCK` returns 0 when the timeout passes.
-        let seconds = crate::config::with_config(|config| config.migration_lock_timeout)
-            .unwrap_or(std::time::Duration::from_secs(30))
-            .as_secs()
-            .max(1);
+        let seconds = crate::tenant_lock::timeout().as_secs().max(1);
         let locked: (Option<i64>, Option<String>) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT GET_LOCK({MYSQL_LOCK_NAME}, {seconds}), DATABASE()"
         )))
@@ -578,12 +828,22 @@ pub(crate) mod lock {
         match locked {
             (Some(1), _) => Ok(Lock::MySql(connection)),
             (Some(0), database) => {
+                let holder: Option<u64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "SELECT IS_USED_LOCK({MYSQL_LOCK_NAME})"
+                )))
+                .fetch_one(&mut connection)
+                .await
+                .ok()
+                .flatten();
                 let _ = sqlx::Connection::close(connection).await;
-                Err(TenancyError::MigrationLockTimeout {
-                    database: database.unwrap_or_default(),
-                    seconds,
-                }
-                .into_error())
+                Err(timed_out(
+                    &database.unwrap_or_default(),
+                    Duration::from_secs(seconds),
+                    &holder.map_or_else(
+                        || crate::tenant_lock::UNNAMED.to_owned(),
+                        |id| format!("session {id}"),
+                    ),
+                ))
             }
             _ => Err(laravel::Error::msg(
                 "MySQL refused the tenant migration lock (`GET_LOCK` didn't return 1)",
@@ -630,15 +890,29 @@ pub(crate) mod lock {
         let mut connection = SqliteConnection::connect_with(&options).await?;
         // The file may have been swapped between the check and the open.
         sqlite::checked_file(&directory, &format!("{file_name}{}", sqlite::LOCK_SUFFIX))?;
+        let timeout = crate::tenant_lock::timeout();
+        let deadline = Instant::now() + timeout;
         loop {
             match sqlx::query("BEGIN IMMEDIATE")
                 .execute(&mut connection)
                 .await
             {
                 Ok(_) => break,
-                // Another migrator holds it: SQLite already waited its busy timeout. Wait on.
+                // Another migrator holds it: SQLite already waited its busy timeout. Wait on,
+                // until the deadline.
                 Err(error) if is_busy(&error) => {
-                    tokio::task::yield_now().await;
+                    if Instant::now() >= deadline {
+                        let _ = connection.close().await;
+                        return Err(timed_out(
+                            file_name,
+                            timeout,
+                            &format!(
+                                "another connection writing to {} (SQLite doesn't say which)",
+                                lock_file.display()
+                            ),
+                        ));
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
                 Err(error) => return Err(error.into()),
             }

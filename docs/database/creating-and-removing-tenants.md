@@ -179,7 +179,7 @@ The commands work on tenants the finder knows, so they continue with existing da
 Applications that don't want their own tenant model can enable the **`default-tenant`** feature. It adds a central `tenants` table (`id`, a unique `key`, `name`, timestamps), its migration, the `TenantRecord` model and the `TenantRecords` finder. Optionally, a `tenant_domains` table plugs into `DomainResolver`. Both tables are central, and work on every driver and in both modes.
 
 ```toml
-laravel-rust-tenancy = { version = "0.1.0-beta.6", features = ["default-tenant"] }
+laravel-rust-tenancy = { version = "0.1.0-beta.7", features = ["default-tenant"] }
 ```
 
 ```rust

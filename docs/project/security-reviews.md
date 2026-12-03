@@ -6,6 +6,8 @@ The package was reviewed three times before its first release, a fourth time bef
 
 **0.1.0-beta.6 fixes a finding in released code, made outside the reviews.** On PostgreSQL in database-per-tenant mode, a tenant connection could run server-wide statements its role allowed, such as dropping another tenant's database. The reviews had taken PostgreSQL's per-database connections as the boundary, and that holds for rows only. See the changelog's Security section for 0.1.0-beta.6, and [What a tenant connection's role can do](/database/postgresql#what-a-tenant-connection-s-role-can-do).
 
+**0.1.0-beta.7 was reviewed by REVIEW-7**, before release. It adds [a PostgreSQL role per tenant](/database/postgresql#a-postgresql-role-per-tenant), the server-side fix for 0.1.0-beta.6's finding. Each statement from that finding was sent raw on a tenant connection, with the package's refusal switched off, on PostgreSQL 18.6, and the server refused each one that reaches beyond the tenant's own data; see [What the server refuses](/database/postgresql#what-the-server-refuses). The review then attacked the roles themselves: see [Seventh review](#seventh-review).
+
 **0.1.0-beta.5 wasn't reviewed again.** It changes no package code: it pins `laravel-rust` 0.1.5, whose changes were compared file by file against what the package relies on (NOTES.md, "Re-pin to 0.1.5").
 
 The full reviews, with every finding, its evidence and the author's record of each fix, are in the repository:
@@ -108,6 +110,44 @@ A check of the fixes, not a new review. Of the nine findings, eight were closed 
 It also asked for three changes, all made: `tenants:record-identity` gained `--dry-run` and now says whether it recorded the identity a marker carried or wrote a new one; new identities come from `laravel::str::random`, the operating system's secure generator, rather than the standard library's hasher; and the [impersonation page](/features/impersonation#the-tenant-scope-refusal-catches-mistakes-not-deliberate-code) now says that tenant-scoped code can still create a token through `tenancy::central`, because the refusal exists to catch mistakes, not to stop deliberate code.
 
 The tests for R5-3 and V5-1 stay ignored, as documented limits; every other finding's test, V5-2's included, passes on PostgreSQL, MySQL and SQLite.
+
+## Seventh review
+
+Twelve findings (R7-1 to R7-12) in the PostgreSQL role per tenant, one high, six medium and five low. Ten were fixed before release; two (R7-10 and R7-11) are answered in the documentation. Where a finding's weakness also existed on MySQL with per-tenant users, it was fixed there too. Its tests are in `tests/review7.rs`.
+
+| Finding | Severity | Status in 0.1.0-beta.7 |
+|---|---|---|
+| **R7-1**: with `tenant_temporary_tables` on, a temporary object shadowed what an unpinned `SECURITY DEFINER` routine looked up, so a tenant ran SQL as the admin account | High | **Fixed.** After every tenant migration run, and in `tenants:db-users` and `tenants:doctor`, such routines have `EXECUTE` revoked and the run fails, naming each and the fix. Its verification found two ways past the check (V7-1, V7-2, below); since then tenant roles get no `TEMPORARY` and `EXECUTE` is default-deny. See [Functions that run as the admin account](/database/postgresql#functions-that-run-as-the-admin-account) |
+| **R7-2**: a tenant's role could take the migration advisory lock, and `tenants:migrate` waited forever | Medium | **Fixed.** With roles on, the lock is a table no tenant role can lock in any mode; on every driver the wait ends at `migration_lock_timeout` with an error naming the session holding it. MySQL's `GET_LOCK` had the same weakness: with per-tenant users it's a central lock row too. See [Migrations](/database/postgresql#migrations) |
+| **R7-3**: `--rotate` discarded a working password when logging in failed for another reason | Medium | **Fixed**, on both drivers: only a password the server rejects is discarded, and only with `--rotate --repair`. Any other failure, or one that can't be decrypted, changes nothing |
+| **R7-4**: `--rotate` and `--discard-old` read the stored credential before taking the lock, so together they left a dead credential | Medium | **Fixed**, on both drivers (MySQL had no lock at all): every change takes the tenant's lock, reads the row inside it, and ends by logging in with what's stored |
+| **R7-5**: the roles advisory lock lived in a database tenant roles could connect to, so a tenant could block another's rotation and deprovisioning | Medium | **Fixed**: a row in the central `tenant_database_user_locks` table, which tenant roles can't reach; its wait ends at `migration_lock_timeout`, naming the holder. Deprovisioning removes it |
+| **R7-6**: a rotation lost the tenant's large objects, which belonged to the old login role | Medium | **Fixed**: `--rotate`, `--repair` and `--discard-old` give them to the group. See [Rotating passwords](/database/postgresql#rotating-passwords) |
+| **R7-7**: a missing login role wasn't reported or repaired | Medium | **Fixed**: `tenants:doctor` reports it, `tenants:db-users` makes it again. See [Missing roles](/database/postgresql#missing-roles) |
+| R7-8: `--dry-run` didn't show everything the real run does | Low | Fixed: it shows grants, revokes, roles made again, repairs and what would fail |
+| R7-9: an object another role owns failed `tenants:db-users` without saying what to do | Low | Fixed: the error names the object, its owner and the fix |
+| R7-10: a running process keeps the old login role after a rotation | Low | **Documented**: [Rotating passwords](/database/postgresql#rotating-passwords) says the previous role works until `--discard-old` |
+| R7-11: every tenant role can list every other tenant (database names, roles, sessions) | Low | **Documented**: [What every tenant role can see](/database/postgresql#what-every-tenant-role-can-see). PostgreSQL shows these to every role |
+| R7-12: the `tenant_migrations` sequence was granted to tenant roles | Low | Fixed: the package's tables and sequences are never granted, and `PUBLIC` holds nothing on them |
+
+The tests for R7-10 and R7-11 stay ignored, their assertions unchanged, as documented limits; every other finding's test passes on PostgreSQL 18.6.
+
+## Verification of the seventh review's fixes
+
+A check of the fixes, attacking each again. Ten of the twelve findings were fixed as reported, and R7-10 and R7-11 were documented. It found eight new findings: two high, both ways a tenant still ran SQL as the admin account through a `SECURITY DEFINER` routine when tenant roles could make temporary objects, two medium and four low. **Its verdict: don't release 0.1.0-beta.7 until V7-1 and V7-2 are closed.** Both were fixed before release with three layers: no tenant role gets `TEMPORARY`, the check reads `search_path` as the server does, and `EXECUTE` is default-deny. The tests run each attack unchanged, and again with `TEMPORARY` granted by hand, which shows the later layers hold without the first; with the layer each attack meets next switched off as well, the by-hand test fails. Its tests are in `tests/review7_verify.rs`.
+
+| Finding | Severity | Status in 0.1.0-beta.7 |
+|---|---|---|
+| **V7-1**: the definer check read `search_path` as text, so `SET search_path = 'public, pg_temp'` (one quoted string: a single schema named `public, pg_temp`) passed, and a temporary type ran a tenant's SQL as the admin account | High | **Fixed.** The check splits the setting as the server does and accepts only `pg_temp` as the last element of its own; tenant roles are never granted `TEMPORARY` (`tenant_temporary_tables` is withdrawn: setting it stops the application booting, and `tenants:doctor` reports a tenant role that holds it); and `EXECUTE` is granted only on routines that pass the check. See [Functions that run as the admin account](/database/postgresql#functions-that-run-as-the-admin-account) |
+| **V7-2**: a migration run that failed after a migration made an unpinned definer never reached the check, and default privileges had already made the routine executable | High | **Fixed.** `EXECUTE` is default-deny: `PUBLIC` holds it on none of the admin account's routines, now or by default, the tenant's role gets it only from a grant run that checked the routine, and a failed run takes it from any unpinned definer before it reports the failure. `tenants:db-users` applies this to existing tenants |
+| **V7-3**: `idle_in_transaction_session_timeout` ended the migration lock's session part-way through a run, so two runs ran one migration at once | Medium | **Fixed**: the lock's session (and the central per-tenant lock's) sets the timeout to 0 for itself, and a run checks it still holds the lock before each migration and after the last, stopping with an error that says the lock was lost |
+| **V7-4**: `--rotate` moved large objects in one transaction, one lock each, so past the server's lock table ("out of shared memory") they were stranded with a discarded role; the error then said to run `migrate` | Medium | **Fixed**: they move 1,000 to a transaction, before the switch, so a failure leaves the tenant on its current role; 100,000 objects rotate and are discarded in a few seconds. Only a missing table (`42P01`, `42S02`, naming it) says to run `migrate` |
+| V7-5: large objects made before the switch belong to the admin account and are unreadable to the tenant's role | Low | **Documented** in [Known limits](/project/known-limits) and the upgrade guide, with the statements that move them; planned for the next feature release |
+| V7-6: per-tenant lock connections aren't bounded by the central pool | Low | **Documented** in [Known limits](/project/known-limits), with the measured numbers; a bounded lock pool is planned |
+| V7-7: the rotation docs still said processes register the tenant again after `readiness_revalidate_interval` | Low | Fixed |
+| V7-8: the test suite's SQLite sweep removed directories it didn't make | Low | Fixed: only a directory named as the suite names its own, holding its free lock file, is removed |
+
+It also found that an expired password (`VALID UNTIL` in the past) is answered by the server as a wrong one, so `--repair` treats it as one; that's documented in [Known limits](/project/known-limits). The tests for V7-5, V7-6 and the expired password stay ignored, as documented limits; every other test in the file passes on PostgreSQL 18.6.
 
 ## Running the review tests
 

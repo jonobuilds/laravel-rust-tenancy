@@ -2127,12 +2127,15 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-tenancy"
-version = "0.1.0-beta.6"
+version = "0.1.0-beta.7"
 dependencies = [
  "futures-util",
+ "hmac",
  "inventory",
  "laravel-rust",
+ "pbkdf2",
  "serde",
+ "sha2",
  "thiserror",
  "tokio",
  "tracing",
@@ -2504,6 +2507,16 @@ dependencies = [
  "redox_syscall",
  "smallvec",
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "pbkdf2"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "112d82ceb8c5bf524d9af484d4e4970c9fd5a0cc15ba14ad93dccd28873b0629"
+dependencies = [
+ "digest",
+ "hmac",
 ]
 
 [[package]]

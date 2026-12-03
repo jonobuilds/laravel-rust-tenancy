@@ -68,22 +68,83 @@ pub fn driver() -> TestDriver {
     }
 }
 
+/// The prefix of every SQLite test directory under the system's temporary directory.
+const SQLITE_DIR_PREFIX: &str = "laravel_rust_tenancy_";
+
+/// The file in each SQLite test directory its process holds locked while it runs.
+const SQLITE_DIR_LOCK: &str = ".in-use";
+
 /// This process's SQLite directory: fresh, empty, and the only place SQLite tests touch.
+///
+/// A test process can't remove its own directory (the harness exits without running
+/// destructors), so each one holds a lock on a file in it, and the first call in every process
+/// removes the directories of processes that have finished: those whose lock is free.
 pub fn sqlite_dir() -> std::path::PathBuf {
-    static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    static DIR: std::sync::OnceLock<(std::path::PathBuf, std::fs::File)> =
+        std::sync::OnceLock::new();
     DIR.get_or_init(|| {
+        sweep_finished_sqlite_dirs();
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "laravel_rust_tenancy_{}_{nanos}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("{SQLITE_DIR_PREFIX}{}_{nanos}", std::process::id()));
         std::fs::create_dir(&dir).expect("creating the SQLite test directory");
-        std::fs::canonicalize(dir).expect("canonicalising the SQLite test directory")
+        let lock = std::fs::File::create(dir.join(SQLITE_DIR_LOCK))
+            .expect("creating the SQLite test directory's lock file");
+        lock.lock().expect("locking the SQLite test directory");
+        (
+            std::fs::canonicalize(dir).expect("canonicalising the SQLite test directory"),
+            lock,
+        )
     })
+    .0
     .clone()
+}
+
+/// Remove the SQLite test directories of finished processes, and nothing else: a directory (not
+/// a link) named as [`sqlite_dir`] names them (`laravel_rust_tenancy_{pid}_{nanos}`), holding
+/// the suite's lock file (a plain file) whose lock is free, at least a minute old, so a
+/// directory another process is still setting up is left alone. A directory with no lock file
+/// is never removed, whoever made it.
+fn sweep_finished_sqlite_dirs() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    let minute = std::time::Duration::from_secs(60);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let ours = entry.file_name().to_str().is_some_and(is_suite_dir_name);
+        let old = entry
+            .metadata()
+            .ok()
+            .filter(std::fs::Metadata::is_dir)
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= minute);
+        if !ours || !old {
+            continue;
+        }
+        let lock_file = path.join(SQLITE_DIR_LOCK);
+        let finished = std::fs::symlink_metadata(&lock_file)
+            .is_ok_and(|metadata| metadata.is_file())
+            && std::fs::File::open(&lock_file).is_ok_and(|lock| lock.try_lock().is_ok());
+        if finished {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
+/// Whether `name` is one [`sqlite_dir`] makes: the prefix, a process id, `_`, and nanoseconds.
+fn is_suite_dir_name(name: &str) -> bool {
+    name.strip_prefix(SQLITE_DIR_PREFIX)
+        .and_then(|rest| rest.split_once('_'))
+        .is_some_and(|(pid, nanos)| {
+            [pid, nanos]
+                .iter()
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        })
 }
 
 /// The URL of the SQLite file `stem.sqlite` in [`sqlite_dir`].
@@ -239,6 +300,26 @@ pub fn database_builder_on(
             tenancy.check_tenant_readiness = url_is_reachable;
             configure(tenancy);
         })
+}
+
+/// `url` for `database`, logging in as `user` with `password`. Every byte of the password but
+/// letters and digits is percent-encoded: `Url::set_password` leaves `%` as it is and the driver
+/// decodes the URL, so a server-generated MySQL password holding `%41` would arrive as another
+/// password, and be refused. The package does the same (`connections::with_credentials`).
+pub fn url_logging_in(url: &str, database: &str, user: &str, password: &str) -> String {
+    use std::fmt::Write as _;
+    let encoded = password.bytes().fold(String::new(), |mut encoded, byte| {
+        if byte.is_ascii_alphanumeric() {
+            encoded.push(char::from(byte));
+        } else {
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+        encoded
+    });
+    let mut parsed = url::Url::parse(&with_database_name(url, database)).unwrap();
+    parsed.set_username(user).unwrap();
+    parsed.set_password(Some(&encoded)).unwrap();
+    parsed.into()
 }
 
 /// `url` with its database replaced by `database`. On SQLite, the URL of `database.sqlite` in
@@ -400,6 +481,13 @@ pub async fn sweep(url: &str) {
                     .await
                     .expect("dropping a leftover test database");
             }
+            // On PostgreSQL, per-tenant roles (`tenant_database_users`) a test didn't get to
+            // drop: only `tenancy_test_u…`, as the tests name them, and only once their
+            // databases are gone, so they hold nothing. A server whose test role can't create
+            // roles has none.
+            if let (Some(admin), TestDriver::Postgres) = (&admin, driver()) {
+                drop_leftover_postgres_roles(admin).await;
+            }
             if !leftovers.is_empty() {
                 let _ = writeln!(
                     std::io::stderr(),
@@ -492,6 +580,29 @@ async fn drop_listed_users(admin: &laravel::db::AnyConnection, database: &str) {
             .unprepared()
             .await;
         let _ = writeln!(std::io::stderr(), "swept leftover test MySQL user {user}");
+    }
+}
+
+/// Drop the `tenancy_test_u…` roles a run left on a PostgreSQL server, logins first.
+async fn drop_leftover_postgres_roles(admin: &laravel::db::AnyConnection) {
+    let roles = names(
+        admin,
+        "SELECT rolname::text AS name FROM pg_roles WHERE rolname LIKE 'tenancy\\_test\\_u%' \
+         ORDER BY length(rolname) DESC, rolname",
+    )
+    .await;
+    for role in &roles {
+        let _ = admin
+            .query(AssertSqlSafe(format!("DROP ROLE IF EXISTS \"{role}\"")))
+            .unprepared()
+            .await;
+    }
+    if !roles.is_empty() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "swept {} leftover test roles",
+            roles.len()
+        );
     }
 }
 

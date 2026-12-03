@@ -466,6 +466,16 @@ pub enum TenancyError {
         reason: String,
     },
 
+    /// A problem with [per-tenant PostgreSQL roles](crate::postgres_roles): the server is older
+    /// than PostgreSQL 16, the template's role lacks `CREATEROLE`, a tenant has no role yet, its
+    /// password can't be decrypted, a role statement failed, or a tenant database isn't owned
+    /// by the template's role.
+    #[error("PostgreSQL tenant roles: {reason}")]
+    PostgresTenantRoles {
+        /// What's wrong.
+        reason: String,
+    },
+
     /// [`urls`](crate::urls) can't work out the tenant's host: its primary domain is empty, a
     /// central domain or not a host name, or no domain is configured.
     #[error("can't build a URL for tenant `{key}`: {reason}")]
@@ -599,18 +609,21 @@ pub enum TenancyError {
         reason: &'static str,
     },
 
-    /// On MySQL, tenant migrations waited
+    /// Tenant migrations waited
     /// [`migration_lock_timeout`](crate::TenancyConfig::migration_lock_timeout) for the tenant's
     /// migration lock and didn't get it: another migration of the tenant is still running, or
-    /// another session holds the lock. Nothing was migrated; run it again.
+    /// another session holds the lock, which `blocking` names when the server says. Nothing was
+    /// migrated; run it again. Every driver since 0.1.0-beta.7; MySQL only before.
     #[error(
-        "timed out after {seconds}s waiting for the tenant migration lock of `{database}`: another migration of this tenant is running, or another session holds the lock; nothing was migrated"
+        "timed out after {seconds}s waiting for the tenant migration lock of `{database}`, held by {blocking}: another migration of this tenant is running, or another session holds the lock; nothing was migrated"
     )]
     MigrationLockTimeout {
         /// The tenant database.
         database: String,
         /// How long it waited, in seconds.
         seconds: u64,
+        /// The session holding the lock, as far as the server said (0.1.0-beta.7).
+        blocking: String,
     },
 
     /// On a tenant connection, a statement that reaches, or may reach, outside the tenant's own
@@ -712,6 +725,7 @@ impl TenancyError {
             | Self::DatabaseIdentityMismatch { .. }
             | Self::OutsideTenantStorage { .. }
             | Self::MySqlTenantUsers { .. }
+            | Self::PostgresTenantRoles { .. }
             | Self::TenantUrlUnavailable { .. }
             | Self::TenantUrlNotSignable { .. }
             | Self::TenantStorageMismatch { .. }

@@ -5,16 +5,16 @@ Enable the `mysql` feature, and the framework's MySQL driver:
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.1.5", default-features = false, features = ["database-mysql"] }
-laravel-rust-tenancy = { version = "0.1.0-beta.6", default-features = false, features = ["mysql"] }
+laravel-rust-tenancy = { version = "0.1.0-beta.7", default-features = false, features = ["mysql"] }
 ```
 
 CI tests MySQL 8.4. **MariaDB isn't supported**: it shares the driver but not all of MySQL's SQL. The application refuses to boot on a `mariadb://` connection, and a MariaDB server behind a `mysql://` URL is refused when the package first talks to it (it asks the server's `VERSION()`).
 
-**Database per tenant on MySQL is supported with [a MySQL user per tenant](#a-mysql-user-per-tenant) (`mysql_tenant_users`), and experimental without it.** Without it, every tenant connection logs in as one user and the isolation is the application's; read [Isolation between tenants](#isolation-between-tenants).
+**Database per tenant on MySQL is supported with [a MySQL user per tenant](#a-mysql-user-per-tenant) (`tenant_database_users`, or `mysql_tenant_users`), and experimental without it.** Without it, every tenant connection logs in as one user and the isolation is the application's; read [Isolation between tenants](#isolation-between-tenants).
 
 ## A MySQL user per tenant
 
-Turn on `mysql_tenant_users`, and each tenant database gets its own MySQL user, granted that database and nothing else. The tenant's connection logs in as it, so **the server itself refuses any other database**, the central one included, whatever the SQL: a qualified name, `USE`, a view, a stored routine, `information_schema` (which lists only the databases a user can see). This is what makes MySQL database-per-tenant mode supported.
+Turn on `tenant_database_users` (or `mysql_tenant_users`, its name before 0.1.0-beta.7, which still works on MySQL), and each tenant database gets its own MySQL user, granted that database and nothing else. The tenant's connection logs in as it, so **the server itself refuses any other database**, the central one included, whatever the SQL: a qualified name, `USE`, a view, a stored routine, `information_schema` (which lists only the databases a user can see). This is what makes MySQL database-per-tenant mode supported.
 
 ```rust no_run
 use laravel::Application;
@@ -40,10 +40,12 @@ let app = Application::configure()
 - **Tenant connections** are the template connection with the database, user and password swapped. A tenant with no user is refused with `MySqlTenantUsers` rather than connect as the template's user.
 - **Deprovisioning** drops the database, then the user (with its grants) and its stored credentials. Dropping the user needs only its name, so it happens even when the stored password can't be decrypted (an `APP_KEY` replaced without `APP_PREVIOUS_KEYS`). If the user can't be dropped once the database has been, deprovisioning still finishes, logs an error, and says so in `DeprovisionReport::mysql_user_left`; `tenants:doctor` lists the account until deprovisioning again (`tenants:drop-database --tenant=KEY --force`) drops it. MySQL keeps a database-level grant when the database is dropped, so don't leave such an account behind.
 - **Turning the setting off again** makes every tenant connection the template's user, silently. The accounts and their rows stay until you drop them.
-- **Named locks are server-wide**, whoever holds them: one tenant can still delay another's migrations (see [Migrations](#migrations-mysql-can-t-roll-back-schema-changes)).
+- **Locks tenants can't take.** With per-tenant users on, a tenant's migration lock and its account lock are rows in the central `tenant_database_user_locks` table (`mysql_users::migrations()`, so run `migrate` after upgrading: until the table exists, tenants are refused with `MySqlTenantUsers`, and nothing is provisioned or deprovisioned), locked with `SELECT … FOR UPDATE`. Tenant users hold no privilege on the central database, so no tenant can hold another's migrations or account changes back, as it could with `GET_LOCK` (see [Migrations](#migrations-mysql-can-t-roll-back-schema-changes)). Creating, rotating, `--discard-old` and dropping a tenant's account take its lock, read the stored credential inside it, and finish by logging in with what's stored. Deprovisioning removes the tenant's rows.
 - **`tenants:db-users`** creates users for tenants provisioned before the setting was on. `--rotate` gives each user a new password; the previous one keeps working (`RETAIN CURRENT PASSWORD`), so connections other processes open meanwhile still log in. Once every process has registered the tenant again (after `readiness_revalidate_interval`, or a restart), `--discard-old` stops the previous one. Rotating one tenant any number of times in one process is safe.
   - If the new password can't be stored, the stored one is made the account's password again (bound to a session variable and quoted by the server, so it never appears in a statement's text), and the command fails. The tenant keeps working on the stored password, however many rotations fail in a row.
-  - When the stored password doesn't log in (the account was locked by a failed check, or changed outside the package), or the account accepts an empty password, there's nothing worth keeping: `--rotate` discards the previous password, gives the account only the new one, and **unlocks** it. That's how to recover an account the package locked. It also unlocks an account you locked yourself, so suspend a tenant centrally rather than by locking its account.
+  - When the server rejects the stored password (the account was locked by a failed check, or its password was changed outside the package), plain `--rotate` refuses, changing nothing, and names `--rotate --repair`. `--repair` discards the previous password, gives the account only the new one, and **unlocks** it. That's how to recover an account the package locked. It also unlocks an account you locked yourself, so suspend a tenant centrally rather than by locking its account. `--repair` refuses when the stored password still logs in.
+  - An account that accepts an empty password is open to anyone, so plain `--rotate` closes it the same way, without `--repair`.
+  - Any other failure to log in (too many connections, the server out of reach), or a stored password the application key can't decrypt, changes nothing.
 
 ### Where the credentials are kept
 
@@ -118,7 +120,10 @@ DELETE FROM tenant_migrations WHERE migration = '2026_12_02_000002_add_owner' AN
 
 Keep MySQL migrations to one schema change each, so a failure leaves at most one thing to undo.
 
-Runs against one tenant take turns through `GET_LOCK`, held on a connection taken out of the pool. Lock names are shared by the whole server and limited to 64 characters, so the name is derived from a hash of the tenant's database name. Because the names are server-wide, any session (another tenant's, through raw SQL) can take a tenant's lock, so the wait is finite: after [`migration_lock_timeout`](/reference/configuration) (30 seconds by default) the run fails with `MigrationLockTimeout`, having migrated nothing. Run it again.
+Runs against one tenant take turns through a lock held on a connection taken out of the pool. The wait is finite: after [`migration_lock_timeout`](/reference/configuration) (30 seconds by default) the run fails with `MigrationLockTimeout`, having migrated nothing, naming the session that holds the lock. Run it again.
+
+- **Without per-tenant users**, the lock is `GET_LOCK`. Lock names are shared by the whole server and limited to 64 characters, so the name is derived from a hash of the tenant's database name. Because the names are server-wide, any session (another tenant's, through raw SQL) can take a tenant's lock.
+- **With [a user per tenant](#a-mysql-user-per-tenant)**, the lock is the tenant's row in the central `tenant_database_user_locks` table, locked with `SELECT … FOR UPDATE`, which tenant users can't reach.
 
 ## Collation and tenant keys
 
