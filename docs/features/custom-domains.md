@@ -21,6 +21,33 @@ With the `default-tenant` feature, the optional `tenant_domains` table holds the
 
 A lookup you write yourself should do the same: compare the host exactly, and on MySQL give the column a binary collation.
 
+## A tenant's primary domain
+
+A tenant can have several domains. One of them may be its **primary domain**, the host [tenant URLs](/features/tenant-urls) are built on, through `Tenant::primary_domain`. Without one, its URLs use its subdomain. Every attached domain still resolves to the tenant, whichever is primary.
+
+With the `default-tenant` feature, `tenants.primary_domain` holds it, and `TenantRecord` returns it:
+
+```rust
+use laravel_rust_tenancy::default_tenant::{self, TenantDomain};
+
+TenantDomain::attach("app.acme.com", "acme").await?;
+TenantDomain::attach("www.acme.com", "acme").await?;
+TenantDomain::make_primary("app.acme.com", "acme").await?;   // URLs: https://app.acme.com/…
+
+default_tenant::domains_of("acme").await?;                    // both rows, in domain order
+TenantDomain::detach("app.acme.com", "acme").await?;          // also clears the primary domain
+default_tenant::clear_primary_domain("acme").await?;          // back to the subdomain, domains kept
+```
+
+- **`make_primary` only takes one of the tenant's own domains.** Another tenant's domain, or one nobody has attached, fails with `DomainNotAttached` (`422`) and changes nothing.
+- **`detach` clears the primary domain in the same transaction**, so a tenant is never left with a primary domain that isn't attached.
+- **Two tenants can't share a primary domain.** The column is unique.
+- **A primary domain left stale can't reach another tenant.** If a `tenant_domains` row is deleted outside these helpers, the tenant's URLs point at a host that resolves to no tenant. `attach` then refuses that host for any other tenant, with `DomainNotAllowed`, until the stale tenant gets it back or its primary domain is cleared.
+
+There's no foreign key from `tenants.primary_domain` to `tenant_domains`. One would make MySQL refuse to delete a tenant that has a primary domain. Write primary domains through these helpers.
+
+**Run `migrate` when you upgrade**: `default_tenant::migrations()` adds the `primary_domain` column, and `TenantRecord` reads it. Until it exists, finding a tenant fails.
+
 ## Behind a proxy
 
 Every resolver and central-domain check (`SubdomainResolver`, `DomainResolver`, `PreventAccessFromCentralDomains`, `EnsureCentral`) reads the host the same way, through `resolvers::request_host`. Use it in your own resolvers too.

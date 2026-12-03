@@ -638,6 +638,16 @@ pub enum TenancyError {
         reason: &'static str,
     },
 
+    /// [`TenantDomain::make_primary`](crate::default_tenant::TenantDomain::make_primary) was
+    /// given a domain that isn't attached to the tenant: attach it first.
+    #[error("`{domain}` isn't one of tenant `{key}`'s domains")]
+    DomainNotAttached {
+        /// The host, normalised.
+        domain: String,
+        /// The tenant's key.
+        key: String,
+    },
+
     /// Tenant migrations waited
     /// [`migration_lock_timeout`](crate::TenancyConfig::migration_lock_timeout) for the tenant's
     /// migration lock and didn't get it: another migration of the tenant is still running, or
@@ -699,9 +709,9 @@ impl TenancyError {
                 StatusCode::SERVICE_UNAVAILABLE
             }
             Self::DatabaseExists { .. } | Self::AlreadyProvisioned { .. } => StatusCode::CONFLICT,
-            Self::DomainNotAllowed { .. } | Self::InvalidRedirectPath { .. } => {
-                StatusCode::UNPROCESSABLE_ENTITY
-            }
+            Self::DomainNotAllowed { .. }
+            | Self::DomainNotAttached { .. }
+            | Self::InvalidRedirectPath { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             Self::AmbiguousHost { .. } | Self::AmbiguousTenantParameter { .. } => {
                 StatusCode::BAD_REQUEST
             }

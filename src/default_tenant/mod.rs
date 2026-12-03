@@ -3,7 +3,7 @@
 //! Applications that keep their own tenant model ignore this module. Others get:
 //!
 //! - a central `tenants` table (`id`, a unique `key`, `name`, the tenant's
-//!   `database_identity`, timestamps), its migrations ([`migrations`]), the [`TenantRecord`]
+//!   `database_identity`, an optional `primary_domain`, timestamps), its migrations ([`migrations`]), the [`TenantRecord`]
 //!   model and the [`TenantRecords`] finder. The finder stores each tenant's database identity
 //!   when it's provisioned and clears it when it's deprovisioned, so an orphaned database never
 //!   reaches the next tenant with its key (see [`Tenant::database_identity`]);
@@ -61,6 +61,9 @@ pub struct TenantRecord {
     /// The identity of the tenant's database: see [`Tenant::database_identity`]. `None` until
     /// the tenant is provisioned, and again after it's deprovisioned.
     pub database_identity: Option<String>,
+    /// The custom domain the tenant's URLs are built on, one of its `tenant_domains` rows: see
+    /// [`TenantDomain::make_primary`]. `None` for a tenant reached at its subdomain.
+    pub primary_domain: Option<String>,
     /// When the row was created.
     pub created_at: Option<Timestamp>,
     /// When the row was last updated.
@@ -74,6 +77,10 @@ impl Tenant for TenantRecord {
 
     fn database_identity(&self) -> StoredIdentity {
         StoredIdentity::from_column(self.database_identity.clone())
+    }
+
+    fn primary_domain(&self) -> Option<String> {
+        self.primary_domain.clone()
     }
 }
 
@@ -129,14 +136,22 @@ impl TenantDomain {
     /// [`TenancyError::DomainNotAllowed`](crate::TenancyError::DomainNotAllowed) for an empty
     /// host, one with anything but ASCII letters, digits, `.` and `-` (attach an
     /// internationalised domain in its punycode form, `xn--…`), one of the
-    /// [central domains](crate::TenancyConfig::central_domains) (compared after normalising), or
+    /// [central domains](crate::TenancyConfig::central_domains) (compared after normalising),
     /// another tenant's subdomain of a central domain or the tenant URL domain,
-    /// or the insert's error, such as a domain that's taken.
+    /// another tenant's primary domain (a row changed outside the package), or the insert's
+    /// error, such as a domain that's taken.
     pub async fn attach(domain: &str, key: &str) -> laravel::Result<Self> {
         let key = TenantKey::parse(key)?;
         let domain = crate::resolvers::normalize_host(domain);
         if let Some(reason) = refused(&domain)? {
             return Err(crate::TenancyError::DomainNotAllowed { domain, reason }.into_error());
+        }
+        if Box::pin(another_tenants_primary(&domain, &key)).await? {
+            return Err(crate::TenancyError::DomainNotAllowed {
+                domain,
+                reason: "it's still another tenant's primary domain",
+            }
+            .into_error());
         }
         if crate::urls::subdomain_of_another(&key, &domain)? {
             return Err(crate::TenancyError::DomainNotAllowed {
@@ -153,6 +168,137 @@ impl TenantDomain {
         }))
         .await
     }
+}
+
+impl TenantDomain {
+    /// Make `domain`, already attached to the tenant `key`, the tenant's primary domain: the
+    /// host [`urls`](crate::urls) builds its URLs on, through [`Tenant::primary_domain`]. It
+    /// replaces the tenant's previous primary domain, which stays attached.
+    ///
+    /// # Errors
+    ///
+    /// [`TenancyError::InvalidKey`](crate::TenancyError::InvalidKey) for an invalid key,
+    /// [`TenancyError::DomainNotAttached`](crate::TenancyError::DomainNotAttached) when
+    /// `domain` isn't one of the tenant's domains, or the update's error, such as when another
+    /// tenant's row names the same primary domain.
+    pub async fn make_primary(domain: &str, key: &str) -> laravel::Result<()> {
+        let key = TenantKey::parse(key)?;
+        let domain = crate::resolvers::normalize_host(domain);
+        Box::pin(tenancy::central(laravel::db::transaction(async |_tx| {
+            if !attached(&domain, &key).await? {
+                return Err(crate::TenancyError::DomainNotAttached {
+                    domain: domain.clone(),
+                    key: key.to_string(),
+                }
+                .into_error());
+            }
+            TenantRecord::query()
+                .filter(TenantRecord::key.eq(key.to_string()))
+                .update()
+                .primary_domain(Some(domain.clone()))
+                .await?;
+            Ok(())
+        })))
+        .await
+    }
+
+    /// Detach `domain` from the tenant `key`, on the central connection. When it's the tenant's
+    /// primary domain, the tenant has none afterwards, and its URLs use its subdomain again.
+    /// Returns whether the domain was attached to the tenant.
+    ///
+    /// # Errors
+    ///
+    /// [`TenancyError::InvalidKey`](crate::TenancyError::InvalidKey) for an invalid key, or the
+    /// update's or delete's error. Nothing changes if either fails.
+    pub async fn detach(domain: &str, key: &str) -> laravel::Result<bool> {
+        let key = TenantKey::parse(key)?;
+        let domain = crate::resolvers::normalize_host(domain);
+        Box::pin(tenancy::central(laravel::db::transaction(async |_tx| {
+            TenantRecord::query()
+                .filter(TenantRecord::key.eq(key.to_string()))
+                .filter(TenantRecord::primary_domain.eq(domain.clone()))
+                .update()
+                .primary_domain(None::<String>)
+                .await?;
+            let deleted = TenantDomain::query()
+                .filter(TenantDomain::domain.eq(domain.clone()))
+                .filter(TenantDomain::tenant_key.eq(key.to_string()))
+                .delete()
+                .await?;
+            Ok(deleted > 0)
+        })))
+        .await
+    }
+}
+
+/// Clear the tenant `key`'s primary domain, on the central connection: its URLs use its
+/// subdomain again. Its domains stay attached.
+///
+/// # Errors
+///
+/// [`TenancyError::InvalidKey`](crate::TenancyError::InvalidKey) for an invalid key, or the
+/// update's error.
+pub async fn clear_primary_domain(key: &str) -> laravel::Result<()> {
+    let key = TenantKey::parse(key)?;
+    Box::pin(tenancy::central(async move {
+        TenantRecord::query()
+            .filter(TenantRecord::key.eq(key.to_string()))
+            .update()
+            .primary_domain(None::<String>)
+            .await
+            .map(drop)
+    }))
+    .await
+}
+
+/// The domains attached to the tenant `key`, read on the central connection, in domain order.
+///
+/// # Errors
+///
+/// [`TenancyError::InvalidKey`](crate::TenancyError::InvalidKey) for an invalid key, or the
+/// query's error.
+pub async fn domains_of(key: &str) -> laravel::Result<Vec<TenantDomain>> {
+    let key = TenantKey::parse(key)?;
+    let wanted = key.to_string();
+    let mut rows = Box::pin(tenancy::central(async move {
+        TenantDomain::query()
+            .filter(TenantDomain::tenant_key.eq(wanted))
+            .get()
+            .await
+    }))
+    .await?;
+    // Exactly the key, byte for byte, whatever the column's collation.
+    rows.retain(|row| row.tenant_key == key.as_str());
+    rows.sort_by(|a, b| a.domain.cmp(&b.domain));
+    Ok(rows)
+}
+
+/// Whether `domain` is another tenant's primary domain. Only a row changed outside the package
+/// leaves one that isn't attached; attaching it elsewhere would send that tenant's URLs to
+/// another tenant.
+async fn another_tenants_primary(domain: &str, key: &TenantKey) -> laravel::Result<bool> {
+    let wanted = domain.to_owned();
+    let rows = tenancy::central(async move {
+        TenantRecord::query()
+            .filter(TenantRecord::primary_domain.eq(wanted))
+            .get()
+            .await
+    })
+    .await?;
+    Ok(rows
+        .iter()
+        .any(|row| row.primary_domain.as_deref() == Some(domain) && row.key != key.as_str()))
+}
+
+/// Whether `domain` is attached to `key`, byte for byte.
+async fn attached(domain: &str, key: &TenantKey) -> laravel::Result<bool> {
+    let rows = TenantDomain::query()
+        .filter(TenantDomain::domain.eq(domain.to_owned()))
+        .get()
+        .await?;
+    Ok(rows
+        .iter()
+        .any(|row| row.domain == domain && row.tenant_key == key.as_str()))
 }
 
 /// The tenant key for `host` in `tenant_domains`, read on the central connection. Pass it to

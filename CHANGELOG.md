@@ -2,6 +2,12 @@
 
 All notable changes to `laravel-rust-tenancy` are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/). Until 1.0, a minor version may change the public API. [UPGRADE.md](UPGRADE.md) says what to change when you upgrade.
 
+## [Unreleased]
+
+### Added
+
+- **A primary domain for the default tenant model.** `tenants.primary_domain`, added by a new migration in `default_tenant::migrations()` (**run `migrate`**: `TenantRecord` reads it), is the host `TenantRecord`'s URLs are built on, through `Tenant::primary_domain`. `TenantDomain::make_primary` sets it to one of the tenant's own domains, or fails with the new `DomainNotAttached` (`422`). `TenantDomain::detach` removes a domain and clears it in the same transaction, and `default_tenant::clear_primary_domain` and `default_tenant::domains_of` round it out. The column is unique, and `attach` refuses a domain that is still another tenant's primary domain, so a primary domain left stale by a row deleted directly can't send one tenant's links to another. Tested on PostgreSQL, MySQL and SQLite.
+
 ## [0.1.0-beta.8] - 2026-12-03
 
 New features, outside the database and isolation code: `tenants:run`, `run_each` and `run_each_concurrent`, scheduled tasks for tenants, `QueryResolver`, identify by `Origin`, tenant broadcast channels, and `tenants:backup` with an experimental `tenants:restore`. Nothing changes for an existing install until it uses one. Still requires `laravel-rust` `=0.1.5` and Rust 1.99. See the upgrade guide (`UPGRADE.md`).
