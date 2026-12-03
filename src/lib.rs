@@ -37,6 +37,8 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
+pub mod backup;
 mod boot_check;
 pub mod broadcast;
 pub mod cache;

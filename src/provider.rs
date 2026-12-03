@@ -79,7 +79,9 @@ impl ServiceProvider for TenancyServiceProvider {
             .add::<crate::commands::TenantDatabaseUsers>()
             .add::<crate::commands::CreateTenantDatabases>()
             .add::<crate::commands::DropTenantDatabase>()
-            .add::<crate::commands::Doctor>();
+            .add::<crate::commands::Doctor>()
+            .add::<crate::backup::BackupTenants>()
+            .add::<crate::backup::RestoreTenant>();
     }
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
