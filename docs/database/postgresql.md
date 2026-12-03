@@ -5,7 +5,7 @@ PostgreSQL is the default driver: the `postgres` feature is on unless you turn d
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.1.5", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.1.0-beta.5"
+laravel-rust-tenancy = "0.1.0-beta.6"
 ```
 
 ## Tenant databases
@@ -21,9 +21,63 @@ Each tenant migration runs in a transaction with its row in `tenant_migrations`.
 
 Runs against one tenant take turns through a session-level **advisory lock** (`pg_advisory_lock`), held on a connection taken out of the pool. Advisory locks belong to a database, so each tenant has its own.
 
+## What a tenant connection's role can do
+
+A tenant connection reaches only its own database's rows: PostgreSQL gives a connection no way to read or write a table in another database. **Server-wide statements aren't bound that way.** Tenant connections log in as the template connection's role, which usually also created every tenant database, so it owns them, and often owns the central database too. What that role may do on the server, a tenant connection may do, from any tenant request that runs SQL the attacker chooses (one SQL injection is enough):
+
+| When the role… | a tenant connection can… |
+|---|---|
+| owns the tenant databases (it created them) | alter, rename or drop another tenant's database (`DROP DATABASE … WITH (FORCE)` ends its sessions first), change its settings, and grant or revoke `CONNECT` on it |
+| owns the central database | the same to the central database |
+| has `CREATEDB` | create databases |
+| has `CREATEROLE` | create roles, and change other roles |
+| is a superuser | do anything on the server |
+| is any role | change its own defaults (`ALTER ROLE CURRENT_USER SET …`, or `… IN DATABASE`), which every later connection of the role takes, central ones included; end the role's other sessions (`pg_terminate_backend`) |
+
+None of these reads or writes another tenant's rows directly. A renamed database can, though, be served under another tenant's name: a tenant that [stores its database identity](/database/database-identity) is then refused (`DatabaseIdentityMismatch`), but an untracked one is served it.
+
+At boot, the package logs a warning when this role is a superuser, has `CREATEDB` or `CREATEROLE`, or owns the central database, and `tenants:doctor` prints the same warning without failing. The suite's own role has `CREATEDB`, so expect it in development.
+
+### What the package refuses
+
+Since 0.1.0-beta.6 the package reads every statement on a PostgreSQL tenant connection, and in [single-database mode](/single-database) every statement inside a tenant scope, and refuses with `OutsideTenantDatabase`:
+
+- `CREATE`, `ALTER` or `DROP` of a `DATABASE`, `ROLE`, `USER`, `GROUP` or `TABLESPACE` (`CREATE USER MAPPING` too);
+- `ALTER SYSTEM`, `REASSIGN OWNED` and `DROP OWNED`;
+- `GRANT` and `REVOKE` of role membership, and of privileges `ON DATABASE` or `ON TABLESPACE`;
+- a statement the package [can't read](/guide/how-isolation-works#statements-the-package-can-t-read): a control character, a character outside ASCII outside quotes, a `U&` string or name. (In single-database mode the write guard already refused these inside a tenant scope, with `UncheckedTenantWrite`, and still does.)
+
+It finds them in any case, with comments or quoted names inside, in any statement of a call that sends several, and in prepared statements. `CREATE EXTENSION`, schemas, `DO` blocks, functions, and `GRANT` or `REVOKE` on tables, schemas and other objects inside the tenant's database aren't affected, so tenant migrations work as before.
+
+**This is a text filter, a backstop, not a boundary.** It doesn't see:
+
+- **SQL built at run time**: a `DO` block, or a function a tenant creates, that runs `EXECUTE 'ALTER DATABASE …'`. `DO` isn't refused on PostgreSQL, because tenant migrations use it. From such SQL the role can still rename databases it owns and change their settings and privileges, and change its own defaults. PostgreSQL refuses `CREATE DATABASE` and `DROP DATABASE` inside a function, so creating or dropping a database still needs a plain statement, which is refused.
+- **Functions that act on the server**: `pg_terminate_backend` and `pg_cancel_backend` end or cancel the role's other sessions, in any database.
+- **`dblink` and `postgres_fdw`**, if a superuser installed one in a tenant database: they open connections of their own, which the package never sees. Only a superuser can install them.
+
+The tests `known_limit_a_do_block_runs_server_statements_unseen` and `known_limit_functions_act_on_the_server_unseen` in `tests/postgres_server_statements.rs` record this. They're ignored by design, and pass when run.
+
+### What to do until the runtime role
+
+- **Have the central database owned by a role other than the one tenant connections use.** Then no tenant connection can alter, rename or drop it, however the SQL is written. For example, as a superuser, where `app` is the role your connections log in as and `app_central` is the central database:
+
+  ```sql
+  CREATE ROLE app_central_owner NOLOGIN;
+  ALTER DATABASE app_central OWNER TO app_central_owner;
+  -- Connected to app_central. Since PostgreSQL 15 the public schema belongs to the
+  -- database's owner, so give the application back what it had through ownership.
+  GRANT USAGE, CREATE ON SCHEMA public TO app;
+  ```
+
+  Tables `app` already created stay its own, and `migrate` keeps working. The package's suite doesn't run this (its test role can't create roles), so try it on a copy first.
+- **Don't give the role `CREATEROLE` or superuser.** It needs `CREATEDB` to provision tenants.
+- **Store the database identity** ([Database identity](/database/database-identity)); the built-in tenant model does. A renamed or swapped database is then refused, never served to the wrong tenant.
+
+**Planned for the next feature release:** a separate runtime role for tenant connections, without `CREATEDB` and owning no database, so the server refuses these statements whatever SQL reaches it. See the [roadmap](/project/roadmap).
+
 ## The query guards
 
-The guards read statements as PostgreSQL does: nested `/* */` comments, `"…"` identifiers, and dollar-quoted (`$$ … $$`) and escape (`E'…'`) strings. In single-database mode, a write to a tenant table that holds a dollar-quoted or escape string is refused, because the guard can't read past it reliably.
+The guards read statements as PostgreSQL does: nested `/* */` comments, `"…"` identifiers, and dollar-quoted (`$$ … $$`) and escape (`E'…'`) strings. A dollar-quoted body is never read, so a `DO` block's or a function's SQL isn't seen. In single-database mode, a write to a tenant table that holds a dollar-quoted or escape string is refused, because the guard can't read past it reliably.
 
 ## Single-database mode
 

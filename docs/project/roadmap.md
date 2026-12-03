@@ -4,6 +4,7 @@ What's planned, and the [known limits](/project/known-limits) each step closes. 
 
 ## Next feature release
 
+- **A runtime role for PostgreSQL tenant connections**: tenant connections log in as a role without `CREATEDB` that owns no database, so the server refuses server-wide statements (altering, renaming or dropping databases, changing role defaults) whatever SQL reaches it, `DO` blocks and functions included. The package's text refusal, added in 0.1.0-beta.6, stays as a second layer. See [What a tenant connection's role can do](/database/postgresql#what-a-tenant-connection-s-role-can-do).
 - **A compare-and-set identity store**: provisioning stores a new identity on the row only if the row still holds what the run read, so two runs for one tenant can't leave it refused by its own identity (V5-1). See [Two runs for one tenant at once](/database/creating-and-removing-tenants#two-runs-for-one-tenant-at-once).
 - **Accept the new SQLite URL options in the template check**: `journal_mode`, `synchronous` and `busy_timeout`, which `laravel-rust` 0.1.5 applies and which don't change where a connection goes. The check refuses them today, so a template that sets one doesn't boot (see [SQLite](/database/sqlite)).
 

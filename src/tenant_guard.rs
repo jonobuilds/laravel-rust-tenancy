@@ -1,8 +1,10 @@
-//! A backstop on MySQL and SQLite tenant connections: statements that reach outside the
-//! tenant's own database are refused.
+//! A backstop on tenant connections: statements that reach outside the tenant's own database, or
+//! manage the database server, are refused.
 //!
-//! **This is a backstop, not a boundary.** On PostgreSQL a connection can't leave its database,
-//! so the database enforces the boundary. On MySQL a tenant connection logs in as the template's
+//! **This is a backstop, not a boundary.** On PostgreSQL a connection can't read or write another
+//! database's rows, but it logs in as the template's role, and server-wide statements (on
+//! databases, roles, tablespaces and the server's settings) aren't bound to the database the
+//! connection is in: what that role may do, a tenant connection may do. On MySQL a tenant connection logs in as the template's
 //! user, which can reach every database it was granted (every tenant's, with the grant the docs
 //! describe), and on SQLite any connection can `ATTACH` any file it can open. This module reads
 //! each statement on a tenant connection and refuses the forms that name another database. It
@@ -24,6 +26,21 @@
 //!
 //! On SQLite a tenant connection's statement is refused when the lexer can't classify it, or it
 //! holds `ATTACH`, `DETACH` or `VACUUM … INTO`.
+//!
+//! On PostgreSQL a tenant connection's statement is refused when the lexer can't classify it, or
+//! any statement in it ([`postgres_server_reason`]):
+//!
+//! - creates, alters or drops a database, role, user, group or tablespace (`CREATE USER MAPPING`
+//!   and its kin included);
+//! - is `ALTER SYSTEM`, `REASSIGN OWNED` or `DROP OWNED`;
+//! - grants or revokes role membership (a `GRANT` or `REVOKE` with no `ON`), or grants or
+//!   revokes privileges `ON DATABASE` or `ON TABLESPACE`.
+//!
+//! The same statements are refused in single-database mode inside a tenant's scope. What this
+//! can't see on PostgreSQL: SQL built at run time (a `DO` block, a function that runs `EXECUTE`,
+//! `dblink`), and functions that act on the server, such as `pg_terminate_backend`. `DO` blocks
+//! aren't refused there, since tenant migrations use them. The role the connections use is the
+//! boundary: see the PostgreSQL database page.
 
 use laravel::db::Driver;
 
@@ -42,6 +59,11 @@ pub(crate) struct Others {
 }
 
 const DYNAMIC: &str = "`DO`, `PREPARE`, `EXECUTE` and `DEALLOCATE` run SQL the package can't read";
+
+const UNREADABLE: &str = "the statement has something the package can't read";
+
+/// Why a server-wide PostgreSQL statement is refused.
+const SERVER: &str = "tenant connections don't manage the server (databases, roles, tablespaces, server settings or ownership)";
 
 /// MySQL's system schemas a tenant connection never needs.
 const SYSTEM_SCHEMAS: &[&str] = &["mysql", "sys", "performance_schema"];
@@ -87,7 +109,7 @@ pub(crate) fn check(
         match driver {
             Driver::MySql | Driver::MariaDb => mysql_reason(sql, database, others),
             Driver::Sqlite => sqlite_reason(sql),
-            Driver::Postgres => None,
+            Driver::Postgres => postgres_reason(sql),
         }
     };
     match refused {
@@ -100,9 +122,98 @@ pub(crate) fn check(
     }
 }
 
+/// In single-database mode, inside a tenant's scope: refuse the PostgreSQL server-wide
+/// statements [`check`] refuses on a tenant connection. Central code isn't checked.
+pub(crate) fn check_in_tenant_scope(
+    connection: &str,
+    driver: Driver,
+    sql: &str,
+) -> laravel::Result<()> {
+    if driver != Driver::Postgres || matches!(crate::tenancy::checked_key(), Ok(None)) {
+        return Ok(());
+    }
+    // A statement the lexer can't read is the write guard's to refuse, which it does for every
+    // statement in a tenant scope (`UncheckedTenantWrite`), so its error stays the same.
+    if has_unreadable(sql, Dialect::Postgres) {
+        return Ok(());
+    }
+    match postgres_server_reason(&crate::sql::tokens(sql, Dialect::Postgres)) {
+        Some(reason) => Err(TenancyError::OutsideTenantDatabase {
+            connection: connection.to_owned(),
+            reason,
+        }
+        .into_error()),
+        None => Ok(()),
+    }
+}
+
+fn postgres_reason(sql: &str) -> Option<&'static str> {
+    if has_unreadable(sql, Dialect::Postgres) {
+        // A control character or a `U&` name could split or join the words the server reads.
+        return Some(UNREADABLE);
+    }
+    postgres_server_reason(&crate::sql::tokens(sql, Dialect::Postgres))
+}
+
+/// The server-wide statements a PostgreSQL tenant connection may not run, in any statement of
+/// `tokens`. A dollar-quoted body is one literal token, so a `DO` block's or a function's body is
+/// never read: see the module docs.
+fn postgres_server_reason(tokens: &[Token]) -> Option<&'static str> {
+    for statement in tokens.split(|token| *token == Token::Punct(';')) {
+        let at = |index: usize| statement.get(index).and_then(word);
+        let refused = matches!(
+            (at(0), at(1)),
+            (
+                Some("create" | "alter" | "drop"),
+                Some("database" | "role" | "user" | "group" | "tablespace")
+            ) | (Some("alter"), Some("system"))
+                | (Some("reassign" | "drop"), Some("owned"))
+        );
+        if refused {
+            return Some(SERVER);
+        }
+        // `GRANT` is reserved, so it's never a bare identifier: it may start a statement, or
+        // follow `CREATE SCHEMA …` or `ALTER DEFAULT PRIVILEGES …`. `REVOKE` isn't reserved, so it
+        // counts only where a statement can hold one.
+        let default_privileges = at(0) == Some("alter") && at(1) == Some("default");
+        for (index, token) in statement.iter().enumerate() {
+            let verb = match word(token) {
+                Some("grant") => "to",
+                Some("revoke") if index == 0 || default_privileges => "from",
+                _ => continue,
+            };
+            if grant_reaches_server(&statement[index + 1..], verb) {
+                return Some(SERVER);
+            }
+        }
+    }
+    None
+}
+
+/// Whether the `GRANT` or `REVOKE` clause in `rest` (after the verb) grants role membership (no
+/// `ON` before `TO` or `FROM`) or acts `ON DATABASE` or `ON TABLESPACE`.
+fn grant_reaches_server(rest: &[Token], target: &str) -> bool {
+    let mut depth = 0_usize;
+    for (index, token) in rest.iter().enumerate() {
+        match token {
+            Token::Punct('(') => depth += 1,
+            Token::Punct(')') => depth = depth.saturating_sub(1),
+            Token::Word(word) if depth == 0 && word == "on" => {
+                return matches!(
+                    rest.get(index + 1).and_then(self::word),
+                    Some("database" | "tablespace")
+                );
+            }
+            Token::Word(word) if depth == 0 && word == target => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 fn sqlite_reason(sql: &str) -> Option<&'static str> {
     if has_unreadable(sql, Dialect::Sqlite) {
-        return Some("the statement has something the package can't read");
+        return Some(UNREADABLE);
     }
     if crate::sql::runs_dynamic_sql(sql, Dialect::Sqlite) {
         return Some(DYNAMIC);
@@ -143,7 +254,7 @@ fn name(token: &Token) -> Option<&str> {
 
 fn mysql_reason(sql: &str, database: &str, others: &Others) -> Option<&'static str> {
     if has_unreadable(sql, Dialect::MySql) {
-        return Some("the statement has something the package can't read");
+        return Some(UNREADABLE);
     }
     if crate::sql::runs_dynamic_sql(sql, Dialect::MySql) {
         return Some(DYNAMIC);
@@ -369,6 +480,82 @@ mod tests {
             "SHOW TABLES LIKE 'no%'",
         ] {
             assert!(mysql(allowed).is_none(), "{allowed:?} was refused");
+        }
+    }
+
+    #[test]
+    fn postgres_refuses_server_statements_and_allows_tenant_ones() {
+        for refused in [
+            "CREATE DATABASE tenant_b",
+            "ALTER DATABASE central SET work_mem = '64kB'",
+            "DROP DATABASE tenant_b WITH (FORCE)",
+            "drop database if exists \"tenant_b\"",
+            "dRoP/* hidden */DaTaBaSe \"tenant_b\" -- trailing\n WiTh (FoRcE)",
+            "SELECT 1; DROP DATABASE tenant_b",
+            "SELECT 1;\nalter database tenant_b rename to x",
+            "CREATE ROLE intruder",
+            "CREATE USER intruder",
+            "CREATE GROUP intruders",
+            "ALTER ROLE CURRENT_USER SET statement_timeout = '1s'",
+            "ALTER ROLE \"tenancy\" IN DATABASE tenant_b SET search_path = 'x'",
+            "ALTER USER app PASSWORD 'x'",
+            "ALTER GROUP admins ADD USER app",
+            "DROP ROLE app",
+            "DROP USER IF EXISTS app",
+            "CREATE USER MAPPING FOR CURRENT_USER SERVER s",
+            "GRANT pg_read_all_data TO app",
+            "GRANT admins TO app WITH ADMIN OPTION",
+            "grant \"admins\" to current_user",
+            "REVOKE admins FROM app",
+            "REVOKE ADMIN OPTION FOR admins FROM app",
+            "ALTER SYSTEM SET work_mem = '64kB'",
+            "ALTER SYSTEM RESET ALL",
+            "CREATE TABLESPACE t LOCATION '/tmp'",
+            "ALTER TABLESPACE t OWNER TO app",
+            "DROP TABLESPACE t",
+            "REASSIGN OWNED BY CURRENT_USER TO postgres",
+            "DROP OWNED BY CURRENT_USER",
+            "GRANT ALL ON DATABASE tenant_b TO PUBLIC",
+            "GRANT CONNECT ON DATABASE \"tenant_b\" TO app",
+            "REVOKE CONNECT ON DATABASE tenant_b FROM PUBLIC",
+            "GRANT CREATE ON TABLESPACE t TO app",
+            "CREATE SCHEMA s GRANT ALL ON DATABASE tenant_b TO PUBLIC",
+            "SELECT 1\x0b; DROP DATABASE x",
+            "DROP\x0bDATABASE x",
+            "SELECT U&\"d\\0061ta\" FROM notes",
+        ] {
+            assert!(
+                postgres_reason(refused).is_some(),
+                "{refused:?} was allowed"
+            );
+        }
+        for allowed in [
+            "SELECT * FROM notes WHERE id = $1",
+            "INSERT INTO notes (body) VALUES ('DROP DATABASE central')",
+            "CREATE TABLE notes (id bigserial PRIMARY KEY, role text, owned boolean)",
+            "ALTER TABLE users ADD COLUMN role text",
+            "ALTER TABLE users DROP COLUMN role",
+            "CREATE EXTENSION IF NOT EXISTS pgcrypto",
+            "CREATE EXTENSION IF NOT EXISTS \"uuid-ossp\" WITH SCHEMA public",
+            "CREATE SCHEMA reports",
+            "GRANT SELECT ON notes TO reporting",
+            "GRANT SELECT (id, body) ON notes TO reporting",
+            "GRANT USAGE ON SCHEMA reports TO reporting",
+            "GRANT SELECT ON ALL TABLES IN SCHEMA public TO reporting",
+            "REVOKE ALL ON notes FROM PUBLIC",
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO reporting",
+            "ALTER DEFAULT PRIVILEGES FOR ROLE app REVOKE ALL ON TABLES FROM PUBLIC",
+            "SELECT revoke FROM notes",
+            "SELECT role, owned FROM notes",
+            "SELECT pg_advisory_xact_lock(1)",
+            "DO $$ BEGIN PERFORM 1; END $$",
+            "CREATE FUNCTION f() RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql",
+            "SELECT 'caf\u{e9}' AS name",
+        ] {
+            assert!(
+                postgres_reason(allowed).is_none(),
+                "{allowed:?} was refused"
+            );
         }
     }
 

@@ -19,7 +19,7 @@
 //! | `tenants:db-users [--tenant=KEY] [--rotate \| --discard-old]` | Create or rotate per-tenant MySQL users |
 //! | `tenants:seed [--tenant=KEY] [--seeder=NAME] [--force]` | Run the registered tenant seeders |
 //! | `tenants:migrate-fresh [--tenant=KEY] --force [--production] [--seed]` | Drop, recreate and migrate tenant databases |
-//! | `tenants:doctor` | List tenant tables that also exist in the central database, and orphaned tenant databases |
+//! | `tenants:doctor` | List tenant tables that also exist in the central database, and orphaned tenant databases; on PostgreSQL, warn when the tenant connections' role can manage the server |
 //!
 //! `tenants:create-database --migrate` is safe to run again after a partial failure: databases
 //! that exist are skipped, and migrations that ran are skipped.
@@ -879,6 +879,10 @@ impl DropTenantDatabase {
 /// created with that key; with it, it's refused, but still takes up the key. Without a
 /// [`Tenants`] service the orphan check is skipped with a warning.
 ///
+/// On PostgreSQL in database-per-tenant mode it also warns, without failing, when the role tenant
+/// connections log in as is a superuser, has `CREATEDB` or `CREATEROLE`, or owns the central
+/// database: see the PostgreSQL database page, "What a tenant connection's role can do".
+///
 /// It exits with status 1 if any table isn't in `shared_tables` or any orphan is found.
 #[derive(Debug, clap::Parser)]
 #[command(name = "tenants:doctor")]
@@ -961,6 +965,13 @@ impl Doctor {
 
         if with_config(|config| config.mode == crate::Mode::Database)? {
             failed |= Box::pin(report_orphans(console)).await?;
+            // A warning, not a failure, in 0.1.0-beta.6.
+            #[cfg(feature = "postgres")]
+            if let Some(warning) =
+                crate::driver::postgres_role_warning(&with_config(Clone::clone)?).await?
+            {
+                console.warn(format!("Warning: {warning}"));
+            }
         }
         Ok(u8::from(failed))
     }

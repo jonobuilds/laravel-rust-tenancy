@@ -2,6 +2,26 @@
 
 All notable changes to `laravel-rust-tenancy` are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/). Until 1.0, a minor version may change the public API. [UPGRADE.md](UPGRADE.md) says what to change when you upgrade.
 
+## [0.1.0-beta.6] - 2026-12-03
+
+A security fix for PostgreSQL in database-per-tenant mode, and nothing else. Still requires `laravel-rust` `=0.1.5` and Rust 1.99. See the upgrade guide (`UPGRADE.md`).
+
+### Security
+
+- **PostgreSQL, database per tenant: a tenant connection could manage the server.** Affects 0.1.0-beta.1 to 0.1.0-beta.5 on PostgreSQL in database-per-tenant mode. **MySQL is not affected**: there the package already refused these statements on tenant connections, and with `mysql_tenant_users` the server refuses them too. SQLite has no server.
+  - **What an attacker needs:** a way to run SQL of their choosing on a tenant connection, such as one SQL injection in a tenant's request.
+  - **What they could do:** tenant connections log in as the template's role, which owns every tenant database it created and, often, the central database. PostgreSQL keeps a connection's reads and writes in its own database, but not server-wide statements, and the package didn't read PostgreSQL tenant connections' statements at all. So a tenant connection could drop another tenant's database or the central database (`DROP DATABASE … WITH (FORCE)` ends its sessions first), rename one or change its settings, create databases, revoke `CONNECT` on another tenant's database, change the role's own defaults (which every later connection of the role takes, the central connection's included), and end the role's other sessions. A renamed database could be served under another tenant's name to a tenant that doesn't store its database identity. With `CREATEROLE` or a superuser role it could do more. Reading or writing another database's rows directly was never possible.
+  - **What 0.1.0-beta.6 changes:** on PostgreSQL the package now refuses, on every tenant connection and in single-database mode inside a tenant scope, `CREATE`, `ALTER` and `DROP` of a database, role, user, group or tablespace, `ALTER SYSTEM`, `REASSIGN OWNED`, `DROP OWNED`, `GRANT` and `REVOKE` of role membership or `ON DATABASE` / `ON TABLESPACE`, and statements it can't read, with `OutsideTenantDatabase`. At boot, and in `tenants:doctor`, it warns when the tenant connections' role is a superuser, has `CREATEDB` or `CREATEROLE`, or owns the central database.
+  - **What it doesn't change:** the refusal reads SQL text. It's a backstop, not a boundary. A `DO` block or a function that runs `EXECUTE` still reaches what the role may do, except creating and dropping databases, which PostgreSQL refuses inside a function. `pg_terminate_backend` still ends the role's other sessions. A separate runtime role for tenant connections, which makes the server refuse these, is planned for the next feature release. Until then: have the central database owned by a role other than the one tenant connections use, and store the database identity. See the PostgreSQL page, "What a tenant connection's role can do", and the tests `tests/postgres_server_statements.rs`.
+
+### Changed
+
+- **PostgreSQL tenant connections refuse statements the package can't read** (a control character, a character outside ASCII outside quotes, a `U&` string or name), as MySQL and SQLite tenant connections already did. An ASCII alias or a quoted name avoids it.
+
+### Documentation
+
+- The README and the documentation no longer say the database enforces the boundary on PostgreSQL without qualification: it does for reading and writing rows, not for server-wide statements. PostgreSQL stays **Supported**, with the limit linked beside it. The PostgreSQL page, the isolation page and Known limits say what a tenant connection's role can do, what the package refuses, and what it doesn't see.
+
 ## [0.1.0-beta.5] - 2026-12-03
 
 Pins `laravel-rust` `=0.1.5`. **No code in the package had to change**: the library behaves exactly as 0.1.0-beta.4, built against the new framework version. The only edits under `src/` are comments that name the framework version. Requires `laravel-rust` `=0.1.5` and Rust 1.99. Move both versions together (see the upgrade guide, `UPGRADE.md`).

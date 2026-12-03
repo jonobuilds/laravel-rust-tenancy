@@ -155,7 +155,9 @@ pub struct TenancyConfig {
     /// Whether the SQL backstop runs on MySQL and SQLite tenant connections (refusing statements
     /// that name another database). On by default. It can be turned off only with
     /// [`mysql_tenant_users`](Self::mysql_tenant_users) on MySQL, where the server refuses
-    /// other databases itself; the application refuses to boot otherwise.
+    /// other databases itself; the application refuses to boot otherwise. On PostgreSQL tenant
+    /// connections the refusal of server-wide statements always runs, whatever this says: see
+    /// "What a tenant connection's role can do" on the PostgreSQL database page.
     pub sql_backstop: bool,
     /// Read a tenant's [maintenance](crate::maintenance) state on every request and job, with
     /// one query on its connection. Off by default: each process reads it with the rest of the

@@ -94,8 +94,14 @@ impl ServiceProvider for TenancyServiceProvider {
         crate::driver::check_drivers(&manager, &central, &tenancy)?;
         match tenancy.mode {
             Mode::SingleDatabase => {
-                manager
-                    .before_executing(|query| crate::single_guard::check(&query.sql, query.driver));
+                manager.before_executing(|query| {
+                    crate::tenant_guard::check_in_tenant_scope(
+                        &query.connection,
+                        query.driver,
+                        &query.sql,
+                    )?;
+                    crate::single_guard::check(&query.sql, query.driver)
+                });
             }
             Mode::Database => {
                 let guard = crate::central_guard::CentralGuard::new(&tenancy, central.clone());
@@ -119,6 +125,28 @@ impl ServiceProvider for TenancyServiceProvider {
                     started.started(&query.connection);
                     Ok(())
                 });
+                // On PostgreSQL, warn when the tenant connections' role can manage the server.
+                // In the background, so boot never waits on the database; an unreachable server
+                // is reported by the first query that needs it, not here.
+                #[cfg(feature = "postgres")]
+                if manager
+                    .connection(&tenancy.template_connection)
+                    .is_ok_and(|template| template.driver() == laravel::db::Driver::Postgres)
+                {
+                    let checked = tenancy.clone();
+                    laravel::task::spawn(async move {
+                        match crate::driver::postgres_role_warning(&checked).await {
+                            Ok(Some(warning)) => {
+                                tracing::warn!(target: "laravel_rust_tenancy", "{warning}");
+                            }
+                            Ok(None) => {}
+                            Err(error) => tracing::debug!(
+                                target: "laravel_rust_tenancy",
+                                "the tenant connections' role wasn't checked: {error}"
+                            ),
+                        }
+                    });
+                }
                 // A query that never reports success failed: the next scope entry checks the
                 // tenant's database again. See `TenancyConfig::readiness_revalidate_interval`.
                 manager.listen(move |query| connections.succeeded(&query.connection, &query.sql));

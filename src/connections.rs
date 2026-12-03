@@ -820,8 +820,9 @@ impl TenantConnections {
     /// task that kept the connection but lost the scope) is refused rather than reach a database
     /// with no tenant checked.
     ///
-    /// On MySQL and SQLite tenant connections it also runs the
-    /// [backstop](crate::tenant_guard), which refuses statements that name another database.
+    /// It also runs the [backstop](crate::tenant_guard), which refuses statements that name
+    /// another database (MySQL, SQLite) or manage the server (PostgreSQL). On PostgreSQL it runs
+    /// whatever `sql_backstop` says, which can only be turned off on MySQL anyway.
     pub(crate) fn check_query(
         &self,
         connection: &str,
@@ -843,7 +844,7 @@ impl TenantConnections {
             }
             .into_error());
         }
-        if !others.enabled {
+        if !others.enabled && driver != Driver::Postgres {
             return Ok(());
         }
         crate::tenant_guard::check(connection, driver, sql, &database, others)

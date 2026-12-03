@@ -138,15 +138,16 @@ Helpers only cover code that calls them. As a final layer, the package hooks the
 
 The guards read SQL with a small lexer. **A statement the lexer can't read reliably is refused, in every scope where the package reads SQL, reads included**, whatever tables it names. It can't tell what such a statement does, so it doesn't run it.
 
-What counts as unreadable: a NUL byte anywhere; another control character (other than tab, line feed and carriage return) or DEL outside a string; a character outside ASCII outside quotes; PostgreSQL's `U&` strings and identifiers; braces (MySQL's ODBC escapes); a number run into a word (`0or`); on SQLite, a `'…'` string where an identifier belongs. Dynamic SQL is refused the same way inside a tenant scope: a statement that starts with `DO`, or holds `PREPARE`, `EXECUTE` or `DEALLOCATE`, runs SQL from a string no reader sees. In single-database mode the write guard is stricter still in a tenant scope: it also refuses quoting that server settings read differently (PostgreSQL's `E'…'` and dollar quotes, MySQL's `"…"`, backslashes in strings and `/*! … */` comments). Each database page lists its dialect's forms.
+What counts as unreadable: a NUL byte anywhere; another control character (other than tab, line feed and carriage return) or DEL outside a string; a character outside ASCII outside quotes; PostgreSQL's `U&` strings and identifiers; braces (MySQL's ODBC escapes); a number run into a word (`0or`); on SQLite, a `'…'` string where an identifier belongs. Dynamic SQL is refused the same way inside a tenant scope, except on PostgreSQL tenant connections: a statement that starts with `DO`, or holds `PREPARE`, `EXECUTE` or `DEALLOCATE`, runs SQL from a string no reader sees. In single-database mode the write guard is stricter still in a tenant scope: it also refuses quoting that server settings read differently (PostgreSQL's `E'…'` and dollar quotes, MySQL's `"…"`, backslashes in strings and `/*! … */` comments). Each database page lists its dialect's forms.
 
 | Where the package reads SQL | Refused with |
 |---|---|
 | Single-database mode, any statement inside a tenant scope | `UncheckedTenantWrite` |
 | Database per tenant, the central connection, where the [central-connection rule](/database/tenant-tables#the-central-connection-rule) applies (inside a tenant scope by default) | `TenantTableOnCentral` |
-| Database per tenant, a MySQL or SQLite tenant connection | `OutsideTenantDatabase` |
+| Database per tenant, a tenant connection | `OutsideTenantDatabase` |
+| Single-database mode on PostgreSQL, a server-wide statement inside a tenant scope | `OutsideTenantDatabase` |
 
-PostgreSQL tenant connections aren't read, except for the NUL check: there the server keeps each connection to its own database.
+On a PostgreSQL tenant connection the server keeps reads and writes in the tenant's own database, so the package reads statements only for **server-wide statements**: on databases, roles, tablespaces and server settings, which the server doesn't bind to one database. It refuses them as text, not as a boundary: SQL a `DO` block or a function runs isn't seen, and `DO` isn't refused there, because tenant migrations use it. See [What a tenant connection's role can do](/database/postgresql#what-a-tenant-connection-s-role-can-do).
 
 **What a user sees:** the query returns the error instead of running, and nothing reaches the database. In a request, unless the application handles the error, the response is `500`; in production the body is the framework's generic error page, and the message (for example ``refused a statement inside a tenant scope (tenant table `(none named)`): it has quoting, comments or characters the guard can't read reliably on this database``) goes to the log. In a job or command, the error is returned like any other query error. Rewrite the statement without the form, such as an ASCII alias for `café`, or run it from central code where that's appropriate.
 

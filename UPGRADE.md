@@ -4,11 +4,26 @@
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.1.0-beta.6 | `=0.1.5` |
 | 0.1.0-beta.5 | `=0.1.5` |
 | 0.1.0-beta.4 | `=0.1.4` |
 | 0.1.0-beta.3 | `=0.1.4` |
 | 0.1.0-beta.2 | `=0.1.4` |
 | 0.1.0-beta.1 | `=0.1.4` |
+
+## Upgrading to 0.1.0-beta.6
+
+A security fix for PostgreSQL in database-per-tenant mode (see the changelog). It still pins `laravel-rust` `=0.1.5`:
+
+```toml
+laravel-rust-tenancy = "0.1.0-beta.6"
+```
+
+There's no migration to run. What you might notice, on PostgreSQL only:
+
+- **Server-wide statements on tenant connections are refused** with `OutsideTenantDatabase`: `CREATE`, `ALTER` or `DROP` of a database, role, user, group or tablespace, `ALTER SYSTEM`, `REASSIGN OWNED`, `DROP OWNED`, and `GRANT` or `REVOKE` of role membership or on a database or tablespace. Likewise in single-database mode, inside a tenant scope. Run them from central code if your application really needs them. Tenant migrations that create extensions or schemas, use `DO` blocks, or grant on tables are unaffected.
+- **Tenant connections refuse a statement the package can't read**, such as an unquoted name with a character outside ASCII. Quote the name, or use an ASCII alias.
+- **A warning at boot and in `tenants:doctor`** when the role tenant connections log in as is a superuser, has `CREATEDB` or `CREATEROLE`, or owns the central database. It doesn't stop anything. To remove the most serious part, have the central database owned by another role, as the PostgreSQL page ("What a tenant connection's role can do") shows. The `CREATEDB` part remains until the planned runtime role, since provisioning needs it.
 
 ## Upgrading to 0.1.0-beta.5
 

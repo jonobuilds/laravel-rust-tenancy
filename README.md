@@ -20,10 +20,10 @@ An **unofficial** package for [Laravel Rust](https://laravel.com/rust/docs) (`la
 
 | | PostgreSQL | MySQL | SQLite |
 |---|---|---|---|
-| **Database per tenant** | **Supported**. The database enforces the boundary: a tenant connection can't name another database | **Supported with [`mysql_tenant_users`](https://jonobuilds.github.io/laravel-rust-tenancy/database/mysql#a-mysql-user-per-tenant) on**: each tenant connection logs in as its own MySQL user, granted only its own database, so the server enforces the boundary. Without it, experimental: every tenant connection is the same user, and the package's refusal of statements naming another database is a backstop, not a boundary | Experimental: application-level isolation. Any connection can open any file it can reach, so the boundary is the package's own checks |
+| **Database per tenant** | **Supported** ([limit: server-wide statements](https://jonobuilds.github.io/laravel-rust-tenancy/database/postgresql#what-a-tenant-connection-s-role-can-do)). The database keeps each tenant connection's reads and writes in its own database: it can't read or write another database's rows. Server-wide statements aren't bound that way: tenant connections log in as the template's role, which can alter or drop the databases it owns. The package refuses those statements, as a backstop, not a boundary | **Supported with [`mysql_tenant_users`](https://jonobuilds.github.io/laravel-rust-tenancy/database/mysql#a-mysql-user-per-tenant) on**: each tenant connection logs in as its own MySQL user, granted only its own database, so the server enforces the boundary. Without it, experimental: every tenant connection is the same user, and the package's refusal of statements naming another database is a backstop, not a boundary | Experimental: application-level isolation. Any connection can open any file it can reach, so the boundary is the package's own checks |
 | **Single database** | Experimental. Database-enforced isolation through row-level security is planned for 0.2 | Experimental. Application-level scoping only; no database-enforced isolation is planned | Experimental. Application-level scoping only; no database-enforced isolation is planned |
 
-**Application-level** isolation or scoping means the package protects code that goes through it (`for_tenant()`, the model hooks, `TenantBound`, the guards) and refuses the raw SQL it recognises as crossing tenants, but **cannot prove a raw query stays inside its tenant**. Only a boundary the database enforces can: today, a database per tenant on PostgreSQL; row-level security on PostgreSQL once it lands. Use database-per-tenant mode on PostgreSQL when tenants must not reach each other's data. See [Single-database mode](https://jonobuilds.github.io/laravel-rust-tenancy/single-database), and each driver's caveats: [PostgreSQL](https://jonobuilds.github.io/laravel-rust-tenancy/database/postgresql), [MySQL](https://jonobuilds.github.io/laravel-rust-tenancy/database/mysql), [SQLite](https://jonobuilds.github.io/laravel-rust-tenancy/database/sqlite).
+**Application-level** isolation or scoping means the package protects code that goes through it (`for_tenant()`, the model hooks, `TenantBound`, the guards) and refuses the raw SQL it recognises as crossing tenants, but **cannot prove a raw query stays inside its tenant**. Only a boundary the database enforces can: today, a database per tenant on PostgreSQL, for reading and writing rows (not for server-wide statements: see its [limit](https://jonobuilds.github.io/laravel-rust-tenancy/database/postgresql#what-a-tenant-connection-s-role-can-do)); row-level security on PostgreSQL once it lands. Use database-per-tenant mode on PostgreSQL when tenants must not reach each other's data. See [Single-database mode](https://jonobuilds.github.io/laravel-rust-tenancy/single-database), and each driver's caveats: [PostgreSQL](https://jonobuilds.github.io/laravel-rust-tenancy/database/postgresql), [MySQL](https://jonobuilds.github.io/laravel-rust-tenancy/database/mysql), [SQLite](https://jonobuilds.github.io/laravel-rust-tenancy/database/sqlite).
 
 ## Requirements
 
@@ -35,6 +35,7 @@ Each release of `laravel-rust-tenancy` supports exactly one `laravel-rust` versi
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.1.0-beta.6 | 0.1.5 |
 | 0.1.0-beta.5 | 0.1.5 |
 | 0.1.0-beta.4 | 0.1.4 |
 | 0.1.0-beta.3 | 0.1.4 |
@@ -48,7 +49,7 @@ Each release of `laravel-rust-tenancy` supports exactly one `laravel-rust` versi
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.1.5", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.1.0-beta.5"
+laravel-rust-tenancy = "0.1.0-beta.6"
 ```
 
 For MySQL or SQLite, use the framework's `database-mysql` or `database-sqlite` feature, and this package's `mysql` or `sqlite` feature with `default-features = false`.
