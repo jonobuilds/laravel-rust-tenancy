@@ -101,11 +101,14 @@ pub struct NewProject {
 pub async fn create_project(Json(input): Json<NewProject>) -> laravel::Result<String> {
     let project = Project::create().name(input.name).await?;
     // To this team's channel only: `private-tenant.{team}.projects`.
-    crate::events::ProjectCreated {
+    // The project exists either way: a broadcast that can't be published is reported, not
+    // returned as the request's error.
+    let created = crate::events::ProjectCreated {
         project_id: project.id,
+    };
+    if let Err(error) = created.dispatch().await {
+        laravel::report(error);
     }
-    .dispatch()
-    .await?;
     Ok(format!(
         "created project {} ({})\n",
         project.id, project.name
