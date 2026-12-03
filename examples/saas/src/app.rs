@@ -29,6 +29,8 @@ pub fn configure() -> ApplicationBuilder {
         })
         // Central migrations. Tenant migrations are registered with the package below.
         .with_migrations(migrations())
+        // The package's central `tenant_settings` table: each team's own settings.
+        .with_migrations(laravel_rust_tenancy::settings::migrations())
         .with_config(|config, env| {
             // `postgres` is the connection DATABASE_URL defines: the central database.
             let central = config.database.default.clone();
@@ -112,6 +114,8 @@ pub fn configure() -> ApplicationBuilder {
                         route.get("/projects", handlers::projects);
                         route.post("/projects", handlers::create_project);
                         route.get("/visits", handlers::visits);
+                        route.get("/settings", handlers::settings);
+                        route.post("/settings", handlers::update_settings);
                         route.get("/export", handlers::export);
                         route.get("/share", handlers::share);
                         // Echo's subscription check for this team's channels only.

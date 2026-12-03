@@ -74,6 +74,7 @@ export default defineConfig({
           { text: 'Broadcasting', link: '/features/broadcasting' },
           { text: 'Impersonation', link: '/features/impersonation' },
           { text: 'Tenant storage', link: '/features/storage' },
+          { text: 'Tenant settings', link: '/features/settings' },
           { text: 'Maintenance mode', link: '/features/maintenance' },
           { text: 'Backing up and restoring tenants', link: '/features/backups' },
           { text: 'Syncing central rows into tenants (experimental)', link: '/features/resource-syncing' },

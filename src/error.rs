@@ -668,6 +668,15 @@ pub enum TenancyError {
         global_id: String,
     },
 
+    /// A tenant setting's name or value was refused: see [`settings`](crate::settings).
+    #[error("tenant setting `{name}` refused: {reason}")]
+    InvalidSetting {
+        /// The setting's name.
+        name: String,
+        /// Why.
+        reason: &'static str,
+    },
+
     /// The tenant directory doesn't know this tenant.
     #[error("no such tenant `{key}`")]
     NoSuchTenant {
@@ -738,6 +747,7 @@ impl TenancyError {
             Self::DatabaseExists { .. } | Self::AlreadyProvisioned { .. } => StatusCode::CONFLICT,
             Self::DomainNotAllowed { .. }
             | Self::DomainNotAttached { .. }
+            | Self::InvalidSetting { .. }
             | Self::InvalidRedirectPath { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             Self::AmbiguousHost { .. } | Self::AmbiguousTenantParameter { .. } => {
                 StatusCode::BAD_REQUEST

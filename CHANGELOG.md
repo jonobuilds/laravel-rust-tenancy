@@ -4,6 +4,10 @@ All notable changes to `laravel-rust-tenancy` are recorded here. The format foll
 
 ## [Unreleased]
 
+### Added
+
+- **Tenant settings** (`settings` module): named per-tenant values in a central `tenant_settings` table (register `settings::migrations()` and **run `migrate`**). `get`, `get_or`, `set`, `forget`, `all` and `forget_all` work on the current tenant's settings only and fail with `NoTenant` outside a tenant scope. Values are any `serde` type, stored as JSON. `app_name` and `mail_from` read the tenant's application name and email sender, falling back to `APP_NAME` and `MAIL_FROM_ADDRESS`; `set_app_name` and `set_mail_from` refuse control characters, so a value can't add an email header, and `mail_from` checks stored values again when read. Reads are cached per tenant in `TenantCache` under a version that each write replaces, so a write is seen at once. The package's answer to per-tenant configuration until the framework can override it per scope. New error `InvalidSetting` (`422`). `serde_json`, which the framework already uses, is now a regular dependency. Tested on PostgreSQL, MySQL and SQLite, in both modes; the example app has a `/settings` page per team.
+
 ### Repository
 
 - **The docs site is checked on every pull request.** 0.2.0-beta.1's CHANGELOG linked `UPGRADE.md` relatively, which is a dead link on the site's Changelog page, so the Docs workflow failed on `main` after the merge and the site kept showing 0.1.0-beta.10. The link now points at the site's upgrade guide. A new CI check, "Docs site", builds the site as the Docs workflow does and fails on a dead link; `scripts/docs_anchors.py` also checks `#anchors`, which VitePress doesn't, in the built site and in links to it from the repository's Markdown. The pre-commit hook runs both (`scripts/docs-check.sh`) when a commit touches the docs or a Markdown file, and the re-pin checklist and README make it a release check.
@@ -38,7 +42,6 @@ Pins `laravel-rust` `=0.1.6` ([crate](https://crates.io/crates/laravel-rust/0.1.
 
 - **The re-pin script bumps every pin.** `scripts/repin_bump.py` bumped only the first `laravel-rust` pin in `Cargo.toml`, missing the dev-dependency added in 0.1.0-beta.8, so the daily workflow's pull request wouldn't have built. It now bumps every pin and refuses if one is left, also updates the database and testing pages' install snippets, and links the crate rather than guessing a GitHub release page when none is given.
 - NOTES.md records the file-by-file comparison of 0.1.5 and 0.1.6: nothing the package relies on changed, and nothing the upstream drafts ask for landed.
-
 
 ## [0.1.0-beta.9] - 2026-12-03
 

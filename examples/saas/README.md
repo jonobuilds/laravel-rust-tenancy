@@ -80,6 +80,16 @@ curl http://acme.localhost:8000/export
 curl http://acme.localhost:8000/share      # a link only acme can open (needs APP_KEY)
 ```
 
+Each team keeps its own settings in the package's central `tenant_settings` table. Set acme's, and globex still shows the configured `APP_NAME`:
+
+```bash
+curl -X POST -H 'content-type: application/json' -d '{"app_name":"Acme Portal","mail_from":"hello@acme.test"}' http://acme.localhost:8000/settings
+```
+
+```bash
+curl http://globex.localhost:8000/settings
+```
+
 Acme sees only its own projects, and each team counts its own visits under the same cache key. `/export` writes the team's projects to `storage/app/private/tenants/acme/exports/projects.csv`, inside its own directory. `http://umbrella.localhost:8000/projects` (no such team), `http://localhost:8000/projects` (a tenant route on the central domain) and `http://acme.localhost:8000/` (a central route on a tenant's domain) are all 404s. Browsers and curl send `*.localhost` to your machine without any `/etc/hosts` entries.
 
 Sign a new team up. One call creates its row in the central database and provisions its own database (`example_tenant_initech`), migrated and ready:

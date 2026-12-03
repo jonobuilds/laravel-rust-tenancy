@@ -2135,6 +2135,7 @@ dependencies = [
  "laravel-rust",
  "pbkdf2",
  "serde",
+ "serde_json",
  "sha2",
  "thiserror",
  "tokio",

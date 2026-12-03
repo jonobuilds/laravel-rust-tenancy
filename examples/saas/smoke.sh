@@ -57,7 +57,14 @@ curl -sf "$(url acme /visits)" >/dev/null
 expect "acme's visits" "$(curl -sf "$(url acme /visits)")" "visits to this team: 2"
 expect "globex's visits" "$(curl -sf "$(url globex /visits)")" "visits to this team: 1"
 
+# Each team's own settings: set for acme, unchanged for globex.
+settings() { curl -sf -X POST -H 'content-type: application/json' -d "$2" "$(url "$1" /settings)"; }
+expect "acme's settings" "$(settings acme '{"app_name":"Acme Portal","mail_from":"hello@acme.test"}')" "app name: Acme Portal"
+expect "acme's sender" "$(curl -sf "$(url acme /settings)")" "Acme Portal <hello@acme.test>"
+grep -qF "Acme Portal" <<<"$(curl -sf "$(url globex /settings)")" && fail "globex sees acme's settings"
+
 status() { curl -s -o /dev/null -w "%{http_code}" "$@"; }
+[ "$(status -X POST -H 'content-type: application/json' -d '{"app_name":"A\nBcc: x"}' "$(url acme /settings)")" = 422 ] || fail "a name with a line break was accepted"
 [ "$(status "$(url umbrella /projects)")" = 404 ] || fail "an unknown team wasn't a 404"
 
 # Sign a team up: one call creates its row and provisions its database.

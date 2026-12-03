@@ -60,6 +60,8 @@ tracing = "0.1"
 # Running work for several tenants at once (`Tenants::run_each_concurrent`). The framework
 # already depends on it.
 futures-util = "0.3"
+# Tenant settings are stored as JSON (`settings`). The framework already depends on it.
+serde_json = "1"
 # Same range as laravel-rust 0.1.5 (`tokio = "1"`), so both resolve to one tokio. Only the
 # task-local scope, `time::sleep` (retrying a drop) and `process` (the backup tools) are used
 # directly.
