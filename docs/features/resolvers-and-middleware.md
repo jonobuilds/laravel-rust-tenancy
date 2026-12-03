@@ -76,8 +76,10 @@ With `HeaderResolver`, a URL signed for one tenant opens the same route for anot
 ### `QueryResolver`
 
 ::: warning `QueryResolver` trusts a parameter the client chooses.
-Like `HeaderResolver`, anyone can send `?tenant=globex`. Use it only behind authentication that checks the caller may act for that tenant.
+The query parameter is chosen by whoever makes the request: anyone can change `?tenant=acme` to `?tenant=globex`. It must never be the only thing deciding which tenant an authenticated user reaches. Put it behind a check that the user belongs to the tenant it names, such as `EnsureUserBelongsToTenant` or an API token scoped to one tenant.
 :::
+
+`QueryResolver` is opt-in. Nothing in the package uses it unless you pass it to `InitializeTenancy` yourself, and no default or configuration value selects it.
 
 - **The parameter is read exactly as the URL carries it.** The name must match byte for byte (`Tenant` and `tenant[]` aren't `tenant`), and the value isn't percent-decoded, so `%61cme` and `ac+me` aren't valid keys and leave the request unresolved. An empty value names no tenant.
 - **A parameter given more than once fails the request** with `AmbiguousTenantParameter` (`400`), even where unresolved requests continue centrally: `?tenant=acme&tenant=globex` is never read as either.
