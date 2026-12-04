@@ -74,7 +74,7 @@ With accounts per tenant, `as_tenant` connects as the tenant's own account, as a
 
 The events are dispatched **after** the operation has finished: the database is created, migrated, marked ready and its identity stored before `TenantProvisioned`; the identity is cleared, the database dropped and the files deleted before `TenantDeprovisioned`. A listener's error is **reported** (`laravel::report`) and logged, and never returned: `Tenants::provision` still returns its report, `tenants:down` still succeeds. A failing listener can't leave a tenant half-provisioned or half-removed, and no caller retries an operation that already happened.
 
-A listener that panics is not caught.
+A listener that panics is not caught, so a panic does leave work half-done: in `tenants:delete-due`, a panicking `TenantDeprovisioned` listener stops the sweep after the database is dropped and before your deletion handler runs, and every retry panics the same way. Return an error instead of panicking; see [Known limits](/project/known-limits) for the recovery.
 
 Work that must happen should run in a **queued** listener (`#[listener(queued)]`), so the queue retries it. The events derive `Queueable`.
 
