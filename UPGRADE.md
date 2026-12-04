@@ -4,6 +4,7 @@
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.2.0-beta.3 | `=0.2.0` |
 | 0.2.0-beta.2 | `=0.2.0` |
 | 0.2.0-beta.1 | `=0.2.0` |
 | 0.1.0-beta.10 | `=0.1.6` (last release for 0.1) |
@@ -17,9 +18,15 @@
 | 0.1.0-beta.2 | `=0.1.4` |
 | 0.1.0-beta.1 | `=0.1.4` |
 
-## Upgrading to the next release
+## Upgrading to 0.2.0-beta.3
 
-Unreleased; this section grows as the release does.
+It still pins `laravel-rust` `=0.2.0`:
+
+```toml
+laravel-rust-tenancy = "0.2.0-beta.3"
+```
+
+Nothing you already use needs changing except as below. What to check first: **run `migrate`** if you use per-tenant database accounts (it's required, see below), and update a hand-written finder's `store_database_identity`.
 
 - **Breaking, for a finder that implements `store_database_identity` by hand.** The method is now a compare-and-set, and its signature changed, so your implementation stops compiling until you update it:
 

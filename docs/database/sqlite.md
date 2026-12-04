@@ -5,7 +5,7 @@ Enable the `sqlite` feature, and the framework's SQLite driver:
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.2.0", default-features = false, features = ["database-sqlite"] }
-laravel-rust-tenancy = { version = "0.2.0-beta.2", default-features = false, features = ["sqlite"] }
+laravel-rust-tenancy = { version = "0.2.0-beta.3", default-features = false, features = ["sqlite"] }
 ```
 
 **Database per tenant on SQLite is experimental: application-level isolation.** Read [Isolation between tenants](#isolation-between-tenants) before relying on it.

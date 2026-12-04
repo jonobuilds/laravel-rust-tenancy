@@ -178,7 +178,7 @@ Fourteen findings (R8-1 to R8-14) in 0.2.0-beta.3's features, reviewed on branch
 | R8-13 (PostgreSQL, MySQL): before `migrate` had run, the error for the missing `server` column didn't say to run it | Low | **Fixed.** The error and `tenants:doctor` say to run `migrate` |
 | R8-14 (MySQL): the backup suite failed about one run in four on a colliding directory name | Low | **Fixed.** The option file's directory, and the tests' backup directories, have names no other run uses. A unit test making option files from 16 threads at once fails on the old names with the reported error; the MySQL backup suite passed 30 runs in 30 |
 
-Older tests that asserted what R8-2 and R8-11 now refuse were changed to assert the refusal and the recovery: a deprovision of a database with no marker (`tests/review5.rs`, `tests/identity.rs`), `tenants:drop-database --orphan` of a database with no marker (`tests/review.rs`), and `--unrecorded` of a database that isn't pending (`tests/pending_tenants.rs`).
+Older tests that asserted what R8-2 and R8-11 now refuse were changed to assert the refusal and the recovery: a deprovision of a database with no marker (`tests/review5.rs`, `tests/identity.rs`), `tenants:drop-database --orphan` of a database with no marker (`tests/review.rs`, `tests/review4_verify.rs`), and `--unrecorded` of a database that isn't pending (`tests/pending_tenants.rs`).
 
 ## Running the review tests
 

@@ -4,6 +4,8 @@ All notable changes to `laravel-rust-tenancy` are recorded here. The format foll
 
 ## [Unreleased]
 
+## [0.2.0-beta.3] - 2026-12-04
+
 Still pins `laravel-rust` `=0.2.0`. Adds pending tenant databases, tenants on their own database servers and lifecycle events, all reviewed independently (REVIEW-8) and none experimental, with that review's findings fixed or documented. **Run `migrate`** before deploying if you use per-tenant database accounts, and **update an application-written finder's `store_database_identity`**, whose signature changed (see Breaking and the upgrade guide). MySQL applications with per-tenant users should run `tenants:db-users` after upgrading (see Security).
 
 ### Breaking
