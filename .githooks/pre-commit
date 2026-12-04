@@ -21,3 +21,11 @@ RUSTDOCFLAGS="-D warnings" cargo doc --quiet --no-deps --all-features
 # src/lib.rs. They need no database.
 echo "pre-commit: cargo test --doc --all-features"
 cargo test --quiet --doc --all-features
+
+# The docs site, when a commit touches what it's built from: VitePress fails on a dead link, and
+# scripts/docs_anchors.py checks the #anchors it doesn't. Needs `npm ci` in docs/ once; without
+# it the hook fails and says so, rather than skipping. CI checks it on every pull request too.
+if git diff --cached --name-only | grep -qE '^(docs/|[^/]+\.md$|scripts/docs)'; then
+    echo "pre-commit: docs site (scripts/docs-check.sh)"
+    sh scripts/docs-check.sh >/dev/null
+fi

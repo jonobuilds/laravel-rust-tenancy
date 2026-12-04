@@ -4,11 +4,15 @@ All notable changes to `laravel-rust-tenancy` are recorded here. The format foll
 
 ## [Unreleased]
 
+### Repository
+
+- **The docs site is checked on every pull request.** 0.2.0-beta.1's CHANGELOG linked `UPGRADE.md` relatively, which is a dead link on the site's Changelog page, so the Docs workflow failed on `main` after the merge and the site kept showing 0.1.0-beta.10. The link now points at the site's upgrade guide. A new CI check, "Docs site", builds the site as the Docs workflow does and fails on a dead link; `scripts/docs_anchors.py` also checks `#anchors`, which VitePress doesn't, in the built site and in links to it from the repository's Markdown. The pre-commit hook runs both (`scripts/docs-check.sh`) when a commit touches the docs or a Markdown file, and the re-pin checklist and README make it a release check.
+
 ## [0.2.0-beta.1] - 2026-12-04
 
 **The package's minor version now follows the framework's.** `laravel-rust-tenancy` 0.2 pairs with `laravel-rust` 0.2, starting with this release for `laravel-rust` 0.2.0. 0.1.0-beta.10 is the last release for `laravel-rust` 0.1 (0.1.6), and stays available: applications that stay on 0.1 keep `laravel-rust-tenancy = "0.1.0-beta.10"`, which never resolves to a 0.2 release.
 
-Pins `laravel-rust` `=0.2.0` ([crate](https://crates.io/crates/laravel-rust/0.2.0)). No package API changed and no feature was added: the only code change follows the framework's new `migrations!` form. Requires `laravel-rust` `=0.2.0`. Read the framework's [upgrade guide](https://github.com/laravel/rust-framework/blob/v0.2.0/docs/upgrade.md) and [UPGRADE.md](UPGRADE.md).
+Pins `laravel-rust` `=0.2.0` ([crate](https://crates.io/crates/laravel-rust/0.2.0)). No package API changed and no feature was added: the only code change follows the framework's new `migrations!` form. Requires `laravel-rust` `=0.2.0`. Read the framework's [upgrade guide](https://github.com/laravel/rust-framework/blob/v0.2.0/docs/upgrade.md) and this package's [upgrade guide](https://jonobuilds.github.io/laravel-rust-tenancy/project/upgrade-guide#upgrading-to-0-2-0-beta-1).
 
 ### Changed
 
