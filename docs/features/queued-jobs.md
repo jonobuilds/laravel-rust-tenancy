@@ -1,72 +1,154 @@
-# Queued jobs
+# Queues {#queued-jobs}
 
-A job carries its tenant in its own data, as a `JobTenant` field captured when the job is built. `TenantAware` re-enters that tenant in the worker:
+## Introduction
+
+A job dispatched for a tenant runs as that tenant on the worker, on the tenant's database connection, retries included. The job carries its tenant in its own data, as a `JobTenant` field captured when the job is built, and the `TenantAware` job middleware enters that tenant before `handle` runs.
+
+A tenant job differs from an ordinary one in three ways: it has a `JobTenant` field and `TenantAware` middleware, it holds a tenant model as a `TenantRef<M>` rather than a model field, and it sends mail and notifications itself rather than queueing them. This page shows each.
+
+## Writing a tenant job {#writing-a-tenant-job}
 
 ```rust
-#[derive(laravel::queue::Queueable)]
-pub struct SendInvoice { tenant: JobTenant, invoice_id: i64 }
+// src/jobs.rs
+use laravel::queue::job;
+use laravel_rust_tenancy::jobs::{JobTenant, TenantAware};
 
-#[job(name = "invoices.send")]
-impl SendInvoice {
+use crate::tenants::Teams;
+
+#[derive(laravel::queue::Queueable)]
+pub struct ArchiveProject {
+    tenant: JobTenant,
+    project_id: i64,
+}
+
+#[job(name = "projects.archive")]
+impl ArchiveProject {
     fn middleware(&self) -> TenantAware<Teams> {
         TenantAware::new(&self.tenant, Teams)
     }
 
-    async fn handle(self) -> laravel::Result<()> { /* runs as the tenant */ Ok(()) }
-}
-
-SendInvoice { tenant: JobTenant::require()?, invoice_id: 7 }.dispatch().await?;
-```
-
-::: warning Queued mail and notifications can't be made tenant-aware in Laravel Rust 0.2.0. Send them from a `TenantAware` job.
-`laravel::mail::queue(..)` and `laravel::notification::to(..).queue(..)` push framework-built delivery jobs (`laravel.mail.deliver.v1`, and one per notification channel). Those jobs carry no `JobTenant` and accept no job middleware, so on the worker they run **with no tenant, on the central connection**, and the package can't change that. The message is rendered when it's queued, so data read while building it comes from the right tenant, but everything at delivery time doesn't: a notification channel whose `send` reads or writes data, delivery failures, retries and anything they log. Instead, dispatch your own job with a `JobTenant` and `TenantAware`, and send inline from its `handle` with `laravel::mail::to(..).send(..)` or `laravel::notification::to(..).send(..)`:
-
-```rust
-#[job(name = "invoices.mail")]
-impl MailInvoice {
-    fn middleware(&self) -> TenantAware<Teams> { TenantAware::new(&self.tenant, Teams) }
     async fn handle(self) -> laravel::Result<()> {
-        let invoice = self.invoice.load().await?;                 // as the tenant
-        laravel::mail::to(&invoice.email).send(InvoiceMail::from(&invoice)).await?;
+        // Runs as the tenant, on its database connection.
         Ok(())
     }
 }
 ```
 
-Queued *listeners* are different: they can declare `middleware(event)` returning `TenantAware` (see [`tests/suspicions.rs`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/tests/suspicions.rs)). See [`UPSTREAM_ISSUE.md`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPSTREAM_ISSUE.md), issue 5.
-:::
-
-- `JobTenant::require()` errors outside a tenant scope. `JobTenant::current()` records a central job instead, except when the default connection is a tenant's but no tenant is in scope (a `laravel::task::spawn` task inside a tenant scope): then it errors rather than send tenant work to central.
-- **`failed` hooks and batch or chain callbacks run outside the tenant.** Laravel doesn't run job middleware around them. Re-enter the tenant explicitly from the stored key, and give callbacks a `JobTenant` field:
-
-  ```rust
-  async fn failed(self, _error: &laravel::Error) -> laravel::Result<()> {
-      self.tenant.scope(&Teams, async { /* as the tenant */ Ok(()) }).await?
-  }
-  ```
-- A job for a tenant that no longer exists fails without running.
-- **Debounced jobs dispatched inside a tenant scope aren't debounced** when the default cache store is a tenant store, as database-per-tenant mode requires. The framework writes the debounce key through the default store at dispatch (the tenant's segment) and checks it on the worker before any job middleware runs (the central segment), so every dispatch runs. Nothing crosses tenants. Dispatch debounced jobs from central code, or deduplicate in the job.
-
-## Model fields: use `TenantRef<M>`
-
-::: danger Model fields in tenant jobs fail silently in database-per-tenant mode.
-The worker reloads a job's model fields *before* any job middleware runs, so on the **central** connection, outside the tenant scope. If the central database happens to have a row with the same key, the job runs with that **wrong row**, with no error. If it doesn't, the job is **deleted** as "missing models", again with no error (unless it sets `fail_when_missing_models`). The package can't detect or prevent either (see [`UPSTREAM_ISSUE.md`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPSTREAM_ISSUE.md), issue 2). A test demonstrates the wrong-row case.
-:::
-
-**Use `TenantRef<M>` instead of a model field.** It stores only the key, and the queue treats it as plain JSON, not as a model. `.load().await` reads the row inside the job's tenant scope, and fails with `NoTenant` outside one:
+Dispatch it from inside a tenant scope, such as a tenant route's handler:
 
 ```rust
-#[derive(laravel::queue::Queueable)]
-pub struct SendInvoice { tenant: JobTenant, invoice: TenantRef<Invoice> }   // not `invoice: Invoice`
-
-// dispatch:  SendInvoice { tenant: JobTenant::require()?, invoice: TenantRef::from_key(invoice.id) }
-// handle:    let invoice = self.invoice.load().await?;
+ArchiveProject { tenant: JobTenant::require()?, project_id: 7 }.dispatch().await?;
 ```
 
-`Invoice` implements `TenantModel`, with `tenant_model!(Invoice)` or `belongs_to_tenant!(Invoice, tenant_id)`.
+`TenantAware` looks the tenant up with your finder on the worker, then runs the job inside that tenant's scope.
 
-## Jobs run inline
+- **`JobTenant::require()`** captures the current tenant, and fails with `NoTenant` outside a tenant scope. Use it for jobs that must never run centrally.
+- **`JobTenant::current()`** records a central job when there's no tenant, and `TenantAware` then runs the job centrally. It still errors when the default connection is a tenant's but no tenant is in scope (in a `laravel::task::spawn` task inside a tenant scope, say), rather than send tenant work to central.
+- **A job for a tenant that no longer exists** fails for good with `TenantNotFound`, without running and without retries.
+- **A job for a tenant in [maintenance](/features/maintenance)** is released back onto its queue for the maintenance's `retry_after` (60 seconds when unset), without running or failing. A release counts as an attempt.
 
-Jobs run inline (`dispatch_sync`, the `sync` queue connection, queued listeners, mail and notifications on `sync`) run in a fresh framework context, which resets the connection but not the package's scope. Tenant helpers there fail with `ScopeConnectionMismatch`. Give tenant jobs `TenantAware`, which re-enters the tenant properly.
+## Holding tenant models: `TenantRef<M>` {#model-fields-use-tenantref-m}
 
-The queue's tables must be on the central connection: see [Pinning central drivers](/database/pinning-central-drivers).
+<a id="model-fields-use-tenantref"></a>
+
+::: danger Model fields in tenant jobs can load another database's row, silently.
+In database-per-tenant mode, the worker reloads a job's model fields on the central connection before `TenantAware` runs, so the job gets a central row with the same key, or is deleted as "missing models", with no error. Hold a `TenantRef<M>` instead of the model.
+:::
+
+```rust
+use laravel_rust_tenancy::jobs::JobTenant;
+use laravel_rust_tenancy::models::TenantRef;
+
+use crate::models::Project;
+
+#[derive(laravel::queue::Queueable)]
+pub struct ArchiveProject {
+    tenant: JobTenant,
+    project: TenantRef<Project>,   // not `project: Project`
+}
+
+// Dispatching:
+ArchiveProject { tenant: JobTenant::require()?, project: TenantRef::from_key(project.id) }
+    .dispatch()
+    .await?;
+
+// In `handle`:
+let project = self.project.load().await?;
+```
+
+`TenantRef` stores only the key, and the queue treats it as plain JSON, not as a model. `.load().await` reads the row inside the job's tenant scope, and fails with `NoTenant` outside one.
+
+The model must be a tenant model: `Project` is, through `tenant_model!(Project)`. In single-database mode, `belongs_to_tenant!(Project, tenant_id)` makes it one.
+
+## Running `failed` hooks and callbacks as the tenant {#failed-hooks-and-callbacks}
+
+Laravel doesn't run job middleware around a job's `failed` hook, or around batch and chain callbacks (`then`, `catch`, `finally`), so they run outside the tenant, on the central connection. Re-enter the tenant from the stored key with `JobTenant::scope`:
+
+```rust
+async fn failed(self, _error: &laravel::Error) -> laravel::Result<()> {
+    self.tenant.scope(&Teams, async {
+        // Runs as the tenant, on its database.
+        Ok(())
+    })
+    .await?
+}
+```
+
+Give callbacks a `JobTenant` field too, and call `scope` the same way. For a central job, `scope` runs the code centrally.
+
+## Sending mail and notifications from a job {#sending-mail-and-notifications}
+
+::: warning Queued mail and notifications run with no tenant, on the central connection.
+`laravel::mail::queue(..)` and `laravel::notification::to(..).queue(..)` push the framework's own delivery jobs, which carry no tenant and take no job middleware. Send from a `TenantAware` job of your own instead.
+:::
+
+```rust
+#[job(name = "projects.mail-report")]
+impl MailProjectReport {
+    fn middleware(&self) -> TenantAware<Teams> {
+        TenantAware::new(&self.tenant, Teams)
+    }
+
+    async fn handle(self) -> laravel::Result<()> {
+        let project = self.project.load().await?;   // as the tenant
+        laravel::mail::to(&self.email).send(ProjectReport::from(&project)).await?;
+        Ok(())
+    }
+}
+```
+
+Inside the job, send inline: `laravel::mail::to(..).send(..)` or `laravel::notification::to(..).send(..)`.
+
+A queued message is rendered when it's queued, so data read while building it comes from the right tenant. Everything at delivery time doesn't: a notification channel whose `send` reads or writes data, delivery failures, retries, and anything they log. That's why the delivery has to happen inside your job.
+
+Queued *listeners* are different: they can declare `middleware(event)` returning `TenantAware`, and then run as the tenant.
+
+## Debounced jobs {#debounced-jobs}
+
+Debounced jobs dispatched inside a tenant scope aren't debounced when the default cache store is a [tenant store](/features/cache), as database-per-tenant mode requires: every dispatch runs. Nothing crosses tenants. Dispatch debounced jobs from central code, or deduplicate in the job.
+
+## Jobs run inline {#jobs-run-inline}
+
+Jobs run inline (`dispatch_sync`, the `sync` queue connection, queued listeners, mail and notifications on `sync`) start in a fresh framework context, where tenant helpers fail with `ScopeConnectionMismatch`. Give tenant jobs `TenantAware`, which re-enters the tenant properly; see [Essentials](/guide/how-isolation-works#essentials).
+
+## Keeping the queue's tables central {#keeping-the-queue-s-tables-central}
+
+The queue's tables must be on the central connection, or jobs are written into whichever tenant's database is active. See [Pinning central drivers](/database/pinning-central-drivers).
+
+## Under the hood
+
+### Why the tenant travels in the job's data {#why-the-tenant-travels-in-the-job-s-data}
+
+The tenant isn't put in the job's context payload: Laravel shares one context between every task of a request, so a request that dispatches jobs for several tenants at once could stamp a job with another scope's tenant. `TenantAware` loads the tenant with the finder on the central connection, then runs the job inside `tenancy::run`, or a central job inside `tenancy::central`.
+
+### Model fields {#model-fields}
+
+The worker reads a job's model fields from the database before any job middleware runs, so on the central connection, outside the tenant scope. If the central database has a row with the same key, the job runs with that wrong row; if it doesn't, the job is deleted as "missing models", unless it sets `fail_when_missing_models`. The package can't detect or prevent either (see [`UPSTREAM_ISSUE.md`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPSTREAM_ISSUE.md), issue 2). `tenant_ref_loads_the_tenants_row_where_a_model_field_loads_the_central_one` in `tests/tenant_ref.rs` demonstrates the wrong-row case.
+
+### Queued mail and notifications {#queued-mail-and-notifications}
+
+The framework's delivery jobs are `laravel.mail.deliver.v1` for mail, and one per notification channel for notifications. They carry no `JobTenant` and accept no job middleware, so on the worker they run with no tenant, on the central connection, and the package can't change that in this framework version (see [`UPSTREAM_ISSUE.md`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPSTREAM_ISSUE.md), issue 5). The listener case is tested in [`tests/suspicions.rs`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/tests/suspicions.rs) (`a_queued_listener_on_a_worker_runs_centrally_unless_it_uses_tenant_aware`).
+
+### Debouncing {#debouncing}
+
+The framework writes the debounce key through the default store when the job is dispatched, in the tenant's segment, and checks it on the worker before any job middleware runs, in the central segment. The two never meet, so every dispatch runs (`debounce_fails_open_for_jobs_dispatched_inside_a_tenant_scope` in `tests/review3_suspicions.rs`).

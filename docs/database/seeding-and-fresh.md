@@ -1,21 +1,27 @@
 # Seeding and starting over
 
-Two console commands for development and for setting tenants up: `tenants:seed` runs tenant seeders, and `tenants:migrate-fresh` drops each tenant's database and builds it again.
+## Introduction
 
-## Tenant seeders
+Two console commands help in development and when you set tenants up. `tenants:seed` runs tenant seeders, which fill a tenant's database with starting data, such as a first project for every team. `tenants:migrate-fresh` drops each tenant's database and builds it again from your tenant migrations.
 
-The framework's `#[seeder]` functions seed the **central** database with `db:seed`. Tenant seeders are registered separately, as a `TenantSeeders` service, so a central seeder never runs in a tenant's database by accident:
+The framework's `db:seed` and `#[seeder]` functions still seed the **central** database. Tenant seeders are registered separately, so a central seeder never runs in a tenant's database by accident.
+
+## Writing tenant seeders {#tenant-seeders}
 
 ```rust no_run
 use laravel::Application;
 use laravel_rust_tenancy::seeders::TenantSeeders;
+# use laravel::model::model;
+#
+# #[model]
+# pub struct Project {
+#     pub id: i64,
+#     pub name: String,
+# }
 
-/// Runs inside the tenant's scope, on its connection.
+/// A first project for every team. Runs inside the tenant's scope, on its connection.
 async fn welcome_project() -> laravel::Result<()> {
-    laravel::db::default_connection()?
-        .query("INSERT INTO projects (name) VALUES ('Welcome')")
-        .statement()
-        .await?;
+    Project::create().name("Welcome to your team").await?;
     Ok(())
 }
 
@@ -26,7 +32,11 @@ let app = Application::configure()
     .create();
 ```
 
-Seeders run in the order they're added. Each runs inside `tenancy::run` for the tenant: in database-per-tenant mode on the tenant's own database, and in single-database mode with the tenant in scope, so `for_tenant()` and the write guard apply.
+A tenant seeder is an `async fn` with no arguments. Register your seeders as a `TenantSeeders` service, by name. They run in the order they're added.
+
+Each seeder runs inside `tenancy::run` for the tenant: in database-per-tenant mode on the tenant's own database, and in single-database mode with the tenant in scope, so `for_tenant()` and the write guard apply.
+
+## Running the seeders {#running-the-seeders}
 
 ```bash
 cargo run -- tenants:seed                        # every seeder, every tenant
@@ -34,15 +44,21 @@ cargo run -- tenants:seed --tenant=acme          # one tenant
 cargo run -- tenants:seed --seeder=welcome_project
 ```
 
-A seeder name that isn't registered fails before any tenant is touched. In production (`APP_ENV=production`) it needs `--force`, as `db:seed` does. A tenant that isn't ready, or whose [database identity](/database/database-identity) doesn't match, fails on its own line and the others carry on; the command exits with 1.
+- **A seeder name that isn't registered** fails before any tenant is touched.
+- **In production** (`APP_ENV=production`) it needs `--force`, as `db:seed` does.
+- **A tenant that isn't ready**, or whose [database identity](/database/database-identity) doesn't match, fails on its own line, and the others carry on. The command then exits with 1.
 
-## Starting over: `tenants:migrate-fresh`
+## Starting over: `tenants:migrate-fresh` {#starting-over-tenants-migrate-fresh}
 
 ```bash
 cargo run -- tenants:migrate-fresh --tenant=acme --force --seed
 ```
 
-For each selected tenant, it drops the tenant's database, creates it again, runs every tenant migration and marks it ready, then with `--seed` runs the tenant seeders. **Everything in the tenant's database is lost.** It's for development, demos and tests.
+For each selected tenant, it drops the tenant's database, creates it again, runs every tenant migration and marks it ready, then with `--seed` runs the tenant seeders.
+
+::: danger Everything in the tenant's database is lost.
+`tenants:migrate-fresh` is for development, demos and tests, and there is no undo. Name the tenant with `--tenant`, and back it up first with [`tenants:backup`](/features/backups) if its data matters.
+:::
 
 It refuses:
 
@@ -52,4 +68,10 @@ It refuses:
 - **a database that isn't the tenant's own**: when the tenant [stores its database identity](/database/database-identity) and the database carries another (or the tenant has none stored), it's refused with `DatabaseIdentityMismatch` and left alone;
 - **in single-database mode**, with `RequiresDatabaseMode`: there's no tenant database to recreate.
 
-The recreated database has a new identity, which is stored through the finder as provisioning always does. Files on disks are kept, whatever `delete_storage_on_deprovision` says. A tenant that was [down for maintenance](/features/maintenance) stays down in the new database, with its message and retry, until `tenants:up`. Each tenant is refreshed on its own: one that fails is reported, and the others carry on.
+Each tenant is refreshed on its own: one that fails is reported, and the others carry on.
+
+### What carries over {#what-carries-over}
+
+- **The recreated database has a new identity**, which is stored through the finder, as provisioning always does.
+- **Files on disks are kept**, whatever `delete_storage_on_deprovision` says.
+- **Maintenance carries over.** A tenant that was [down for maintenance](/features/maintenance) stays down in the new database, with its message and retry, until `tenants:up`.

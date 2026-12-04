@@ -1,4 +1,4 @@
-# Quick start
+# Quick start {#quick-start-database-per-tenant}
 
 ## Introduction
 
@@ -283,7 +283,7 @@ DB_WORKFLOW_CONNECTION=postgres
 SESSION_CONNECTION=postgres
 ```
 
-`postgres` is the name of the connection `DATABASE_URL` defines. See [Pinning central drivers](/database/pinning-central-drivers).
+`postgres` is the name of the connection `DATABASE_URL` defines, whatever the driver, unless you set `DB_CONNECTION`. See [Pinning central drivers](/database/pinning-central-drivers).
 
 Then generate an application key. The `web` group encrypts its session cookie with it, and every request fails without one:
 

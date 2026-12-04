@@ -1,10 +1,16 @@
 # How isolation works
 
-This page explains, in plain terms, what keeps one tenant's work away from another's in database-per-tenant mode, and what happens when something goes wrong. The rest of the documentation says how to use each piece; this page says why they fit together.
+## Introduction
+
+This page explains what keeps one tenant's work away from another's in database-per-tenant mode, and what happens when something goes wrong. The rest of the documentation says how to use each piece. This page says why they fit together.
+
+Read it when you want to know how the guarantees are built: to audit the package, to debug an error it raised, or to judge what a tenant's SQL could reach.
 
 ## The idea: fail closed
 
-Most tenancy bugs are not crashes. They are code that runs quietly with no tenant, or with the wrong one, and reads or writes data it shouldn't. The package is built so that those situations **become errors**. When it can't be sure which tenant a piece of work belongs to, it refuses to run it rather than guess. A failed request is a bug you can see and fix; a request that served another tenant's rows may never be noticed.
+Most tenancy bugs aren't crashes. They're code that runs quietly with no tenant, or with the wrong one, and reads or writes data it shouldn't. The package is built so that those situations **become errors**. When it can't be sure which tenant a piece of work belongs to, it refuses to run it rather than guess.
+
+A failed request is a bug you can see and fix. A request that served another tenant's rows may never be noticed.
 
 A tenant request passes five stages. Each one can refuse it, and each is a backstop for the ones before it.
 
@@ -103,7 +109,20 @@ Some mistakes would leak data on every request, so the package checks for them o
 
 `InitializeTenancy` asks a resolver for a tenant key (from the subdomain, the domain, the path or a header), validates it as `[a-z0-9_-]{1,64}`, and asks your finder for the tenant. An unknown tenant, or a key that isn't valid, is a `404`: the request never runs as anyone. See [Resolvers and middleware](/features/resolvers-and-middleware).
 
+**Tenant keys are lowercase only.** An uppercase key such as `Acme` is rejected, never folded, so tenants can't meet on a case-insensitive database, collation or file system. The package builds connection names, database names, cache keys and SQL literals only from validated keys.
+
+**Hosts are compared in one form.** Every resolver and central-domain check goes through `resolvers::normalize_host`: lowercase, no port, no trailing dot. `example.com.` is the central domain `example.com`, and `acme.example.com.` is the tenant `acme`. `DomainResolver` passes that form to your lookup, so store custom domains the same way.
+
 ## 3. The scope
+
+```rust
+use laravel_rust_tenancy::tenancy;
+
+// Inside a request, job or command:
+tenancy::run(&team, async {
+    // Queries here use the tenant's database connection.
+}).await?;
+```
 
 `tenancy::run(&tenant, future)` runs `future` as the tenant. While it runs there is one **scope**, attached to the async task, that holds two things together:
 
@@ -113,6 +132,8 @@ Some mistakes would leak data on every request, so the package checks for them o
 The first time a tenant is entered, its connection is registered: a copy of the template connection with the database name set to the prefix plus the key (`tenant_acme`). Before it's used, the package connects once and checks that the server reports that database. If it doesn't, the scope isn't entered.
 
 The scope belongs to the package, not to Laravel's shared request context, so two tenants run concurrently in one request can't overwrite each other. `tenancy::central` suspends it, and it ends when the future finishes, panics or is dropped.
+
+For the same reason, the `tenant` context value is a log label only. Laravel shares one context between every task of a request, so never read the tenant from `laravel::context::get("tenant")`: use `tenancy::current_key()`, `tenancy::require_key()` or `tenancy::current::<T>()`. For logs and reported errors, the `tenant` [span](/features/logs-and-errors) carries the right key even while several tenants run at once.
 
 ## 4. The scope check in every tenant helper
 
@@ -168,7 +189,7 @@ It finds them in any case, with comments or quoted names inside, in any statemen
 - **Functions that act on the server**: `pg_terminate_backend` and `pg_cancel_backend` end or cancel the role's other sessions, in any database.
 - **`dblink` and `postgres_fdw`**, if a superuser installed one in a tenant database: they open connections of their own, which the package never sees. Only a superuser can install them.
 
-The tests `known_limit_a_do_block_runs_server_statements_unseen` and `known_limit_functions_act_on_the_server_unseen` in `tests/postgres_server_statements.rs` record this. They're ignored by design, and pass when run. With [a role per tenant](/database/postgresql#a-postgresql-role-per-tenant) the server refuses these statements itself, and the text refusal stays as a second layer.
+[Under the hood](#under-the-hood) names the tests that record this. With [a role per tenant](/database/postgresql#a-postgresql-role-per-tenant) the server refuses these statements itself, and the text refusal stays as a second layer.
 
 
 ## What "fails closed" costs you
@@ -179,39 +200,19 @@ The trade-off is that some ordinary-looking code errors instead of working, and 
 - A spawned task doesn't inherit the scope. Start it with `tenancy::spawn`.
 - An inline job runs in a fresh context. Give it `TenantAware`.
 
-Each of these is explained under [Essentials](#essentials) below. Where the framework gives the package no way to check something (queued mail, job model fields, native SQLx queries), the documentation says so in a warning, and [Known limits](/project/known-limits) collects them.
+[Essentials](#essentials) below sums up the rules. Where the framework gives the package no way to check something (queued mail, job model fields, native SQLx queries), the documentation says so in a warning, and [Known limits](/project/known-limits) collects them.
 
 ## Essentials
 
-::: warning Streamed response bodies run outside the tenant scope.
-A `Streamed`, `JsonStream`, `EventStream` or `Download::stream` body is polled after the handler and every middleware have returned, so with no tenant and on the **central** connection. A plain model query inside it reads the central database and sends those rows to the tenant's client. **Wrap every streamed body that touches tenant data in `tenancy::stream(..)`** inside the handler. It re-enters the tenant and its connection on every poll:
+Tenant code runs inside a scope, and the scope doesn't follow work that leaves it. These are the rules for code that does:
 
-```rust
-Streamed::new(tenancy::stream(stream! { /* tenant queries */ }))
-```
+- **Streamed response bodies** (`Streamed`, `JsonStream`, `EventStream`, `Download::stream`) are polled after the handler and every middleware have returned, with no tenant and on the central connection, so a plain model query inside one reads the central database and sends those rows to the tenant's client. Wrap every one that touches tenant data in `tenancy::stream(..)` inside the handler: it re-enters the tenant on every poll.
+- **Spawned tasks** don't carry the tenant, whether from `tokio::spawn` or `laravel::task::spawn`. Use `tenancy::spawn`. A `laravel::task::spawn` task keeps the tenant's connection but not the scope, so its queries on that connection are refused.
+- **Jobs run inline** (`dispatch_sync`, the `sync` queue connection, queued listeners, and mail and notifications on `sync`) run in a fresh framework context, which resets the connection but not the scope, so tenant helpers there fail with `ScopeConnectionMismatch`. Give tenant jobs `TenantAware`, which re-enters the tenant properly.
+- **Read the tenant from the package**, never from the `tenant` context value: see [The scope](#_3-the-scope).
 
-Rule B of the [central-connection rule](/database/tenant-tables#the-central-connection-rule) refuses such queries on declared tenant tables as a backstop.
-:::
+[Running code as a tenant](/features/running-commands) shows each rule with an example. For a streamed body, rule B of the [central-connection rule](/database/tenant-tables#the-central-connection-rule) refuses queries on declared tenant tables as a backstop.
 
-```rust
-use laravel_rust_tenancy::{Tenant, tenancy};
+## Under the hood
 
-#[derive(Clone)]
-struct Team { slug: String }
-
-impl Tenant for Team {
-    fn tenant_key(&self) -> String { self.slug.clone() }
-}
-
-// Inside a request, job or command:
-tenancy::run(&team, async {
-    // Queries here use the tenant's database connection.
-}).await?;
-```
-
-- **Hosts are compared in one form.** Every resolver and central-domain check goes through `resolvers::normalize_host`: lowercase, no port, no trailing dot. `example.com.` is the central domain `example.com`, and `acme.example.com.` is the tenant `acme`. `DomainResolver` passes that form to your lookup, so store custom domains the same way.
-- **Tenant keys** must match `[a-z0-9_-]{1,64}`: lowercase only. An uppercase key such as `Acme` is rejected, never folded, so tenants can't meet on a case-insensitive database, collation or file system. The package builds connection names, database names, cache keys and SQL literals only from validated keys.
-- **One scope, checked on every use.** A tenant scope records the tenant key, and in database-per-tenant mode the tenant's connection. Every tenant-scoped helper (`require_key`, `current`, `for_tenant`, `TenantRef::load`, `TenantStore`, `TenantCache`, `JobTenant`) goes through `tenancy::checked_key()`. That errors when the active default connection isn't the scope's (`ScopeConnectionMismatch`), or when a tenant connection is active with no tenant in scope (`TenantConnectionWithoutTenant`). Code that loses half of the scope fails instead of reading the wrong database. In database-per-tenant mode the check also runs **when each query executes**: a query on a tenant's connection outside that tenant's scope is refused with `TenantConnectionOutsideScope`, and `for_tenant()` pins its query to the tenant's connection. So a `for_tenant()` query awaited after its scope (in an unwrapped stream, say) fails instead of reading the central database.
-- **Jobs run inline** (`dispatch_sync`, the `sync` queue connection, queued listeners, mail and notifications on `sync`) run in a fresh framework context, which resets the connection but not the package's scope. Tenant helpers there fail with `ScopeConnectionMismatch`. Give tenant jobs `TenantAware`, which re-enters the tenant properly.
-- **Spawned tasks:** raw `tokio::spawn` **and** `laravel::task::spawn` do not carry the tenant. Use `tenancy::spawn`. A `laravel::task::spawn` task keeps the tenant's connection but not the scope, so its queries on that connection are refused.
-- **The `tenant` context value is a log label only.** Laravel shares one context between every task of a request, so never read the tenant from `laravel::context::get("tenant")`. Use `tenancy::current_key()`, `tenancy::require_key()` or `tenancy::current::<T>()`. For logs and reported errors, the `tenant` [span](/features/logs-and-errors) carries the right key even while several tenants run at once.
+The tests `known_limit_a_do_block_runs_server_statements_unseen` and `known_limit_functions_act_on_the_server_unseen` in `tests/postgres_server_statements.rs` record what the [text filter for server-wide statements](#server-wide-statements-on-postgresql) doesn't see. They're ignored by design, and pass when run.

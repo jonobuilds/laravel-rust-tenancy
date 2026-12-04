@@ -1,42 +1,121 @@
-# Cache, locks and rate limits
+# Cache, locks and rate limits {#cache-locks-and-rate-limits}
 
-Laravel's cache prefix is fixed at configuration time, and its locks, rate limiter and password-reset tokens use plain keys. In database-per-tenant mode, user IDs repeat across tenants, so those keys collide.
+## Introduction
 
-**In database-per-tenant mode the default store must keep tenants apart, or the app refuses to boot** (`SharedDefaultCacheStore`). A `tenancy-memory` or `tenancy-redis` store, `discard`, or a failover whose stores all qualify passes. List a driver of your own that returns a `TenantStore` in `tenant_cache_drivers`. Set `allow_shared_default_cache = true` only if nothing tenant-specific uses the default store.
+The package gives each tenant its own share of the cache: its own keys, its own locks and its own rate-limit counters. Make `TenantStore` your default store, and Laravel's cache, atomic locks, rate limiter, HTTP `Throttle` and password resets all work per tenant, with no change to your code.
 
-## `TenantStore`
+You need it because Laravel's cache prefix is fixed when the application is configured, and its locks, rate limiter and password-reset tokens use plain keys. In database-per-tenant mode, user IDs repeat across tenants, so `acme`'s user 1 and `globex`'s user 1 would share a password-reset entry, a lock or a rate limit.
 
-**Make `TenantStore` the default store.** It puts every key, lock name and rate-limit key under `tenant:{key}:` (or `central:` outside a tenant) **inside the store**, so the framework's own features are isolated too: password resets, `laravel::cache::lock`, `laravel::rate_limit` and HTTP `Throttle`. Tests cover all four. Inside a tenant, `flush` is refused.
+## Making the default store per tenant {#tenantstore}
 
 ```rust
+// src/app.rs
+use laravel::config::cache::StoreConfig;
+
+// In Application::configure():
 .with_config(|config, _env| {
-    config.cache.add_store("tenant", StoreConfig::custom(TenantStore::<MemoryStore>::MEMORY_DRIVER));
+    config.cache.add_store(
+        "tenant",
+        StoreConfig::custom(laravel_rust_tenancy::cache::MEMORY_DRIVER),
+    );
     config.cache.default = "tenant".into();
 })
 ```
 
-The package registers two drivers:
+This is the `tenancy-memory` driver: a `TenantStore` over Laravel's in-memory store. `TenantStore` puts every key, lock name and rate-limit key under `tenant:{key}:` inside a tenant, and under `central:` outside one. It does so **inside the store**, so the framework's own features are isolated too: password resets, `laravel::cache::lock`, `laravel::rate_limit` and HTTP `Throttle`.
 
-- **`tenancy-memory`:** `TenantStore` over the in-memory store.
-- **`tenancy-redis`** (the `redis` feature): `TenantStore` over the package's own Redis store, on the framework's Redis connections. Every key starts with the store's prefix (the application's cache prefix unless `RedisStoreSettings::prefix` says otherwise), and a central `flush` deletes only keys with that prefix, never the whole Redis database.
+Inside a tenant, `flush` is refused (`TenantFlush`), because it would remove every tenant's entries. Flush from central code.
+
+## Using Redis {#using-redis}
+
+With the package's `redis` feature, the `tenancy-redis` driver is a `TenantStore` over the package's own Redis store, on the framework's Redis connections:
 
 ```rust
-config.cache.add_store("tenant", StoreConfig::custom(cache::REDIS_DRIVER).settings(RedisStoreSettings {
-    prefix: "my_app_tenancy:".into(),
-    ..RedisStoreSettings::default()
-}));
-config.cache.default = "tenant".into();
+// src/app.rs
+use laravel::config::cache::StoreConfig;
+use laravel_rust_tenancy::cache::{REDIS_DRIVER, RedisStoreSettings};
+
+// In Application::configure():
+.with_config(|config, _env| {
+    config.cache.add_store(
+        "tenant",
+        StoreConfig::custom(REDIS_DRIVER).settings(RedisStoreSettings {
+            prefix: "example_tenancy:".into(),
+            ..RedisStoreSettings::default()
+        }),
+    );
+    config.cache.default = "tenant".into();
+})
 ```
 
-To wrap a store of your own, register a driver that returns `TenantStore::new(your_store)` and list it in `tenant_cache_drivers`. **Laravel Rust 0.2.0 doesn't let a package wrap its built-in `database` or `redis` store** (see [`UPSTREAM_ISSUE.md`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPSTREAM_ISSUE.md), issue 3), which is why `tenancy-redis` is a store of its own.
+Every key starts with the store's prefix: the application's cache prefix, unless `prefix` says otherwise. A central `flush` deletes only keys with that prefix, never the whole Redis database. [Configuration](/reference/configuration#redisstoresettings) lists the other settings.
 
-## `TenantCache`
+## When the application refuses to boot {#when-the-application-refuses-to-boot}
 
-**`TenantCache`** is a thin explicit wrapper for any store, including the built-in ones `TenantStore` can't wrap. It prefixes keys, locks and rate-limit keys the same way, but **fails with `NoTenant`** outside a tenant instead of using the central segment:
+In database-per-tenant mode the default store must keep tenants apart, or the application refuses to boot with `SharedDefaultCacheStore`. These stores pass:
+
+- a `tenancy-memory` or `tenancy-redis` store;
+- `discard`;
+- a failover whose stores all pass;
+- a store whose driver you've listed in `tenant_cache_drivers`, for a driver of your own that returns a `TenantStore` (below).
+
+Set `allow_shared_default_cache = true` only if nothing tenant-specific uses the default store. Both settings are in [Configuration](/reference/configuration#tenancyconfig).
+
+## Wrapping a store of your own {#wrapping-a-store-of-your-own}
+
+Register a driver that returns `TenantStore::new(your_store)`, and list it in `tenant_cache_drivers`:
 
 ```rust
+// src/app.rs
+use laravel::config::cache::StoreConfig;
+use laravel_rust_tenancy::TenancyConfig;
+use laravel_rust_tenancy::cache::TenantStore;
+
+// In Application::configure():
+.with_services(|app| {
+    app.cache().extend("tenant-custom", |_app, _definition| async {
+        Ok(TenantStore::new(MyStore::default()))
+    });
+})
+.with_config(|config, _env| {
+    config.cache.add_store("tenant", StoreConfig::custom("tenant-custom"));
+    config.cache.default = "tenant".into();
+
+    let tenancy = config.section_mut::<TenancyConfig>();
+    tenancy.tenant_cache_drivers = vec!["tenant-custom".into()];
+})
+```
+
+Laravel Rust doesn't let a package wrap its built-in `database` or `redis` store (see [`UPSTREAM_ISSUE.md`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPSTREAM_ISSUE.md), issue 3). That's why `tenancy-redis` is a store of its own. For the built-in stores, use `TenantCache`.
+
+## Caching for the current tenant in any store {#tenantcache}
+
+`TenantCache` is a thin, explicit wrapper for any store, including the built-in ones `TenantStore` can't wrap:
+
+```rust
+use laravel::rate_limit::Limit;
+use laravel::time::ToSpan;
+use laravel_rust_tenancy::cache::TenantCache;
+
+// Inside a tenant scope, such as a tenant route's handler:
 let cache = TenantCache::store("redis")?;
-cache.put("report", &report, 10.minutes()).await?;
-let lock = cache.lock("import", 30.seconds())?;
-TenantCache::attempt("exports", Limit::per_minute(5)).await?;
+cache.put("report", &report, 10.minutes()).await?;   // stores `tenant:acme:report`
+
+let lock = cache.lock("import", 30.seconds())?;       // lock `tenant:acme:import`
+
+if TenantCache::attempt("exports", Limit::per_minute(5)).await?.is_err() {
+    // Too many exports this minute, for this tenant.
+}
 ```
+
+It prefixes keys, locks and rate-limit keys as `TenantStore` does, but **fails with `NoTenant`** outside a tenant, instead of using the central segment. `TenantCache::default_store()` wraps the default store.
+
+## Under the hood
+
+### Segments {#segments}
+
+Tenant keys can't contain `:`, so `tenant:{key}:` segments can't collide with each other or with `central:`. The segment is read from the package's own scope through `tenancy::checked_key()`, so a cache call where the scope and the active connection disagree fails instead of using the central segment; see [How isolation works](/guide/how-isolation-works#essentials).
+
+### Tests {#tests}
+
+Tests cover each framework feature through a `TenantStore` default store: `f6_framework_cache_entries_are_not_visible_across_tenants` (password-reset entries), `f6_two_tenants_hold_the_same_named_framework_lock`, `f6_the_rate_limiter_counts_per_tenant`, `f6_http_throttle_counts_per_tenant` and `f6_a_tenant_cannot_flush_the_shared_store`, in `tests/review.rs`; and `sound_tenant_store_segments_cannot_collide_or_share_locks` in `tests/review2.rs`.

@@ -1,58 +1,77 @@
-# Single-database mode (experimental)
+# Single database <Badge type="warning" text="Experimental" /> {#single-database-mode-experimental}
 
-::: danger Experimental. For strong isolation, use database-per-tenant mode.
-Laravel Rust has no global query scopes, so the package can only check writes it can see, and can't scope reads it doesn't start. On PostgreSQL, **database-enforced isolation is planned, through row-level security**. On MySQL and SQLite, **none is planned**: scoping stays at the application level, which protects code that goes through the package and **cannot stop a raw or unscoped query from crossing tenants**. Known limits, on every driver until then:
+## Introduction
 
-- Reads are scoped only where you use `for_tenant()`. `Post::query()`, `find`, relations and eager loads read every tenant's rows.
-- The write guard is best effort, and **not a boundary against raw SQL** (below).
-- A task that loses the tenant scope (for example one started with `laravel::task::spawn`) looks like central code, because no connection identifies the tenant. A job it builds with `JobTenant::current()` is recorded as central.
-- **Never assign a model's key.** The update and delete hooks check the tenant column of the instance in memory, and the framework writes `… WHERE id = $1` with the instance's key. A loaded post with `post.id = input.id` assigned would update or delete whichever row has that key, in any tenant. Load the row you mean to change with `for_tenant()` instead.
+In single-database mode every tenant shares one database and the same tables, and each tenant table has a tenant column, `tenant_id` by default, that says whose row it is. There's one database to migrate and back up, however many tenants you have.
+
+Single-database mode is experimental because Laravel Rust has no global query scopes, so the package can check only the writes it sees, and can't scope reads it doesn't start. For strong isolation, use [a database per tenant](/database/choosing-a-mode).
+
+## Before you choose it {#before-you-choose-it}
+
+::: danger Raw or unscoped queries can cross tenants.
+The package protects code that goes through it, but a raw query, or a read that doesn't use `for_tenant()`, can reach every tenant's rows. Use database-per-tenant mode if tenants must not be able to reach each other's data.
 :::
+
+Until database-enforced isolation exists, these hold on every driver:
+
+- **Reads are scoped only where you use `for_tenant()`.** `Project::query()`, `find`, relations and eager loads read every tenant's rows.
+- **The write guard is best effort**, and not a boundary against raw SQL: see [the guard](#the-write-guard).
+- **A task that loses the tenant scope looks like central code** (one started with `laravel::task::spawn`, say), because no connection identifies the tenant. A job it builds with `JobTenant::current()` is recorded as central.
+- **Never assign a model's key.** The update and delete hooks check the tenant column of the instance in memory, and the framework writes `… WHERE id = $1` with the instance's key. A loaded project with `project.id = input.id` assigned would update or delete whichever row has that key, in any tenant. Load the row you mean to change with `for_tenant()` instead.
+
+On PostgreSQL, **database-enforced isolation is planned, through row-level security**. On MySQL and SQLite **none is planned**: scoping stays at the application level. See [Known limits](/project/known-limits#single-database-experimental).
+
+## Turning it on {#turning-it-on}
 
 ```rust
 config.section_mut::<TenancyConfig>().mode = Mode::SingleDatabase;  // `tenant_column` defaults to `tenant_id`
 ```
 
-## Models, reads and writes
+## Scoping models {#models-reads-and-writes}
 
 ```rust
 #[model(hooks)]
-pub struct Post { pub id: i64, pub tenant_id: String, pub slug: String, pub title: String }
+pub struct Project { pub id: i64, pub tenant_id: String, pub slug: String, pub name: String }
 
-belongs_to_tenant!(Post, tenant_id);
+belongs_to_tenant!(Project, tenant_id);
 ```
 
-**Reads.** `Post::for_tenant()?` is a query of the current tenant's rows, and errors with `NoTenant` outside a tenant scope. Everything else reads **every tenant's** rows: `Post::query()`, `find`, `all`, `first_or_create`, relation methods such as `post.comments()`, and eager loads with `with(..)`. Use `for_tenant()` wherever tenant data is read. For relations, add a tenant condition yourself, or use composite foreign keys `(tenant_id, post_id)` so that a child can't point at another tenant's parent.
+`belongs_to_tenant!` registers `projects` as a tenant table, installs the model hooks that check every single-model write, and adds the scoped helpers below.
 
-**Writes.** In single-database mode, use `TenantUsers` for the session guard (see [Sessions](/features/sessions)). The framework's own provider writes remember tokens with a bare update, which the guard refuses inside a tenant scope.
-- **Single-model writes** (create, update, `delete`, `destroy`, `increment`, `update_or_create`) run the model hooks that `belongs_to_tenant!` installs. A create fills `tenant_id`. Creating a row for another tenant, updating or deleting another tenant's row, and changing a row's `tenant_id` are all refused with `WrongTenant` (a 404). Outside a tenant scope, every write is refused.
-- **`for_tenant()` filters which rows a query matches. It does not check the values a query writes**, and `truncate` ignores its filter entirely. So in a tenant scope, a query guard works as an **allowlist** on tables registered by `belongs_to_tenant!`. A write is allowed only when the guard can positively recognise it as tenant-checked:
-  - a single-model create, update or delete whose hook checked the row. The hook authorises exactly the next statement its task runs, on that table; any other next statement discards the authorisation. If your model has hooks of its own, call the tenant helper (`tenant_creating`, `tenant_updating`, `tenant_deleting`) **last**, so nothing in the hook can fail after it authorises the write
-  - a mass update or delete whose `WHERE` clause has the current tenant's predicate as a top-level condition and no top-level `OR`, and that doesn't set the tenant column. `for_tenant()` writes the key into the SQL as a literal so the guard can see it.
+### Reading {#reading}
 
-  Everything else the query builder can produce on a tenant table is refused inside a tenant scope, including `insert`, `insert_get_id`, `upsert`, `truncate`, updates through a table alias, and writes in a CTE. Central code isn't restricted. Reads aren't restricted either, so scope them with `for_tenant()`.
+`Project::for_tenant()?` is a query of the current tenant's rows, and errors with `NoTenant` outside a tenant scope. Everything else reads **every tenant's** rows: `Project::query()`, `find`, `all`, `first_or_create`, relation methods such as `project.tasks()`, and eager loads with `with(..)`.
 
-  ::: warning The guard is best effort, and it is not a boundary against raw SQL.
-  It reads the statement's text, without its bound values, with a small lexer (comments are stripped, strings and dollar quotes skipped) and refuses what it can't recognise, including `UPDATE ONLY`, `DELETE FROM ONLY`, `table*` and row assignments such as `SET (a, b) = (…)`. But SQL has more ways to write a statement than the guard can read, so **raw SQL on a tenant table is not safe because the guard let it through**, whether or not it spells out the tenant. Native SQLx queries through `laravel::db::sqlx` bypass the guard entirely. Write tenant data with models and `for_tenant()`. Row-level security, which is planned, would replace the guard.
-  :::
-- **Use the scoped helpers** that `belongs_to_tenant!` adds:
+Use `for_tenant()` wherever tenant data is read. For relations, add a tenant condition yourself, or use composite foreign keys `(tenant_id, project_id)` so that a child can't point at another tenant's parent.
 
-  | Instead of | Use |
-  |---|---|
-  | `Post::insert(rows)` | `Post::insert_for_tenant([Post::create()..., ...])`: checked creates in one transaction |
-  | `Post::upsert(rows, unique_by, updates)` | `Post::upsert_for_tenant([(condition, Post::create()...), ...])`: a scoped `update_or_create` per row, in one transaction |
-  | `Post::first_or_create(condition, values)` | `Post::first_or_create_for_tenant(condition, values)?` |
-  | `Post::update_or_create(condition, values)` | `Post::update_or_create_for_tenant(condition, values)?` |
+### Writing {#writing}
 
-**Route model binding.** Laravel's binding (a handler argument of type `Post`, or `Bound<Post>`) finds the row by key alone, so **in single-database mode it returns another tenant's row**. Take `TenantBound<Post>` instead. It responds 404 unless the row belongs to the current tenant:
+**Single-model writes** (create, update, `delete`, `destroy`, `increment`, `update_or_create`) run the model hooks. A create fills `tenant_id`. Creating a row for another tenant, updating or deleting another tenant's row, and changing a row's `tenant_id` are all refused with `WrongTenant` (a 404). Outside a tenant scope, every one of these writes is refused.
+
+If your model has hooks of its own, call the tenant helper (`tenant_creating`, `tenant_updating`, `tenant_deleting`) **last**, so nothing in the hook can fail after it authorises the write.
+
+**Mass updates and deletes** are allowed through `for_tenant()`: `Project::for_tenant()?.filter(Project::slug.eq("roadmap")).update().name("Roadmap").await`. Anything else the query builder can write to a tenant table inside a tenant scope is refused, including `insert`, `insert_get_id`, `upsert` and `truncate`. Use the scoped helpers instead:
+
+| Instead of | Use |
+|---|---|
+| `Project::insert(rows)` | `Project::insert_for_tenant([Project::create()..., ...])`: checked creates in one transaction |
+| `Project::upsert(rows, unique_by, updates)` | `Project::upsert_for_tenant([(condition, Project::create()...), ...])`: a scoped `update_or_create` per row, in one transaction |
+| `Project::first_or_create(condition, values)` | `Project::first_or_create_for_tenant(condition, values)?` |
+| `Project::update_or_create(condition, values)` | `Project::update_or_create_for_tenant(condition, values)?` |
+
+Central code isn't restricted. In single-database mode, also use `TenantUsers` for the session guard (see [below](#keep-users-inside-their-tenant) and [Sessions](/features/sessions)): the framework's own provider writes remember tokens with a bare update, which the guard refuses inside a tenant scope.
+
+### Route model binding {#route-model-binding}
 
 ```rust
-async fn show(TenantBound(post): TenantBound<Post>) -> String { post.title }
+async fn show(TenantBound(project): TenantBound<Project>) -> String { project.name }
 ```
 
-## Keep users inside their tenant
+Laravel's binding (a handler argument of type `Project`, or `Bound<Project>`) finds the row by key alone, so **in single-database mode it returns another tenant's row**. Take `TenantBound<Project>` instead. It responds 404 unless the row belongs to the current tenant.
 
-Users of every tenant share one table, so without these layers tenant A's user can sign in on tenant B's host with a password, a remember-me cookie, or an API token.
+## Keep users inside their tenant {#keep-users-inside-their-tenant}
+
+Users of every tenant share one table, so without these layers Acme's user could sign in on `globex.example.com` with a password, a remember-me cookie, or an API token.
 
 1. **`TenantUsers`** scopes the session guard's lookups. Implement `TenantUser` on the user model, and wrap the provider:
 
@@ -80,9 +99,7 @@ web group (StartSession) → InitializeTenancy → BindSessionToTenant → Authe
 
 `TenantUsers` stops logins and lookups across tenants at the source. `EnsureUserBelongsToTenant` is the backstop, and it's the only layer that covers request guards the package doesn't control.
 
-## Tenant-scoped uniqueness validation
-
-Laravel's `unique` rule checks the whole table. In single-database mode, scope it to the current tenant with `filter`, and back it with a composite unique index:
+## Tenant-scoped uniqueness validation {#tenant-scoped-uniqueness-validation}
 
 ```rust
 use laravel::validation::{DatabaseRules, Rule, Rules};
@@ -90,13 +107,30 @@ use laravel::validation::{DatabaseRules, Rule, Rules};
 let tenant = tenancy::require_key()?;
 let rules = Rules::new().field(
     "slug",
-    (Rule::required(), Rule::unique(Post::slug).filter(Post::tenant_id.eq(tenant))),
+    (Rule::required(), Rule::unique(Project::slug).filter(Project::tenant_id.eq(tenant))),
 );
 ```
 
 ```sql
-CREATE UNIQUE INDEX posts_tenant_slug ON posts (tenant_id, slug);
+CREATE UNIQUE INDEX projects_tenant_slug ON projects (tenant_id, slug);
 ```
 
-- When updating, add `.ignore(post.id)`, or `.ignore_route::<Post>("post")`, as usual.
+Laravel's `unique` rule checks the whole table. Scope it to the current tenant with `filter`, as above, and back it with a composite unique index.
+
+- When updating, add `.ignore(project.id)`, or `.ignore_route::<Project>("project")`, as usual.
 - `exists` rules need the same `filter`, or a request could reference another tenant's row by ID.
+
+## Under the hood
+
+### The write guard {#the-write-guard}
+
+`for_tenant()` filters which rows a query matches. **It doesn't check the values a query writes**, and `truncate` ignores its filter entirely. So in a tenant scope, a query guard works as an **allowlist** on tables registered by `belongs_to_tenant!`. A write is allowed only when the guard can positively recognise it as tenant-checked:
+
+- a single-model create, update or delete whose hook checked the row. The hook authorises exactly the next statement its task runs, on that table; any other next statement discards the authorisation;
+- a mass update or delete whose `WHERE` clause has the current tenant's predicate as a top-level condition and no top-level `OR`, and that doesn't set the tenant column. `for_tenant()` writes the key into the SQL as a literal so the guard can see it.
+
+Everything else the query builder can produce on a tenant table is refused inside a tenant scope, including `insert`, `insert_get_id`, `upsert`, `truncate`, updates through a table alias, and writes in a CTE. Reads aren't restricted, so scope them with `for_tenant()`.
+
+The guard reads the statement's text, without its bound values, with a small lexer (comments are stripped, strings and dollar quotes skipped) and refuses what it can't recognise, including `UPDATE ONLY`, `DELETE FROM ONLY`, `table*` and row assignments such as `SET (a, b) = (…)`. But SQL has more ways to write a statement than the guard can read, so **raw SQL on a tenant table isn't safe because the guard let it through**, whether or not it spells out the tenant. Native SQLx queries through `laravel::db::sqlx` bypass the guard entirely. Write tenant data with models and `for_tenant()`. Row-level security, which is planned, would replace the guard.
+
+Each driver's page lists the forms its guard refuses: [PostgreSQL](/database/postgresql#the-query-guards), [MySQL](/database/mysql#the-query-guards), [SQLite](/database/sqlite#the-query-guards).
