@@ -65,7 +65,10 @@ impl ServiceProvider for TenancyServiceProvider {
 
         app.commands()
             .add::<crate::tenant_commands::RunForTenants>()
-            .add::<crate::syncing::SyncTenants>();
+            .add::<crate::syncing::SyncTenants>()
+            .add::<crate::deletion::ScheduleDeletion>()
+            .add::<crate::deletion::CancelDeletion>()
+            .add::<crate::deletion::DeleteDueTenants>();
         #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
         app.commands()
             .add::<crate::commands::ListTenants>()

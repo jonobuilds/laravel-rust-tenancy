@@ -76,6 +76,7 @@ export default defineConfig({
           { text: 'Login handoff', link: '/features/login-handoff' },
           { text: 'Tenant storage', link: '/features/storage' },
           { text: 'Tenant settings', link: '/features/settings' },
+          { text: 'Scheduled deletion', link: '/features/scheduled-deletion' },
           { text: 'Maintenance mode', link: '/features/maintenance' },
           { text: 'Backing up and restoring tenants', link: '/features/backups' },
           { text: 'Syncing central rows into tenants (experimental)', link: '/features/resource-syncing' },

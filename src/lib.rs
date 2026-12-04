@@ -53,6 +53,7 @@ pub mod database;
     any(feature = "postgres", feature = "mysql", feature = "sqlite")
 ))]
 pub mod default_tenant;
+pub mod deletion;
 mod directory;
 mod driver;
 mod error;

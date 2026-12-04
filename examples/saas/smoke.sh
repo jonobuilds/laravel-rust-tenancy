@@ -83,4 +83,13 @@ expect "the landing page lists initech" "$(curl -sf "http://localhost:$port/")" 
 [ "$(status "http://localhost:$port/projects")" = 404 ] || fail "a tenant route answered on the central domain"
 [ "$(status "$(url acme /)")" = 404 ] || fail "a central route answered on a tenant domain"
 
+# Scheduled deletion: initech closes its account with no grace period; the sweep the scheduler
+# runs every hour drops its database and deletes its row, and its subdomain is gone.
+run tenants:schedule-deletion --tenant=initech >/dev/null
+expect "the due teams" "$(run tenants:delete-due --dry-run)" "initech"
+expect "the sweep" "$(run tenants:delete-due)" "Deleted tenant \`initech\`"
+[ "$(status "$(url initech /projects)")" = 404 ] || fail "a deleted team is still served"
+grep -qF "Initech at" <<<"$(curl -sf "http://localhost:$port/")" && fail "the landing page still lists initech"
+[ "$(status "$(url acme /projects)")" = 200 ] || fail "acme went with initech"
+
 echo "smoke: ok"

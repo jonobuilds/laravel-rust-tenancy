@@ -5,13 +5,16 @@ use laravel::config::cache::StoreConfig;
 use laravel::foundation::ApplicationBuilder;
 use laravel::routing::Router;
 use laravel_rust_tenancy::broadcast::AuthorizeTenantChannels;
+use laravel_rust_tenancy::deletion::TenantDeletions;
 use laravel_rust_tenancy::middleware::{EnsureCentral, InitializeTenancy};
 use laravel_rust_tenancy::resolvers::SubdomainResolver;
+use laravel_rust_tenancy::settings::TenantSetting;
 use laravel_rust_tenancy::signed::ValidateTenantSignature;
-use laravel_rust_tenancy::{Mode, TenancyConfig, TenancyServiceProvider, Tenants};
+use laravel_rust_tenancy::{Mode, TenancyConfig, TenancyServiceProvider, TenantKey, Tenants};
 
 use crate::commands::tenant_commands;
 use crate::handlers;
+use crate::models::Team;
 use crate::tenants::{Teams, tenant_migrations, tenant_seeders};
 
 // The central migrations in `database/migrations`, as `migrations()`.
@@ -31,6 +34,8 @@ pub fn configure() -> ApplicationBuilder {
         .with_migrations(migrations())
         // The package's central `tenant_settings` table: each team's own settings.
         .with_migrations(laravel_rust_tenancy::settings::migrations())
+        // The package's central `tenant_deletions` table: teams scheduled for deletion.
+        .with_migrations(laravel_rust_tenancy::deletion::migrations())
         .with_config(|config, env| {
             // `postgres` is the connection DATABASE_URL defines: the central database.
             let central = config.database.default.clone();
@@ -91,6 +96,19 @@ pub fn configure() -> ApplicationBuilder {
             app.instance(tenant_seeders());
             // Commands `tenants:run` may run for each team.
             app.instance(tenant_commands());
+            // What `tenants:delete-due` does once a team's database is dropped: delete its row
+            // and its settings. It may run twice for one team, so deleting nothing is fine.
+            app.instance(TenantDeletions::new(|key: TenantKey| async move {
+                TenantSetting::query()
+                    .filter(TenantSetting::tenant_key.eq(key.to_string()))
+                    .delete()
+                    .await?;
+                Team::query()
+                    .filter(Team::slug.eq(key.to_string()))
+                    .delete()
+                    .await?;
+                Ok(())
+            }));
         })
         .with_schedule(|schedule, _config| {
             // Every team's project count each morning, run as each team by `tenants:run`.
@@ -98,6 +116,13 @@ pub fn configure() -> ApplicationBuilder {
                 .command("tenants:run projects:count")
                 .name("count every team's projects")
                 .daily_at("06:00");
+            // Teams whose grace period has passed (`tenants:schedule-deletion`), every hour, on
+            // one server only.
+            schedule
+                .command("tenants:delete-due")
+                .name("delete teams due for deletion")
+                .hourly()
+                .on_one_runner();
         })
         .with_routing(|routing, _config| {
             routing.routes(|route: &mut Router| {
