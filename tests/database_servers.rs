@@ -28,6 +28,7 @@ use std::time::Duration;
 use laravel::Application;
 use laravel::testing::MakesConsoleRequests as _;
 use laravel_rust_tenancy::database::TenantDatabaseManager as _;
+use laravel_rust_tenancy::deletion::TenantDeletions;
 use laravel_rust_tenancy::migrations::TenantMigrations;
 use laravel_rust_tenancy::{
     StoredIdentity, TenancyConfig, TenancyError, Tenant, TenantKey, Tenants, tenancy,
@@ -69,6 +70,9 @@ impl Tenant for Placed {
         self.server.clone()
     }
 }
+
+/// The tenants the scheduled-deletion handler deleted.
+static DELETED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Each tenant's server and identity.
 type Rows = std::collections::BTreeMap<String, (Option<String>, Option<String>)>;
@@ -311,6 +315,8 @@ fn app_on(
     })
     .with_migrations(laravel_rust_tenancy::mysql_users::migrations())
     .with_migrations(laravel_rust_tenancy::servers::migrations())
+    .with_migrations(laravel_rust_tenancy::settings::migrations())
+    .with_migrations(laravel_rust_tenancy::deletion::migrations())
     .with_events(|events, _config| {
         use laravel::event::Event;
         use laravel_rust_tenancy::lifecycle::{
@@ -328,6 +334,25 @@ fn app_on(
     })
     .with_services(|app| {
         app.instance(Tenants::new(Finder));
+        app.instance(TenantDeletions::new(|key: TenantKey| async move {
+            // Called only once the tenant's account is gone from its server.
+            let left: Vec<String> = account_rows()
+                .await
+                .into_iter()
+                .filter(|row| row.starts_with(&format!("{key}|")))
+                .collect();
+            assert_eq!(
+                left,
+                Vec::<String>::new(),
+                "the handler was called while an account was left"
+            );
+            DELETED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(key.to_string());
+            rows().remove(key.as_str());
+            Ok(())
+        }));
         app.instance(
             TenantMigrations::new().add("2026_12_07_000001_notes", tenant_migration!(create_notes)),
         );
@@ -999,6 +1024,177 @@ async fn a_server_tenant_whose_row_changed_gets_nothing_made(app: Application) {
         tenants().await.provision(&placed(&key)).await.unwrap();
         assert!(exists_on(&server_admin, &tenant_database(&key)).await);
         assert_eq!(account_rows().await, vec![format!("{key}|second")]);
+    })
+    .await;
+}
+
+fn beta2_app() -> Application {
+    default_app("beta2")
+}
+
+/// `command --json`: standard output is one JSON array; each object by its key.
+async fn json_by_key(
+    app: &Application,
+    command: &str,
+) -> (u8, std::collections::BTreeMap<String, serde_json::Value>) {
+    let ran = app.command(&format!("{command} --json")).await;
+    let listed: serde_json::Value = serde_json::from_str(ran.output())
+        .unwrap_or_else(|error| panic!("not JSON ({error}): {:?}", ran.output()));
+    let by_key = listed
+        .as_array()
+        .expect("a JSON array")
+        .iter()
+        .map(|tenant| (tenant["key"].as_str().unwrap().to_owned(), tenant.clone()))
+        .collect();
+    (ran.exit_code(), by_key)
+}
+
+/// What 0.2.0-beta.2 added, for a tenant on a registered server: `tenants:list` and
+/// `tenants:usage` ask its server and say which; its settings stay central; and scheduled
+/// deletion deprovisions it there, its account first, before the handler deletes its row. A
+/// tenant whose server isn't registered is reported, and the rest are still listed.
+#[laravel::test(app = beta2_app)]
+#[expect(clippy::too_many_lines, reason = "one scenario, step by step")]
+async fn list_usage_settings_and_scheduled_deletion_follow_the_tenants_server(app: Application) {
+    let test = "list_usage_settings_and_scheduled_deletion_follow_the_tenants_server";
+    let Some(url) = support::database_url(test) else {
+        return;
+    };
+    let Some((server, password)) = second_server(test) else {
+        return;
+    };
+    let server_admin = logging_in(&server, &password, admin_database());
+    let (on_second, on_default, nowhere) = (
+        process_key("b2second"),
+        process_key("b2default"),
+        process_key("b2nowhere"),
+    );
+    let keys = [on_second.clone(), on_default.clone(), nowhere.clone()];
+    with_servers(&url, &server_admin, "beta2", &app, &keys, || async {
+        let (code, out) = run(&app, &add_command("second", &server)).await;
+        assert_eq!(code, 0, "{out}");
+        tenants()
+            .await
+            .provision(&place(&on_second, Some("second")))
+            .await
+            .unwrap();
+        tenants()
+            .await
+            .provision(&place(&on_default, None))
+            .await
+            .unwrap();
+        let (second_db, default_db) = (tenant_database(&on_second), tenant_database(&on_default));
+        assert!(exists_on(&server_admin, &second_db).await);
+        assert!(!exists_on(&url, &second_db).await);
+
+        // Settings: written inside the tenant's scope, whose default connection is on the second
+        // server, into the central table on the default server.
+        let (read, local_table) = tenancy::run(&placed(&on_second), async {
+            laravel_rust_tenancy::settings::set("plan", "pro")
+                .unwrap()
+                .await
+                .unwrap();
+            (
+                laravel_rust_tenancy::settings::get::<String>("plan")
+                    .await
+                    .unwrap(),
+                support::table_exists("tenant_settings").await,
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(read.as_deref(), Some("pro"));
+        assert!(!local_table, "a settings table in the tenant's database");
+        let stored = laravel::db::connection(support::CENTRAL)
+            .unwrap()
+            .query(support::q(&format!(
+                "SELECT count(*) AS n FROM tenant_settings WHERE tenant_key = '{on_second}'"
+            )))
+            .scalar::<i64>()
+            .await
+            .unwrap();
+        assert_eq!(stored, Some(1));
+
+        // A tenant naming a server the registry lacks, never provisioned.
+        place(&nowhere, Some("nowhere"));
+
+        let (code, listed) = json_by_key(&app, "tenants:list").await;
+        assert_eq!(code, 1, "{listed:?}");
+        let tenant = &listed[&on_second];
+        assert_eq!(tenant["server"], "second", "{tenant}");
+        assert_eq!(tenant["database"], second_db.as_str());
+        assert_eq!(
+            tenant["database_exists"], true,
+            "asked of the second server: {tenant}"
+        );
+        assert!(tenant["error"].is_null(), "{tenant}");
+        let tenant = &listed[&on_default];
+        assert!(tenant["server"].is_null(), "{tenant}");
+        assert_eq!(tenant["database_exists"], true, "{tenant}");
+        let tenant = &listed[&nowhere];
+        assert_eq!(tenant["server"], "nowhere", "{tenant}");
+        assert!(tenant["database_exists"].is_null(), "{tenant}");
+        assert!(tenant["error"].is_string(), "{tenant}");
+        let (code, out) = run(&app, "tenants:list").await;
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains("unknown: "), "{out}");
+
+        let (code, measured) = json_by_key(&app, "tenants:usage").await;
+        assert_eq!(code, 1, "{measured:?}");
+        let tenant = &measured[&on_second];
+        assert_eq!(tenant["server"], "second", "{tenant}");
+        assert!(
+            tenant["database_bytes"]
+                .as_u64()
+                .is_some_and(|bytes| bytes > 0),
+            "measured on the second server: {tenant}"
+        );
+        let tenant = &measured[&on_default];
+        assert!(tenant["server"].is_null(), "{tenant}");
+        assert!(
+            tenant["database_bytes"]
+                .as_u64()
+                .is_some_and(|bytes| bytes > 0),
+            "{tenant}"
+        );
+        assert!(measured[&nowhere]["error"].is_string());
+        rows().remove(&nowhere);
+
+        // Scheduled deletion, due at once: dropped on the second server with its account.
+        DELETED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        let (code, out) = run(
+            &app,
+            &format!("tenants:schedule-deletion --tenant={on_second}"),
+        )
+        .await;
+        assert_eq!(code, 0, "{out}");
+        let (code, out) = run(&app, "tenants:delete-due").await;
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(
+            *DELETED.lock().unwrap_or_else(PoisonError::into_inner),
+            vec![on_second.clone()]
+        );
+        assert!(
+            !exists_on(&server_admin, &second_db).await,
+            "left on the second server"
+        );
+        assert!(
+            account_rows()
+                .await
+                .iter()
+                .all(|row| !row.starts_with(&format!("{on_second}|"))),
+            "its account is still recorded"
+        );
+        assert!(
+            heard(&on_second).contains(&("deprovisioned", Some("second".to_owned()))),
+            "{:?}",
+            heard(&on_second)
+        );
+        // The tenant on the default server is untouched.
+        assert!(exists_on(&url, &default_db).await);
     })
     .await;
 }

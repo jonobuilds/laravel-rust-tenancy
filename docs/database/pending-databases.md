@@ -42,7 +42,7 @@ Pending databases work in database-per-tenant mode with **PostgreSQL and SQLite*
 
 ## What a pending database is
 
-A pending database is named `pending_database_prefix` followed by 24 random lowercase letters and digits. Neither prefix may start with the other, compared without case. A tenant's database is always `{database_prefix}{key}`, so no key can name a pending database, and no request, command, orphan check or tenant account ever reaches one. Only the pool's own code may create, drop or rename a database under the pending prefix.
+A pending database is named `pending_database_prefix` followed by 24 random lowercase letters and digits. Neither prefix may start with the other, compared without case. A tenant's database is always `{database_prefix}{key}`, so no key can name a pending database, and no request, command, orphan check or tenant account ever reaches one: `tenants:list` and `tenants:usage` list tenants, never pending databases, and [scheduled deletion](/features/scheduled-deletion) drops only the tenant's own database, which, once claimed, is the renamed pending one. Only the pool's own code may create, drop or rename a database under the pending prefix.
 
 Each one has a row in `tenant_pending_databases` with:
 

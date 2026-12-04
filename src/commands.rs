@@ -265,8 +265,10 @@ impl ListTenants {
 /// Each tenant's database size and, for the disks named, its files.
 ///
 /// With `--json`, prints one JSON array on standard output and nothing else there: an object per
-/// tenant with `key`, `database`, `database_bytes`, `storage` (per disk named, `files` and
-/// `bytes`) and `error`. A tenant that fails is reported and the rest go on; the command exits
+/// tenant with `key`, `server`, `database`, `database_bytes`, `storage` (per disk named, `files`
+/// and `bytes`) and `error`. A database is measured on the tenant's server: `server` is the
+/// [registered server](crate::servers) it names, or `null` for the default server and in
+/// single-database mode. A tenant that fails is reported and the rest go on; the command exits
 /// with `1` if any failed.
 #[derive(Debug, clap::Parser)]
 #[command(name = "tenants:usage")]
@@ -285,6 +287,7 @@ pub struct TenantUsage {
 #[derive(Debug, serde::Serialize)]
 struct Usage {
     key: String,
+    server: Option<String>,
     database: Option<String>,
     database_bytes: Option<u64>,
     storage: std::collections::BTreeMap<String, DiskUsage>,
@@ -301,13 +304,18 @@ struct DiskUsage {
 impl TenantUsage {
     async fn measure(
         &self,
-        manager: Option<&AnyDatabaseManager>,
+        per_tenant: bool,
+        server: Option<&str>,
         key: &TenantKey,
         usage: &mut Usage,
     ) -> laravel::Result<()> {
-        if let Some(manager) = manager {
+        if per_tenant {
             let database = database_name(key)?;
-            usage.database_bytes = manager.size(&database).await?;
+            // On the tenant's server.
+            usage.database_bytes = Box::pin(crate::servers::scoped(server, async {
+                AnyDatabaseManager::from_config()?.size(&database).await
+            }))
+            .await??;
             usage.database = Some(database);
         }
         for disk in &self.disks {
@@ -327,25 +335,23 @@ impl TenantUsage {
         for disk in &self.disks {
             laravel::storage::disk(disk)?;
         }
-        let manager = if with_config(|config| config.mode)? == Mode::Database {
-            Some(AnyDatabaseManager::from_config()?)
-        } else {
-            None
-        };
+        let per_tenant = with_config(|config| config.mode)? == Mode::Database;
         let mut targets = Targets::new(&tenants, &self.selection)?;
         let mut measured = Vec::new();
         let mut failed = 0_usize;
         while let Some(chunk) = targets.next_chunk().await? {
             for tenant in chunk {
+                let server = tenant.database_server().filter(|_| per_tenant);
                 let mut usage = Usage {
                     key: tenant.key().to_string(),
+                    server: server.map(str::to_owned),
                     database: None,
                     database_bytes: None,
                     storage: std::collections::BTreeMap::new(),
                     error: None,
                 };
                 if let Err(error) = self
-                    .measure(manager.as_ref(), tenant.key(), &mut usage)
+                    .measure(per_tenant, server, tenant.key(), &mut usage)
                     .await
                 {
                     console.error(format!("{}: failed: {error}", tenant.key()));
@@ -378,8 +384,8 @@ impl TenantUsage {
                     .collect::<Vec<_>>()
                     .join("; ")
             };
-            if manager.is_some() {
-                let rows: Vec<[String; 3]> = measured
+            if per_tenant {
+                let rows: Vec<[String; 4]> = measured
                     .iter()
                     .map(|usage| {
                         let database = match (&usage.error, usage.database_bytes) {
@@ -387,10 +393,11 @@ impl TenantUsage {
                             (None, Some(bytes)) => human_bytes(bytes),
                             (None, None) => "missing".to_owned(),
                         };
-                        [usage.key.clone(), database, files(usage)]
+                        let server = usage.server.as_deref().unwrap_or("default").to_owned();
+                        [usage.key.clone(), server, database, files(usage)]
                     })
                     .collect();
-                console.table(["Tenant", "Database", "Files"], rows);
+                console.table(["Tenant", "Server", "Database", "Files"], rows);
             } else {
                 let rows: Vec<[String; 2]> = measured
                     .iter()

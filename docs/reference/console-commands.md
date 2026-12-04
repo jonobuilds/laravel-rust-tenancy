@@ -6,7 +6,7 @@ The commands need a driver feature (`postgres`, on by default, `mysql` or `sqlit
 |---|---|
 | `tenancy:install [--model=NAME] [--key=COLUMN] [--single-database] [--dry-run] …` | Write `src/tenancy.rs` and the tenants' central migration into a new application. Registered by `install::Installer`, not by `TenancyServiceProvider`. Never overwrites a file. See [Installation](/guide/installation#or-let-tenancy-install-write-the-setup) |
 | `tenants:list [--tenant=KEY] [--json]` | Each tenant's key, connection, [server](/database/database-servers) (`default` or its registered name), database and whether the database exists there; a server that can't be asked is reported for its tenants, and the command exits with 1. In single-database mode, the key and connection only. `--json` prints a JSON array for scripts: see [Output for scripts](#output-for-scripts) |
-| `tenants:usage [--tenant=KEY] [--disk=NAME]... [--json]` | Each tenant's database size (database-per-tenant mode) and, for each disk named, how many files it has there and their size. An unknown disk is refused before any tenant is read. A tenant that can't be measured is reported and the rest go on; exits with 1 if any failed. See [Output for scripts](#output-for-scripts) |
+| `tenants:usage [--tenant=KEY] [--disk=NAME]... [--json]` | Each tenant's database size (database-per-tenant mode), measured on the tenant's [server](/database/database-servers), and, for each disk named, how many files it has there and their size. An unknown disk is refused before any tenant is read. A tenant that can't be measured is reported and the rest go on; exits with 1 if any failed. See [Output for scripts](#output-for-scripts) |
 | `tenants:migrate [--tenant=KEY]` | Run pending tenant migrations, one tenant at a time, and mark each tenant ready when its run finishes. It continues past failures, prints a summary, and exits with 1 if any tenant failed |
 | `tenants:migrate:status [--tenant=KEY]` | Each tenant migration's batch, `Pending`, or on MySQL `Partially applied` |
 | `tenants:mark-ready [--tenant=KEY]` | Give each fully migrated tenant database a `ready` marker, with an identity, after checking every registered tenant migration is recorded as applied; report and skip the rest, for `tenants:migrate`. Run it once after upgrading from 0.1.0-beta.1 or beta.2, and for a database restored from a backup. Exits with 1 if any tenant was skipped |
@@ -71,11 +71,12 @@ Console success and info messages go to standard error, so a script that checks 
 
 ```json
 [
-  {"key": "acme", "database": "tenant_acme", "database_bytes": 7655939,
+  {"key": "acme", "server": null, "database": "tenant_acme", "database_bytes": 7655939,
    "storage": {"local": {"files": 1, "bytes": 52}}, "error": null}
 ]
 ```
 
+- **`server`** is the [registered server](/database/database-servers) the database is measured on, or `null` for the default server and in single-database mode, as for `tenants:list`.
 - **`database_bytes`** is PostgreSQL's `pg_database_size`; on MySQL, the tables' and indexes' sizes as `information_schema.TABLES` estimates them, which the server caches for `information_schema_stats_expiry` (a day by default), so recent writes may not show; on SQLite, the database file and its write-ahead log. `null` when the database doesn't exist, and in single-database mode, where `database` is `null` too.
 - **`storage`** has an entry per `--disk`, counting every file under the tenant's [storage prefix](/features/storage). It reads each file's size, which on a remote disk is a request per file: name only the disks you need. Without `--disk` it's `{}`.
 - **`error`** says why a tenant couldn't be measured; the command then exits with `1`. What was measured before the failure is still in the object.

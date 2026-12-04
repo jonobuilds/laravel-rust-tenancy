@@ -26,6 +26,7 @@ use laravel::db::sqlx::AssertSqlSafe;
 use laravel::event::Event;
 use laravel::testing::MakesConsoleRequests as _;
 use laravel_rust_tenancy::database::TenantDatabaseManager as _;
+use laravel_rust_tenancy::deletion::TenantDeletions;
 use laravel_rust_tenancy::migrations::TenantMigrations;
 use laravel_rust_tenancy::pending::PendingDatabaseDiscarded;
 use laravel_rust_tenancy::provisioning::IfReady;
@@ -41,6 +42,9 @@ const PENDING_PREFIX: &str = "tenancy_test_p_";
 
 /// One test at a time: they share the pool's prefix, and clean up everything under it.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The tenants the scheduled-deletion handler deleted.
+static DELETED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Every `PendingDatabaseDiscarded` seen, as `database|reason`.
 static DISCARDED: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -232,6 +236,8 @@ fn pool_app(label: &str, roles: bool, set: Set) -> Application {
     ]))
     .with_migrations(laravel_rust_tenancy::mysql_users::migrations())
     .with_migrations(laravel_rust_tenancy::pending::migrations())
+    .with_migrations(laravel_rust_tenancy::settings::migrations())
+    .with_migrations(laravel_rust_tenancy::deletion::migrations())
     .with_events(|events, _config| {
         events.listen(async |event: Event<PendingDatabaseDiscarded>| {
             DISCARDED
@@ -242,6 +248,14 @@ fn pool_app(label: &str, roles: bool, set: Set) -> Application {
     })
     .with_services(move |app| {
         app.instance(Tenants::new(Shops));
+        app.instance(TenantDeletions::new(|key: TenantKey| async move {
+            DELETED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(key.to_string());
+            rows().remove(key.as_str());
+            Ok(())
+        }));
         let migrations =
             TenantMigrations::new().add("2026_12_06_000001_notes", tenant_migration!(create_notes));
         app.instance(match set {
@@ -1073,5 +1087,127 @@ async fn with_roles_a_claim_whose_row_changed_makes_no_roles(app: Application) {
         true,
         "with_roles_a_claim_whose_row_changed_makes_no_roles",
     )
+    .await;
+}
+
+fn beta2_app() -> Application {
+    pool_app("beta2", false, Set::Notes)
+}
+
+/// `command --json`: standard output is one JSON array.
+async fn json_array(app: &Application, command: &str) -> Vec<serde_json::Value> {
+    let ran = app.command(&format!("{command} --json")).await;
+    ran.assert_successful();
+    let listed: serde_json::Value = serde_json::from_str(ran.output())
+        .unwrap_or_else(|error| panic!("not JSON ({error}): {:?}", ran.output()));
+    listed.as_array().expect("a JSON array").clone()
+}
+
+/// What 0.2.0-beta.2 added, beside a full pool: `tenants:list` and `tenants:usage` list the
+/// tenant made from a pending database and none of the pool's; its settings work; and scheduled
+/// deletion drops its database and leaves every pending one, and the pool's rows, alone.
+#[laravel::test(app = beta2_app)]
+async fn list_usage_settings_and_scheduled_deletion_leave_the_pool_alone(app: Application) {
+    let Some(url) = url_for(
+        "list_usage_settings_and_scheduled_deletion_leave_the_pool_alone",
+        false,
+    ) else {
+        return;
+    };
+    let key = support::unique_key("tracked_del");
+    let keys = [key.clone()];
+    let (url, key, app) = (&url, &key, &app);
+    with_pool(url, "beta2", app, &keys, || async move {
+        let (code, said) = run(app, "tenants:pending-create --fill").await;
+        assert_eq!(code, 0, "{said}");
+        let report = tenants()
+            .await
+            .provision_from_pending(&shop(key))
+            .await
+            .unwrap();
+        assert!(report.from_pool, "{report}");
+        // The pool full again: two pending databases beside the tenant's.
+        let (code, said) = run(app, "tenants:pending-create --fill").await;
+        assert_eq!(code, 0, "{said}");
+        let pool = pending_on_server(url).await;
+        assert_eq!(pool.len(), 2, "{pool:?}");
+        let database = tenant_database(key);
+
+        // Settings, for the tenant whose database was a pending one.
+        let read = tenancy::run(&shop(key), async {
+            laravel_rust_tenancy::settings::set("plan", "pro")
+                .unwrap()
+                .await
+                .unwrap();
+            laravel_rust_tenancy::settings::get::<String>("plan")
+                .await
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(read.as_deref(), Some("pro"));
+
+        // The tenant, and nothing of the pool's. Other tests' tenants are in the directory too,
+        // without databases; every database listed is a tenant's, none a pending one.
+        let listed = json_array(app, "tenants:list").await;
+        let measured = json_array(app, "tenants:usage").await;
+        let mine = |found: &[serde_json::Value]| {
+            found
+                .iter()
+                .find(|tenant| tenant["key"] == key.as_str())
+                .cloned()
+                .unwrap_or_else(|| panic!("{key} isn't listed: {found:?}"))
+        };
+        let tenant = mine(&listed);
+        assert_eq!(tenant["database"], database.as_str());
+        assert_eq!(tenant["database_exists"], true);
+        let tenant = mine(&measured);
+        assert_eq!(tenant["database"], database.as_str());
+        assert!(
+            tenant["database_bytes"]
+                .as_u64()
+                .is_some_and(|bytes| bytes > 0),
+            "{tenant}"
+        );
+        assert_eq!(listed.len(), measured.len());
+        for tenant in listed.iter().chain(&measured) {
+            let name = tenant["database"].as_str().unwrap();
+            assert!(
+                name.starts_with(TENANT_PREFIX) && !name.starts_with(PENDING_PREFIX),
+                "not a tenant's database: {tenant}"
+            );
+            assert!(!pool.iter().any(|pending| pending == name), "{tenant}");
+        }
+
+        // Scheduled deletion, due at once: the tenant's database goes, the pool stays.
+        DELETED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        let (code, said) = run(app, &format!("tenants:schedule-deletion --tenant={key}")).await;
+        assert_eq!(code, 0, "{said}");
+        let (code, said) = run(app, "tenants:delete-due").await;
+        assert_eq!(code, 0, "{said}");
+        assert_eq!(
+            *DELETED.lock().unwrap_or_else(PoisonError::into_inner),
+            vec![key.clone()]
+        );
+        let (manager, admin) = support::admin_manager(url);
+        assert!(
+            !manager.exists(&database).await.unwrap(),
+            "the tenant's database is left"
+        );
+        if let Some(admin) = admin {
+            admin.close().await;
+        }
+        assert_eq!(pending_on_server(url).await, pool);
+        let states: Vec<String> = pool_rows()
+            .await
+            .into_iter()
+            .map(|(_, state)| state)
+            .collect();
+        assert_eq!(states, ["available", "available"]);
+        assert_eq!(discarded(), Vec::<String>::new());
+    })
     .await;
 }

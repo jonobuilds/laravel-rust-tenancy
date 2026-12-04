@@ -130,4 +130,4 @@ The [pending pool](/database/pending-databases) is on the default server only. `
 | `tenants:server-trust NAME` | Accept the fingerprint the server reports now |
 | `tenants:server-remove NAME` | Remove a server from the registry. Walks every tenant, and refuses while any names the server or any tenant account is recorded on it |
 
-`tenants:list` shows each tenant's server. `tenants:doctor` checks every registered server: the same checks as `tenants:server-check`, then orphans, credentials and leftover accounts on each server.
+`tenants:list` shows each tenant's server and checks its database there, `tenants:usage` measures it there, and [scheduled deletion](/features/scheduled-deletion) deprovisions the tenant there, accounts included. `tenants:doctor` checks every registered server: the same checks as `tenants:server-check`, then orphans, credentials and leftover accounts on each server.
