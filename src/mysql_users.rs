@@ -448,7 +448,7 @@ async fn lock(key: &TenantKey) -> laravel::Result<crate::tenant_lock::CentralLoc
 }
 
 /// At the end of every change, under the lock: the stored credential logs in.
-async fn prove(key: &TenantKey, database: &str) -> laravel::Result<()> {
+pub(crate) async fn prove(key: &TenantKey, database: &str) -> laravel::Result<()> {
     let stored = require(key).await?;
     logs_in(database, &stored.username, &stored.password)
         .await

@@ -187,6 +187,30 @@ impl PostgresDatabaseManager {
             .collect()
     }
 
+    /// Rename `from`, the scratch database `tenants:restore` loaded a backup into, to the tenant
+    /// database `to`. Both must be under the prefix; `from`'s name after it must be one no tenant
+    /// key gives, and `to`'s one a key gives: the only other rename the package makes.
+    pub(crate) async fn rename_restored(&self, from: &str, to: &str) -> laravel::Result<()> {
+        check_database_name(from, Driver::Postgres)?;
+        check_database_name(to, Driver::Postgres)?;
+        super::check_prefix("rename", from, self.prefix.as_deref())?;
+        super::check_prefix("rename into", to, self.prefix.as_deref())?;
+        let skip = self.prefix.as_deref().map_or(0, str::len);
+        if crate::TenantKey::is_valid(&from[skip..]) || !crate::TenantKey::is_valid(&to[skip..]) {
+            return Err(laravel::Error::msg(format!(
+                "refusing to rename `{from}` to `{to}`: only a restore's scratch database is \
+                 renamed to a tenant database"
+            )));
+        }
+        self.admin
+            .query(AssertSqlSafe(format!(
+                "ALTER DATABASE \"{from}\" RENAME TO \"{to}\""
+            )))
+            .unprepared()
+            .await?;
+        Ok(())
+    }
+
     /// Rename the pending database `from` to the tenant database `to`, atomically. Fails with
     /// [`TenancyError::DatabaseExists`] when `to` exists, and as PostgreSQL does when anyone is
     /// connected to `from`.

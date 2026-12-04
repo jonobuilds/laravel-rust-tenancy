@@ -346,7 +346,10 @@ async fn mark_provisioning(connection: &AnyConnection) -> laravel::Result<()> {
 
 /// Write the marker of a database this run created: `provisioning`, with `identity`, the one
 /// already stored for the tenant.
-async fn write_new_marker(connection: &AnyConnection, identity: &str) -> laravel::Result<()> {
+pub(crate) async fn write_new_marker(
+    connection: &AnyConnection,
+    identity: &str,
+) -> laravel::Result<()> {
     create_table(connection).await?;
     let sql = if connection.driver() == Driver::Postgres {
         "INSERT INTO public.tenant_provisioning (id, status, identity) \
@@ -1580,12 +1583,14 @@ pub(crate) async fn deprovision(
 ///   adopts one first);
 /// - an untracked tenant, or an orphan with no row (`stored` is `None`), needs a marker that
 ///   isn't pending: there's no identity to compare.
+///
+/// Returns the identity the marker carries, if any.
 pub(crate) async fn check_owned(
     key: &TenantKey,
     database: &str,
     stored: Option<&StoredIdentity>,
     operation: &str,
-) -> laravel::Result<()> {
+) -> laravel::Result<Option<String>> {
     let connection = crate::connections::pending_connection(database)?;
     let found = Box::pin(marker(&connection)).await;
     connection.close().await;
@@ -1605,7 +1610,7 @@ pub(crate) async fn check_owned(
             Some(StoredIdentity::Untracked) | None => true,
         };
     if owned {
-        return Ok(());
+        return Ok(found.identity);
     }
     Err(TenancyError::DatabaseNotOwned {
         key: key.to_string(),

@@ -625,6 +625,50 @@ fn wrapped_tools_app() -> Application {
     app
 }
 
+fn mysql_routines_app() -> Application {
+    build("myroutines", Set::MysqlDefiners, |config| {
+        config.mysql_tenant_users = driver() == TestDriver::MySql;
+    })
+}
+
+/// The restore tool (`pg_restore` or `mysql`) wrapped in a script that fails at once, loading
+/// nothing, while `fail_restore` exists, and otherwise runs the real tool.
+fn failing_restore_app() -> Application {
+    if let Some(mut tools) = backup_tools() {
+        let dir = failing_restore_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let real = if driver() == TestDriver::Postgres {
+            tools.pg_restore.clone()
+        } else {
+            tools.mysql.clone()
+        };
+        let script = dir.join("restore");
+        let body = format!(
+            "#!/bin/sh\nif [ -e \"{}\" ]; then echo 'the wrapped restore tool failed' >&2; exit 1; fi\nexec \"{}\" \"$@\"\n",
+            dir.join("fail_restore").display(),
+            real.display()
+        );
+        std::fs::write(&script, body).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        if driver() == TestDriver::Postgres {
+            tools.pg_restore = script;
+        } else {
+            tools.mysql = script;
+        }
+        *TOOLS.lock().unwrap_or_else(PoisonError::into_inner) = Some(tools);
+    }
+    let app = build("failing", Set::Notes, |_| {});
+    *TOOLS.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    app
+}
+
+fn failing_restore_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("tenancy_test_r8_failing_{}", std::process::id()))
+}
+
 // Findings --------------------------------------------------------------------------------------
 
 /// R8-1 (MySQL). A tenant provisioned before `mysql_tenant_users` was on, then given its own
@@ -986,7 +1030,6 @@ async fn r8_3_a_claim_that_reports_success_leaves_a_tenant_that_is_served(app: A
 /// create an object with another definer (error 1227): the restore fails with the tenant's
 /// database gone.
 #[laravel::test(app = mysql_users_app)]
-#[ignore = "R8-4: fails on MySQL: restoring a tenant whose migrations made a view or trigger drops its database and fails"]
 async fn r8_4_a_mysql_tenant_with_its_own_account_restores(app: Application) {
     let test = "r8_4";
     if driver() != TestDriver::MySql {
@@ -1034,6 +1077,170 @@ async fn r8_4_a_mysql_tenant_with_its_own_account_restores(app: Application) {
             code == 0 && kept.as_deref() == Ok("kept"),
             "restore exited {code} ({out}); the tenant afterwards: {kept:?}"
         );
+    })
+    .await;
+}
+
+/// R8-4, a stored procedure. With per-tenant users, a tenant whose migrations made a view, a
+/// procedure and a trigger is backed up (as its own account, the procedure's definer, since the
+/// admin account may not read it) and restored, with its objects still its own and working.
+#[laravel::test(app = mysql_routines_app)]
+async fn r8_4_a_mysql_tenant_with_a_stored_procedure_backs_up_and_restores(app: Application) {
+    let test = "r8_4_routines";
+    if driver() != TestDriver::MySql {
+        return skipped(test, "MySQL only");
+    }
+    let Some(url) = support::database_url(test) else {
+        return;
+    };
+    let key = process_key("r84r");
+    let keys = [key.clone()];
+    with_central(&url, None, "myroutines", &app, &keys, || async {
+        tenants().await.provision(&place(&key, None)).await.unwrap();
+        tenancy::run(&placed(&key), async {
+            support::query("INSERT INTO notes (id, body) VALUES (1, 'kept')")
+                .statement()
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "tenancy_test_r8_4r_{}_{key}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (code, out) = run(
+            &app,
+            &format!("tenants:backup --to={} --tenant={key}", dir.display()),
+        )
+        .await;
+        assert_eq!(code, 0, "a tenant with a stored procedure isn't backed up: {out}");
+        let file = dir.join(format!("{key}.sql"));
+        let dump = std::fs::read_to_string(&file).unwrap();
+        assert!(dump.contains("PROCEDURE `notes_touch`"), "the procedure isn't in the dump");
+        let (code, out) = run(
+            &app,
+            &format!(
+                "tenants:restore --tenant={key} --from={} --force",
+                file.display()
+            ),
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(code, 0, "{out}");
+        let tenant = as_tenant_account(&url, &key).await;
+        let body = text(&tenant, "SELECT body FROM notes_v WHERE id = 1").await;
+        let called = try_sql(&tenant, "CALL notes_touch()").await;
+        let own = text(&tenant, "SELECT CURRENT_USER()").await.unwrap();
+        let database = tenant_database(&key);
+        let definers = text(
+            &tenant,
+            &format!(
+                "SELECT GROUP_CONCAT(DISTINCT DEFINER) FROM (\
+                 SELECT DEFINER FROM information_schema.VIEWS WHERE TABLE_SCHEMA = '{database}' \
+                 UNION SELECT DEFINER FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = '{database}' \
+                 UNION SELECT DEFINER FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = '{database}') d"
+            ),
+        )
+        .await;
+        tenant.close().await;
+        assert_eq!(body.as_deref(), Ok("kept"));
+        assert!(called.is_ok(), "{called:?}");
+        assert_eq!(definers, Ok(own), "the restored objects aren't the tenant's own");
+    })
+    .await;
+}
+
+/// R8-4, a failed restore. The restore tool fails, loading nothing. On PostgreSQL the backup is
+/// loaded into a scratch database first, so the tenant's live database is untouched and still
+/// served. MySQL can't rename a database, so it loads in place: the tenant is refused (its
+/// database is marked `provisioning`), and running the restore again finishes it. SQLite copies
+/// the file itself.
+#[laravel::test(app = failing_restore_app)]
+async fn r8_4_a_failed_restore_leaves_the_live_database_or_is_finished_by_running_it_again(
+    app: Application,
+) {
+    let test = "r8_4_failed";
+    if driver() == TestDriver::Sqlite {
+        return skipped(test, "SQLite copies the file itself");
+    }
+    let Some(url) = support::database_url(test) else {
+        return;
+    };
+    let key = process_key("r84f");
+    let keys = [key.clone()];
+    with_central(&url, None, "failing", &app, &keys, || async {
+        let body = || async {
+            tenancy::run(&placed(&key), async {
+                support::scalar("SELECT body FROM notes WHERE id = 1").await
+            })
+            .await
+            .map_err(|error| error.to_string())
+        };
+        tenants().await.provision(&place(&key, None)).await.unwrap();
+        tenancy::run(&placed(&key), async {
+            support::query("INSERT INTO notes (id, body) VALUES (1, 'backed up')")
+                .statement()
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("tenancy_test_r8_4f_{}_{key}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (code, out) = run(
+            &app,
+            &format!("tenants:backup --to={} --tenant={key}", dir.display()),
+        )
+        .await;
+        assert_eq!(code, 0, "{out}");
+        tenancy::run(&placed(&key), async {
+            support::query("UPDATE notes SET body = 'current' WHERE id = 1")
+                .statement()
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+        let file = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.extension().is_some_and(|ext| ext != "manifest"))
+            .expect("the backup file");
+        let restore = format!(
+            "tenants:restore --tenant={key} --from={} --force",
+            file.display()
+        );
+        let flag = failing_restore_dir().join("fail_restore");
+        std::fs::write(&flag, b"").unwrap();
+        let (failed, failed_out) = run(&app, &restore).await;
+        let _ = std::fs::remove_file(&flag);
+        let after_failure = body().await;
+        let (code, out) = run(&app, &restore).await;
+        let after_retry = body().await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_ne!(
+            failed, 0,
+            "the restore succeeded with a failing tool: {failed_out}"
+        );
+        if driver() == TestDriver::Postgres {
+            assert_eq!(
+                after_failure.as_deref(),
+                Ok("current"),
+                "a failed restore changed the live database: {failed_out}"
+            );
+        } else {
+            assert!(
+                after_failure.is_err(),
+                "a half-restored tenant is served: {after_failure:?}"
+            );
+            assert!(failed_out.contains("Run the restore again"), "{failed_out}");
+        }
+        assert_eq!(code, 0, "the second run didn't finish the restore: {out}");
+        assert_eq!(after_retry.as_deref(), Ok("backed up"));
     })
     .await;
 }
@@ -1200,7 +1407,6 @@ async fn r8_7_a_panicking_listener_does_not_leave_a_deletion_half_done(app: Appl
 /// umask and narrows it to `0600` only once the dump is complete. In a directory that already
 /// existed, which is used as it is, the tenant's data is readable by others while it's written.
 #[laravel::test(app = wrapped_tools_app)]
-#[ignore = "R8-8: fails on PostgreSQL and MySQL: the dump is world-readable while it is being written"]
 async fn r8_8_a_dump_is_never_readable_by_others(app: Application) {
     let test = "r8_8";
     if driver() == TestDriver::Sqlite {
@@ -1248,7 +1454,6 @@ async fn r8_8_a_dump_is_never_readable_by_others(app: Application) {
 /// the live database is dropped, the old one loaded, and only then is its identity found not to
 /// be the tenant's. The command fails with the tenant's current data gone.
 #[laravel::test(app = plain_app)]
-#[ignore = "R8-9: fails on every driver: a backup with a superseded identity is refused only after the live database is dropped"]
 async fn r8_9_a_backup_that_cannot_be_served_is_refused_before_the_drop(app: Application) {
     let test = "r8_9";
     let Some(url) = support::database_url(test) else {
