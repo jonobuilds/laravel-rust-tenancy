@@ -1,0 +1,16 @@
+name: Feature request
+description: Something the package should do that it doesn't.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What you're trying to do, and why the package makes it hard today.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What you'd like
+      description: How you'd want it to work, if you have an idea. Check the [roadmap](https://jonobuilds.github.io/laravel-rust-tenancy/project/roadmap) first.

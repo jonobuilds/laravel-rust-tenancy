@@ -1,0 +1,55 @@
+name: Bug report
+description: Something doesn't work as the documentation says.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        If one tenant can reach another's data, don't report it here: [report it privately](https://github.com/jonobuilds/laravel-rust-tenancy/security/advisories/new).
+  - type: input
+    id: version
+    attributes:
+      label: laravel-rust-tenancy version
+      placeholder: 0.2.0-beta.3
+    validations:
+      required: true
+  - type: input
+    id: framework
+    attributes:
+      label: laravel-rust version
+      placeholder: 0.2.0
+    validations:
+      required: true
+  - type: dropdown
+    id: driver
+    attributes:
+      label: Database
+      options:
+        - PostgreSQL
+        - MySQL
+        - SQLite
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Mode
+      options:
+        - Database per tenant
+        - Single database
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead. Include any error message in full.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: The smallest code or commands that show it.
+    validations:
+      required: true
