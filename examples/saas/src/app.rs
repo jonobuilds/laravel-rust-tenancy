@@ -36,6 +36,12 @@ pub fn configure() -> ApplicationBuilder {
         .with_migrations(laravel_rust_tenancy::settings::migrations())
         // The package's central `tenant_deletions` table: teams scheduled for deletion.
         .with_migrations(laravel_rust_tenancy::deletion::migrations())
+        // The package's central tables: the lock table (with tenant database accounts' table),
+        // the pending databases' table, for `TENANCY_PENDING_POOL_SIZE`, and the registry of
+        // database servers a team may be placed on (`tenants:server-add`).
+        .with_migrations(laravel_rust_tenancy::mysql_users::migrations())
+        .with_migrations(laravel_rust_tenancy::pending::migrations())
+        .with_migrations(laravel_rust_tenancy::servers::migrations())
         .with_config(|config, env| {
             // `postgres` is the connection DATABASE_URL defines: the central database.
             let central = config.database.default.clone();
@@ -68,6 +74,12 @@ pub fn configure() -> ApplicationBuilder {
             tenancy.database_prefix = env
                 .get("TENANCY_DATABASE_PREFIX")
                 .unwrap_or_else(|| "example_tenant_".into());
+            // Databases made and migrated ahead of time, so a signup gets one by a rename
+            // (PostgreSQL and SQLite). 0, the default, turns it off: signups create theirs.
+            tenancy.pending_pool_size = env.get("TENANCY_PENDING_POOL_SIZE").unwrap_or(0);
+            tenancy.pending_database_prefix = env
+                .get("TENANCY_PENDING_DATABASE_PREFIX")
+                .unwrap_or_else(|| "example_pending_".into());
 
             if let Some(proxies) = env.get::<String>("TRUSTED_PROXIES") {
                 config.set(TrustedProxies(
@@ -111,6 +123,8 @@ pub fn configure() -> ApplicationBuilder {
             }));
         })
         .with_schedule(|schedule, _config| {
+            // Keeps the pending pool full; with the pool off it has nothing to do.
+            laravel_rust_tenancy::pending::schedule_top_up(schedule);
             // Every team's project count each morning, run as each team by `tenants:run`.
             schedule
                 .command("tenants:run projects:count")

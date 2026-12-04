@@ -137,10 +137,16 @@ macro_rules! not_extension_member {
 
 /// Whether tenants get their own PostgreSQL roles: the switch is on, in database-per-tenant
 /// mode, and tenants are on PostgreSQL.
+///
+/// On a [registered server](crate::servers), whatever the setting: tenants there have accounts
+/// of their own unless the server was registered without them.
 pub(crate) fn enabled(config: &TenancyConfig) -> bool {
-    config.tenant_database_users
-        && config.mode == crate::Mode::Database
-        && crate::driver::tenant_driver(config).is_ok_and(|driver| driver == Driver::Postgres)
+    let postgres = config.mode == crate::Mode::Database
+        && crate::driver::tenant_driver(config).is_ok_and(|driver| driver == Driver::Postgres);
+    match crate::servers::current() {
+        Some(server) => postgres && server.tenant_accounts(),
+        None => postgres && config.tenant_database_users,
+    }
 }
 
 fn refusal(reason: impl Into<String>) -> laravel::Error {
@@ -261,7 +267,7 @@ fn group_and_sibling(login: &str) -> laravel::Result<(String, String)> {
 async fn row(key: &TenantKey) -> laravel::Result<Option<(String, String)>> {
     let row = central()?
         .query(
-            "SELECT tenant_key, username, password FROM tenant_database_users \
+            "SELECT tenant_key, username, password, server FROM tenant_database_users \
              WHERE tenant_key = $1",
         )
         .bind(key.as_str())
@@ -275,6 +281,7 @@ async fn row(key: &TenantKey) -> laravel::Result<Option<(String, String)>> {
             "the credentials row found for tenant `{key}` has another key"
         )));
     }
+    crate::servers::check_account_server(key, row.try_get::<Option<String>>("server")?.as_deref())?;
     Ok(Some((
         checked_role(row.try_get("username")?)?,
         row.try_get("password")?,
@@ -306,13 +313,19 @@ pub(crate) async fn require(key: &TenantKey) -> laravel::Result<Credentials> {
 
 /// Every credentials row's tenant key and login role, for `tenants:doctor`.
 pub(crate) async fn listed() -> laravel::Result<Vec<(String, String)>> {
+    // The current server's accounts only.
     let rows = central()?
-        .query("SELECT tenant_key, username FROM tenant_database_users ORDER BY tenant_key")
+        .query("SELECT tenant_key, username, server FROM tenant_database_users ORDER BY tenant_key")
         .select()
         .await?;
-    rows.iter()
-        .map(|row| Ok((row.try_get("tenant_key")?, row.try_get("username")?)))
-        .collect()
+    let server = crate::servers::current_name();
+    let mut listed = Vec::new();
+    for row in &rows {
+        if row.try_get::<Option<String>>("server")? == server {
+            listed.push((row.try_get("tenant_key")?, row.try_get("username")?));
+        }
+    }
+    Ok(listed)
 }
 
 /// A random password: letters and digits only, so `SASLprep` leaves it unchanged and the
@@ -385,8 +398,13 @@ struct Admin(laravel::db::sqlx::PgConnection);
 impl Admin {
     /// On the template connection, for statements about roles and databases.
     async fn open() -> laravel::Result<Self> {
-        let template = with_config(|config| config.template_connection.clone())?;
-        let connection = laravel::db::connection(&template)?.outside_transaction();
+        // On a registered server, its admin account; otherwise the template's role.
+        let connection = if let Some(admin) = crate::servers::admin_connection()? {
+            admin
+        } else {
+            let template = with_config(|config| config.template_connection.clone())?;
+            laravel::db::connection(&template)?.outside_transaction()
+        };
         let typed = connection.typed::<laravel::db::sqlx::Postgres>()?;
         Ok(Self(typed.acquire().await?.detach()))
     }
@@ -563,6 +581,31 @@ impl Admin {
         .await
     }
 
+    /// The routines the admin account `user` owns in any schema whose access list is unset
+    /// (so `PUBLIC` may execute them) or names `PUBLIC` for `EXECUTE`, with their argument types.
+    /// Left out: an extension's (its objects are its own business), and PostgreSQL's own. When
+    /// the admin account is the bootstrap superuser it owns every built-in routine, and taking
+    /// `EXECUTE` on those from `PUBLIC` would break every other role in the database: they are
+    /// the ones `initdb` made (an OID below `FirstNormalObjectId`, 16384) and those in
+    /// `pg_catalog`, the other `pg_` schemas and `information_schema`.
+    async fn public_routine_names(&mut self, user: &str) -> laravel::Result<Vec<String>> {
+        self.texts(
+            concat!(
+                "SELECT p.oid::regprocedure::text FROM pg_catalog.pg_proc p \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+                 WHERE p.proowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1) \
+                 AND p.oid >= 16384 \
+                 AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema' \
+                 AND (p.proacl IS NULL OR EXISTS (SELECT 1 FROM aclexplode(p.proacl) a \
+                 WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE')) AND ",
+                not_extension_member!("pg_catalog.pg_proc", "p.oid"),
+                " ORDER BY 1"
+            ),
+            user,
+        )
+        .await
+    }
+
     /// Fail unless the admin account owns `database`: it grants and revokes on it.
     async fn require_owner(&mut self, database: &str) -> laravel::Result<()> {
         let found = self
@@ -680,6 +723,9 @@ impl Admin {
         _sequences: bool,
         _user: &str,
     ) -> Ready<laravel::Result<Vec<String>>> {
+        ready(Ok(Vec::new()))
+    }
+    fn public_routine_names(&mut self, _user: &str) -> Ready<laravel::Result<Vec<String>>> {
         ready(Ok(Vec::new()))
     }
     fn routine_names(&mut self, _user: &str) -> Ready<laravel::Result<Vec<String>>> {
@@ -830,6 +876,82 @@ pub(crate) async fn create(key: &TenantKey, database: &str) -> laravel::Result<b
     made
 }
 
+/// [`create`] for a caller that already holds `key`'s lock (`roles:{key}`): a pending
+/// database's claim, which creates the tenant's roles inside its own hold of the lock.
+pub(crate) async fn create_holding(key: &TenantKey, database: &str) -> laravel::Result<bool> {
+    let config = with_config(Clone::clone)?;
+    check_settings(&config)?;
+    crate::database::check_database_name(database, Driver::Postgres)?;
+    create_locked(key, database, &config).await
+}
+
+/// The tenant's lock, `roles:{key}`, for a pending database's claim: held across choosing the
+/// database, renaming it and creating the tenant's roles.
+pub(crate) async fn claim_lock(key: &TenantKey) -> laravel::Result<CentralLock> {
+    lock(key).await
+}
+
+/// A database just made, with no tenant role granted it yet: nothing for `PUBLIC` on it,
+/// `CONNECT` and `TEMPORARY` included. A pending database (see [`pending`](crate::pending)),
+/// whose roles are made at claim, or one `tenants:restore` is about to load, granted to the
+/// tenant's roles once it's loaded and checked.
+pub(crate) async fn close_database(database: &str) -> laravel::Result<()> {
+    crate::database::check_database_name(database, Driver::Postgres)?;
+    let mut admin = Admin::open().await?;
+    let closed = async {
+        admin.require_owner(database).await?;
+        admin
+            .run(format!("REVOKE ALL ON DATABASE \"{database}\" FROM PUBLIC"))
+            .await
+    }
+    .await;
+    admin.close().await;
+    closed
+}
+
+/// After a pending database's migrations: what a grant run does before granting anything, with
+/// no tenant role yet. `PUBLIC` loses `CREATE` on `public` and `EXECUTE` on the admin account's
+/// routines, now and by default; then it fails, naming them, on an unpinned `SECURITY DEFINER`
+/// routine or an object another role owns, as a grant run would. The claim's grant run checks
+/// all of it again.
+pub(crate) async fn check_pending(database: &str) -> laravel::Result<()> {
+    let mut admin = Admin::in_database(database).await?;
+    let checked = async {
+        admin.require_owner(database).await?;
+        let user = current_user(&mut admin).await?;
+        let mut sql = "REVOKE CREATE ON SCHEMA public FROM PUBLIC; \
+                       ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON ROUTINES FROM PUBLIC"
+            .to_owned();
+        let mut routines = admin.public_routine_names(&user).await?;
+        routines.extend(admin.routine_names(&user).await?);
+        routines.sort();
+        routines.dedup();
+        for chunk in routines.chunks(500) {
+            let _ = write!(
+                sql,
+                "; REVOKE EXECUTE ON ROUTINE {} FROM PUBLIC",
+                chunk.join(", ")
+            );
+        }
+        admin.run(sql).await?;
+        let unpinned = unpinned_definers(&mut admin).await?;
+        if !unpinned.is_empty() {
+            return Err(refusal(format!(
+                "the pending database {database} has SECURITY DEFINER routines owned by the \
+                 admin account `{user}` whose search_path doesn't end with pg_temp as a schema \
+                 of its own: {}. Pin each in the tenant migration that makes it (`ALTER ROUTINE \
+                 … SET search_path = public, pg_temp`); no pending database is made until then",
+                unpinned.join(", ")
+            )));
+        }
+        let pending = TenantKey::parse("pending").map_err(|_| refusal("a key"))?;
+        refuse_foreign_objects(&mut admin, &pending, &user).await
+    }
+    .await;
+    admin.close().await;
+    checked
+}
+
 async fn create_locked(
     key: &TenantKey,
     database: &str,
@@ -907,12 +1029,13 @@ async fn store_new(key: &TenantKey, login: &str, password: &str) -> laravel::Res
     let encrypted = laravel::crypt::encrypt_string(password)?;
     central()?
         .query(
-            "INSERT INTO tenant_database_users (tenant_key, username, password, created_at) \
-             VALUES ($1, $2, $3, CURRENT_TIMESTAMP)",
+            "INSERT INTO tenant_database_users (tenant_key, username, password, server, \
+             created_at) VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP)",
         )
         .bind(key.as_str())
         .bind(login.to_owned())
         .bind(encrypted)
+        .bind(crate::servers::current_name())
         .statement()
         .await?;
     Ok(())
@@ -1025,16 +1148,42 @@ async fn unpinned_definers(admin: &mut Admin) -> laravel::Result<Vec<String>> {
         .collect())
 }
 
-/// What every sweep does first, and what a failed migration run does: no routine is executable
-/// by `PUBLIC`, now or by default, the group gets no routine by default, and no unpinned
-/// `SECURITY DEFINER` routine is executable by the group. Committed on its own, before anything
-/// is checked. Returns the unpinned routines.
-async fn deny_routines(admin: &mut Admin, group: &str, user: &str) -> laravel::Result<Vec<String>> {
+/// What every sweep does first, and what a failed migration run does: no tenant role holds
+/// `TEMPORARY` on `database`, no routine is executable by `PUBLIC`, now or by default, the
+/// group gets no routine by default, and no unpinned `SECURITY DEFINER` routine is executable
+/// by the group. Committed on its own, before anything is checked, so a run that fails or
+/// refuses the tenant leaves all of it done. Returns the unpinned routines.
+async fn deny_routines(
+    admin: &mut Admin,
+    database: &str,
+    group: &str,
+    user: &str,
+) -> laravel::Result<Vec<String>> {
     let unpinned = unpinned_definers(admin).await?;
+    let (first, second) = (format!("{group}_1"), format!("{group}_2"));
+    let roles = admin.existing(&[group, &first, &second]).await?;
     let mut sql = format!(
         "ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON ROUTINES FROM PUBLIC; \
          ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON ROUTINES FROM \"{group}\""
     );
+    if !roles.is_empty() {
+        let roles: Vec<&str> = roles.iter().map(String::as_str).collect();
+        let _ = write!(
+            sql,
+            "; REVOKE TEMPORARY ON DATABASE \"{database}\" FROM {}",
+            quoted(&roles)
+        );
+    }
+    // The admin account's routines anywhere whose access list is unset (the implicit grant to
+    // `PUBLIC`) or grants `PUBLIC` EXECUTE: one a superuser handed it with `ALTER FUNCTION …
+    // OWNER TO`, in a schema the sweep doesn't grant in, is covered too.
+    for chunk in admin.public_routine_names(user).await?.chunks(500) {
+        let _ = write!(
+            sql,
+            "; REVOKE EXECUTE ON ROUTINE {} FROM PUBLIC",
+            chunk.join(", ")
+        );
+    }
     for chunk in admin.routine_names(user).await?.chunks(500) {
         let _ = write!(
             sql,
@@ -1064,7 +1213,7 @@ pub(crate) async fn deny_after_failure(key: &TenantKey, database: &str) -> larav
     let mut admin = Admin::in_database(database).await?;
     let denied = async {
         let user = current_user(&mut admin).await?;
-        deny_routines(&mut admin, &group, &user).await
+        deny_routines(&mut admin, database, &group, &user).await
     }
     .await;
     admin.close().await;
@@ -1081,7 +1230,7 @@ async fn grant_in(key: &TenantKey, database: &str, group: &str) -> laravel::Resu
     let granted = async {
         admin.require_owner(database).await?;
         let user = current_user(&mut admin).await?;
-        let unpinned = deny_routines(&mut admin, group, &user).await?;
+        let unpinned = deny_routines(&mut admin, database, group, &user).await?;
         refuse_unpinned_definers(key, group, &user, &unpinned)?;
         refuse_foreign_objects(&mut admin, key, &user).await?;
         // The schemas the admin account owns, and `public` (owned by `pg_database_owner`).
@@ -1102,17 +1251,6 @@ async fn grant_in(key: &TenantKey, database: &str, group: &str) -> laravel::Resu
              ALTER DEFAULT PRIVILEGES GRANT USAGE, SELECT ON SEQUENCES TO \"{group}\"; {}",
             database_grants(database, group)
         );
-        let logins = admin
-            .existing(&[&format!("{group}_1"), &format!("{group}_2")])
-            .await?;
-        if !logins.is_empty() {
-            let logins: Vec<&str> = logins.iter().map(String::as_str).collect();
-            let _ = write!(
-                sql,
-                "; REVOKE TEMPORARY ON DATABASE \"{database}\" FROM {}",
-                quoted(&logins)
-            );
-        }
         for schema in &schemas {
             let _ = write!(sql, "; GRANT USAGE ON SCHEMA {schema} TO \"{group}\"");
         }
@@ -1436,7 +1574,57 @@ pub(crate) async fn before_drop(key: &TenantKey) -> laravel::Result<Option<Dropp
     }
 }
 
+/// Before `tenants:restore` drops `key`'s database to load a backup: [`before_drop`], so the
+/// tenant's lock is held until [`Dropping::after_restore`] and the forced drop can end its login
+/// roles' sessions. `None` when it has no roles.
+pub(crate) async fn before_restore(key: &TenantKey) -> laravel::Result<Option<Dropping>> {
+    before_drop(key).await
+}
+
+/// After `tenants:restore` loaded a backup into `database` for a tenant that had no roles: make
+/// them, then grant on what the backup brought in, as `tenants:db-users` does.
+pub(crate) async fn restored_without_roles(key: &TenantKey, database: &str) -> laravel::Result<()> {
+    create(key, database).await?;
+    let lock = lock(key).await?;
+    let granted = async {
+        restore_locked(key, database).await?;
+        grant(key, database).await
+    }
+    .await;
+    lock.release().await;
+    granted
+}
+
 impl Dropping {
+    /// After `tenants:restore` loaded `database` (`loaded`) or failed to: revoke the membership
+    /// [`before_restore`] granted, then, when it loaded, make any missing role again and run a
+    /// grant run on whatever the backup brought in: `EXECUTE` taken from `PUBLIC` and the group
+    /// on every routine first, then a refusal, granting nothing, for an unpinned
+    /// `SECURITY DEFINER` routine or an object another role owns, and the grants. All under the
+    /// tenant's lock, which it then releases. Until the grant run succeeds the database stays
+    /// closed to the tenant's roles ([`close_database`]).
+    pub(crate) async fn after_restore(
+        mut self,
+        database: &str,
+        loaded: bool,
+    ) -> laravel::Result<()> {
+        let names: Vec<&str> = self.logins.iter().map(String::as_str).collect();
+        let revoked = self.admin.disinherit(&names).await;
+        self.admin.close().await;
+        let granted = if loaded && revoked.is_ok() {
+            async {
+                restore_locked(&self.key, database).await?;
+                grant_in(&self.key, database, &self.group).await
+            }
+            .await
+        } else {
+            Ok(())
+        };
+        self.lock.release().await;
+        revoked?;
+        granted
+    }
+
     /// After the drop: when the database went, drop the roles, forget the credentials and the
     /// tenant's lock row; otherwise revoke the membership [`before_drop`] granted. Releases the
     /// lock.
@@ -1660,10 +1848,25 @@ pub(crate) async fn rotate(key: &TenantKey, repair: bool) -> laravel::Result<Str
     let lock = lock(key).await?;
     let rotated = rotate_locked(key, &database, repair).await;
     lock.release().await;
-    rotated
+    let (report, account, repaired) = rotated?;
+    // After the lock is released, and never failing the rotation: see `lifecycle`.
+    crate::lifecycle::announce(crate::lifecycle::DatabaseAccountRotated {
+        tenant: key.to_string(),
+        account,
+        server: crate::servers::current_name(),
+        repaired,
+    })
+    .await;
+    Ok(report)
 }
 
-async fn rotate_locked(key: &TenantKey, database: &str, repair: bool) -> laravel::Result<String> {
+/// [`rotate`] under the lock: what it did, the login role the tenant now connects as, and
+/// whether it was a repair.
+async fn rotate_locked(
+    key: &TenantKey,
+    database: &str,
+    repair: bool,
+) -> laravel::Result<(String, String, bool)> {
     let (active, idle, group, repairing) = rotation_checks(key, database, repair).await?;
     // The large objects first, while nothing has changed: if they can't all be moved, the
     // tenant stays on `active`, which still owns the rest.
@@ -1749,7 +1952,7 @@ async fn rotate_locked(key: &TenantKey, database: &str, repair: bool) -> laravel
     .await;
     admin.close().await;
     finished?;
-    Ok(if repairing {
+    let report = if repairing {
         format!(
             "repaired: its stored password didn't log in as `{active}`, so connections now log \
              in as `{idle}` with a new one, `{active}`'s password was discarded and its \
@@ -1761,7 +1964,8 @@ async fn rotate_locked(key: &TenantKey, database: &str, repair: bool) -> laravel
             "rotated its password: connections now log in as `{idle}`; `{active}` keeps \
              working until --discard-old"
         )
-    })
+    };
+    Ok((report, idle, repairing))
 }
 
 /// What [`rotate_locked`] checks before changing anything: the tenant's stored login role, its

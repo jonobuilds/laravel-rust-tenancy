@@ -4,13 +4,27 @@ What's planned, and the [known limits](/project/known-limits) each step closes. 
 
 ## Next feature release
 
+Done on the next release's branch (the follow-ups to the seventh review's verification, each with a test in `tests/review7_followups.rs`):
+
+- **Done: `TEMPORARY` revoked on every path.** A migration run that fails, and one that refuses a tenant for an unpinned `SECURITY DEFINER` routine, revoke `TEMPORARY` from the tenant's group and login roles first, as a successful run does.
+- **Done: routines whose access list is unset.** Every grant run takes `EXECUTE` from `PUBLIC` on each routine the admin account owns whose access list is unset or grants `PUBLIC`, in any schema, so a routine a superuser hands the admin account is covered. PostgreSQL's built-in routines and extensions' are left alone.
+- **Done (it already held): a routine that loses its pin loses the tenant's grant.** `tenants:migrate` runs the check with nothing pending too; the test shows the run fails naming the routine and the tenant's `EXECUTE` is gone.
+
+Also done on the next release's branch:
+
+- **Done: pending tenant databases.** Databases made and migrated ahead of time, claimed by a rename, on PostgreSQL and SQLite. See [Pending databases](/database/pending-databases).
+- **Done: a tenant on its own database server.** `Tenant::database_server` names a server in a central registry, with an admin account per server, an account per tenant, TLS off loopback and a checked fingerprint, on PostgreSQL and MySQL. See [Database servers](/database/database-servers).
+- **Done: `tenants:restore` with per-tenant accounts and on registered servers.** The restored database is granted to the tenant's own MySQL user or PostgreSQL roles under the tenant's lock, after a grant run's checks. See [Backing up and restoring tenants](/features/backups#per-tenant-accounts).
+- **Done: lifecycle events.** `TenantProvisioned`, `TenantDeprovisioned`, maintenance and `DatabaseAccountRotated`, dispatched centrally once the operation's locks are released. See [Lifecycle events](/features/lifecycle-events).
+
+Still open:
+
 - **Large objects made before the switch to a role per tenant**: `tenants:db-users` gives the admin account's large objects in a tenant's database to the tenant's group, and `tenants:doctor` reports any left (V7-5).
 - **Bounded per-tenant lock connections**: lock connections drawn from a pool of their own with a configurable size, so a burst of account changes can't exhaust the server's connections (V7-6).
 - **An expired PostgreSQL password named as such**: `tenants:doctor` and `--rotate` read `VALID UNTIL` and say a password has expired, instead of treating it as one the tenant changed.
 
-- **`tenants:restore` with per-tenant accounts**: grant the restored database to the tenant's own MySQL user or PostgreSQL roles under the tenant's lock, as `tenants:db-users` does, so a restore no longer needs `tenant_database_users` off.
-- **A compare-and-set identity store**: provisioning stores a new identity on the row only if the row still holds what the run read, so two runs for one tenant can't leave it refused by its own identity (V5-1). See [Two runs for one tenant at once](/database/creating-and-removing-tenants#two-runs-for-one-tenant-at-once).
-- **Accept the new SQLite URL options in the template check**: `journal_mode`, `synchronous` and `busy_timeout`, which `laravel-rust` applies since 0.1.5 and which don't change where a connection goes. The check refuses them today, so a template that sets one doesn't boot (see [SQLite](/database/sqlite)).
+- **Moving a tenant between servers**: a command that copies a tenant's database to another registered server while it's down, then switches it. Refused today (see [Database servers](/database/database-servers#moving-a-tenant-between-servers)).
+- **Pending pools on registered servers**: the pool is on the default server only.
 
 ## Later: isolation the database enforces
 

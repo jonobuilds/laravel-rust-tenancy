@@ -12,6 +12,9 @@ pub struct Team {
     /// The identity of the team's database, stored when it's provisioned. A request is served
     /// only a database whose marker carries this identity.
     pub database_identity: Option<String>,
+    /// The registered database server the team's database is on (`tenants:server-add`), or
+    /// `None` for the default server.
+    pub database_server: Option<String>,
 }
 
 impl Tenant for Team {
@@ -21,6 +24,10 @@ impl Tenant for Team {
 
     fn database_identity(&self) -> StoredIdentity {
         StoredIdentity::from_column(self.database_identity.clone())
+    }
+
+    fn database_server(&self) -> Option<String> {
+        self.database_server.clone()
     }
 }
 

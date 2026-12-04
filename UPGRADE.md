@@ -4,6 +4,7 @@
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.2.0-beta.3 | `=0.2.0` |
 | 0.2.0-beta.2 | `=0.2.0` |
 | 0.2.0-beta.1 | `=0.2.0` |
 | 0.1.0-beta.10 | `=0.1.6` (last release for 0.1) |
@@ -16,6 +17,43 @@
 | 0.1.0-beta.3 | `=0.1.4` |
 | 0.1.0-beta.2 | `=0.1.4` |
 | 0.1.0-beta.1 | `=0.1.4` |
+
+## Upgrading to 0.2.0-beta.3
+
+It still pins `laravel-rust` `=0.2.0`:
+
+```toml
+laravel-rust-tenancy = "0.2.0-beta.3"
+```
+
+Nothing you already use needs changing except as below. What to check first: **run `migrate`** if you use per-tenant database accounts (it's required, see below), and update a hand-written finder's `store_database_identity`.
+
+- **Breaking, for a finder that implements `store_database_identity` by hand.** The method is now a compare-and-set, and its signature changed, so your implementation stops compiling until you update it:
+
+  ```rust ignore
+  // Before
+  async fn store_database_identity(&self, key: &TenantKey, identity: Option<String>)
+      -> laravel::Result<()>;
+  // After
+  async fn store_database_identity(&self, key: &TenantKey, expected: Option<&str>, identity: Option<String>)
+      -> laravel::Result<IdentityWrite>;
+  ```
+
+  Add `AND identity = $expected` (or `AND identity IS NULL` for `None`) to your `UPDATE`, comparing bytes (`COLLATE "C"` on PostgreSQL, `CAST(… AS BINARY)` on MySQL), and return `IdentityWrite::from_rows(affected)`. The Database identity page has a complete example. `tenant_finder!(.., identity = column)` and the built-in model need no change.
+- An SQLite template URL may now set `journal_mode=wal`, `synchronous` and `busy_timeout`; tenant connections take the last two. Any other `journal_mode` is refused at boot, as tenant files are in WAL mode. A template that boots today needs no change.
+- Provisioning, and a claim from the pending pool, can now fail with `TenancyError::IdentityConflict` (`409`) when another run for the same tenant stored its identity first, or the row doesn't hold what the run stored. It leaves nothing of its own behind (a database it had created is dropped again); retry, or treat it as "already being set up".
+
+- **Pending databases are off** until `pending_pool_size` is above `0`; nothing changes without it. To use them, see the Pending databases page (`docs/database/pending-databases.md`): register `pending::migrations()` (and `mysql_users::migrations()`, whose lock table they use on a PostgreSQL or MySQL central database), run `migrate`, schedule `pending::schedule_top_up`, and call `Tenants::provision_from_pending` for new tenants. Pick a `pending_database_prefix` that neither starts with your `database_prefix` nor is started by it: the default `"pending_"` suits the default `"tenant_"`, but a `database_prefix` of `"p"` or `"pending_tenant_"` needs another.
+- **Take new backups after upgrading.** `tenants:restore` now refuses a backup whose manifest doesn't record the tenant's current database identity, for a tenant that stores one; manifests `tenants:backup` made before this release record none. A tenant whose application doesn't track identities is checked by server only, so its old backups still restore.
+- **MySQL with per-tenant users: run `tenants:db-users` after upgrading** (R8-1). For a tenant adopted by `tenants:db-users` in an earlier release, it makes each view, routine, trigger and event its migrations made with the admin account as definer again with the tenant's own account as definer. `tenants:db-users --dry-run` names them first, and `tenants:doctor` lists any that remain. A server with binary logging on needs `log_bin_trust_function_creators` for this, as it did for your migrations. Tenants provisioned with the setting on need nothing.
+- **Run `migrate` before deploying if you use `tenant_database_users` or `mysql_tenant_users`: it's required.** `mysql_users::migrations()` adds a `server` column to `tenant_database_users`, and the new code reads it. Until the migration has run, every tenant with a per-tenant account is refused (its requests fail, as at a fresh install without the lock table), and no tenant's database or account is made or dropped; the error, and `tenants:doctor`, say to run `migrate`. Nothing is changed or lost meanwhile. Existing rows get `NULL`, the default server, which is where their accounts are.
+- **Database servers are unused** until you register one; nothing changes without it. To place tenants on other servers, see the Database servers page (`docs/database/database-servers.md`): register `servers::migrations()`, run `migrate`, add each server with `tenants:server-add`, and return its name from `Tenant::database_server`.
+- `Tenant` has a new method, `database_server`, with a default that returns `None`, so existing implementations compile unchanged. `TenantEntry` has a matching `database_server()` accessor.
+- `tenants:list` and `tenants:usage` have a new column, `Server`, and their `--json` output a new field, `server` (`null` for the default server); `tenants:list --json` also has `error`. `tenants:list` now lists every tenant when a server can't be asked, reporting it for that server's tenants and exiting with `1`; in 0.2.0-beta.2 the first failure stopped it.
+- **Lifecycle events** (`lifecycle` module) are dispatched whether or not you listen; with no listeners nothing changes. If you dispatched your own event after `Tenants::provision` or `maintenance::down`, you can listen for the package's instead. A listener's error is reported, never returned, so it can't fail the operation. `TenancyError` gains `StaleLifecycleEvent` (`409`); the enum is `#[non_exhaustive]`, so a `match` with a wildcard arm keeps compiling.
+- **`tenants:restore` no longer refuses with `tenant_database_users` on**, or for a tenant on a registered server: it grants the restored database to the tenant's own account under its lock. On PostgreSQL a backup holding an unpinned `SECURITY DEFINER` routine is loaded but left closed to the tenant, as a migration run would refuse it. It's still experimental.
+- `ProvisionReport` has a new field, `from_pool`. It's `#[non_exhaustive]`, so nothing that reads it breaks.
+- **PostgreSQL with `tenant_database_users` on:** the next grant run (`tenants:migrate` or `tenants:db-users`) revokes `PUBLIC`'s `EXECUTE` on every routine the admin account owns whose access list is unset, in any schema, not only the tenant's own (PostgreSQL's built-in routines and extensions' aside). If something other than tenant code relied on calling such a routine through `PUBLIC`, grant `EXECUTE` to that role by name.
 
 ## Upgrading to 0.2.0-beta.2
 
@@ -57,7 +95,7 @@ Keep your own driver feature in place of `database-postgres`. Then work through 
 
 No other package code changed, and no package API changed. Framework changes your application may notice:
 
-- **Sticky reads are on by default.** After a request, job or command writes to a connection with read replicas, its later reads use the writer. **If your central connection has read replicas and you set `DB_STICKY=false`**, a tenant read back from a replica right after provisioning can be missing the database identity just stored, and the tenant is then refused with `DatabaseIdentityMismatch` although nothing is wrong (the planned compare-and-set identity write will report the same lag as `IdentityConflict`). Either way it fails closed: nothing is served from or created in the wrong database, and a retry succeeds once the replica catches up. Keep sticky reads on for the central connection. Sticky reads cover one request, job or command only: a request that follows provisioning can still read a lagging replica, so send it to the writer if you provision and serve the tenant back to back. Tenant connections can't have replicas: the package refuses read and write endpoints on the tenant template.
+- **Sticky reads are on by default.** After a request, job or command writes to a connection with read replicas, its later reads use the writer. **If your central connection has read replicas and you set `DB_STICKY=false`**, a tenant read back from a replica right after provisioning can be missing the database identity just stored, and the tenant is then refused with `DatabaseIdentityMismatch` although nothing is wrong (from the next release, whose identity write is a compare-and-set, the same lag can instead fail provisioning with `IdentityConflict`). Either way it fails closed: nothing is served from or created in the wrong database, and a retry succeeds once the replica catches up. Keep sticky reads on for the central connection. Sticky reads cover one request, job or command only: a request that follows provisioning can still read a lagging replica, so send it to the writer if you provision and serve the tenant back to back. Tenant connections can't have replicas: the package refuses read and write endpoints on the tenant template.
 - `first_or_create` and `update_or_create` (and the package's `*_for_tenant` versions) read from the writer.
 - A zero decimal keeps its scale (`"0.00"`); a JSON body's keys are capped at ten times `LimitBody`; `queue::tables!()` indexes `jobs` on `(queue, id)`.
 

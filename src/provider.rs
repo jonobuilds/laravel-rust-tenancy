@@ -84,6 +84,14 @@ impl ServiceProvider for TenancyServiceProvider {
             .add::<crate::commands::TenantDatabaseUsers>()
             .add::<crate::commands::CreateTenantDatabases>()
             .add::<crate::commands::DropTenantDatabase>()
+            .add::<crate::commands::CreatePendingDatabases>()
+            .add::<crate::commands::ClearPendingDatabases>()
+            .add::<crate::commands::ListPendingDatabases>()
+            .add::<crate::commands::AddDatabaseServer>()
+            .add::<crate::commands::ListDatabaseServers>()
+            .add::<crate::commands::CheckDatabaseServers>()
+            .add::<crate::commands::TrustDatabaseServer>()
+            .add::<crate::commands::RemoveDatabaseServer>()
             .add::<crate::commands::Doctor>()
             .add::<crate::backup::BackupTenants>()
             .add::<crate::backup::RestoreTenant>();
@@ -102,6 +110,10 @@ impl ServiceProvider for TenancyServiceProvider {
             .clone()
             .unwrap_or_else(|| app.config().database.default.clone());
         crate::driver::check_drivers(&manager, &central, &tenancy)?;
+        #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
+        if tenancy.pending_pool_size > 0 {
+            crate::pending::check_settings(&tenancy)?;
+        }
         // Per-tenant PostgreSQL roles need PostgreSQL 16 and a template role with CREATEROLE:
         // asked once, here, so an application that can't use them doesn't start.
         #[cfg(feature = "postgres")]
@@ -140,6 +152,8 @@ impl ServiceProvider for TenancyServiceProvider {
                     enabled: tenancy.sql_backstop,
                 };
                 manager.before_executing(move |query| {
+                    #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
+                    crate::pending::check_query(&query.connection)?;
                     started.check_query(&query.connection, query.driver, &query.sql, &others)?;
                     guard.check(&query.connection, &query.sql, query.driver)?;
                     started.started(&query.connection);

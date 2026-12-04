@@ -26,7 +26,7 @@ export default defineConfig({
       { text: 'Reference', link: '/reference/configuration', activeMatch: '/reference/' },
       { text: 'Changelog', link: '/project/changelog' },
       {
-        text: '0.2.0-beta.2',
+        text: '0.2.0-beta.3',
         items: [
           { text: 'Upgrade guide', link: '/project/upgrade-guide' },
           { text: 'crates.io', link: 'https://crates.io/crates/laravel-rust-tenancy' },
@@ -50,6 +50,8 @@ export default defineConfig({
         text: 'Database per tenant',
         items: [
           { text: 'Creating and removing tenants', link: '/database/creating-and-removing-tenants' },
+          { text: 'Pending databases', link: '/database/pending-databases' },
+          { text: 'Database servers', link: '/database/database-servers' },
           { text: 'Database identity', link: '/database/database-identity' },
           { text: 'Connections', link: '/database/connections' },
           { text: 'Pinning central drivers', link: '/database/pinning-central-drivers' },
@@ -81,6 +83,7 @@ export default defineConfig({
           { text: 'Backing up and restoring tenants', link: '/features/backups' },
           { text: 'Syncing central rows into tenants (experimental)', link: '/features/resource-syncing' },
           { text: 'Commands, code and schedules for tenants', link: '/features/running-commands' },
+          { text: 'Lifecycle events', link: '/features/lifecycle-events' },
           { text: 'Custom domains', link: '/features/custom-domains' },
           { text: 'Logs, traces and reported errors', link: '/features/logs-and-errors' },
           { text: 'Testing', link: '/features/testing' },

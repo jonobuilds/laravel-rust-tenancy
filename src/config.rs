@@ -191,6 +191,16 @@ pub struct TenancyConfig {
     /// [`readiness_revalidate_interval`](Self::readiness_revalidate_interval), so `tenants:down`
     /// reaches other processes within that interval.
     pub check_tenant_maintenance_per_request: bool,
+    /// How many pending tenant databases to keep ready: created and migrated ahead of time, so
+    /// [`Tenants::provision_from_pending`](crate::Tenants::provision_from_pending) can hand one
+    /// to a new tenant by renaming it. `0`, the default, turns pending databases off. PostgreSQL
+    /// and SQLite only: see [`pending`](crate::pending).
+    pub pending_pool_size: usize,
+    /// The start of every pending database's name, followed by 24 random lowercase letters and
+    /// digits. The default is `pending_`. ASCII letters, digits and `_`; neither it nor
+    /// [`database_prefix`](Self::database_prefix) may start with the other, compared without
+    /// case, so no tenant key can name a pending database. Checked when the pool is used.
+    pub pending_database_prefix: String,
 }
 
 impl Default for TenancyConfig {
@@ -241,6 +251,8 @@ impl Default for TenancyConfig {
             mysql_tenant_user_prefix: "tnt_".into(),
             sql_backstop: true,
             check_tenant_maintenance_per_request: false,
+            pending_pool_size: 0,
+            pending_database_prefix: "pending_".into(),
         }
     }
 }

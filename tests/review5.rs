@@ -19,6 +19,7 @@
 
 mod support;
 
+use laravel_rust_tenancy::resolvers::IdentityWrite;
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
@@ -121,12 +122,18 @@ impl TenantFinder for Shops {
     async fn store_database_identity(
         &self,
         key: &TenantKey,
+        expected: Option<&str>,
         identity: Option<String>,
-    ) -> laravel::Result<()> {
-        if let Some(row) = rows().get_mut(key.as_str()) {
-            *row = identity;
-        }
-        Ok(())
+    ) -> laravel::Result<IdentityWrite> {
+        // A compare-and-set under the map's lock, as the contract asks.
+        let mut rows = rows();
+        Ok(match rows.get_mut(key.as_str()) {
+            Some(row) if row.as_deref() == expected => {
+                *row = identity;
+                IdentityWrite::Written
+            }
+            _ => IdentityWrite::Conflict,
+        })
     }
 }
 
@@ -358,8 +365,9 @@ async fn sound_an_untampered_orphan_reaches_nobody(app: Application) {
     rows().remove(&key);
 }
 
-/// Attack 9, the state a drop that failed after every retry leaves: deprovisioning clears the
-/// stored identity first, so the database is intact and ready and its tenant has none. (The
+/// Attack 9, the state a drop that failed after every retry leaves: deprovisioning marks the
+/// database `dropping`, then clears the stored identity, before the drop, so the database is
+/// intact and its tenant has no identity stored. (The
 /// failure itself is simulated by producing that state; nothing here makes PostgreSQL refuse a
 /// drop.) The tenant is refused everywhere, can't be provisioned over the old database, and a
 /// second deprovision finishes the job; only then does provisioning make a new, empty database.
@@ -372,10 +380,26 @@ async fn sound_a_tenant_whose_drop_failed_is_refused_until_the_drop_is_finished(
     rows().insert(key.clone(), None);
     with_cleanup(&url, std::slice::from_ref(&key), async {
         provision_with_a_secret(&key).await;
-        // What `drop_database` does before the drop that then fails.
+        // What `drop_database` does before the drop that then fails: the marker says
+        // `dropping`, then the identity is cleared.
+        let direct = support::direct_connection(&url, &tenant_database(&key));
+        direct
+            .query("UPDATE tenant_provisioning SET status = 'dropping' WHERE id = 1")
+            .statement()
+            .await
+            .unwrap();
+        direct.close().await;
         rows().insert(key.clone(), None);
 
-        assert!(mismatch(&read_note(&load(&key)).await.unwrap_err()));
+        // Requests check readiness first: a database being dropped isn't ready.
+        let refused = read_note(&load(&key)).await.unwrap_err();
+        assert!(
+            is(&refused, |error| matches!(
+                error,
+                TenancyError::TenantNotReady { .. }
+            )),
+            "{refused:?}"
+        );
         assert!(tenants().await.provision(&load(&key)).await.is_err());
         for if_ready in [IfReady::Refuse, IfReady::Migrate] {
             let error = tenants()
@@ -385,15 +409,19 @@ async fn sound_a_tenant_whose_drop_failed_is_refused_until_the_drop_is_finished(
                 .unwrap_err();
             assert!(mismatch(&error), "{error:?}");
         }
-        for command in [
-            "tenants:migrate",
-            "tenants:migrate-fresh --force",
-            "tenants:seed",
+        for (command, says) in [
+            ("tenants:migrate", "no database identity recorded"),
+            (
+                "tenants:migrate-fresh --force",
+                "no database identity recorded",
+            ),
+            // A scope, like a request, checks readiness first.
+            ("tenants:seed", "isn't ready"),
         ] {
             app.command(&format!("{command} --tenant={key}"))
                 .await
                 .assert_exit_code(1)
-                .assert_error_output_contains("no database identity recorded");
+                .assert_error_output_contains(says);
         }
 
         // The retry drops it; a new tenant then gets a new database.
@@ -2217,14 +2245,35 @@ async fn fixed_a_run_that_stops_part_way_is_finished_only_by_its_own_tenant(app:
             through.is_empty(),
             "no marker row, nothing stored: {through:?}"
         );
-        rows().insert(b.clone(), stored);
+        rows().insert(b.clone(), stored.clone());
         let through = adoption_gauntlet(&app, &b).await;
         assert!(
             through.is_empty(),
             "no marker row, its identity stored: {through:?}"
         );
+        // Without a marker the database can't be shown to be the tenant's, so a deprovision
+        // refuses it and changes nothing (R8-2); it's dropped by hand, as the known limits say,
+        // and the deprovision then clears the identity.
+        let refused = tenants()
+            .await
+            .deprovision(&load(&b))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("refusing to touch"), "{refused}");
+        assert_eq!(
+            rows()[&b],
+            stored,
+            "the refused deprovision changed the row"
+        );
+        laravel_rust_tenancy::database::TenantDatabaseManager::drop(
+            &laravel_rust_tenancy::database::AnyDatabaseManager::from_config().unwrap(),
+            &tenant_database(&b),
+        )
+        .await
+        .unwrap();
         assert!(
-            tenants()
+            !tenants()
                 .await
                 .deprovision(&load(&b))
                 .await
@@ -2398,8 +2447,9 @@ impl TenantFinder for SlowShops {
     async fn store_database_identity(
         &self,
         key: &TenantKey,
+        expected: Option<&str>,
         identity: Option<String>,
-    ) -> laravel::Result<()> {
+    ) -> laravel::Result<IdentityWrite> {
         let gate = {
             let mut gate = GATE.lock().unwrap_or_else(PoisonError::into_inner);
             if gate.as_ref().is_some_and(|gate| gate.key == key.as_str()) {
@@ -2412,7 +2462,7 @@ impl TenantFinder for SlowShops {
             gate.entered.notify_one();
             gate.release.notified().await;
         }
-        Shops.store_database_identity(key, identity).await
+        Shops.store_database_identity(key, expected, identity).await
     }
 }
 
@@ -2428,8 +2478,8 @@ fn slow_app() -> Application {
         .create()
 }
 
-/// **V5-1. Low, and documented (known limits). Every driver, database-per-tenant mode, tenants
-/// that track identities.**
+/// **V5-1. Low; fixed by the compare-and-set identity store. Every driver, database-per-tenant
+/// mode, tenants that track identities.**
 ///
 /// The identity is stored on the row before the database is created, by a plain write, and a
 /// run that loses the race to create the database leaves the row as it is. Two runs for one
@@ -2443,10 +2493,12 @@ fn slow_app() -> Application {
 ///
 /// It fails closed (nobody else gets in), and the window is narrow: the loser's store has to
 /// take longer than the winner's whole create-and-mark. Here the loser's store is held open to
-/// make the order certain. The known-limits page says this can happen; it doesn't say how to
-/// recover.
+/// make the order certain.
+///
+/// Fixed: the identity is stored by compare-and-set against what the run loaded. The loser's
+/// delayed store finds the winner's identity on the row, writes nothing, and the loser fails
+/// with `IdentityConflict` before creating anything.
 #[laravel::test(app = slow_app)]
-#[ignore = "V5-1: documented with recovery steps (known limits, lifecycle page); a compare-and-set identity store is planned for the next feature release. Fails on PostgreSQL, MySQL and SQLite"]
 async fn v5_1_two_provisioning_runs_leave_a_tenant_refused_by_its_own_identity(app: Application) {
     let Some(url) = database_url("v5_1") else {
         return;
@@ -2476,6 +2528,11 @@ async fn v5_1_two_provisioning_runs_leave_a_tenant_refused_by_its_own_identity(a
             .command(&format!("tenants:record-identity --tenant={key}"))
             .await
             .exit_code();
+        let lost = slow
+            .as_ref()
+            .err()
+            .and_then(|error| error.downcast_ref::<TenancyError>().cloned());
+        let won = fast.is_ok();
         assert!(
             read.is_ok(),
             "the run that created the database returned {:?} and the one that lost returned \
@@ -2484,6 +2541,11 @@ async fn v5_1_two_provisioning_runs_leave_a_tenant_refused_by_its_own_identity(a
             slow.map(|_| "ready").map_err(|error| error.to_string()),
             read.map_err(|error| error.to_string()),
         );
+        assert!(
+            matches!(lost, Some(TenancyError::IdentityConflict { .. })),
+            "the run that lost should fail with IdentityConflict, got {lost:?}"
+        );
+        assert!(won, "the run that created the database should succeed");
     })
     .await;
     rows().remove(&key);

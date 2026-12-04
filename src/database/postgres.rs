@@ -34,6 +34,8 @@ use crate::{TenancyConfig, TenancyError};
 pub struct PostgresDatabaseManager {
     admin: AnyConnection,
     prefix: Option<String>,
+    /// The pending pool's prefix, allowed as a second prefix only on the manager the pool uses.
+    pending_prefix: Option<String>,
 }
 
 impl PostgresDatabaseManager {
@@ -54,6 +56,7 @@ impl PostgresDatabaseManager {
         Ok(Self {
             admin: admin.outside_transaction(),
             prefix: None,
+            pending_prefix: None,
         })
     }
 
@@ -75,7 +78,11 @@ impl PostgresDatabaseManager {
                 config.database_prefix.clone(),
             )
         })?;
-        let admin = laravel::db::connection(&central)?;
+        // On a registered server, its admin account.
+        let admin = match crate::servers::admin_connection()? {
+            Some(admin) => admin,
+            None => laravel::db::connection(&central)?,
+        };
         // `restrict_to_prefix` refuses an empty prefix, so this never runs unrestricted.
         Self::new(admin)?.restrict_to_prefix(prefix)
     }
@@ -138,8 +145,109 @@ impl PostgresDatabaseManager {
 
     fn check(&self, action: &'static str, database: &str) -> laravel::Result<()> {
         check_database_name(database, Driver::Postgres)?;
+        if let Some(pending) = &self.pending_prefix
+            && database.starts_with(pending.as_str())
+        {
+            return Ok(());
+        }
         check_prefix(action, database, self.prefix.as_deref())
     }
+
+    /// Also allow creating and dropping databases under `pending`, the pending pool's prefix:
+    /// for the pool's own manager, never the one requests and commands use.
+    pub(crate) fn allow_pending_prefix(mut self, pending: &str) -> laravel::Result<Self> {
+        check_database_prefix(pending)?;
+        if pending.is_empty() {
+            return Err(TenancyError::InvalidDatabasePrefix {
+                prefix: pending.to_owned(),
+            }
+            .into_error());
+        }
+        self.pending_prefix = Some(pending.to_owned());
+        Ok(self)
+    }
+
+    /// Every database on the server under the pending prefix, in name order. Empty when the
+    /// manager has none.
+    pub(crate) async fn pending_databases(&self) -> laravel::Result<Vec<String>> {
+        let Some(pending) = &self.pending_prefix else {
+            return Ok(Vec::new());
+        };
+        let rows = self
+            .admin
+            .query(
+                "SELECT datname::text AS name FROM pg_database \
+                 WHERE left(datname, length($1)) = $1 ORDER BY datname",
+            )
+            .bind(pending.clone())
+            .select()
+            .await?;
+        rows.iter()
+            .map(|row| row.try_get::<String>("name"))
+            .collect()
+    }
+
+    /// Rename `from`, the scratch database `tenants:restore` loaded a backup into, to the tenant
+    /// database `to`. Both must be under the prefix; `from`'s name after it must be one no tenant
+    /// key gives, and `to`'s one a key gives: the only other rename the package makes.
+    pub(crate) async fn rename_restored(&self, from: &str, to: &str) -> laravel::Result<()> {
+        check_database_name(from, Driver::Postgres)?;
+        check_database_name(to, Driver::Postgres)?;
+        super::check_prefix("rename", from, self.prefix.as_deref())?;
+        super::check_prefix("rename into", to, self.prefix.as_deref())?;
+        let skip = self.prefix.as_deref().map_or(0, str::len);
+        if crate::TenantKey::is_valid(&from[skip..]) || !crate::TenantKey::is_valid(&to[skip..]) {
+            return Err(laravel::Error::msg(format!(
+                "refusing to rename `{from}` to `{to}`: only a restore's scratch database is \
+                 renamed to a tenant database"
+            )));
+        }
+        self.admin
+            .query(AssertSqlSafe(format!(
+                "ALTER DATABASE \"{from}\" RENAME TO \"{to}\""
+            )))
+            .unprepared()
+            .await?;
+        Ok(())
+    }
+
+    /// Rename the pending database `from` to the tenant database `to`, atomically. Fails with
+    /// [`TenancyError::DatabaseExists`] when `to` exists, and as PostgreSQL does when anyone is
+    /// connected to `from`.
+    pub(crate) async fn rename_pending(&self, from: &str, to: &str) -> laravel::Result<()> {
+        super::check_pending_rename(
+            from,
+            to,
+            self.prefix.as_deref(),
+            self.pending_prefix.as_deref(),
+            Driver::Postgres,
+        )?;
+        let renamed = self
+            .admin
+            .query(AssertSqlSafe(format!(
+                "ALTER DATABASE \"{from}\" RENAME TO \"{to}\""
+            )))
+            .unprepared()
+            .await;
+        match renamed {
+            Ok(_) => Ok(()),
+            Err(error) if sqlstate(&error).as_deref() == Some("42P04") => {
+                Err(TenancyError::DatabaseExists {
+                    database: to.to_owned(),
+                }
+                .into_error())
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// The SQLSTATE of a database error.
+fn sqlstate(error: &laravel::Error) -> Option<String> {
+    error
+        .downcast_ref::<laravel::db::sqlx::Error>()
+        .and_then(laravel::db::sqlx::Error::as_database_error)
+        .and_then(|database| database.code().map(std::borrow::Cow::into_owned))
 }
 
 impl TenantDatabaseManager for PostgresDatabaseManager {

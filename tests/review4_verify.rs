@@ -19,6 +19,7 @@
 
 mod support;
 
+use laravel_rust_tenancy::resolvers::IdentityWrite;
 use std::future::Future;
 
 use laravel::Application;
@@ -853,12 +854,18 @@ impl laravel_rust_tenancy::resolvers::TenantFinder for OwnedFinder {
     async fn store_database_identity(
         &self,
         key: &TenantKey,
+        expected: Option<&str>,
         identity: Option<String>,
-    ) -> laravel::Result<()> {
-        if let Some(row) = rows().get_mut(key.as_str()) {
-            *row = identity;
-        }
-        Ok(())
+    ) -> laravel::Result<IdentityWrite> {
+        // A compare-and-set under the map's lock, as the contract asks.
+        let mut rows = rows();
+        Ok(match rows.get_mut(key.as_str()) {
+            Some(row) if row.as_deref() == expected => {
+                *row = identity;
+                IdentityWrite::Written
+            }
+            _ => IdentityWrite::Conflict,
+        })
     }
 }
 
@@ -1084,6 +1091,13 @@ async fn fixes_v7_doctor_reports_orphaned_databases(app: Application) {
             .assert_exit_code(1)
             .assert_output_contains(&orphan)
             .assert_output_contains("--tenant=orphan --orphan --force");
+        // `--orphan` drops only a database shown to be a tenant's by its marker (R8-2): an
+        // orphan as a tenant leaves it, marked ready.
+        let direct = support::direct_connection(&url, &orphan);
+        laravel_rust_tenancy::provisioning::mark_ready(&direct)
+            .await
+            .unwrap();
+        direct.close().await;
         app.command("tenants:drop-database --tenant=orphan --orphan --force")
             .await
             .assert_exit_code(0);

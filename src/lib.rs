@@ -63,12 +63,16 @@ pub mod impersonation;
 pub mod install;
 pub mod jobs;
 mod key;
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
+pub mod lifecycle;
 pub mod maintenance;
 pub mod middleware;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
 pub mod migrations;
 pub mod models;
 pub mod mysql_users;
+#[cfg(any(feature = "postgres", feature = "sqlite", feature = "mysql"))]
+pub mod pending;
 pub mod postgres_roles;
 mod protected;
 mod provider;
@@ -76,6 +80,7 @@ mod provider;
 pub mod provisioning;
 pub mod resolvers;
 pub mod seeders;
+pub mod servers;
 pub mod settings;
 pub mod signed;
 mod single_guard;
@@ -139,4 +144,7 @@ mod doc_pages {
 
     #[doc = include_str!("../docs/features/identify-by-origin.md")]
     struct IdentifyByOrigin;
+
+    #[doc = include_str!("../docs/features/lifecycle-events.md")]
+    struct LifecycleEvents;
 }

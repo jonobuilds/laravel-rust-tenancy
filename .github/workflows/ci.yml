@@ -88,22 +88,40 @@ jobs:
             postgres: "16"
             database_url: postgres://tenancy_admin:tenancy@127.0.0.1:5432/postgres
             roles_url: postgres://tenancy_admin:tenancy@127.0.0.1:5432/postgres
+            superuser_url: postgres://tenancy:tenancy@127.0.0.1:5432/postgres
+            server_url: postgres://tenancy_admin@127.0.0.1:5433/postgres
+            server_password: second-admin-4d9b20e6f1
+            server_superuser_url: postgres://tenancy@127.0.0.1:5433/postgres
+            server_superuser_password: second-superuser-c81f4e2a9b
           - name: postgres 18
             driver: postgres
             postgres: "18"
             database_url: postgres://tenancy_admin:tenancy@127.0.0.1:5432/postgres
             roles_url: postgres://tenancy_admin:tenancy@127.0.0.1:5432/postgres
+            superuser_url: postgres://tenancy:tenancy@127.0.0.1:5432/postgres
+            server_url: postgres://tenancy_admin@127.0.0.1:5433/postgres
+            server_password: second-admin-4d9b20e6f1
+            server_superuser_url: postgres://tenancy@127.0.0.1:5433/postgres
+            server_superuser_password: second-superuser-c81f4e2a9b
           - name: mysql
             driver: mysql
             postgres: "18"
             database_url: mysql://tenancy:tenancy@127.0.0.1:3306/information_schema
             roles_url: ""
+            server_url: mysql://tenancy@127.0.0.1:3307/information_schema
+            server_password: second-admin-4d9b20e6f1
+            server_superuser_url: mysql://root@127.0.0.1:3307/information_schema
+            server_superuser_password: second-root-5e0a77d1c3
           # SQLite needs no server: the tests use a fresh temporary directory.
           - name: sqlite
             driver: sqlite
             postgres: "18"
             database_url: ""
             roles_url: ""
+            server_url: ""
+            server_password: ""
+            server_superuser_url: ""
+            server_superuser_password: ""
 
     services:
       postgres:
@@ -119,6 +137,34 @@ jobs:
           --health-interval 2s
           --health-timeout 5s
           --health-retries 15
+      # A second server of each driver, for tenants on a registered database server
+      # (`tests/database_servers.rs`).
+      # Its passwords are long and distinctive, unlike the first server's: the tests check that
+      # they never appear in a command's output, which only means something for such a password.
+      postgres_second:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_USER: tenancy
+          POSTGRES_PASSWORD: second-superuser-c81f4e2a9b
+          POSTGRES_DB: postgres
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U tenancy -d postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+      mysql_second:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: second-root-5e0a77d1c3
+        ports:
+          - 3307:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -psecond-root-5e0a77d1c3"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
       mysql:
         image: mysql:8.4
         env:
@@ -145,7 +191,16 @@ jobs:
       TENANCY_TEST_DRIVER: ${{ matrix.driver }}
       TENANCY_TEST_DATABASE_URL: ${{ matrix.database_url }}
       TENANCY_TEST_ROLES_URL: ${{ matrix.roles_url }}
+      # The image's bootstrap superuser, for the test that hands the admin a routine.
+      TENANCY_TEST_POSTGRES_SUPERUSER_URL: ${{ matrix.superuser_url }}
       TENANCY_TEST_REDIS_URL: redis://127.0.0.1:6379/15
+      # The second server's admin account; `tenants:server-add --password-env` reads the password.
+      TENANCY_TEST_SERVER_URL: ${{ matrix.server_url }}
+      TENANCY_TEST_SERVER_PASSWORD: ${{ matrix.server_password }}
+      # The second server's superuser, for the one test that registers it on purpose
+      # (`--insecure-superuser-admin-account`). Every other test uses the ordinary admin above.
+      TENANCY_TEST_SERVER_SUPERUSER_URL: ${{ matrix.server_superuser_url }}
+      TENANCY_TEST_SERVER_SUPERUSER_PASSWORD: ${{ matrix.server_superuser_password }}
 
     steps:
       - name: Free disk space
@@ -155,30 +210,44 @@ jobs:
       # privileges on those databases; the tests name every account `tenancy_test_u…`. The image
       # has binary logging on, so without `log_bin_trust_function_creators` a user without SUPER
       # can't create the triggers some tests use to make a write fail.
-      - name: A MySQL user that can only touch tenancy_test_ databases
+      - name: A MySQL user that can only touch tenancy_test_ databases, on both servers
         if: matrix.driver == 'mysql'
         run: |
-          mysql -h 127.0.0.1 -P 3306 -uroot -proot -e "
-            CREATE USER 'tenancy'@'%' IDENTIFIED BY 'tenancy';
-            GRANT ALL PRIVILEGES ON \`tenancy\\_test\\_%\`.* TO 'tenancy'@'%' WITH GRANT OPTION;
-            GRANT CREATE USER ON *.* TO 'tenancy'@'%';
-            SET PERSIST log_bin_trust_function_creators = 1;
-            SHOW GRANTS FOR 'tenancy'@'%';"
+          for port in 3306 3307; do
+            if [ "$port" = 3306 ]; then root=root admin=tenancy; else root=second-root-5e0a77d1c3 admin=second-admin-4d9b20e6f1; fi
+            MYSQL_PWD="$root" mysql -h 127.0.0.1 -P "$port" -uroot -e "
+              CREATE USER 'tenancy'@'%' IDENTIFIED BY '$admin';
+              GRANT ALL PRIVILEGES ON \`tenancy\\_test\\_%\`.* TO 'tenancy'@'%' WITH GRANT OPTION;
+              GRANT CREATE USER ON *.* TO 'tenancy'@'%';
+              SET PERSIST log_bin_trust_function_creators = 1;
+              SHOW GRANTS FOR 'tenancy'@'%';"
+            # Fails if the account holds anything the package counts as a superuser's.
+            wide=$(MYSQL_PWD="$admin" mysql -h 127.0.0.1 -P "$port" -utenancy -N -e "
+              SELECT COUNT(*) FROM information_schema.USER_PRIVILEGES
+              WHERE GRANTEE = CONCAT(QUOTE(SUBSTRING_INDEX(CURRENT_USER(), '@', 1)), '@',
+                                     QUOTE(SUBSTRING_INDEX(CURRENT_USER(), '@', -1)))
+              AND PRIVILEGE_TYPE IN ('SUPER', 'SYSTEM_USER', 'SET_ANY_DEFINER', 'SET_USER_ID',
+                'ALLOW_NONEXISTENT_DEFINER', 'SELECT', 'INSERT', 'UPDATE', 'DELETE', 'CREATE',
+                'DROP', 'ALTER', 'EXECUTE', 'CREATE ROUTINE', 'ALTER ROUTINE', 'TRIGGER', 'FILE');")
+            echo "server-wide privileges on $port: $wide"
+            test "$wide" = 0
+          done
 
-      # The image's own user is a superuser; the tests use this one instead, and the step fails
-      # if it is one.
-      - name: A PostgreSQL admin with CREATEDB and CREATEROLE, not a superuser
+      # The image's own user is a superuser; the tests use this one instead, on both servers,
+      # and the step fails if it is one. The second server's superuser is used by one test only.
+      - name: A PostgreSQL admin with CREATEDB and CREATEROLE, not a superuser, on both servers
         if: matrix.driver == 'postgres'
-        env:
-          PGPASSWORD: tenancy
         run: |
-          psql -h 127.0.0.1 -U tenancy -d postgres -v ON_ERROR_STOP=1 -c \
-            "CREATE ROLE tenancy_admin LOGIN PASSWORD 'tenancy' CREATEDB CREATEROLE NOSUPERUSER NOREPLICATION NOBYPASSRLS;"
-          checked=$(PGPASSWORD=tenancy psql -h 127.0.0.1 -U tenancy_admin -d postgres -v ON_ERROR_STOP=1 -At \
-            -c "SELECT version();" \
-            -c "SELECT rolname, rolsuper, rolcreatedb, rolcreaterole FROM pg_roles WHERE rolname = current_user;")
-          echo "$checked"
-          grep -qx 'tenancy_admin|f|t|t' <<<"$checked"
+          for port in 5432 5433; do
+            if [ "$port" = 5432 ]; then root=tenancy admin=tenancy; else root=second-superuser-c81f4e2a9b admin=second-admin-4d9b20e6f1; fi
+            PGPASSWORD="$root" psql -h 127.0.0.1 -p "$port" -U tenancy -d postgres -v ON_ERROR_STOP=1 -c \
+              "CREATE ROLE tenancy_admin LOGIN PASSWORD '$admin' CREATEDB CREATEROLE NOSUPERUSER NOREPLICATION NOBYPASSRLS;"
+            checked=$(PGPASSWORD="$admin" psql -h 127.0.0.1 -p "$port" -U tenancy_admin -d postgres -v ON_ERROR_STOP=1 -At \
+              -c "SELECT version();" \
+              -c "SELECT rolname, rolsuper, rolcreatedb, rolcreaterole FROM pg_roles WHERE rolname = current_user;")
+            echo "$checked"
+            grep -qx 'tenancy_admin|f|t|t' <<<"$checked"
+          done
 
       # `tenants:backup` and `tenants:restore` run `pg_dump` and `pg_restore`, which refuse a
       # server newer than themselves: the runner's own client is older than PostgreSQL 18, so

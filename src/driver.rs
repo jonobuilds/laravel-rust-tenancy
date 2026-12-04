@@ -222,6 +222,10 @@ mod mariadb_tests {
 /// `None` when it can do none of these, or the template isn't PostgreSQL; an error when the
 /// server can't be asked.
 ///
+/// With `tenant_database_users` on, tenants log in as roles of their own and the template's role
+/// is the admin account, which needs `CREATEDB` and `CREATEROLE`: then only a superuser is
+/// warned about, since the admin account owns what tenant migrations create.
+///
 /// The package refuses the statements these rights allow on a tenant connection, but as text: a
 /// `DO` block or a function runs them unseen. See the PostgreSQL database page, "What a tenant
 /// connection's role can do".
@@ -231,10 +235,6 @@ pub(crate) async fn postgres_role_warning(
 ) -> laravel::Result<Option<String>> {
     let template = laravel::db::connection(&config.template_connection)?;
     if template.driver() != Driver::Postgres || config.mode != Mode::Database {
-        return Ok(None);
-    }
-    // With per-tenant roles, tenant connections don't log in as the template's role.
-    if config.tenant_database_users {
         return Ok(None);
     }
     let central = crate::connections::database_of(&central_connection_name(config));
@@ -253,6 +253,24 @@ pub(crate) async fn postgres_role_warning(
         .await?
         .unwrap_or_default();
     let (role, rights) = found.split_once('|').unwrap_or((found.as_str(), ""));
+    // With per-tenant roles, tenant connections don't log in as the template's role: it's the
+    // admin account, and only a superuser is a risk beyond what it needs.
+    if config.tenant_database_users {
+        return Ok(rights
+            .split(',')
+            .any(|right| right == "superuser")
+            .then(|| {
+                format!(
+                    "the template connection's role `{role}` is a superuser. With \
+                 `tenant_database_users` on it is the admin account, which owns what tenant \
+                 migrations create: a `SECURITY DEFINER` routine or a view a migration makes \
+                 runs with superuser rights, and it owns every built-in routine. Give the \
+                 template connection a role with `CREATEDB` and `CREATEROLE` only. See \
+                 \"A PostgreSQL role per tenant\" on the PostgreSQL database page of the \
+                 documentation."
+                )
+            }));
+    }
     let risks: Vec<String> = rights
         .split(',')
         .filter_map(|right| {

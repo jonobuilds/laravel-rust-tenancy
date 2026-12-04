@@ -32,6 +32,11 @@ pub(crate) const EXTENSION: &str = "sqlite";
 /// The files SQLite keeps beside a database, removed with it.
 const SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
 
+/// How long a pending database's rename waits for SQLite to release a file its claim just
+/// closed, and how often it looks, in milliseconds.
+const SIDECAR_WAIT_MS: u64 = 2_000;
+const SIDECAR_POLL_MS: u64 = 20;
+
 /// The suffix of the migrator's lock file, beside the database. See `migrations::lock`.
 pub(crate) const LOCK_SUFFIX: &str = "-lock";
 
@@ -55,6 +60,8 @@ pub(crate) const LOCK_SUFFIX: &str = "-lock";
 pub struct SqliteDatabaseManager {
     directory: PathBuf,
     prefix: Option<String>,
+    /// The pending pool's prefix, allowed as a second prefix only on the manager the pool uses.
+    pending_prefix: Option<String>,
 }
 
 impl SqliteDatabaseManager {
@@ -68,6 +75,7 @@ impl SqliteDatabaseManager {
         Ok(Self {
             directory: canonical_directory(directory.as_ref())?,
             prefix: None,
+            pending_prefix: None,
         })
     }
 
@@ -135,8 +143,141 @@ impl SqliteDatabaseManager {
 
     fn check(&self, action: &'static str, database: &str) -> laravel::Result<PathBuf> {
         check_database_name(database, Driver::Sqlite)?;
-        check_prefix(action, database, self.prefix.as_deref())?;
+        let pending = self
+            .pending_prefix
+            .as_deref()
+            .is_some_and(|pending| database.starts_with(pending));
+        if !pending {
+            check_prefix(action, database, self.prefix.as_deref())?;
+        }
         self.path(database)
+    }
+
+    /// Also allow creating and dropping databases under `pending`, the pending pool's prefix:
+    /// for the pool's own manager, never the one requests and commands use.
+    pub(crate) fn allow_pending_prefix(mut self, pending: &str) -> laravel::Result<Self> {
+        check_database_prefix(pending)?;
+        if pending.is_empty() {
+            return Err(TenancyError::InvalidDatabasePrefix {
+                prefix: pending.to_owned(),
+            }
+            .into_error());
+        }
+        self.pending_prefix = Some(pending.to_owned());
+        Ok(self)
+    }
+
+    /// Rename the pending database `from` to the tenant database `to`: refused while SQLite
+    /// keeps a file beside `from` (an open connection's write-ahead log or journal), then a
+    /// hard link to the new name, which fails if anything is there, so two claims can't both
+    /// take it, then the old name removed. Fails with [`TenancyError::DatabaseExists`] when
+    /// `to` exists. The file keeps its device and inode.
+    pub(crate) async fn rename_pending(&self, from: &str, to: &str) -> laravel::Result<()> {
+        super::check_pending_rename(
+            from,
+            to,
+            self.prefix.as_deref(),
+            self.pending_prefix.as_deref(),
+            Driver::Sqlite,
+        )?;
+        let source = self.path(from)?;
+        let target = self.path(to)?;
+        if !exists(&source)? {
+            return Err(laravel::Error::msg(format!(
+                "the SQLite database `{}` doesn't exist",
+                source.display()
+            )));
+        }
+        // The claim's own connection has just closed, and SQLite releases the file (removing
+        // its `-wal` and `-shm`) on its worker thread a moment after the pool says it's closed:
+        // wait for that, briefly. A file still open after that is someone else's.
+        for suffix in SIDECARS {
+            let sidecar = checked_file(&self.directory, &file_name(from, suffix))?;
+            let mut waited = 0;
+            while exists(&sidecar)? {
+                if waited >= SIDECAR_WAIT_MS {
+                    return Err(laravel::Error::msg(format!(
+                        "`{}` is still open (SQLite keeps `{}` beside it), so it isn't renamed",
+                        source.display(),
+                        sidecar.display()
+                    )));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(SIDECAR_POLL_MS)).await;
+                waited += SIDECAR_POLL_MS;
+            }
+        }
+        if let Err(error) = std::fs::hard_link(&source, &target) {
+            return Err(if error.kind() == std::io::ErrorKind::AlreadyExists {
+                TenancyError::DatabaseExists {
+                    database: to.to_owned(),
+                }
+                .into_error()
+            } else {
+                io_error(&target, &error)
+            });
+        }
+        std::fs::remove_file(&source).map_err(|error| io_error(&source, &error))?;
+        for suffix in [LOCK_SUFFIX.to_owned(), format!("{LOCK_SUFFIX}-journal")] {
+            remove_if_present(&self.directory, &file_name(from, &suffix))?;
+        }
+        checked_file(&self.directory, &file_name(to, ""))?;
+        Ok(())
+    }
+
+    /// Whether a claim stopped between the two steps of [`rename_pending`](Self::rename_pending)
+    /// (the hard link to `to`, then the unlink of `from`): `from` and `to` are one regular file
+    /// under exactly these two names. Every other path refuses such a file, as a file with
+    /// another link; this is the one that recognises it.
+    pub(crate) fn half_renamed(&self, from: &str, to: &str) -> laravel::Result<bool> {
+        super::check_pending_rename(
+            from,
+            to,
+            self.prefix.as_deref(),
+            self.pending_prefix.as_deref(),
+            Driver::Sqlite,
+        )?;
+        let source = plain_path(&self.directory, &file_name(from, ""))?;
+        let target = plain_path(&self.directory, &file_name(to, ""))?;
+        one_file_two_names(&source, &target).map_err(|error| io_error(&source, &error))
+    }
+
+    /// Finish a rename a claim stopped half-way ([`half_renamed`](Self::half_renamed)): `from`,
+    /// the pending name, is removed, leaving the file under `to` alone. `false`, with nothing
+    /// changed, when the two names aren't in that state. Refused while SQLite keeps a `-wal`,
+    /// `-shm` or `-journal` file beside either name: the file is open.
+    pub(crate) fn finish_rename(&self, from: &str, to: &str) -> laravel::Result<bool> {
+        if !self.half_renamed(from, to)? {
+            return Ok(false);
+        }
+        for name in [from, to] {
+            for suffix in SIDECARS {
+                let sidecar = plain_path(&self.directory, &file_name(name, suffix))?;
+                if exists(&sidecar)? {
+                    return Err(laravel::Error::msg(format!(
+                        "`{}` is open (SQLite keeps `{}` beside it), so its rename isn't finished",
+                        self.directory.join(file_name(to, "")).display(),
+                        sidecar.display()
+                    )));
+                }
+            }
+        }
+        let source = plain_path(&self.directory, &file_name(from, ""))?;
+        std::fs::remove_file(&source).map_err(|error| io_error(&source, &error))?;
+        for suffix in [LOCK_SUFFIX.to_owned(), format!("{LOCK_SUFFIX}-journal")] {
+            remove_if_present(&self.directory, &file_name(from, &suffix))?;
+        }
+        // The tenant's name now passes every check.
+        checked_file(&self.directory, &file_name(to, ""))?;
+        Ok(true)
+    }
+
+    /// Every `{pending prefix}….sqlite` file, as database names, in name order. Empty when the
+    /// manager has no pending prefix.
+    pub(crate) fn pending_databases(&self) -> laravel::Result<Vec<String>> {
+        let Some(pending) = &self.pending_prefix else {
+            return Ok(Vec::new());
+        };
+        self.databases_starting(pending)
     }
 }
 
@@ -161,9 +302,13 @@ impl TenantDatabaseManager for SqliteDatabaseManager {
                 }
             })?;
 
+        // Write-ahead logging from the start: the mode is kept in the file, so every connection
+        // to it (the migrator's, a backup's, a tool's) uses it, and no tenant connection has to
+        // switch a busy file over on its first open.
         let options = SqliteConnectOptions::new()
             .filename(&path)
-            .create_if_missing(false);
+            .create_if_missing(false)
+            .journal_mode(laravel::db::sqlx::sqlite::SqliteJournalMode::Wal);
         let mut connection = SqliteConnection::connect_with(&options).await?;
         let verified = verify_file(&mut connection, &path).await;
         let closed = connection.close().await;
@@ -201,6 +346,11 @@ impl SqliteDatabaseManager {
         let Some(prefix) = &self.prefix else {
             return Ok(Vec::new());
         };
+        self.databases_starting(prefix)
+    }
+
+    /// Every `{prefix}….sqlite` file, as database names, in name order.
+    fn databases_starting(&self, prefix: &str) -> laravel::Result<Vec<String>> {
         let suffix = format!(".{EXTENSION}");
         let entries = std::fs::read_dir(&self.directory)
             .map_err(|error| io_error(&self.directory, &error))?;
@@ -209,7 +359,7 @@ impl SqliteDatabaseManager {
             let entry = entry.map_err(|error| io_error(&self.directory, &error))?;
             if let Some(name) = entry.file_name().to_str()
                 && let Some(database) = name.strip_suffix(&suffix)
-                && database.starts_with(prefix.as_str())
+                && database.starts_with(prefix)
             {
                 names.push(database.to_owned());
             }
@@ -309,7 +459,7 @@ pub(crate) fn canonical_directory(directory: &Path) -> laravel::Result<PathBuf> 
 /// directory must still canonicalise to itself, so a directory swapped for a symlink after boot
 /// is refused.
 pub(crate) fn checked_file(directory: &Path, file_name: &str) -> laravel::Result<PathBuf> {
-    let candidate = directory.join(file_name);
+    let candidate = plain_path(directory, file_name)?;
     let refuse = || {
         TenancyError::OutsideDirectory {
             path: candidate.display().to_string(),
@@ -317,17 +467,6 @@ pub(crate) fn checked_file(directory: &Path, file_name: &str) -> laravel::Result
         }
         .into_error()
     };
-    let is_plain = !file_name.is_empty()
-        && !file_name.contains(['/', '\\', '\0'])
-        && file_name != "."
-        && file_name != ".."
-        && Path::new(file_name).file_name() == Some(file_name.as_ref());
-    if !is_plain {
-        return Err(refuse());
-    }
-    if std::fs::canonicalize(directory).ok().as_deref() != Some(directory) {
-        return Err(refuse());
-    }
 
     match std::fs::symlink_metadata(&candidate) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(candidate),
@@ -357,6 +496,52 @@ pub(crate) fn checked_file(directory: &Path, file_name: &str) -> laravel::Result
             Ok(canonical)
         }
     }
+}
+
+/// `directory/file_name`, where `file_name` is one plain component and `directory` still
+/// canonicalises to itself; the file itself isn't looked at.
+fn plain_path(directory: &Path, file_name: &str) -> laravel::Result<PathBuf> {
+    let candidate = directory.join(file_name);
+    let is_plain = !file_name.is_empty()
+        && !file_name.contains(['/', '\\', '\0'])
+        && file_name != "."
+        && file_name != ".."
+        && Path::new(file_name).file_name() == Some(file_name.as_ref());
+    if !is_plain || std::fs::canonicalize(directory).ok().as_deref() != Some(directory) {
+        return Err(TenancyError::OutsideDirectory {
+            path: candidate.display().to_string(),
+            directory: directory.display().to_string(),
+        }
+        .into_error());
+    }
+    Ok(candidate)
+}
+
+/// Whether `a` and `b` are one regular file with exactly two links, these two names. Never
+/// follows a link.
+#[cfg(unix)]
+fn one_file_two_names(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+    let look = |path: &Path| match std::fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    };
+    let (Some(a), Some(b)) = (look(a)?, look(b)?) else {
+        return Ok(false);
+    };
+    Ok(a.file_type().is_file()
+        && b.file_type().is_file()
+        && a.nlink() == 2
+        && b.nlink() == 2
+        && a.dev() == b.dev()
+        && a.ino() == b.ino())
+}
+
+/// Elsewhere a rename is never left half-way by a hard link the package can recognise.
+#[cfg(not(unix))]
+fn one_file_two_names(_a: &Path, _b: &Path) -> std::io::Result<bool> {
+    Ok(false)
 }
 
 /// What makes a file the same file however it's reached: its device and inode on Unix, its
@@ -455,14 +640,29 @@ async fn verify_file(connection: &mut SqliteConnection, expected: &Path) -> lara
 
 /// The connection options for an existing tenant file at `path`: never created on open, so a
 /// pool reopened after the file is deleted fails rather than make a new empty database. Tenants
-/// use write-ahead logging, so readers don't wait for a writer.
-pub(crate) fn tenant_source(path: &Path) -> Source {
-    Source::Sqlite(
-        SqliteConnectOptions::new()
-            .filename(path)
-            .create_if_missing(false)
-            .journal_mode(laravel::db::sqlx::sqlite::SqliteJournalMode::Wal),
-    )
+/// use write-ahead logging, so readers don't wait for a writer. `synchronous` and `busy_timeout`
+/// come from the template URL when it sets them.
+pub(crate) fn tenant_source(path: &Path, pragmas: TemplatePragmas) -> Source {
+    let mut options = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(false)
+        .journal_mode(laravel::db::sqlx::sqlite::SqliteJournalMode::Wal);
+    if let Some(synchronous) = pragmas.synchronous {
+        options = options.synchronous(synchronous);
+    }
+    if let Some(busy_timeout) = pragmas.busy_timeout {
+        options = options.busy_timeout(busy_timeout);
+    }
+    Source::Sqlite(options)
+}
+
+/// The pragmas a template URL sets that tenant connections take too.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TemplatePragmas {
+    /// `synchronous`, when the template sets it.
+    pub(crate) synchronous: Option<laravel::db::sqlx::sqlite::SqliteSynchronous>,
+    /// `busy_timeout`, when the template sets it.
+    pub(crate) busy_timeout: Option<std::time::Duration>,
 }
 
 /// The boot check for an SQLite template: a URL to a file (never in memory, read-only,
@@ -486,12 +686,19 @@ pub(crate) fn check_template(
 
 /// Why an SQLite template source can't be used for tenants, if it can't.
 ///
-/// `laravel-rust` 0.1.5 parses SQLite URLs with `SQLx` 0.9, which accepts four query parameters:
+/// When it can, returns the pragmas tenant connections take from it.
+///
+/// `laravel-rust` parses SQLite URLs with `SQLx` 0.9, which accepts four query parameters:
 /// `mode` (`ro`, `rw`, `rwc`, `memory`), `cache` (`private`, `shared`), `immutable` and `vfs`.
 /// The framework also applies `journal_mode`, `synchronous` and `busy_timeout` itself (new in
-/// 0.1.5), which don't change where a connection goes. Anything else is a configuration error
-/// there already. This check accepts fewer: the three 0.1.5 options are refused as unrecognised.
-pub(crate) fn check_template_source(source: &Source) -> Result<(), &'static str> {
+/// 0.1.5), which don't change where a connection goes. They're accepted here with the values the
+/// framework accepts, spelled in lowercase, with one narrowing: tenant files are made, opened
+/// and restored in WAL mode, so `journal_mode` may only be `wal`; another mode would disagree
+/// with every tenant file and is refused. `synchronous` is one of `off`, `normal`, `full`,
+/// `extra`; `busy_timeout` a whole number of milliseconds. Both apply to tenant connections.
+/// Anything else, a parameter or a value, is refused as unrecognised.
+pub(crate) fn check_template_source(source: &Source) -> Result<TemplatePragmas, &'static str> {
+    use laravel::db::sqlx::sqlite::SqliteSynchronous;
     let Source::Url(url) = source else {
         return Err(
             "an SQLite template must be a URL, so the package can check it isn't in memory",
@@ -505,19 +712,52 @@ pub(crate) fn check_template_source(source: &Source) -> Result<(), &'static str>
     if file.is_empty() || file == ":memory:" {
         return Err("in-memory SQLite databases can't hold tenants");
     }
+    let mut pragmas = TemplatePragmas::default();
     for (key, value) in url::form_urlencoded::parse(params.as_bytes()) {
         match (&*key, &*value) {
             ("mode", "memory") => return Err("in-memory SQLite databases can't hold tenants"),
             ("mode", "ro") => return Err("a read-only SQLite template can't hold tenants"),
             ("mode", "rw" | "rwc")
             | ("cache", "private" | "shared")
-            | ("immutable", "false" | "0") => {}
+            | ("immutable", "false" | "0")
+            | ("journal_mode", "wal") => {}
+            ("journal_mode", "delete" | "truncate" | "persist" | "memory" | "off") => {
+                return Err(
+                    "tenant SQLite files are made and opened in WAL mode, so a template \
+                     `journal_mode` other than `wal` would disagree with every one of them",
+                );
+            }
+            ("synchronous", level @ ("off" | "normal" | "full" | "extra")) => {
+                pragmas.synchronous = Some(match level {
+                    "off" => SqliteSynchronous::Off,
+                    "normal" => SqliteSynchronous::Normal,
+                    "full" => SqliteSynchronous::Full,
+                    _ => SqliteSynchronous::Extra,
+                });
+            }
+            ("busy_timeout", millis) if is_millis(millis) => {
+                let millis = millis.parse().map_err(
+                    |_| "its URL gives an SQLite pragma a value the package doesn't recognise",
+                )?;
+                pragmas.busy_timeout = Some(std::time::Duration::from_millis(millis));
+            }
+            ("journal_mode" | "synchronous" | "busy_timeout", _) => {
+                return Err("its URL gives an SQLite pragma a value the package doesn't recognise");
+            }
             ("immutable", _) => return Err("an immutable SQLite template can't hold tenants"),
             ("vfs", _) => return Err("a custom SQLite VFS can't be checked for tenants"),
             _ => return Err("its URL has a parameter the package doesn't recognise"),
         }
     }
-    Ok(())
+    Ok(pragmas)
+}
+
+/// Whether `value` is a `busy_timeout` the framework reads: 1 to 20 ASCII digits that fit in a
+/// `u64` of milliseconds.
+fn is_millis(value: &str) -> bool {
+    !value.is_empty()
+        && value.bytes().all(|byte| byte.is_ascii_digit())
+        && value.parse::<u64>().is_ok()
 }
 
 #[cfg(test)]
@@ -529,7 +769,48 @@ mod tests {
         let url = |url: &str| check_template_source(&Source::Url(url.into()));
         assert!(url("sqlite:///tmp/central.sqlite").is_ok());
         assert!(url("sqlite://central.sqlite?mode=rwc&cache=private").is_ok());
+        // The pragmas `laravel-rust` applies, with every value the package accepts.
+        for accepted in [
+            "sqlite://a.sqlite?journal_mode=wal",
+            "sqlite://a.sqlite?journal_mode=wal&synchronous=normal",
+            "sqlite://a.sqlite?synchronous=off&synchronous=full&synchronous=extra",
+            "sqlite://a.sqlite?busy_timeout=5000",
+            "sqlite://a.sqlite?busy_timeout=0",
+            "sqlite://a.sqlite?mode=rwc&journal_mode=wal&synchronous=normal&busy_timeout=250",
+        ] {
+            assert!(url(accepted).is_ok(), "{accepted} refused");
+        }
+        // What tenant connections take: the last value given, as the framework applies them.
+        assert_eq!(
+            url("sqlite://a.sqlite?synchronous=full&busy_timeout=9&synchronous=normal"),
+            Ok(TemplatePragmas {
+                synchronous: Some(laravel::db::sqlx::sqlite::SqliteSynchronous::Normal),
+                busy_timeout: Some(std::time::Duration::from_millis(9)),
+            })
+        );
+        assert_eq!(url("sqlite://a.sqlite"), Ok(TemplatePragmas::default()));
+        // Any journal mode but WAL disagrees with the tenant files.
+        for other in ["delete", "truncate", "persist", "memory", "off"] {
+            let refused = format!("sqlite://a.sqlite?journal_mode={other}");
+            assert!(
+                url(&refused).is_err_and(|reason| reason.contains("WAL mode")),
+                "{refused}"
+            );
+        }
         for refused in [
+            "sqlite://a.sqlite?journal_mode=WAL",
+            "sqlite://a.sqlite?journal_mode=wal2",
+            "sqlite://a.sqlite?journal_mode=",
+            "sqlite://a.sqlite?journal_mode=wal&journal_mode=delete",
+            "sqlite://a.sqlite?synchronous=2",
+            "sqlite://a.sqlite?synchronous=Normal",
+            "sqlite://a.sqlite?busy_timeout=-1",
+            "sqlite://a.sqlite?busy_timeout=1.5",
+            "sqlite://a.sqlite?busy_timeout=",
+            "sqlite://a.sqlite?busy_timeout=99999999999999999999",
+            "sqlite://a.sqlite?busy_timeout=%2B5",
+            "sqlite://a.sqlite?locking_mode=exclusive",
+            "sqlite://a.sqlite?journal_mode=wal&vfs=memdb",
             "sqlite::memory:",
             "sqlite://:memory:",
             "sqlite://?mode=memory",

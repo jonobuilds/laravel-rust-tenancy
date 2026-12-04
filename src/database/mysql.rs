@@ -78,7 +78,12 @@ impl MySqlDatabaseManager {
                 config.database_prefix.clone(),
             )
         })?;
-        Self::new(laravel::db::connection(&central)?)?.restrict_to_prefix(prefix)
+        // On a registered server, its admin account.
+        let admin = match crate::servers::admin_connection()? {
+            Some(admin) => admin,
+            None => laravel::db::connection(&central)?,
+        };
+        Self::new(admin)?.restrict_to_prefix(prefix)
     }
 
     /// Refuse to create or drop any database whose name doesn't start with `prefix`.

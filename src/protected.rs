@@ -62,7 +62,9 @@ pub(crate) async fn is_protected(
     if names.iter().any(|name| same_name(driver, name, database)) {
         return Ok(true);
     }
-    if !ask {
+    // A registered server never holds the central or template database: its fingerprint differs
+    // from theirs. Only the names are compared there.
+    if !ask || crate::servers::current().is_some() {
         return Ok(false);
     }
     match driver {

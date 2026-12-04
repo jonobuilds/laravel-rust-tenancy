@@ -5,7 +5,7 @@ PostgreSQL is the default driver: the `postgres` feature is on unless you turn d
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.2.0", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.2.0-beta.2"
+laravel-rust-tenancy = "0.2.0-beta.3"
 ```
 
 ## Tenant databases
@@ -50,7 +50,7 @@ let app = Application::configure()
 ### What it needs
 
 - **PostgreSQL 16 or later.** On an older server the application refuses to boot with the switch on (`PostgresTenantRoles`), and the [limit below](#what-a-tenant-connection-s-role-can-do) applies, with 0.1.0-beta.6's refusal.
-- **The template connection's role (the admin account) needs `CREATEDB` and `CREATEROLE`**, and need not be a superuser. Boot checks both. The admin account creates and drops tenant databases and roles, owns every tenant database, table and marker, and runs tenant migrations.
+- **The template connection's role (the admin account) needs `CREATEDB` and `CREATEROLE`**, and should not be a superuser. Boot checks both, and warns when it's a superuser, as `tenants:doctor` does: the admin account owns what tenant migrations create, so a `SECURITY DEFINER` routine or a view a migration makes runs with its rights, which for a superuser are the whole server's. The admin account creates and drops tenant databases and roles, owns every tenant database, table and marker, and runs tenant migrations.
 - **The `tenant_database_users` table** in the central database (`mysql_users::migrations()`), and an `APP_KEY`: passwords are stored encrypted with it.
 
 ### Setting it up
@@ -71,7 +71,7 @@ Each tenant gets three roles, named `mysql_tenant_user_prefix` (1 to 18 characte
 | The group role, `tnt_x` | `NOLOGIN`, no other attributes | `CONNECT` on its own database. In it: `USAGE` on its schemas; `SELECT`, `INSERT`, `UPDATE` and `DELETE` on tables; `USAGE` and `SELECT` on sequences; `EXECUTE` on each routine that isn't `SECURITY DEFINER` or [pins `pg_temp` last](#functions-that-run-as-the-admin-account); `SELECT` only on the provisioning marker; nothing on `tenant_migrations`, its sequence or the migration lock table. Never `TEMPORARY`. It owns its large objects (below) |
 | Two login roles, `tnt_x_1` and `tnt_x_2` | `LOGIN INHERIT`, no other attributes | Membership in the group. Tenant connections log in as the stored one; the other has a random password nothing stores. Rotation alternates between them |
 
-`CONNECT` and `TEMPORARY` on each tenant database are revoked from `PUBLIC`, and `CREATE` on its `public` schema. Default privileges are set, so tables, sequences and schemas a later migration creates are granted the same way. **Routines are default-deny**: `EXECUTE` on the admin account's routines is revoked from `PUBLIC`, now and by default, and nothing grants it to the tenant by default, so a routine a migration creates is the tenant's only once the next grant run has checked it. A migration run that fails part-way also takes `EXECUTE` away from any unpinned `SECURITY DEFINER` routine before it reports the failure. The package's own tables are excluded each time: `PUBLIC` and the tenant's roles hold nothing on them but `SELECT` on the marker.
+`CONNECT` and `TEMPORARY` on each tenant database are revoked from `PUBLIC`, and `CREATE` on its `public` schema. Default privileges are set, so tables, sequences and schemas a later migration creates are granted the same way. **Routines are default-deny**: `EXECUTE` on the admin account's routines is revoked from `PUBLIC`, now and by default, and nothing grants it to the tenant by default, so a routine a migration creates is the tenant's only once the next grant run has checked it. A migration run that fails part-way also takes `EXECUTE` away from any unpinned `SECURITY DEFINER` routine before it reports the failure. Every run, whether it succeeds, fails or refuses the tenant, first revokes `TEMPORARY` from the tenant's group and login roles and `EXECUTE` from `PUBLIC` on every routine the admin account owns whose access list is unset or grants `PUBLIC`, in any schema: a routine a superuser made elsewhere and handed to the admin account (`ALTER FUNCTION … OWNER TO`) keeps PostgreSQL's implicit grant to `PUBLIC` until then. Extensions' routines are left alone, and so are PostgreSQL's own (those `initdb` made, and any in `pg_catalog`, another `pg_` schema or `information_schema`), which an admin account that is the server's bootstrap superuser owns. The package's own tables are excluded each time: `PUBLIC` and the tenant's roles hold nothing on them but `SELECT` on the marker.
 
 Grants run after every tenant migration run that succeeds, and by `tenants:db-users`. They fail, naming the object, its owner and the fix, when a table, sequence or routine in the tenant's database belongs to a role other than the admin account (an extension's objects excepted): the admin account can't grant on it, and the tenant's roles would silently lack it. Run `ALTER TABLE … OWNER TO` the admin account, as that owner or a superuser, then `tenants:db-users --tenant=KEY`.
 
@@ -152,6 +152,8 @@ Three things stand in the way, each enough on its own for the attacks the review
 1. **No tenant role is given `TEMPORARY`**, and no tenant role can create in a schema the admin account's routines search.
 2. **The package checks every routine.** After every tenant migration run, and in `tenants:db-users` and `tenants:doctor`, it lists the `SECURITY DEFINER` routines the admin account owns in the tenant's database whose `search_path` doesn't end with `pg_temp`, as a schema of its own, reading the setting as the server does. `SET search_path = 'public, pg_temp'` (one quoted string) names a single schema called `public, pg_temp`, so it fails; `SET search_path = public, pg_temp` and `SET search_path = "public", "pg_temp"` pass. An element starting `pg_temp` anywhere but last fails too. It revokes `EXECUTE` on each from `PUBLIC` and the tenant's roles, and fails with an error naming each one and the fix.
 3. **`EXECUTE` is default-deny** (above): a routine is executable by the tenant only after a grant run that checked it, so a migration run that fails before the check leaves nothing new callable.
+
+The check runs on every `tenants:migrate`, with nothing pending too: a routine whose pin is removed later (by hand, say) loses the tenant's `EXECUTE` at the next run, which fails naming it, as `tenants:db-users` does.
 
 The fix the error names:
 

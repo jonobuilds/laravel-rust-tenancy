@@ -48,6 +48,8 @@ There are two entry points, one for each situation:
 - **`Tenants::provision(&tenant)` provisions a new tenant.** It creates the tenant's database, marks it `provisioning` with a random identity, runs the tenant migrations (when the application registers a `TenantMigrations` service), and marks it `ready`. **The database must not exist**: when it does, `provision` fails with `TenancyError::DatabaseExists` (`409`) and leaves it alone. A new tenant never adopts an existing database, or the data in it.
 - **`Tenants::resume_provisioning(&tenant, if_ready)` continues or repairs an existing tenant's provisioning**: it creates the database if it's missing, runs the pending migrations and marks it ready. A database that's already marked `ready` is refused with `AlreadyProvisioned` unless `if_ready` is `IfReady::Migrate`: only the caller knows whether a ready database belongs to this tenant or was left behind by an earlier owner of the key. For a tenant that [tracks database identities](/database/database-identity), an existing database is continued only when its marker carries the identity stored on the row, whatever `if_ready` says.
 
+- **`Tenants::provision_from_pending(&tenant)` provisions a new tenant from the [pending pool](/database/pending-databases)** on PostgreSQL and SQLite: a database made and migrated ahead of time, renamed to the tenant's. With the pool off or empty it's `provision`, and the report's `from_pool` is `false`. It refuses an existing database just as `provision` does.
+
 On SQLite the database is the tenant's file; see [SQLite](/database/sqlite). Each run holds the tenant's migration lock, so runs for one tenant take turns. Both return a `ProvisionReport` with what they did.
 
 ```rust
@@ -76,33 +78,14 @@ In single-database mode there are no tenant databases, and `provision`, `resume_
 
 ### Two runs for one tenant at once
 
-Runs for one tenant take turns on its migration lock, but a tenant that [stores its database identity](/database/database-identity) stores a new identity on its row **before** it creates the database, outside the lock. Two runs started together for a tenant with no database (a signup route and a `ProvisionTenant` job, say) can, rarely, leave the row holding the losing run's identity: the loser's write lands after the winner has created the database, written its marker and stored its own identity. The tenant is ready, and refused on every path with `DatabaseIdentityMismatch`, `tenants:record-identity` included, which reports that a different identity is stored. It fails closed: no other tenant is served anything. A compare-and-set store is planned for the next feature release (V5-1 on [Security reviews](/project/security-reviews)).
+Runs for one tenant take turns on its migration lock, but a tenant that [stores its database identity](/database/database-identity) stores a new identity on its row **before** it creates the database, outside the lock. That store is a **compare-and-set**: it writes only if the row still holds what the run loaded the tenant with. Of two runs started together for a tenant with no database (a signup route and a `ProvisionTenant` job, say), the first to store its identity creates the database; the other finds the row changed, creates nothing, and fails with **`TenancyError::IdentityConflict`** (`409`). The tenant ends up with one database, carrying the identity on its row.
 
-To recover, either:
+`IdentityConflict` is safe to retry: load the tenant again and call `resume_provisioning`, which continues the other run's database once its marker carries the identity the row now holds. The queue retries the `ProvisionTenant` job on it: the retry continues the other run's database, or stops with `AlreadyProvisioned` if that run has already made it ready. A signup route can treat it as "already being set up" (see [Database identity](/database/database-identity#when-another-run-got-there-first) for an example).
 
-- **Start again**, if the database holds nothing yet:
+This needs a finder whose `store_database_identity` keeps the [compare-and-set contract](/database/database-identity#the-compare-and-set-contract). `tenant_finder!(.., identity = column)` and the built-in model do. A finder that doesn't store identities at all (the default, which returns `IdentityWrite::Ignored`) gets no protection here: in releases up to 0.1.0-beta.5, two runs could leave such a tenant's row holding the losing run's identity, refused on every path with `DatabaseIdentityMismatch`. If a tenant ever ends up that way (from an older release, or a hand-written finder that doesn't compare), recover by either:
 
-  ```bash
-  cargo run -- tenants:drop-database --tenant=KEY --force
-  ```
-
-  then provision the tenant again (`Tenants::provision`, or dispatch `ProvisionTenant`).
-
-- **Or keep the database**, giving the row the identity its marker carries. Clear the row's identity, so the tenant has none stored, then let `tenants:record-identity` check the database and record it:
-
-  ```sql
-  -- On the central database, with the built-in model (on MySQL, quote `key` with backticks):
-  UPDATE tenants SET database_identity = NULL WHERE "key" = 'KEY';
-  ```
-
-  ```bash
-  cargo run -- tenants:record-identity --tenant=KEY --dry-run   # should say it would record the marker's identity
-  cargo run -- tenants:record-identity --tenant=KEY
-  ```
-
-  With your own model, clear whichever column `Tenant::database_identity` reads. Do this only for a tenant you've just seen fail this way: clearing the identity of a tenant whose database might not be its own is exactly what the identity exists to prevent.
-
-To avoid it, provision each tenant from one place: either the request or the job, not both.
+- **Starting again**, if the database holds nothing yet: `tenants:drop-database --tenant=KEY --force`, then provision the tenant again.
+- **Keeping the database**: clear the row's identity (`UPDATE tenants SET database_identity = NULL WHERE "key" = 'KEY'` with the built-in model; on MySQL quote `key` with backticks), check with `tenants:record-identity --tenant=KEY --dry-run` that it would record the marker's identity, then run it without `--dry-run`. Do this only for a tenant you've just seen fail this way.
 
 ### From a queued job
 
@@ -145,7 +128,13 @@ Each process (each web server, queue worker or command) keeps its own record of 
 
 `Tenants::deprovision(&tenant)` closes this process's pools for the tenant and drops its database. It **refuses the central and template connections' databases**, as `tenants:drop-database` does. A request still running for the tenant loses its database: its next query fails, and never reaches another database. Later requests for a tenant whose row remains get `TenantNotReady`. Then delete the row.
 
-`Tenants::deprovision` also clears the tenant's [stored database identity](/database/database-identity) first, through the finder, so every process refuses the tenant from its next request. If the row can't be written, nothing is dropped.
+Before it changes anything, `Tenants::deprovision` checks that the database under the tenant's name is the tenant's: its marker must carry the identity stored for the tenant (any marker that isn't pending for a tenant that doesn't track identities). Otherwise it fails with `DatabaseNotOwned`, having changed nothing. Then, in order:
+
+1. The database's marker says `dropping`, under its migration lock. From then on requests get `TenantNotReady`, and provisioning, `tenants:migrate` and `tenants:mark-ready` refuse it.
+2. The tenant's [stored database identity](/database/database-identity) is cleared, through the finder, so every process refuses the tenant from its next request. If the row can't be written, nothing is dropped.
+3. The database is dropped, then the tenant's accounts and files.
+
+**A deprovision that stops part-way is finished by running it again.** After step 1 or 2 the database is intact and refused everywhere. Run `Tenants::deprovision` (or `tenants:drop-database --tenant=KEY --force`) again: a database whose marker says `dropping` is accepted with no identity stored, since only a deprovision that had checked it writes that, and the drop completes.
 
 Deleting the row first leaves an **orphaned database**. `provision` refuses it for the next tenant that takes the key (`DatabaseExists`). What happens next depends on whether your tenants store their database identity. See [Orphaned databases](#orphaned-databases).
 
@@ -179,7 +168,7 @@ The commands work on tenants the finder knows, so they continue with existing da
 Applications that don't want their own tenant model can enable the **`default-tenant`** feature. It adds a central `tenants` table (`id`, a unique `key`, `name`, the database identity, an optional [primary domain](/features/custom-domains#a-tenant-s-primary-domain), timestamps), its migrations, the `TenantRecord` model and the `TenantRecords` finder. Optionally, a `tenant_domains` table plugs into `DomainResolver`. Both tables are central, and work on every driver and in both modes.
 
 ```toml
-laravel-rust-tenancy = { version = "0.2.0-beta.2", features = ["default-tenant"] }
+laravel-rust-tenancy = { version = "0.2.0-beta.3", features = ["default-tenant"] }
 ```
 
 ```rust

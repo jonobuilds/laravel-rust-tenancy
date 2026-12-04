@@ -5,16 +5,26 @@
 //! In database-per-tenant mode only. Each backup is one file, `{key}.pgdump` (PostgreSQL, from
 //! `pg_dump --format=custom`), `{key}.sql` (MySQL, from `mysqldump`) or `{key}.sqlite` (SQLite,
 //! from `VACUUM INTO`), and a manifest beside it, `{file}.manifest`: the tenant's key, the driver,
-//! the file's size and SHA-256, encrypted with the application's key. `tenants:restore` restores
-//! only a file whose manifest decrypts with that key and matches it, for the tenant it names, so
-//! it refuses a file another application made, a file that was altered, and one tenant's backup
-//! given for another, before anything is dropped.
+//! the file's size and SHA-256, the database identity and the server, encrypted with the
+//! application's key. `tenants:restore` restores only a file whose manifest decrypts with that
+//! key and matches it, for the tenant it names, of the tenant's database as it is now, so it
+//! refuses a file another application made, a file that was altered, one tenant's backup given
+//! for another, and a backup of a database the tenant no longer has, before anything is dropped.
+//! On PostgreSQL it loads into a scratch database and swaps it in only once its marker is
+//! checked; on MySQL, which can't rename a database, a load that fails part-way is finished by
+//! running the restore again.
 //!
 //! A restore keeps the tenant's maintenance state from before it, not the backup's. Take the
 //! tenant down first (`tenants:down`), check the restored data, then bring it up.
 //!
+//! With an account per tenant (`tenant_database_users`, or a tenant on a registered server), a
+//! restore takes the tenant's lock before dropping anything and grants the restored database to
+//! the tenant's own account under it: on PostgreSQL with a grant run's checks on what the backup
+//! brought in (`EXECUTE` default-deny, and a refusal for an unpinned `SECURITY DEFINER` routine
+//! or an object another role owns, leaving the database closed to the tenant).
+//!
 //! **A backup holds the tenant's data.** The files are created readable by their owner only
-//! (`0600`); keep them as you keep the database. Anyone with the application's key can make a
+//! (`0600`), before the tools write to them; keep them as you keep the database. Anyone with the application's key can make a
 //! manifest, so the key is what a restore trusts.
 //!
 //! The PostgreSQL and MySQL client tools must be installed: see [`BackupTools`]. They log in as
@@ -35,10 +45,11 @@ use sha2::Digest as _;
 
 use crate::config::with_config;
 use crate::database::{AnyDatabaseManager, TenantDatabaseManager as _};
-use crate::{TenancyConfig, TenantEntry, TenantKey, Tenants};
+use crate::{StoredIdentity, TenancyConfig, TenantEntry, TenantKey, Tenants};
 
-/// The manifest format this version writes and reads.
-const FORMAT: u32 = 1;
+/// The manifest format this version writes. It reads this one and 1, which recorded no identity
+/// or server (before 0.2.0-beta.3).
+const FORMAT: u32 = 2;
 
 /// Where `tenants:backup` and `tenants:restore` find the database client tools.
 ///
@@ -94,6 +105,12 @@ struct Manifest {
     driver: String,
     bytes: u64,
     sha256: String,
+    /// The identity the backed-up database's marker carried, if any (format 2).
+    #[serde(default)]
+    identity: Option<String>,
+    /// The registered server it was on, `None` for the default server (format 2).
+    #[serde(default)]
+    server: Option<String>,
 }
 
 fn driver_name(driver: Driver) -> &'static str {
@@ -163,7 +180,7 @@ impl BackupTenants {
             let mut walk = tenants.walk(self.chunk);
             while let Some(chunk) = walk.next_chunk().await? {
                 for entry in chunk {
-                    let result = Box::pin(backup(entry.key(), &self.to)).await;
+                    let result = Box::pin(backup(&entry, &self.to)).await;
                     record(console, entry.key(), result);
                 }
             }
@@ -175,7 +192,7 @@ impl BackupTenants {
                 .collect::<laravel::Result<Vec<_>>>()?;
             for key in keys {
                 let result = match tenants.find(&key).await? {
-                    Some(_) => Box::pin(backup(&key, &self.to)).await,
+                    Some(entry) => Box::pin(backup(&entry, &self.to)).await,
                     None => Err(failure("no such tenant")),
                 };
                 record(console, &key, result);
@@ -231,20 +248,20 @@ impl RestoreTenant {
             return Ok(1);
         }
         let config = with_config(Clone::clone)?;
-        if accounts_enabled(&config)? {
-            console.error(
-                "Refusing to restore while `tenant_database_users` is on: a restored database \
-                 must be granted to the tenant's own account, which tenants:restore doesn't do yet.",
-            );
-            return Ok(1);
-        }
         let key = TenantKey::parse(&self.tenant)?;
         let Some(entry) = tenants.find(&key).await? else {
             console.error(format!("{key}: no such tenant"));
             return Ok(1);
         };
 
-        match Box::pin(restore(&entry, &self.from, &config)).await {
+        // On the tenant's server: its database, the server's admin account, and the tenant's
+        // own account there.
+        let restored = Box::pin(crate::servers::scoped(entry.database_server(), async {
+            Box::pin(restore(&entry, &self.from, &config)).await
+        }))
+        .await
+        .and_then(std::convert::identity);
+        match restored {
             Ok(message) => {
                 console.success(format!("{key}: {message}"));
                 Ok(0)
@@ -255,10 +272,6 @@ impl RestoreTenant {
             }
         }
     }
-}
-
-fn accounts_enabled(config: &TenancyConfig) -> laravel::Result<bool> {
-    Ok(crate::postgres_roles::enabled(config) || crate::provisioning::uses_mysql_users(config)?)
 }
 
 /// Create `directory` readable by its owner only, if it doesn't exist.
@@ -287,13 +300,13 @@ fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
     options.open(path)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "sqlite"))]
 fn make_private(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
 }
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), feature = "sqlite"))]
 fn make_private(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
@@ -341,14 +354,33 @@ fn sha256(path: &Path) -> laravel::Result<(u64, String)> {
     Ok((bytes, hex))
 }
 
-/// Back up `key`'s database into `directory`.
-async fn backup(key: &TenantKey, directory: &Path) -> laravel::Result<String> {
+/// Back up `entry`'s database, on the server it names, into `directory`.
+async fn backup(entry: &TenantEntry, directory: &Path) -> laravel::Result<String> {
+    Box::pin(crate::servers::scoped(
+        entry.database_server(),
+        Box::pin(backup_here(entry, directory)),
+    ))
+    .await?
+}
+
+/// [`backup`] on the tenant's server.
+async fn backup_here(entry: &TenantEntry, directory: &Path) -> laravel::Result<String> {
+    let key = entry.key();
     let config = with_config(Clone::clone)?;
     let database = crate::driver::database_name(&config, key)?;
     let manager = AnyDatabaseManager::from_config()?;
     if !manager.exists(&database).await? {
         return Err(failure("the tenant has no database"));
     }
+    // Only a database shown to be the tenant's is read. Its identity goes in the manifest, so a
+    // restore refuses the backup once the tenant's database has been replaced.
+    let identity = Box::pin(crate::provisioning::check_owned(
+        key,
+        &database,
+        Some(entry.database_identity()),
+        "tenants:backup",
+    ))
+    .await?;
     let driver = manager.driver();
     let file = directory.join(format!("{key}.{}", extension(driver)));
     let manifest = manifest_path(&file);
@@ -358,55 +390,18 @@ async fn backup(key: &TenantKey, directory: &Path) -> laravel::Result<String> {
             file.display()
         )));
     }
+    // Made new, readable by its owner only, before the tool writes a byte to it, under a name
+    // no one can guess in advance.
     let partial = directory.join(format!(
         ".{key}.{}.partial-{}",
         extension(driver),
-        std::process::id()
+        laravel::str::random(16)
     ));
+    create_private(&partial)
+        .map_err(|error| failure(format!("couldn't create the backup file: {error}")))?;
     let cleanup = Cleanup(Some(partial.clone()));
 
-    match &manager {
-        #[cfg(feature = "sqlite")]
-        AnyDatabaseManager::Sqlite(sqlite) => {
-            sqlite_backup(&sqlite.path(&database)?, &partial).await?;
-        }
-        #[cfg_attr(
-            not(any(feature = "postgres", feature = "mysql")),
-            allow(
-                unreachable_patterns,
-                reason = "a server driver's arm, in a SQLite-only build"
-            )
-        )]
-        _ => {
-            let login = Login::from_template(&config, driver)?;
-            if driver == Driver::Postgres {
-                login
-                    .pg_dump(&tools().pg_dump, &database, &partial)
-                    .run(None)
-                    .await?;
-            } else {
-                // The marker table last, so a restore loads it after everything else: until then
-                // the database has no marker, and requests for the tenant are refused instead of
-                // seeing it half loaded.
-                login
-                    .mysqldump(&tools().mysqldump, &database, &partial, Some(MARKER))?
-                    .run(None)
-                    .await?;
-                let marker =
-                    directory.join(format!(".{key}.marker.partial-{}", std::process::id()));
-                let marker_cleanup = Cleanup(Some(marker.clone()));
-                login
-                    .mysqldump(&tools().mysqldump, &database, &marker, None)?
-                    .only(MARKER)
-                    .run(None)
-                    .await?;
-                append(&marker, &partial)?;
-                drop(marker_cleanup);
-            }
-        }
-    }
-    make_private(&partial)
-        .map_err(|error| failure(format!("couldn't protect the backup: {error}")))?;
+    Box::pin(dump(&manager, &config, key, &database, directory, &partial)).await?;
 
     let (bytes, sha256) = sha256(&partial)?;
     let sealed = laravel::crypt::encrypt(Manifest {
@@ -415,6 +410,8 @@ async fn backup(key: &TenantKey, directory: &Path) -> laravel::Result<String> {
         driver: driver_name(driver).to_owned(),
         bytes,
         sha256,
+        identity,
+        server: crate::servers::current_name(),
     })
     .map_err(|error| failure(format!("couldn't seal the manifest: {error}")))?;
 
@@ -437,6 +434,93 @@ async fn backup(key: &TenantKey, directory: &Path) -> laravel::Result<String> {
     Ok(format!("backed up to {} ({bytes} bytes)", file.display()))
 }
 
+/// Dump tenant `key`'s `database` into `partial`, an empty private file in `directory`.
+async fn dump(
+    manager: &AnyDatabaseManager,
+    config: &TenancyConfig,
+    key: &TenantKey,
+    database: &str,
+    directory: &Path,
+    partial: &Path,
+) -> laravel::Result<()> {
+    let driver = manager.driver();
+    match manager {
+        #[cfg(feature = "sqlite")]
+        AnyDatabaseManager::Sqlite(sqlite) => {
+            sqlite_backup(&sqlite.path(database)?, partial).await?;
+        }
+        #[cfg_attr(
+            not(any(feature = "postgres", feature = "mysql")),
+            allow(
+                unreachable_patterns,
+                reason = "a server driver's arm, in a SQLite-only build"
+            )
+        )]
+        _ => {
+            let login = Login::from_template(config, driver)?;
+            if driver == Driver::Postgres {
+                login
+                    .pg_dump(&tools().pg_dump, database, partial)
+                    .run(None)
+                    .await?;
+            } else {
+                // As the tenant's own account when it has one and is the definer of everything
+                // in its database: only a routine's definer may read it (`mysqldump --routines`),
+                // and the admin account isn't one.
+                let login = Box::pin(mysql_dumper(config, key, database, login)).await?;
+                // The marker table last, so a restore loads it after everything else: until then
+                // the database has the marker the restore wrote, and requests for the tenant are
+                // refused instead of seeing it half loaded.
+                login
+                    .mysqldump(&tools().mysqldump, database, partial, Some(MARKER))?
+                    .run(None)
+                    .await?;
+                let marker = directory.join(format!(
+                    ".{key}.marker.partial-{}",
+                    laravel::str::random(16)
+                ));
+                create_private(&marker).map_err(|error| {
+                    failure(format!("couldn't create the backup file: {error}"))
+                })?;
+                let marker_cleanup = Cleanup(Some(marker.clone()));
+                login
+                    .mysqldump(&tools().mysqldump, database, &marker, None)?
+                    .only(MARKER)
+                    .run(None)
+                    .await?;
+                append(&marker, partial)?;
+                drop(marker_cleanup);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Who `mysqldump` logs in as for tenant `key`: with per-tenant users, the tenant's own account
+/// when it has one and every view, routine, trigger and event in `database` has it as definer;
+/// otherwise `admin`, the template's account.
+async fn mysql_dumper(
+    config: &TenancyConfig,
+    key: &TenantKey,
+    database: &str,
+    admin: Login,
+) -> laravel::Result<Login> {
+    if !crate::provisioning::uses_mysql_users(config)? {
+        return Ok(admin);
+    }
+    let Some(credentials) = crate::mysql_users::credentials(key).await? else {
+        return Ok(admin);
+    };
+    if !Box::pin(crate::mysql_users::definers::foreign(key, database))
+        .await?
+        .is_empty()
+    {
+        // An adopted tenant `tenants:db-users` hasn't made its objects its own yet.
+        return Ok(admin);
+    }
+    Ok(admin.as_account(credentials.username, credentials.password))
+}
+
 /// The marker table, loaded last on MySQL.
 const MARKER: &str = crate::provisioning::TABLE;
 
@@ -455,7 +539,7 @@ fn append(from: &Path, to: &Path) -> laravel::Result<()> {
 }
 
 /// Read and check `file`'s manifest for `key` on `driver`, and the file against it.
-fn verified(file: &Path, key: &TenantKey, driver: Driver) -> laravel::Result<()> {
+fn verified(file: &Path, key: &TenantKey, driver: Driver) -> laravel::Result<Manifest> {
     let manifest = manifest_path(file);
     let sealed = std::fs::read_to_string(&manifest).map_err(|error| {
         failure(format!(
@@ -466,7 +550,7 @@ fn verified(file: &Path, key: &TenantKey, driver: Driver) -> laravel::Result<()>
     let manifest: Manifest = laravel::crypt::decrypt(sealed.trim()).map_err(|_| {
         failure("the manifest wasn't made by this application with its current key, or was altered")
     })?;
-    if manifest.format != FORMAT {
+    if !(1..=FORMAT).contains(&manifest.format) {
         return Err(failure(format!(
             "the manifest's format {} isn't one this version reads",
             manifest.format
@@ -491,10 +575,85 @@ fn verified(file: &Path, key: &TenantKey, driver: Driver) -> laravel::Result<()>
             "the backup file doesn't match its manifest: it was altered or truncated",
         ));
     }
-    Ok(())
+    Ok(manifest)
+}
+
+/// Fail unless `manifest`'s backup is of the database `entry` is served now: the identity
+/// stored for the tenant (when it tracks identities) and the server it names.
+fn check_current(entry: &TenantEntry, manifest: &Manifest) -> laravel::Result<()> {
+    let key = entry.key();
+    if manifest.server.as_deref() != entry.database_server() {
+        let place = |server: Option<&str>| {
+            server.map_or_else(
+                || "the default server".to_owned(),
+                |name| format!("the server `{name}`"),
+            )
+        };
+        return Err(failure(format!(
+            "the backup was taken on {}, but tenant `{key}` is on {}",
+            place(manifest.server.as_deref()),
+            place(entry.database_server())
+        )));
+    }
+    match entry.database_identity() {
+        StoredIdentity::Untracked => Ok(()),
+        StoredIdentity::NotStored => Err(failure(format!(
+            "tenant `{key}` has no database identity stored, so no backup is shown to be of its \
+             database"
+        ))),
+        StoredIdentity::Stored(stored) if manifest.identity.as_deref() == Some(stored) => Ok(()),
+        StoredIdentity::Stored(stored) => Err(failure(match &manifest.identity {
+            Some(identity) => format!(
+                "the backup is of the database with identity `{identity}`, but tenant `{key}`'s \
+                 is `{stored}`: it was taken before the tenant's database was replaced"
+            ),
+            None => format!(
+                "the backup records no database identity (it was made before 0.2.0-beta.3, or \
+                 from a database without one), so it isn't shown to be of tenant `{key}`'s \
+                 database `{stored}`; take a new backup"
+            ),
+        })),
+    }
+}
+
+/// The scratch database a PostgreSQL restore of tenant `key` loads into: under the prefix,
+/// with a name no tenant key gives (keys have no capitals), the same for every restore of the
+/// tenant, so one a crash left is found and dropped by the next.
+fn scratch_name(config: &TenancyConfig, key: &TenantKey) -> laravel::Result<String> {
+    use std::fmt::Write as _;
+    let digest = sha2::Sha256::digest(key.as_str().as_bytes());
+    let mut hex = String::new();
+    for byte in &digest[..8] {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    let name = format!("{}Restore_{hex}", config.database_prefix);
+    if name.len() > crate::driver::max_database_name_len(Driver::Postgres) {
+        return Err(failure(format!(
+            "the database prefix is too long for a restore's scratch database name `{name}`"
+        )));
+    }
+    Ok(name)
 }
 
 /// Replace `entry`'s database with `file`, then check the tenant can be entered.
+///
+/// Everything that can be checked is checked before the tenant's database is touched: the
+/// manifest, the backup's identity and server against the tenant's, the live database's
+/// marker, and on MySQL who can load the dump. Then:
+///
+/// - **PostgreSQL** loads the backup into a scratch database and checks its marker carries the
+///   tenant's identity; only then is the live database dropped and the scratch one renamed into
+///   its place. A failed load leaves the live database as it was.
+/// - **SQLite** copies the backup beside the live file and renames it into place.
+/// - **MySQL** can't rename a database. It drops the live database, makes it again with a
+///   `provisioning` marker carrying the tenant's identity, and loads the dump as the account
+///   that defined its objects: the tenant's own (with per-tenant users) or the admin account.
+///   A load that fails after the drop leaves that marker, so the tenant is refused, not served
+///   half loaded, and running the restore again finishes it.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one sequence of checks and steps, each commented, in the order they must run"
+)]
 async fn restore(
     entry: &TenantEntry,
     file: &Path,
@@ -506,7 +665,7 @@ async fn restore(
     let driver = manager.driver();
 
     // Everything is checked before anything is dropped.
-    verified(file, key, driver)?;
+    let manifest = verified(file, key, driver)?;
     let login = match driver {
         Driver::Sqlite => None,
         _ => Some(Login::from_template(config, driver)?),
@@ -514,6 +673,38 @@ async fn restore(
 
     // A database the configuration protects, such as the central one, is never replaced.
     Box::pin(crate::protected::refuse(config, &database)).await?;
+    // Nor one that isn't shown to be the tenant's.
+    let exists = manager.exists(&database).await?;
+    if exists {
+        Box::pin(crate::provisioning::check_owned(
+            key,
+            &database,
+            Some(entry.database_identity()),
+            "tenants:restore",
+        ))
+        .await?;
+    }
+    // The backup is of the tenant's database as it is now, on its server.
+    check_current(entry, &manifest)?;
+    // On MySQL, who loads the dump: the account its objects name as definer.
+    let mysql_login = match (driver, &login) {
+        (Driver::MySql | Driver::MariaDb, Some(admin)) => Some(
+            Box::pin(mysql_loader(
+                config,
+                key,
+                &database,
+                exists,
+                file,
+                admin.clone(),
+            ))
+            .await?,
+        ),
+        _ => login.clone(),
+    };
+    let scratch = match driver {
+        Driver::Postgres => Some(scratch_name(config, key)?),
+        _ => None,
+    };
 
     // Close this process's pools for the tenant, before the drop and again after the load, so
     // no request keeps a connection to the database that was replaced.
@@ -527,55 +718,74 @@ async fn restore(
             entry.connection_name(),
         ));
     };
-    forget();
-    let exists = manager.exists(&database).await?;
-    // The tenant keeps the maintenance state it has now, not the backup's. If it can't be read
-    // (a database that isn't the tenant's own, say), the backup's state stands.
-    let before = if exists {
-        crate::maintenance::status(entry).await.ok()
-    } else {
-        None
-    };
-    if exists {
-        manager.drop(&database).await?;
-    }
+    // The tenant's own account, when it has one: its lock is taken now and held until the
+    // restored database is granted to it, so no account change for the tenant runs meanwhile.
+    let held = Box::pin(Held::take(config, key)).await?;
+    // The tenant keeps the maintenance state it has now, not the backup's. If it can't be read,
+    // the backup's state stands.
+    let mut before = None;
+    let mut replaced = false;
     let loaded = async {
-        match &manager {
-            #[cfg(feature = "sqlite")]
-            AnyDatabaseManager::Sqlite(sqlite) => {
-                let target = sqlite.path(&database)?;
-                sqlite_restore(file, &target)
+        if let Some(scratch) = &scratch {
+            // PostgreSQL: into the scratch database, checked, then swapped in.
+            Box::pin(load_scratch(&manager, scratch, file, login.as_ref(), entry)).await?;
+            if exists {
+                before = crate::maintenance::status(entry).await.ok();
             }
-            #[cfg_attr(
-                not(any(feature = "postgres", feature = "mysql")),
-                allow(
-                    unreachable_patterns,
-                    reason = "a server driver's arm, in a SQLite-only build"
-                )
-            )]
-            _ => {
-                manager.create(&database).await?;
-                let login = login.as_ref().expect("a login for a server driver");
-                let invocation = match driver {
-                    Driver::Postgres => login.pg_restore(&tools().pg_restore, &database, file),
-                    _ => login.mysql(&tools().mysql, &database)?,
-                };
-                let input = match driver {
-                    Driver::Postgres => None,
-                    _ => Some(file),
-                };
-                invocation.run(input).await
+            forget();
+            replaced = true;
+            if exists {
+                manager.drop(&database).await?;
             }
+            Box::pin(rename_restored(&manager, scratch, &database)).await
+        } else {
+            if exists {
+                before = crate::maintenance::status(entry).await.ok();
+            }
+            forget();
+            replaced = true;
+            if exists && driver != Driver::Sqlite {
+                manager.drop(&database).await?;
+            }
+            Box::pin(load(
+                &manager,
+                &database,
+                file,
+                mysql_login.as_ref(),
+                manifest.identity.as_deref(),
+            ))
+            .await
         }
     }
     .await;
     forget();
+    let granted = Box::pin(held.release(key, &database, loaded.is_ok())).await;
     if let Err(error) = loaded {
-        return Err(failure(format!(
-            "{error}. The tenant's database is now empty or partly restored, and requests for it \
-             are refused until a restore succeeds"
-        )));
+        let undone = granted.err().map_or_else(String::new, |undone| {
+            format!("; and its account's preparation couldn't be undone ({undone})")
+        });
+        return Err(failure(if replaced && driver == Driver::MySql {
+            format!(
+                "{error}. The tenant's database was dropped and is partly loaded; its marker \
+                 says `provisioning`, so its requests are refused. Run the restore again to \
+                 finish it{undone}"
+            )
+        } else if replaced && driver == Driver::Postgres {
+            format!(
+                "{error}. The tenant's database was dropped, and the backup is loaded in the \
+                 scratch database; run the restore again to finish it{undone}"
+            )
+        } else {
+            format!("{error}. Nothing was replaced: the tenant's database is as it was{undone}")
+        }));
     }
+    granted.map_err(|error| {
+        failure(format!(
+            "restored, but the database couldn't be granted to the tenant's own account \
+             ({error}). It's closed to the tenant, and its requests are refused, until \
+             `tenants:db-users --tenant={key}` succeeds"
+        ))
+    })?;
 
     // Put back the maintenance state first, so a tenant that was down is up for as short a time
     // as possible: from loading the backup's marker to here.
@@ -605,9 +815,279 @@ async fn restore(
     Ok(format!("restored from {}{state}", file.display()))
 }
 
-/// Copy `file` over the tenant's SQLite file, through a file beside it renamed into place.
+/// Who loads a MySQL dump for tenant `key`, checked before anything is dropped: every
+/// `DEFINER` the dump names must be one account, and one that can make objects with itself as
+/// definer here. The tenant's own (with per-tenant users and a stored account), or the admin
+/// account (the template's user, compared by name), which `tenants:db-users` and the restore's
+/// grant step then make the tenant's own. A dump with no definers loads as the tenant's account
+/// when it has one.
+async fn mysql_loader(
+    config: &TenancyConfig,
+    key: &TenantKey,
+    database: &str,
+    exists: bool,
+    file: &Path,
+    admin: Login,
+) -> laravel::Result<Login> {
+    let definers = dump_definers(file)?;
+    let tenant = if crate::provisioning::uses_mysql_users(config)? {
+        crate::mysql_users::credentials(key).await?
+    } else {
+        None
+    };
+    let own = tenant
+        .as_ref()
+        .map(|credentials| format!("{}@{}", credentials.username, config.mysql_tenant_user_host));
+    let admin_user = admin.user.clone();
+    let all_own = !definers.is_empty()
+        && own
+            .as_ref()
+            .is_some_and(|own| definers.iter().all(|definer| definer == own));
+    let all_admin = !definers.is_empty()
+        && definers.iter().all(|definer| {
+            definer
+                .split_once('@')
+                .is_some_and(|(user, _)| user == admin_user)
+        });
+    let use_tenant = match (&tenant, definers.is_empty()) {
+        (Some(_), true) => true,
+        (_, false) if all_own => true,
+        (_, false) if all_admin => false,
+        (None, true) => false,
+        (_, false) => {
+            let named = definers.iter().cloned().collect::<Vec<_>>().join("`, `");
+            return Err(failure(format!(
+                "the dump's views, routines or triggers are defined by `{named}`, which isn't \
+                 one account that can load them here ({}the admin account `{admin_user}`): \
+                 nothing was dropped",
+                own.as_ref().map_or_else(String::new, |own| format!(
+                    "the tenant's account `{own}`, or "
+                ))
+            )));
+        }
+    };
+    if !use_tenant {
+        return Ok(admin);
+    }
+    let Some(credentials) = tenant else {
+        return Ok(admin);
+    };
+    // Its stored password logs in, checked while the live database is still there.
+    if exists {
+        Box::pin(crate::mysql_users::prove(key, database)).await?;
+    }
+    Ok(admin.as_account(credentials.username, credentials.password))
+}
+
+/// Every `DEFINER` a `mysqldump` file names, as `user@host`, outside its data. A `DEFINER=` the
+/// dump writes that can't be read is refused.
+fn dump_definers(file: &Path) -> laravel::Result<std::collections::BTreeSet<String>> {
+    use std::io::BufRead as _;
+    let reader = std::io::BufReader::new(
+        std::fs::File::open(file)
+            .map_err(|error| failure(format!("couldn't read `{}`: {error}", file.display())))?,
+    );
+    let mut found = std::collections::BTreeSet::new();
+    for line in reader.split(b'\n') {
+        let line =
+            line.map_err(|error| failure(format!("couldn't read `{}`: {error}", file.display())))?;
+        // Rows: one `INSERT` a line, whatever they hold.
+        if line.starts_with(b"INSERT INTO ") {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&line);
+        let mut rest = text.as_ref();
+        while let Some(at) = rest.find("DEFINER=") {
+            rest = &rest[at + "DEFINER=".len()..];
+            let (definer, used) =
+                crate::mysql_users::definers::parse_definer(rest).ok_or_else(|| {
+                    failure("the dump has a `DEFINER` clause this version can't read")
+                })?;
+            found.insert(definer);
+            rest = &rest[used..];
+        }
+    }
+    Ok(found)
+}
+
+/// Load `file` into `scratch` for tenant `entry` (PostgreSQL), dropping any scratch database an
+/// earlier restore left, and check its marker before it can replace anything: `ready`, with the
+/// tenant's stored identity. On failure the scratch database is dropped.
+async fn load_scratch(
+    manager: &AnyDatabaseManager,
+    scratch: &str,
+    file: &Path,
+    login: Option<&Login>,
+    entry: &TenantEntry,
+) -> laravel::Result<()> {
+    if manager.exists(scratch).await? {
+        manager.drop(scratch).await?;
+    }
+    let loaded = async {
+        Box::pin(load(manager, scratch, file, login, None)).await?;
+        let connection = crate::connections::pending_connection(scratch)?;
+        let marker = Box::pin(crate::provisioning::marker(&connection)).await;
+        connection.close().await;
+        let marker = marker?;
+        let ready = marker.readiness == crate::provisioning::Readiness::Ready;
+        let ours = match entry.database_identity() {
+            StoredIdentity::Stored(stored) => marker.identity.as_deref() == Some(stored.as_str()),
+            StoredIdentity::NotStored => false,
+            StoredIdentity::Untracked => true,
+        };
+        if ready && ours {
+            Ok(())
+        } else {
+            Err(failure(format!(
+                "the loaded backup's marker ({}, identity {}) isn't a ready database with \
+                 tenant `{}`'s identity",
+                if ready { "ready" } else { "not ready" },
+                marker.identity.as_deref().unwrap_or("none"),
+                entry.key()
+            )))
+        }
+    }
+    .await;
+    if loaded.is_err() {
+        let _ = manager.drop(scratch).await;
+    }
+    loaded
+}
+
+/// Rename the scratch database a PostgreSQL restore loaded to the tenant's.
+#[allow(
+    clippy::unused_async,
+    reason = "awaits only with the `postgres` feature"
+)]
+async fn rename_restored(
+    manager: &AnyDatabaseManager,
+    scratch: &str,
+    database: &str,
+) -> laravel::Result<()> {
+    match manager {
+        #[cfg(feature = "postgres")]
+        AnyDatabaseManager::Postgres(postgres) => postgres.rename_restored(scratch, database).await,
+        #[allow(
+            unreachable_patterns,
+            reason = "the PostgreSQL arm, in a build with it"
+        )]
+        _ => {
+            let _ = (scratch, database);
+            Err(failure(
+                "only PostgreSQL restores through a scratch database",
+            ))
+        }
+    }
+}
+
+/// Load `file` into `database`: SQLite's file copied into place, or a new database (closed to
+/// every role, with PostgreSQL `roles`) loaded by the client tools as `login`. On MySQL, the new
+/// database first gets a `provisioning` marker with `identity`, which the dump's own marker,
+/// loaded last, replaces.
+async fn load(
+    manager: &AnyDatabaseManager,
+    database: &str,
+    file: &Path,
+    login: Option<&Login>,
+    identity: Option<&str>,
+) -> laravel::Result<()> {
+    let driver = manager.driver();
+    match manager {
+        #[cfg(feature = "sqlite")]
+        AnyDatabaseManager::Sqlite(sqlite) => {
+            let target = sqlite.path(database)?;
+            sqlite_restore(file, &target).await
+        }
+        #[cfg_attr(
+            not(any(feature = "postgres", feature = "mysql")),
+            allow(
+                unreachable_patterns,
+                reason = "a server driver's arm, in a SQLite-only build"
+            )
+        )]
+        _ => {
+            manager.create(database).await?;
+            if driver == Driver::Postgres && with_config(crate::postgres_roles::enabled)? {
+                // Closed to every role until the backup's contents are checked and granted.
+                Box::pin(crate::postgres_roles::close_database(database)).await?;
+            }
+            if driver != Driver::Postgres
+                && let Some(identity) = identity
+            {
+                let connection = crate::connections::pending_connection(database)?;
+                let marked = crate::provisioning::write_new_marker(&connection, identity).await;
+                connection.close().await;
+                marked?;
+            }
+            let login = login.expect("a login for a server driver");
+            let invocation = match driver {
+                Driver::Postgres => login.pg_restore(&tools().pg_restore, database, file),
+                _ => login.mysql(&tools().mysql, database)?,
+            };
+            let input = match driver {
+                Driver::Postgres => None,
+                _ => Some(file),
+            };
+            invocation.run(input).await
+        }
+    }
+}
+
+/// A tenant's own database account while `tenants:restore` replaces its database: the tenant's
+/// lock in the central table, held from before the drop until the restored database is granted.
+enum Held {
+    /// No account of its own: the template's account, or SQLite.
+    Nothing,
+    /// A role per tenant on PostgreSQL; `None` when the tenant has no roles yet.
+    Roles(Option<crate::postgres_roles::Dropping>),
+    /// A MySQL user per tenant.
+    User(crate::tenant_lock::CentralLock),
+}
+
+impl Held {
+    /// Take the tenant's lock when it has, or should have, an account of its own on the server in
+    /// scope.
+    async fn take(config: &TenancyConfig, key: &TenantKey) -> laravel::Result<Self> {
+        if crate::postgres_roles::enabled(config) {
+            Ok(Self::Roles(
+                Box::pin(crate::postgres_roles::before_restore(key)).await?,
+            ))
+        } else if crate::provisioning::uses_mysql_users(config)? {
+            Ok(Self::User(
+                Box::pin(crate::mysql_users::before_restore(key)).await?,
+            ))
+        } else {
+            Ok(Self::Nothing)
+        }
+    }
+
+    /// After the load (`loaded` when it succeeded): grant the restored database to the tenant's
+    /// account, with every check a grant run makes, then release the lock.
+    async fn release(self, key: &TenantKey, database: &str, loaded: bool) -> laravel::Result<()> {
+        match self {
+            Self::Roles(Some(dropping)) => Box::pin(dropping.after_restore(database, loaded)).await,
+            Self::Roles(None) if loaded => {
+                Box::pin(crate::postgres_roles::restored_without_roles(key, database)).await
+            }
+            Self::Nothing | Self::Roles(None) => Ok(()),
+            Self::User(lock) => {
+                let granted = if loaded {
+                    Box::pin(crate::mysql_users::after_restore(key, database)).await
+                } else {
+                    Ok(())
+                };
+                lock.release().await;
+                granted
+            }
+        }
+    }
+}
+
+/// Copy `file` over the tenant's SQLite file, through a file beside it renamed into place, in
+/// write-ahead-logging mode as the package creates tenant files (`VACUUM INTO` writes a backup
+/// in rollback-journal mode).
 #[cfg(feature = "sqlite")]
-fn sqlite_restore(file: &Path, target: &Path) -> laravel::Result<()> {
+async fn sqlite_restore(file: &Path, target: &Path) -> laravel::Result<()> {
     use std::io::Read as _;
     let mut header = [0u8; 16];
     std::fs::File::open(file)
@@ -616,11 +1096,25 @@ fn sqlite_restore(file: &Path, target: &Path) -> laravel::Result<()> {
     if &header != b"SQLite format 3\0" {
         return Err(failure("the backup isn't a SQLite database"));
     }
-    let partial = target.with_extension(format!("restore-{}", std::process::id()));
+    let partial = target.with_extension(format!("restore-{}", laravel::str::random(16)));
     let cleanup = Cleanup(Some(partial.clone()));
     std::fs::copy(file, &partial)
         .and_then(|_| make_private(&partial))
         .map_err(|error| failure(format!("couldn't copy the backup: {error}")))?;
+    {
+        use laravel::db::sqlx::{ConnectOptions as _, Connection as _};
+        let connection = laravel::db::sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&partial)
+            .create_if_missing(false)
+            .journal_mode(laravel::db::sqlx::sqlite::SqliteJournalMode::Wal)
+            .connect()
+            .await
+            .map_err(|error| failure(format!("couldn't open the restored copy: {error}")))?;
+        connection
+            .close()
+            .await
+            .map_err(|error| failure(format!("couldn't close the restored copy: {error}")))?;
+    }
     for suffix in ["-wal", "-shm"] {
         let mut side = target.as_os_str().to_owned();
         side.push(suffix);
@@ -659,7 +1153,8 @@ async fn sqlite_backup(source: &Path, target: &Path) -> laravel::Result<()> {
     Ok(())
 }
 
-/// How the client tools log in: the template connection's server and account.
+/// How the client tools log in: the template connection's server and account, or on a
+/// registered server its admin account, with the TLS it requires.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Login {
     host: Option<String>,
@@ -672,9 +1167,18 @@ struct Login {
 }
 
 impl Login {
+    /// The same server and TLS, logged in as `user` with `password`.
+    fn as_account(&self, user: String, password: String) -> Self {
+        Self {
+            user,
+            password: Some(password),
+            ..self.clone()
+        }
+    }
+
+    /// On a registered server, its admin account and the TLS it requires.
     fn from_template(config: &TenancyConfig, driver: Driver) -> laravel::Result<Self> {
-        let template = laravel::db::manager()
-            .configuration(&config.template_connection)
+        let template = crate::servers::template_config(config)
             .map_err(|_| failure("the template connection isn't defined"))?;
         let Source::Url(url) = template.source else {
             return Err(failure(
@@ -890,20 +1394,31 @@ impl Invocation {
     /// it as `--defaults-extra-file`, the first argument.
     fn option_file(&mut self, password: &str) -> laravel::Result<()> {
         use std::io::Write as _;
-        let unique = format!(
-            "laravel_rust_tenancy_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |elapsed| elapsed.as_nanos())
-        );
-        let directory = std::env::temp_dir().join(unique);
+        // A random name, made new (never reused): two runs at once in one process each get
+        // their own. The process id and a timestamp weren't enough, as the clock's resolution
+        // let two runs in the same microsecond pick the same name (R8-14).
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder
-            .create(&directory)
-            .map_err(|error| failure(format!("couldn't create a private directory: {error}")))?;
+        let mut attempts = 0;
+        let directory = loop {
+            let directory = std::env::temp_dir().join(format!(
+                "laravel_rust_tenancy_{}_{}",
+                std::process::id(),
+                laravel::str::random(16)
+            ));
+            match builder.create(&directory) {
+                Ok(()) => break directory,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && attempts < 3 => {
+                    attempts += 1;
+                }
+                Err(error) => {
+                    return Err(failure(format!(
+                        "couldn't create a private directory: {error}"
+                    )));
+                }
+            }
+        };
         self.option_dir = Some(directory.clone());
         let path = directory.join("client.cnf");
         let escaped = password.replace('\\', "\\\\").replace('"', "\\\"");
@@ -991,6 +1506,87 @@ impl Drop for Invocation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R8-14. Option files made at the same instant, from threads of one process, each get a
+    /// directory of their own: none fails on a name another took.
+    #[test]
+    fn option_files_made_at_once_never_share_a_directory() {
+        const THREADS: usize = 16;
+        for _ in 0..50 {
+            let start = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+            let made: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    let start = std::sync::Arc::clone(&start);
+                    std::thread::spawn(move || {
+                        let mut invocation = Invocation::new(Path::new("mysqldump"));
+                        start.wait();
+                        invocation
+                            .option_file("secret")
+                            .map(|()| invocation)
+                            .map_err(|error| error.to_string())
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .collect();
+            let mut directories = Vec::new();
+            for invocation in &made {
+                let invocation = invocation.as_ref().expect("an option file of its own");
+                directories.push(invocation.option_dir.clone().unwrap());
+            }
+            directories.sort();
+            directories.dedup();
+            assert_eq!(directories.len(), THREADS);
+        }
+    }
+
+    /// A backup `VACUUM INTO` wrote is in rollback-journal mode; restored, it's in WAL mode as
+    /// a new tenant file is, before any tenant connection opens it.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_restored_sqlite_file_is_in_wal_mode() {
+        use laravel::db::sqlx::{ConnectOptions as _, Connection as _};
+
+        let dir =
+            std::env::temp_dir().join(format!("tenancy_test_restore_wal_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (source, backup, target) = (
+            dir.join("source.sqlite"),
+            dir.join("backup.sqlite"),
+            dir.join("target.sqlite"),
+        );
+        let mut connection = laravel::db::sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&source)
+            .create_if_missing(true)
+            .journal_mode(laravel::db::sqlx::sqlite::SqliteJournalMode::Wal)
+            .connect()
+            .await
+            .unwrap();
+        laravel::db::sqlx::raw_sql("CREATE TABLE notes (id INTEGER PRIMARY KEY)")
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        connection.close().await.unwrap();
+        sqlite_backup(&source, &backup).await.unwrap();
+        let versions = |path: &Path| std::fs::read(path).unwrap()[18..20].to_vec();
+        assert_eq!(
+            versions(&backup),
+            [1, 1],
+            "VACUUM INTO writes rollback-journal mode"
+        );
+
+        sqlite_restore(&backup, &target).await.unwrap();
+        assert_eq!(versions(&target), [2, 2], "restored in WAL mode");
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with("target") && name != "target.sqlite")
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn all_text(invocation: &Invocation) -> String {
         invocation

@@ -445,10 +445,11 @@ pub enum TenancyError {
         migration: String,
     },
 
-    /// The tenant's row exists but its database isn't provisioned yet: it doesn't exist, or
-    /// [`Tenants::provision`](crate::Tenants::provision) hasn't finished. Renders as `503` by
-    /// default; see [`TenancyConfig::not_ready_status`](crate::TenancyConfig::not_ready_status).
-    #[error("tenant `{key}` isn't ready: its database isn't provisioned yet")]
+    /// The tenant's row exists but its database isn't ready: it doesn't exist,
+    /// [`Tenants::provision`](crate::Tenants::provision) hasn't finished, or a deprovision has
+    /// started dropping it. Renders as `503` by default; see
+    /// [`TenancyConfig::not_ready_status`](crate::TenancyConfig::not_ready_status).
+    #[error("tenant `{key}` isn't ready: its database isn't provisioned yet, or is being dropped")]
     TenantNotReady {
         /// The tenant's key.
         key: String,
@@ -473,6 +474,31 @@ pub enum TenancyError {
         database: String,
         /// Whether the tenant had an identity recorded (a different one), rather than none.
         recorded: bool,
+    },
+
+    /// A destructive or data-reading operation (deprovisioning, scheduled deletion,
+    /// `tenants:drop-database`, `tenants:restore`, `tenants:backup`, `tenants:usage`) found a
+    /// database under the tenant's name, on the server the tenant names, that it can't prove is
+    /// the tenant's: its marker doesn't carry the identity stored for the tenant, it has no
+    /// marker, or it's a pending database. Nothing was dropped, cleared or read. Typically the
+    /// tenant's row was changed to name another server, where a database of the same name
+    /// belongs to someone else. Renders as `500`: an operator must check the database.
+    #[error("{}", not_owned_message(key, database, operation, stored.as_deref(), marker.as_deref(), found.as_deref()))]
+    DatabaseNotOwned {
+        /// The tenant's key.
+        key: String,
+        /// The database.
+        database: String,
+        /// What was refused, such as `tenants:drop-database`.
+        operation: String,
+        /// The identity stored for the tenant, if any. `None` also for an orphan, or an
+        /// application that doesn't track identities.
+        stored: Option<String>,
+        /// The marker's status (`ready`, `provisioning`, `pending`), or `None` when the database
+        /// has no marker.
+        marker: Option<String>,
+        /// The identity the marker carries, if any.
+        found: Option<String>,
     },
 
     /// A problem with [per-tenant MySQL users](crate::mysql_users): the settings are invalid or
@@ -594,6 +620,55 @@ pub enum TenancyError {
         database: String,
     },
 
+    /// A [tenant database server](crate::servers) can't be registered or used as asked: outside
+    /// database-per-tenant mode, on SQLite, of another driver than the template's, an account
+    /// the server can't hold, a server still in use. The reason says which.
+    #[error("tenant database servers: {reason}")]
+    DatabaseServers {
+        /// What's wrong.
+        reason: String,
+    },
+
+    /// A tenant names a database server ([`Tenant::database_server`](crate::Tenant::database_server))
+    /// that the registry doesn't hold. Fails closed: the tenant isn't served or provisioned
+    /// anywhere. Register the server with `tenants:server-add`, or correct the tenant's row.
+    #[error("the database server `{server}` isn't registered; run `tenants:server-add` for it")]
+    ServerNotApproved {
+        /// The name the tenant gave.
+        server: String,
+    },
+
+    /// A registered database server's fingerprint isn't one accepted for it, or is the central or
+    /// template connection's server's. Checked when its connections are set up and on the
+    /// revalidation interval.
+    #[error("the database server `{server}` was refused: {reason}")]
+    ServerFingerprintMismatch {
+        /// The server's registered name.
+        server: String,
+        /// What it reported, and what to do.
+        reason: String,
+    },
+
+    /// A lifecycle event's database identity is no longer the tenant's
+    /// ([`lifecycle::as_tenant`](crate::lifecycle::as_tenant)): the tenant was deprovisioned, and
+    /// perhaps provisioned again under the same key, after the event was dispatched. The
+    /// listener's work isn't run, so it never reaches the new database. Renders as `409`.
+    #[error("tenant `{key}`'s database is no longer the one the event was about")]
+    StaleLifecycleEvent {
+        /// The tenant's key.
+        key: String,
+    },
+
+    /// Pending tenant databases ([`pending`](crate::pending)) can't be used as configured, or a
+    /// pending-database command or claim was refused: MySQL tenants, single-database mode,
+    /// clashing prefixes, a tenant migration that needs a tenant, a tenant with an identity
+    /// already stored. The reason says which, and what to do.
+    #[error("pending tenant databases: {reason}")]
+    PendingDatabases {
+        /// What's wrong.
+        reason: String,
+    },
+
     /// [`Tenants::resume_provisioning`](crate::Tenants::resume_provisioning) found the tenant's
     /// database already marked ready, and wasn't told to adopt a ready database. Renders as
     /// `409`.
@@ -614,6 +689,24 @@ pub enum TenancyError {
         origin: String,
         /// The tenant the `Host` names.
         host: String,
+    },
+
+    /// The tenant's stored database identity isn't the one this run expected: another
+    /// provisioning run, `tenants:record-identity` or a deprovisioning changed it first, and the
+    /// compare-and-set ([`TenantFinder::store_database_identity`]) wrote nothing; or the row,
+    /// loaded again after a write, doesn't hold what was written (another run changed it since,
+    /// or the finder didn't store it). The run leaves nothing of its own behind: a database it
+    /// had created is dropped again, and a run that was dropping one drops nothing. Load the
+    /// tenant again and retry: a retry continues the database the other run created, when its
+    /// marker carries the identity now stored. Renders as `409`.
+    ///
+    /// [`TenantFinder::store_database_identity`]: crate::resolvers::TenantFinder::store_database_identity
+    #[error(
+        "tenant `{key}`'s stored database identity isn't the one this run expected: another run changed it (a concurrent provisioning or deprovisioning, or `tenants:record-identity`), or the finder's `store_database_identity` didn't store it. This run left nothing of its own behind. Load the tenant again and retry"
+    )]
+    IdentityConflict {
+        /// The tenant's key.
+        key: String,
     },
 
     /// On MySQL, the central connection names no database, so the package can't tell the
@@ -767,7 +860,9 @@ impl TenancyError {
             }
             Self::DatabaseExists { .. }
             | Self::AlreadyProvisioned { .. }
-            | Self::DeletionInProgress { .. } => StatusCode::CONFLICT,
+            | Self::DeletionInProgress { .. }
+            | Self::StaleLifecycleEvent { .. }
+            | Self::IdentityConflict { .. } => StatusCode::CONFLICT,
             Self::DomainNotAllowed { .. }
             | Self::DomainNotAttached { .. }
             | Self::InvalidSetting { .. }
@@ -791,6 +886,10 @@ impl TenancyError {
             | Self::CentralConnectionsUnset { .. }
             | Self::SharedDefaultCacheStore { .. }
             | Self::SignedUrlParameterReserved
+            | Self::PendingDatabases { .. }
+            | Self::DatabaseServers { .. }
+            | Self::ServerNotApproved { .. }
+            | Self::ServerFingerprintMismatch { .. }
             | Self::RequiresDatabaseMode { .. }
             | Self::TestDatabaseExists { .. }
             | Self::TenantConnectionOutsideScope { .. }
@@ -830,6 +929,7 @@ impl TenancyError {
             | Self::OutsideDirectory { .. }
             | Self::PartiallyApplied { .. }
             | Self::DatabaseIdentityMismatch { .. }
+            | Self::DatabaseNotOwned { .. }
             | Self::OutsideTenantStorage { .. }
             | Self::MySqlTenantUsers { .. }
             | Self::PostgresTenantRoles { .. }
@@ -856,6 +956,31 @@ impl TenancyError {
     }
 }
 
+/// The message of [`TenancyError::DatabaseNotOwned`].
+fn not_owned_message(
+    key: &str,
+    database: &str,
+    operation: &str,
+    stored: Option<&str>,
+    marker: Option<&str>,
+    found: Option<&str>,
+) -> String {
+    let stored = stored.map_or_else(
+        || "no identity is stored for the tenant".to_owned(),
+        |stored| format!("the identity stored for the tenant is `{stored}`"),
+    );
+    let found = match (marker, found) {
+        (None, _) => "the database has no marker".to_owned(),
+        (Some(status), Some(found)) => {
+            format!("its marker says `{status}` and carries the identity `{found}`")
+        }
+        (Some(status), None) => format!("its marker says `{status}` and carries no identity"),
+    };
+    format!(
+        "{operation}: refusing to touch `{database}` for tenant `{key}`: {stored}, and {found}. It isn't shown to be this tenant's database (on a registered server, check the server the tenant's row names), so nothing was dropped, cleared or read. Check the database by hand"
+    )
+}
+
 /// The message of [`TenancyError::DatabaseIdentityMismatch`].
 fn identity_message(key: &str, database: &str, recorded: bool) -> String {
     if recorded {
@@ -864,7 +989,7 @@ fn identity_message(key: &str, database: &str, recorded: bool) -> String {
         )
     } else {
         format!(
-            "tenant `{key}` has no database identity recorded, but a database `{database}` already exists under its name, so it's refused: a tenant with no identity recorded never continues an existing database, whatever its marker says. If it's this tenant's own ready database (from before identities were recorded, as after upgrading to 0.1.0-beta.4), record it with `tenants:record-identity --tenant={key}`. Otherwise (an earlier tenant with this key left it behind, or this tenant's provisioning stopped before its identity was recorded), check its data, then drop it with `tenants:drop-database --tenant={key} --force`"
+            "tenant `{key}` has no database identity recorded, but a database `{database}` already exists under its name, so it's refused: a tenant with no identity recorded never continues an existing database, whatever its marker says. If it's this tenant's own ready database (from before identities were recorded, as after upgrading to 0.1.0-beta.4), record it with `tenants:record-identity --tenant={key}`. Otherwise (an earlier tenant with this key left it behind), check its data, then drop it by hand as the server's admin account: `tenants:drop-database` refuses a database it can't show is the tenant's"
         )
     }
 }

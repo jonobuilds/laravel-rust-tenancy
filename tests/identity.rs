@@ -15,6 +15,7 @@
 
 mod support;
 
+use laravel_rust_tenancy::resolvers::IdentityWrite;
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
@@ -82,8 +83,9 @@ impl TenantFinder for Shops {
     async fn store_database_identity(
         &self,
         key: &TenantKey,
+        expected: Option<&str>,
         identity: Option<String>,
-    ) -> laravel::Result<()> {
+    ) -> laravel::Result<IdentityWrite> {
         let fails = STORE_FAILS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -93,10 +95,15 @@ impl TenantFinder for Shops {
         }
         // Central: the package calls the finder outside any tenant scope.
         assert_eq!(tenancy::current_key(), None);
-        if let Some(row) = rows().get_mut(key.as_str()) {
-            *row = identity;
-        }
-        Ok(())
+        // A compare-and-set under the map's lock, as the contract asks.
+        let mut rows = rows();
+        Ok(match rows.get_mut(key.as_str()) {
+            Some(row) if row.as_deref() == expected => {
+                *row = identity;
+                IdentityWrite::Written
+            }
+            _ => IdentityWrite::Conflict,
+        })
     }
 }
 
@@ -368,8 +375,9 @@ async fn continue_every_way(app: &Application, key: &str) -> Vec<(String, bool)>
 
 /// A database that exists under a tracked tenant's name but carries no marker (a run that
 /// stopped between creating it and writing its marker, or one made by hand) is never continued:
-/// not with the identity the run stored, and not with none stored. Nothing is stored, and it can
-/// only be dropped and provisioned again.
+/// not with the identity the run stored, and not with none stored. Nothing is stored. It isn't
+/// shown to be the tenant's, so deprovisioning refuses it too (R8-2): it's dropped by hand, and
+/// the tenant provisioned again.
 #[laravel::test(app = app)]
 async fn a_database_without_the_stored_identity_is_never_continued(app: Application) {
     let Some(url) = database_url("a_database_without_the_stored_identity_is_never_continued")
@@ -392,7 +400,23 @@ async fn a_database_without_the_stored_identity_is_never_continued(app: Applicat
                 );
             }
             assert_eq!(rows()[&key], stored, "something stored an identity");
+            let refused = tenants()
+                .await
+                .deprovision(&load(&key))
+                .await
+                .expect_err("deprovisioning dropped a database without a marker");
+            assert!(
+                matches!(
+                    refused.downcast_ref::<TenancyError>(),
+                    Some(TenancyError::DatabaseNotOwned { .. })
+                ),
+                "{refused}"
+            );
+            assert_eq!(rows()[&key], stored, "deprovisioning cleared the identity");
         }
+        // By hand, as the known-limits page says, after checking it holds nothing.
+        let manager = laravel_rust_tenancy::database::AnyDatabaseManager::from_config().unwrap();
+        manager.drop(&tenant_database(&key)).await.unwrap();
         tenants().await.deprovision(&load(&key)).await.unwrap();
         tenants().await.provision(&load(&key)).await.unwrap();
         assert_eq!(enter(&load(&key)).await.unwrap(), key);

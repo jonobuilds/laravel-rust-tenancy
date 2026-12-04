@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use crate::connections::Purpose;
-use crate::resolvers::TenantFinder;
+use crate::resolvers::{IdentityWrite, TenantFinder};
 use crate::{StoredIdentity, TenancyError, Tenant, TenantKey, tenancy};
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -51,6 +51,7 @@ pub struct TenantEntry {
     key: TenantKey,
     connection_name: String,
     identity: StoredIdentity,
+    server: Option<String>,
     run: RunAs,
 }
 
@@ -80,6 +81,7 @@ impl std::fmt::Debug for TenantEntry {
             .field("key", &self.key)
             .field("connection_name", &self.connection_name)
             .field("identity", &self.identity)
+            .field("server", &self.server)
             .finish_non_exhaustive()
     }
 }
@@ -89,14 +91,25 @@ impl TenantEntry {
         let key = TenantKey::parse(tenant.tenant_key())?;
         let connection_name = tenant.connection_name();
         let identity = tenant.database_identity();
+        let server = tenant.database_server();
         let run: RunAs = Arc::new(EnterAs(tenant));
 
         Ok(Self {
             key,
             connection_name,
             identity,
+            server,
             run,
         })
+    }
+
+    /// This entry with `identity` as its stored identity: for continuing a claim, which has just
+    /// stored it.
+    pub(crate) fn with_identity(&self, identity: StoredIdentity) -> Self {
+        Self {
+            identity,
+            ..self.clone()
+        }
     }
 
     /// The database identity the application stored for the tenant, as
@@ -104,6 +117,13 @@ impl TenantEntry {
     #[must_use]
     pub const fn database_identity(&self) -> &StoredIdentity {
         &self.identity
+    }
+
+    /// The registered database server the tenant's database is on, as
+    /// [`Tenant::database_server`] returned it, or `None` for the default server.
+    #[must_use]
+    pub fn database_server(&self) -> Option<&str> {
+        self.server.as_deref()
     }
 
     /// The tenant's key.
@@ -155,8 +175,9 @@ trait Directory: Send + Sync + 'static {
     fn store_identity<'a>(
         &'a self,
         key: &'a TenantKey,
+        expected: Option<&'a str>,
         identity: Option<String>,
-    ) -> BoxFuture<'a, laravel::Result<()>>;
+    ) -> BoxFuture<'a, laravel::Result<IdentityWrite>>;
 }
 
 impl<F: TenantFinder> Directory for F {
@@ -192,9 +213,12 @@ impl<F: TenantFinder> Directory for F {
     fn store_identity<'a>(
         &'a self,
         key: &'a TenantKey,
+        expected: Option<&'a str>,
         identity: Option<String>,
-    ) -> BoxFuture<'a, laravel::Result<()>> {
-        Box::pin(TenantFinder::store_database_identity(self, key, identity))
+    ) -> BoxFuture<'a, laravel::Result<IdentityWrite>> {
+        Box::pin(TenantFinder::store_database_identity(
+            self, key, expected, identity,
+        ))
     }
 }
 
@@ -261,6 +285,55 @@ impl Tenants {
     ) -> laravel::Result<crate::provisioning::ProvisionReport> {
         let tenant = TenantEntry::new(tenant.clone())?;
         self.provision_entry(&tenant).await
+    }
+
+    /// Provision a **new** tenant from the pending pool (see [`pending`](crate::pending)):
+    /// claim a database made and migrated ahead of time, rename it to the tenant's, run the
+    /// migrations added since, and mark it ready. PostgreSQL and SQLite, database-per-tenant
+    /// mode.
+    ///
+    /// When the pool is off or empty, or every candidate was stale or spoiled (each dropped with
+    /// a warning and a [`PendingDatabaseDiscarded`](crate::pending::PendingDatabaseDiscarded)
+    /// event), it provisions as [`provision`](Self::provision) does, and the report's
+    /// [`from_pool`](crate::provisioning::ProvisionReport::from_pool) is `false`.
+    ///
+    /// ```no_run
+    /// # use laravel_rust_tenancy::{Tenant, Tenants};
+    /// # #[derive(Clone)] struct Team(String);
+    /// # impl Tenant for Team { fn tenant_key(&self) -> String { self.0.clone() } }
+    /// # async fn example(tenants: &Tenants) -> laravel::Result<()> {
+    /// let report = tenants.provision_from_pending(&Team("acme".into())).await?;
+    /// println!("{report}; from the pool: {}", report.from_pool);
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`TenancyError::DatabaseExists`] when the tenant's database already exists (it's never
+    /// adopted, and nothing falls back), [`TenancyError::PendingDatabases`] on MySQL, in
+    /// single-database mode, with clashing prefixes or for a tenant with an identity already
+    /// stored, and what [`provision`](Self::provision) returns.
+    #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
+    pub async fn provision_from_pending<T: Tenant>(
+        &self,
+        tenant: &T,
+    ) -> laravel::Result<crate::provisioning::ProvisionReport> {
+        let tenant = TenantEntry::new(tenant.clone())?;
+        self.provision_from_pending_entry(&tenant).await
+    }
+
+    /// [`provision_from_pending`](Self::provision_from_pending) for a tenant from
+    /// [`find`](Self::find) or [`chunk`](Self::chunk).
+    ///
+    /// # Errors
+    ///
+    /// As [`provision_from_pending`](Self::provision_from_pending).
+    #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
+    pub async fn provision_from_pending_entry(
+        &self,
+        tenant: &TenantEntry,
+    ) -> laravel::Result<crate::provisioning::ProvisionReport> {
+        Box::pin(crate::pending::provision(tenant, self)).await
     }
 
     /// [`provision`](Self::provision) for a tenant from [`find`](Self::find) or
@@ -392,6 +465,7 @@ impl Tenants {
         let key = TenantKey::parse(tenant.tenant_key())?;
         crate::provisioning::deprovision(
             &key,
+            tenant.database_server().as_deref(),
             &tenant.connection_name(),
             "Tenants::deprovision",
             Some(self),
@@ -399,16 +473,64 @@ impl Tenants {
         .await
     }
 
-    /// Store `identity` as the tenant `key`'s database identity, or clear it with `None`,
-    /// through the finder's
+    /// Replace the tenant `key`'s stored database identity `expected` with `identity` (`None`
+    /// clears it), through the finder's compare-and-set
     /// [`store_database_identity`](TenantFinder::store_database_identity), on the central
-    /// connection.
-    pub(crate) async fn store_identity(
+    /// connection. Nothing is written when they're equal.
+    ///
+    /// After the finder reports [`IdentityWrite::Written`], the tenant is loaded again and its
+    /// [`database_identity`](crate::Tenant::database_identity) compared with `identity` in Rust,
+    /// byte for byte. [`IdentityWrite::Conflict`] fails with
+    /// [`TenancyError::IdentityConflict`]. [`IdentityWrite::Ignored`] (a finder that doesn't
+    /// store identities) succeeds without a check.
+    pub(crate) async fn swap_identity(
         &self,
         key: &TenantKey,
+        expected: Option<&str>,
         identity: Option<String>,
     ) -> laravel::Result<()> {
-        Box::pin(tenancy::central(self.finder.store_identity(key, identity))).await
+        if expected == identity.as_deref() {
+            return self.verify_identity(key, identity.as_deref()).await;
+        }
+        let wrote = Box::pin(tenancy::central(self.finder.store_identity(
+            key,
+            expected,
+            identity.clone(),
+        )))
+        .await?;
+        match wrote {
+            IdentityWrite::Ignored => Ok(()),
+            IdentityWrite::Conflict => Err(TenancyError::IdentityConflict {
+                key: key.to_string(),
+            }
+            .into_error()),
+            IdentityWrite::Written => self.verify_identity(key, identity.as_deref()).await,
+        }
+    }
+
+    /// Fail with [`TenancyError::IdentityConflict`] unless the tenant `key`'s row, loaded again
+    /// on the central connection, stores exactly `identity` (`None`: none stored).
+    pub(crate) async fn verify_identity(
+        &self,
+        key: &TenantKey,
+        identity: Option<&str>,
+    ) -> laravel::Result<()> {
+        let entry = Box::pin(tenancy::central(self.finder.find(key))).await?;
+        let holds = match entry.as_ref().map(TenantEntry::database_identity) {
+            Some(StoredIdentity::Stored(stored)) => identity == Some(stored.as_str()),
+            Some(StoredIdentity::NotStored) => identity.is_none(),
+            // An untracked tenant stores nothing to compare.
+            Some(StoredIdentity::Untracked) => true,
+            None => false,
+        };
+        if holds {
+            Ok(())
+        } else {
+            Err(TenancyError::IdentityConflict {
+                key: key.to_string(),
+            }
+            .into_error())
+        }
     }
 
     /// Wrap the application's finder.

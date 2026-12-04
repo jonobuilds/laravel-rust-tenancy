@@ -59,6 +59,28 @@ pub(crate) fn check_database_name(database: &str, driver: Driver) -> laravel::Re
     }
 }
 
+/// Check, for the pending pool's manager, that `from` is a pending database (it starts with
+/// `pending`) and `to` a tenant database (it starts with `prefix`), both valid names: the only
+/// rename the package makes.
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
+pub(crate) fn check_pending_rename(
+    from: &str,
+    to: &str,
+    prefix: Option<&str>,
+    pending: Option<&str>,
+    driver: Driver,
+) -> laravel::Result<()> {
+    check_database_name(from, driver)?;
+    check_database_name(to, driver)?;
+    let Some(pending) = pending else {
+        return Err(laravel::Error::msg(
+            "only the pending pool's manager renames databases",
+        ));
+    };
+    check_prefix("rename", from, Some(pending))?;
+    check_prefix("rename into", to, prefix)
+}
+
 /// Check that `database` starts with `prefix`, when a prefix is set.
 pub(crate) fn check_prefix(
     action: &'static str,
@@ -224,6 +246,111 @@ mod any {
                 Self::MySql(manager) => manager.prefixed_databases().await,
                 #[cfg(feature = "sqlite")]
                 Self::Sqlite(manager) => manager.prefixed_databases(),
+            }
+        }
+
+        /// [`from_config`](Self::from_config), also allowed to create and drop databases under
+        /// [`pending_database_prefix`](crate::TenancyConfig::pending_database_prefix), and to
+        /// rename one into the tenant prefix: the pending pool's own manager. PostgreSQL and
+        /// SQLite only.
+        pub(crate) fn for_pending() -> laravel::Result<Self> {
+            #[cfg(any(feature = "postgres", feature = "sqlite"))]
+            let pending = with_config(|config| config.pending_database_prefix.clone())?;
+            match Self::from_config()? {
+                #[cfg(feature = "postgres")]
+                Self::Postgres(manager) => {
+                    Ok(Self::Postgres(manager.allow_pending_prefix(&pending)?))
+                }
+                #[cfg(feature = "sqlite")]
+                Self::Sqlite(manager) => Ok(Self::Sqlite(manager.allow_pending_prefix(&pending)?)),
+                #[allow(unreachable_patterns, reason = "a build with only some drivers")]
+                other => Err(TenancyError::PendingDatabases {
+                    reason: format!(
+                        "they work with PostgreSQL and SQLite tenants, not {}",
+                        other.driver()
+                    ),
+                }
+                .into_error()),
+            }
+        }
+
+        /// Rename the pending database `from` to the tenant database `to`: see
+        /// [`for_pending`](Self::for_pending).
+        #[cfg_attr(
+            not(any(feature = "postgres", feature = "sqlite")),
+            allow(
+                clippy::unused_async,
+                clippy::unused_async_trait_impl,
+                reason = "a build without PostgreSQL or SQLite has no rename to wait for"
+            )
+        )]
+        pub(crate) async fn rename_pending(&self, from: &str, to: &str) -> laravel::Result<()> {
+            match self {
+                #[cfg(feature = "postgres")]
+                Self::Postgres(manager) => manager.rename_pending(from, to).await,
+                #[cfg(feature = "sqlite")]
+                Self::Sqlite(manager) => manager.rename_pending(from, to).await,
+                #[allow(unreachable_patterns, reason = "a build with only some drivers")]
+                _ => {
+                    let _ = (from, to);
+                    Err(laravel::Error::msg("only PostgreSQL and SQLite rename"))
+                }
+            }
+        }
+
+        /// Every database under the pending prefix: see [`for_pending`](Self::for_pending).
+        #[cfg_attr(
+            not(feature = "postgres"),
+            allow(
+                clippy::unused_async,
+                clippy::unused_async_trait_impl,
+                reason = "SQLite lists files without waiting"
+            )
+        )]
+        pub(crate) async fn pending_databases(&self) -> laravel::Result<Vec<String>> {
+            match self {
+                #[cfg(feature = "postgres")]
+                Self::Postgres(manager) => manager.pending_databases().await,
+                #[cfg(feature = "sqlite")]
+                Self::Sqlite(manager) => manager.pending_databases(),
+                #[allow(unreachable_patterns, reason = "a build with only some drivers")]
+                _ => Ok(Vec::new()),
+            }
+        }
+
+        /// Whether a claim stopped half-way through renaming the pending database `from` to
+        /// `to`: one SQLite file under both names. Never on PostgreSQL, whose rename is one
+        /// statement.
+        #[cfg_attr(
+            not(feature = "sqlite"),
+            allow(clippy::unnecessary_wraps, reason = "fallible on SQLite only")
+        )]
+        pub(crate) fn half_renamed(&self, from: &str, to: &str) -> laravel::Result<bool> {
+            match self {
+                #[cfg(feature = "sqlite")]
+                Self::Sqlite(manager) => manager.half_renamed(from, to),
+                #[allow(unreachable_patterns, reason = "a build with only some drivers")]
+                _ => {
+                    let _ = (from, to);
+                    Ok(false)
+                }
+            }
+        }
+
+        /// Finish a rename [`half_renamed`](Self::half_renamed) found: `true` when it was.
+        #[cfg_attr(
+            not(feature = "sqlite"),
+            allow(clippy::unnecessary_wraps, reason = "fallible on SQLite only")
+        )]
+        pub(crate) fn finish_rename(&self, from: &str, to: &str) -> laravel::Result<bool> {
+            match self {
+                #[cfg(feature = "sqlite")]
+                Self::Sqlite(manager) => manager.finish_rename(from, to),
+                #[allow(unreachable_patterns, reason = "a build with only some drivers")]
+                _ => {
+                    let _ = (from, to);
+                    Ok(false)
+                }
             }
         }
 

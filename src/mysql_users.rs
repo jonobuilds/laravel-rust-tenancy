@@ -48,6 +48,21 @@ pub fn migrations() -> laravel::db::Migrations {
 
 laravel::db::migrations!(fn user_table_migrations = "src/mysql_users/migrations");
 
+pub(crate) mod definers;
+
+/// Make every view, routine, trigger and event in tenant `key`'s `database` whose definer isn't
+/// its own account again as that account, under the tenant's lock (R8-1). For a tenant adopted
+/// by `tenants:db-users`, whose migrations ran as the admin account. Returns what was made again.
+pub(crate) async fn own_definers(
+    key: &TenantKey,
+    database: &str,
+) -> laravel::Result<Vec<definers::Foreign>> {
+    let lock = lock(key).await?;
+    let made = definers::recreate(key, database).await;
+    lock.release().await;
+    made
+}
+
 /// A tenant's database user, as stored.
 #[derive(Clone)]
 pub(crate) struct Credentials {
@@ -64,9 +79,15 @@ impl std::fmt::Debug for Credentials {
 }
 
 /// Whether tenant connections use their own MySQL user.
+///
+/// On a [registered server](crate::servers), whatever the setting: tenants there have accounts
+/// of their own unless the server was registered without them.
 pub(crate) fn enabled(config: &TenancyConfig) -> bool {
-    (config.mysql_tenant_users || config.tenant_database_users)
-        && config.mode == crate::Mode::Database
+    config.mode == crate::Mode::Database
+        && match crate::servers::current() {
+            Some(server) => server.tenant_accounts(),
+            None => config.mysql_tenant_users || config.tenant_database_users,
+        }
 }
 
 /// Fail unless the settings can work: MySQL tenant connections, a valid prefix and host.
@@ -111,7 +132,8 @@ fn central() -> laravel::Result<AnyConnection> {
 pub(crate) async fn credentials(key: &TenantKey) -> laravel::Result<Option<Credentials>> {
     let row = central()?
         .query(
-            "SELECT tenant_key, username, password FROM tenant_database_users WHERE tenant_key = ?",
+            "SELECT tenant_key, username, password, server FROM tenant_database_users \
+             WHERE tenant_key = ?",
         )
         .bind(key.as_str())
         .select_one()
@@ -126,6 +148,7 @@ pub(crate) async fn credentials(key: &TenantKey) -> laravel::Result<Option<Crede
         }
         .into_error());
     }
+    crate::servers::check_account_server(key, row.try_get::<Option<String>>("server")?.as_deref())?;
     let username = checked_username(row.try_get("username")?)?;
     let encrypted: String = row.try_get("password")?;
     let password = laravel::crypt::decrypt_string(&encrypted).map_err(|error| {
@@ -141,7 +164,9 @@ pub(crate) async fn credentials(key: &TenantKey) -> laravel::Result<Option<Crede
 /// must work when the password can't be decrypted. `None` when it has no row.
 async fn username(key: &TenantKey) -> laravel::Result<Option<String>> {
     let row = central()?
-        .query("SELECT tenant_key, username FROM tenant_database_users WHERE tenant_key = ?")
+        .query(
+            "SELECT tenant_key, username, server FROM tenant_database_users WHERE tenant_key = ?",
+        )
         .bind(key.as_str())
         .select_one()
         .await?;
@@ -154,6 +179,7 @@ async fn username(key: &TenantKey) -> laravel::Result<Option<String>> {
         }
         .into_error());
     }
+    crate::servers::check_account_server(key, row.try_get::<Option<String>>("server")?.as_deref())?;
     Ok(Some(checked_username(row.try_get("username")?)?))
 }
 
@@ -176,13 +202,19 @@ fn checked_username(username: String) -> laravel::Result<String> {
 
 /// Every credentials row's tenant key and user name, for `tenants:doctor`.
 pub(crate) async fn listed() -> laravel::Result<Vec<(String, String)>> {
+    // The current server's accounts only.
     let rows = central()?
-        .query("SELECT tenant_key, username FROM tenant_database_users ORDER BY tenant_key")
+        .query("SELECT tenant_key, username, server FROM tenant_database_users ORDER BY tenant_key")
         .select()
         .await?;
-    rows.iter()
-        .map(|row| Ok((row.try_get("tenant_key")?, row.try_get("username")?)))
-        .collect()
+    let server = crate::servers::current_name();
+    let mut listed = Vec::new();
+    for row in &rows {
+        if row.try_get::<Option<String>>("server")? == server {
+            listed.push((row.try_get("tenant_key")?, row.try_get("username")?));
+        }
+    }
+    Ok(listed)
 }
 
 /// `key`'s credentials, failing closed when it has none.
@@ -235,7 +267,11 @@ struct Admin(laravel::db::sqlx::MySqlConnection);
 #[cfg(feature = "mysql")]
 impl Admin {
     async fn open() -> laravel::Result<Self> {
-        let central = central()?;
+        // On a registered server, its admin account; otherwise the central connection's user.
+        let central = match crate::servers::admin_connection()? {
+            Some(admin) => admin,
+            None => central()?,
+        };
         let typed = central.typed::<laravel::db::sqlx::MySql>()?;
         Ok(Self(typed.acquire().await?.detach()))
     }
@@ -412,7 +448,7 @@ async fn lock(key: &TenantKey) -> laravel::Result<crate::tenant_lock::CentralLoc
 }
 
 /// At the end of every change, under the lock: the stored credential logs in.
-async fn prove(key: &TenantKey, database: &str) -> laravel::Result<()> {
+pub(crate) async fn prove(key: &TenantKey, database: &str) -> laravel::Result<()> {
     let stored = require(key).await?;
     logs_in(database, &stored.username, &stored.password)
         .await
@@ -584,12 +620,13 @@ async fn create_locked(
         let encrypted = laravel::crypt::encrypt_string(&password)?;
         central()?
             .query(
-                "INSERT INTO tenant_database_users (tenant_key, username, password, created_at) \
-                 VALUES (?, ?, ?, CURRENT_TIMESTAMP)",
+                "INSERT INTO tenant_database_users (tenant_key, username, password, server, \
+                 created_at) VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)",
             )
             .bind(key.as_str())
             .bind(username.clone())
             .bind(encrypted)
+            .bind(crate::servers::current_name())
             .statement()
             .await?;
         Ok::<_, laravel::Error>(())
@@ -611,6 +648,42 @@ async fn create_locked(
     }
     admin.close().await;
     Ok(true)
+}
+
+/// Before `tenants:restore` drops `key`'s database to load a backup: the tenant's lock, held
+/// until [`after_restore`].
+pub(crate) async fn before_restore(
+    key: &TenantKey,
+) -> laravel::Result<crate::tenant_lock::CentralLock> {
+    lock(key).await
+}
+
+/// After `tenants:restore` loaded a backup into `database`, under the tenant's lock
+/// ([`before_restore`]): grant the database to the tenant's user again and log in with what's
+/// stored, or make its user when it has none. The user's grant names the database, so it
+/// outlived the drop; granting it again makes that so whatever was done to it meanwhile.
+pub(crate) async fn after_restore(key: &TenantKey, database: &str) -> laravel::Result<()> {
+    let config = with_config(Clone::clone)?;
+    check_settings(&config)?;
+    crate::database::check_database_name(database, laravel::db::Driver::MySql)?;
+    let Some(username) = username(key).await? else {
+        create_locked(key, database, &config).await?;
+        return definers::recreate(key, database).await.map(|_| ());
+    };
+    let account = account(&username, &config.mysql_tenant_user_host);
+    let mut admin = Admin::open().await?;
+    let granted = admin
+        .run(format!(
+            "GRANT ALL PRIVILEGES ON {} TO {account}",
+            grant_target(database)
+        ))
+        .await;
+    admin.close().await;
+    granted?;
+    prove(key, database).await?;
+    // A backup the admin account loaded (one taken before the tenant had an account) brings
+    // objects with that account as definer: made again as the tenant's own.
+    definers::recreate(key, database).await.map(|_| ())
 }
 
 /// Undo a half-made account: drop it, and if that fails, see that it's not open.
@@ -689,15 +762,26 @@ pub(crate) async fn rotate(key: &TenantKey, repair: bool) -> laravel::Result<Str
     let lock = lock(key).await?;
     let rotated = rotate_locked(key, &config, &database, repair).await;
     lock.release().await;
-    rotated
+    let (report, account, repaired) = rotated?;
+    // After the lock is released, and never failing the rotation: see `lifecycle`.
+    crate::lifecycle::announce(crate::lifecycle::DatabaseAccountRotated {
+        tenant: key.to_string(),
+        account,
+        server: crate::servers::current_name(),
+        repaired,
+    })
+    .await;
+    Ok(report)
 }
 
+/// [`rotate`] under the lock: what it did, the user's name, and whether the previous password
+/// was discarded.
 async fn rotate_locked(
     key: &TenantKey,
     config: &crate::TenancyConfig,
     database: &str,
     repair: bool,
-) -> laravel::Result<String> {
+) -> laravel::Result<(String, String, bool)> {
     let credentials = require(key)
         .await
         .map_err(|error| refusal(&format!("{error}; nothing was changed")))?;
@@ -756,7 +840,7 @@ async fn rotate_locked(
     let Err(error) = stored else {
         admin.close().await;
         prove(key, &database).await?;
-        return Ok(if retain {
+        let report = if retain {
             "rotated its password".to_owned()
         } else if open {
             "rotated its password: its account accepted an empty password, so it has only the \
@@ -766,7 +850,8 @@ async fn rotate_locked(
             "repaired: the server refused its stored password, so its account has only a new \
              one, unlocked"
                 .to_owned()
-        });
+        };
+        return Ok((report, username, !retain));
     };
     let state = restore_stored(&mut admin, &account, &database, &credentials).await;
     admin.close().await;

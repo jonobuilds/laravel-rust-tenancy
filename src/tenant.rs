@@ -62,6 +62,18 @@ pub trait Tenant: Send + Sync + Clone + 'static {
         StoredIdentity::Untracked
     }
 
+    /// The [registered database server](crate::servers) this tenant's database is on, by name,
+    /// as the application stored it on the tenant's row. The default, `None`, is the template
+    /// connection's server.
+    ///
+    /// A name the registry (`tenant_database_servers`) doesn't hold fails closed with
+    /// [`TenancyError::ServerNotApproved`](crate::TenancyError::ServerNotApproved). Moving a
+    /// tenant to another server isn't supported: its database, account and data stay where they
+    /// were made.
+    fn database_server(&self) -> Option<String> {
+        None
+    }
+
     /// The host the tenant is reached at when it isn't its subdomain, such as a custom domain
     /// `app.acme.com`. [`urls`](crate::urls) builds the tenant's URLs on it. The default, `None`,
     /// uses the tenant's subdomain.

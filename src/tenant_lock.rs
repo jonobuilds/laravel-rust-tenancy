@@ -29,6 +29,12 @@ pub(crate) fn roles(key: &TenantKey) -> String {
     format!("roles:{key}")
 }
 
+/// The lock a claim from the pending pool and a deprovision of `key` both hold, so the two
+/// never interleave.
+pub(crate) fn claim(key: &TenantKey) -> String {
+    format!("claim:{key}")
+}
+
 /// The lock around migrating `database`, where it's a central row.
 pub(crate) fn migrate(database: &str) -> String {
     format!("migrate:{database}")
@@ -229,20 +235,12 @@ async fn require_table_on(postgres: bool) -> laravel::Result<()> {
         .query("SELECT COUNT(*) FROM tenant_database_user_locks WHERE 1 = 0")
         .scalar::<i64>()
         .await;
-    let Err(error) = checked else {
-        return Ok(());
-    };
-    let reason = if is_missing_table(&error) {
-        format!(
-            "{}. Until it exists, tenants are refused, and no tenant's database or account is \
-             made or dropped",
-            missing_table(&error)
-        )
-    } else {
-        format!(
-            "the central table `{TABLE}` couldn't be checked ({error}). Until it can be, tenants \
-             are refused, and no tenant's database or account is made or dropped"
-        )
+    let reason = match checked {
+        Ok(_) => match missing_server_column().await {
+            None => return Ok(()),
+            Some(reason) => reason,
+        },
+        Err(error) => lock_table_reason(&error),
     };
     Err(if postgres {
         crate::TenancyError::PostgresTenantRoles { reason }
@@ -250,6 +248,54 @@ async fn require_table_on(postgres: bool) -> laravel::Result<()> {
         crate::TenancyError::MySqlTenantUsers { reason }
     }
     .into_error())
+}
+
+/// Why `tenant_database_users` can't be used as this release reads it, if it can't: 0.2.0-beta.3
+/// reads its `server` column, which a migration in `mysql_users::migrations()` adds.
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+async fn missing_server_column() -> Option<String> {
+    let checked = central()
+        .ok()?
+        .query("SELECT server FROM tenant_database_users WHERE 1 = 0")
+        .select()
+        .await;
+    let error = checked.err()?;
+    let code = error
+        .downcast_ref::<laravel::db::sqlx::Error>()
+        .and_then(laravel::db::sqlx::Error::as_database_error)
+        .and_then(|database| database.code().map(std::borrow::Cow::into_owned));
+    Some(match code.as_deref() {
+        // PostgreSQL's undefined_column, MySQL's ER_BAD_FIELD_ERROR.
+        Some("42703" | "42S22") => format!(
+            "the central table `tenant_database_users` has no `server` column ({error}): this \
+             release reads it, and a migration in `mysql_users::migrations()` adds it, so run \
+             `migrate`. Until then, tenants are refused, and no tenant's database or account is \
+             made or dropped"
+        ),
+        _ => format!(
+            "the central table `tenant_database_users` couldn't be read ({error}). If `migrate` \
+             hasn't run since upgrading, run it: `mysql_users::migrations()` adds what this \
+             release reads. Until then, tenants are refused, and no tenant's database or \
+             account is made or dropped"
+        ),
+    })
+}
+
+/// What a failed check of the lock table means.
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+fn lock_table_reason(error: &laravel::Error) -> String {
+    if is_missing_table(error) {
+        format!(
+            "{}. Until it exists, tenants are refused, and no tenant's database or account is \
+             made or dropped",
+            missing_table(error)
+        )
+    } else {
+        format!(
+            "the central table `{TABLE}` couldn't be checked ({error}). Until it can be, tenants \
+             are refused, and no tenant's database or account is made or dropped"
+        )
+    }
 }
 
 /// Without PostgreSQL or MySQL, per-tenant accounts can't be on.

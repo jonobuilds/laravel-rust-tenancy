@@ -226,6 +226,34 @@ pub(crate) async fn run_as<T: Tenant, F: Future>(
     future: F,
 ) -> laravel::Result<F::Output> {
     let key = TenantKey::parse(tenant.tenant_key())?;
+    // In database-per-tenant mode, inside the tenant's server: the default one, or the
+    // registered server `Tenant::database_server` names.
+    let server = tenant.database_server();
+    if Context::current().is_some() && server.is_some() {
+        return Box::pin(crate::servers::scoped(
+            server.as_deref(),
+            Box::pin(run_in_server(tenant, key, purpose, future)),
+        ))
+        .await?;
+    }
+    if crate::servers::current().is_some() {
+        // A tenant on the default server, inside another tenant's server.
+        return Box::pin(crate::servers::scoped(
+            None,
+            Box::pin(run_in_server(tenant, key, purpose, future)),
+        ))
+        .await?;
+    }
+    run_in_server(tenant, key, purpose, future).await
+}
+
+/// [`run_as`] inside the tenant's server.
+async fn run_in_server<T: Tenant, F: Future>(
+    tenant: &T,
+    key: TenantKey,
+    purpose: Purpose,
+    future: F,
+) -> laravel::Result<F::Output> {
     let span = tenant_span(&key);
     let connection = match Context::current() {
         Some(_) => tenant_connection(tenant, &key, purpose).await?,

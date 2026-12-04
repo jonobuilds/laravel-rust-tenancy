@@ -37,6 +37,7 @@ Each release of `laravel-rust-tenancy` supports exactly one `laravel-rust` versi
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.2.0-beta.3 | 0.2.0 |
 | 0.2.0-beta.2 | 0.2.0 |
 | 0.2.0-beta.1 | 0.2.0 |
 | 0.1.0-beta.10 | 0.1.6 (last release for 0.1) |
@@ -57,7 +58,7 @@ Each release of `laravel-rust-tenancy` supports exactly one `laravel-rust` versi
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.2.0", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.2.0-beta.2"
+laravel-rust-tenancy = "0.2.0-beta.3"
 ```
 
 For MySQL or SQLite, use the framework's `database-mysql` or `database-sqlite` feature, and this package's `mysql` or `sqlite` feature with `default-features = false`.
@@ -94,7 +95,7 @@ New tenants are provisioned from code (`Tenants::provision`), a queued job (`Pro
 ## Documentation
 
 - **Guide:** [Introduction](https://jonobuilds.github.io/laravel-rust-tenancy/guide/introduction), [Installation](https://jonobuilds.github.io/laravel-rust-tenancy/guide/installation), [Quick start](https://jonobuilds.github.io/laravel-rust-tenancy/guide/quick-start), [How isolation works](https://jonobuilds.github.io/laravel-rust-tenancy/guide/how-isolation-works)
-- **Database per tenant:** [Creating and removing tenants](https://jonobuilds.github.io/laravel-rust-tenancy/database/creating-and-removing-tenants), [Connections](https://jonobuilds.github.io/laravel-rust-tenancy/database/connections), [Pinning central drivers](https://jonobuilds.github.io/laravel-rust-tenancy/database/pinning-central-drivers), [Tenant tables and the central rule](https://jonobuilds.github.io/laravel-rust-tenancy/database/tenant-tables), [Migrations and console commands](https://jonobuilds.github.io/laravel-rust-tenancy/database/migrations), [PostgreSQL](https://jonobuilds.github.io/laravel-rust-tenancy/database/postgresql), [MySQL](https://jonobuilds.github.io/laravel-rust-tenancy/database/mysql), [SQLite](https://jonobuilds.github.io/laravel-rust-tenancy/database/sqlite)
+- **Database per tenant:** [Creating and removing tenants](https://jonobuilds.github.io/laravel-rust-tenancy/database/creating-and-removing-tenants), [Pending databases](https://jonobuilds.github.io/laravel-rust-tenancy/database/pending-databases), [Database servers](https://jonobuilds.github.io/laravel-rust-tenancy/database/database-servers), [Connections](https://jonobuilds.github.io/laravel-rust-tenancy/database/connections), [Pinning central drivers](https://jonobuilds.github.io/laravel-rust-tenancy/database/pinning-central-drivers), [Tenant tables and the central rule](https://jonobuilds.github.io/laravel-rust-tenancy/database/tenant-tables), [Migrations and console commands](https://jonobuilds.github.io/laravel-rust-tenancy/database/migrations), [PostgreSQL](https://jonobuilds.github.io/laravel-rust-tenancy/database/postgresql), [MySQL](https://jonobuilds.github.io/laravel-rust-tenancy/database/mysql), [SQLite](https://jonobuilds.github.io/laravel-rust-tenancy/database/sqlite)
 - **Features:** [Resolvers and middleware](https://jonobuilds.github.io/laravel-rust-tenancy/features/resolvers-and-middleware), [Sessions](https://jonobuilds.github.io/laravel-rust-tenancy/features/sessions), [Queued jobs](https://jonobuilds.github.io/laravel-rust-tenancy/features/queued-jobs), [Cache, locks and rate limits](https://jonobuilds.github.io/laravel-rust-tenancy/features/cache), [Signed URLs](https://jonobuilds.github.io/laravel-rust-tenancy/features/signed-urls), [Custom domains](https://jonobuilds.github.io/laravel-rust-tenancy/features/custom-domains), [Testing](https://jonobuilds.github.io/laravel-rust-tenancy/features/testing)
 - **Reference:** [Configuration](https://jonobuilds.github.io/laravel-rust-tenancy/reference/configuration), [Errors](https://jonobuilds.github.io/laravel-rust-tenancy/reference/errors), [Console commands](https://jonobuilds.github.io/laravel-rust-tenancy/reference/console-commands), [API on docs.rs](https://docs.rs/laravel-rust-tenancy)
 - **Project:** [Known limits](https://jonobuilds.github.io/laravel-rust-tenancy/project/known-limits), [Security reviews](https://jonobuilds.github.io/laravel-rust-tenancy/project/security-reviews), [Changelog](CHANGELOG.md)
