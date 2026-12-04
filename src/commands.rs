@@ -7,7 +7,7 @@
 //!
 //! | Command | What it does |
 //! |---|---|
-//! | `tenants:list` | Each tenant's key, connection, database and whether the database exists |
+//! | `tenants:list [--json]` | Each tenant's key, connection, database and whether the database exists |
 //! | `tenants:migrate [--tenant=KEY]` | Run the [`TenantMigrations`] service's pending migrations |
 //! | `tenants:migrate:status [--tenant=KEY]` | Each tenant migration's batch, or `Pending` |
 //! | `tenants:mark-ready [--tenant=KEY]` | Mark fully migrated databases ready (for upgrades from beta.1 and beta.2) |
@@ -33,7 +33,7 @@ use laravel::container::Inject;
 use crate::config::with_config;
 use crate::database::{AnyDatabaseManager, TenantDatabaseManager};
 use crate::migrations::{MigrationStatus, TenantMigrations};
-use crate::{TenancyError, TenantEntry, TenantKey, Tenants};
+use crate::{Mode, TenancyError, TenantEntry, TenantKey, Tenants};
 
 /// The options every command that walks tenants shares.
 #[derive(Debug, clap::Args)]
@@ -158,40 +158,87 @@ async fn tenant_migrations() -> laravel::Result<Arc<TenantMigrations>> {
 }
 
 /// List tenants with their connection and database.
+///
+/// With `--json`, prints one JSON array on standard output and nothing else there: an object per
+/// tenant with `key`, `connection`, `database` and `database_exists`. In single-database mode a
+/// tenant has no database of its own, so both are `null` (and the table leaves them out).
 #[derive(Debug, clap::Parser)]
 #[command(name = "tenants:list")]
 pub struct ListTenants {
     #[command(flatten)]
     selection: Selection,
+    /// Print a JSON array instead of a table, for scripts.
+    #[arg(long)]
+    json: bool,
+}
+
+/// One tenant in `tenants:list --json`.
+#[derive(Debug, serde::Serialize)]
+struct ListedTenant {
+    key: String,
+    connection: String,
+    database: Option<String>,
+    database_exists: Option<bool>,
 }
 
 #[command]
 impl ListTenants {
     async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
-        let manager = AnyDatabaseManager::from_config()?;
+        let per_tenant = with_config(|config| config.mode)? == Mode::Database;
+        let manager = if per_tenant {
+            Some(AnyDatabaseManager::from_config()?)
+        } else {
+            None
+        };
         let mut targets = Targets::new(&tenants, &self.selection)?;
-        let mut rows = Vec::new();
+        let mut listed = Vec::new();
         while let Some(chunk) = targets.next_chunk().await? {
             for tenant in chunk {
-                let database = database_name(tenant.key())?;
-                let exists = if manager.exists(&database).await? {
-                    "yes"
-                } else {
-                    "no"
+                let (database, database_exists) = match &manager {
+                    Some(manager) => {
+                        let database = database_name(tenant.key())?;
+                        let exists = manager.exists(&database).await?;
+                        (Some(database), Some(exists))
+                    }
+                    None => (None, None),
                 };
-                rows.push([
-                    tenant.key().to_string(),
-                    tenant.connection_name().to_owned(),
+                listed.push(ListedTenant {
+                    key: tenant.key().to_string(),
+                    connection: tenant.connection_name().to_owned(),
                     database,
-                    exists.to_owned(),
-                ]);
+                    database_exists,
+                });
             }
         }
 
-        if rows.is_empty() {
+        if self.json {
+            console.line(serde_json::to_string(&listed)?);
+        } else if listed.is_empty() {
             console.info("No tenants.");
+        } else if per_tenant {
+            console.table(
+                ["Tenant", "Connection", "Database", "Exists"],
+                listed.into_iter().map(|tenant| {
+                    [
+                        tenant.key,
+                        tenant.connection,
+                        tenant.database.unwrap_or_default(),
+                        if tenant.database_exists == Some(true) {
+                            "yes"
+                        } else {
+                            "no"
+                        }
+                        .to_owned(),
+                    ]
+                }),
+            );
         } else {
-            console.table(["Tenant", "Connection", "Database", "Exists"], rows);
+            console.table(
+                ["Tenant", "Connection"],
+                listed
+                    .into_iter()
+                    .map(|tenant| [tenant.key, tenant.connection]),
+            );
         }
         Ok(0)
     }
@@ -1170,7 +1217,7 @@ impl Doctor {
             }
         }
 
-        if with_config(|config| config.mode == crate::Mode::Database)? {
+        if with_config(|config| config.mode == Mode::Database)? {
             failed |= Box::pin(report_orphans(console, self.revoke_admin_memberships)).await?;
             // A warning, not a failure, in 0.1.0-beta.6.
             #[cfg(feature = "postgres")]

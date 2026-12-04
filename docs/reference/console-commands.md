@@ -4,7 +4,7 @@ The commands need a driver feature (`postgres`, on by default, `mysql` or `sqlit
 
 | Command | What it does |
 |---|---|
-| `tenants:list [--tenant=KEY]` | Each tenant's key, connection, database and whether the database exists |
+| `tenants:list [--tenant=KEY] [--json]` | Each tenant's key, connection, database and whether the database exists. In single-database mode, the key and connection only. `--json` prints a JSON array for scripts: see [Output for scripts](#output-for-scripts) |
 | `tenants:migrate [--tenant=KEY]` | Run pending tenant migrations, one tenant at a time, and mark each tenant ready when its run finishes. It continues past failures, prints a summary, and exits with 1 if any tenant failed |
 | `tenants:migrate:status [--tenant=KEY]` | Each tenant migration's batch, `Pending`, or on MySQL `Partially applied` |
 | `tenants:mark-ready [--tenant=KEY]` | Give each fully migrated tenant database a `ready` marker, with an identity, after checking every registered tenant migration is recorded as applied; report and skip the rest, for `tenants:migrate`. Run it once after upgrading from 0.1.0-beta.1 or beta.2, and for a database restored from a backup. Exits with 1 if any tenant was skipped |
@@ -37,5 +37,17 @@ The commands need a driver feature (`postgres`, on by default, `mysql` or `sqlit
 `tenants:migrate`, `tenants:migrate:status`, `tenants:mark-ready`, `tenants:record-identity`, `tenants:down`, `tenants:up`, `tenants:migrate-fresh`, `tenants:create-database` and `tenants:drop-database` **only run in database-per-tenant mode**. In single-database mode they fail with `RequiresDatabaseMode`, which names the mode, rather than run tenant migrations on the shared database. Migrate a single-database application with the framework's own `migrate`.
 
 Console success and info messages go to standard error, so a script that checks `tenants:doctor` output must capture `2>&1`.
+
+## Output for scripts
+
+`tenants:list --json` prints one JSON array on standard output and nothing else there (messages and errors go to standard error), an object per tenant in key order:
+
+```json
+[
+  {"key": "acme", "connection": "tenant_acme", "database": "tenant_acme", "database_exists": true}
+]
+```
+
+In single-database mode `database` and `database_exists` are `null`: a tenant has no database of its own. No tenants prints `[]`. `--tenant` and `--chunk` apply as for the table.
 
 `tenants:run` runs only commands registered with `TenantCommands`: the framework has no public API for one command to run any other, so the package keeps its own list of the commands it may run, and runs each in this process. See [Running commands for tenants](/features/running-commands).

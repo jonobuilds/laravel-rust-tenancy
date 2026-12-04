@@ -31,6 +31,10 @@ run migrate
 run tenants:create-database --migrate
 # Console messages go to standard error.
 expect "doctor" "$(run tenants:doctor 2>&1)" "No tenant table also exists"
+# Standard output is JSON only: messages go to standard error.
+listed=$(run tenants:list --json 2>/dev/null)
+expect "the tenants as JSON" "$listed" '"key":"acme"'
+expect "acme's database exists" "$listed" '"database_exists":true'
 
 SERVER_PORT="$port" cargo run -q &
 server=$!
