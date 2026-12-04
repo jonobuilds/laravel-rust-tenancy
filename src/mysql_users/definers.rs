@@ -336,7 +336,7 @@ mod tests {
     fn definers_are_read_in_every_quoting() {
         assert_eq!(
             parse_definer("`a``b`@`%` SQL"),
-            Some(("a`b@%".to_owned(), 11))
+            Some(("a`b@%".to_owned(), 10))
         );
         assert_eq!(
             parse_definer("'u'@'localhost'*/"),

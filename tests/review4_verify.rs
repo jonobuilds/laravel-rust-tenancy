@@ -1091,6 +1091,13 @@ async fn fixes_v7_doctor_reports_orphaned_databases(app: Application) {
             .assert_exit_code(1)
             .assert_output_contains(&orphan)
             .assert_output_contains("--tenant=orphan --orphan --force");
+        // `--orphan` drops only a database shown to be a tenant's by its marker (R8-2): an
+        // orphan as a tenant leaves it, marked ready.
+        let direct = support::direct_connection(&url, &orphan);
+        laravel_rust_tenancy::provisioning::mark_ready(&direct)
+            .await
+            .unwrap();
+        direct.close().await;
         app.command("tenants:drop-database --tenant=orphan --orphan --force")
             .await
             .assert_exit_code(0);
