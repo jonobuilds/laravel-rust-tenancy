@@ -445,10 +445,11 @@ pub enum TenancyError {
         migration: String,
     },
 
-    /// The tenant's row exists but its database isn't provisioned yet: it doesn't exist, or
-    /// [`Tenants::provision`](crate::Tenants::provision) hasn't finished. Renders as `503` by
-    /// default; see [`TenancyConfig::not_ready_status`](crate::TenancyConfig::not_ready_status).
-    #[error("tenant `{key}` isn't ready: its database isn't provisioned yet")]
+    /// The tenant's row exists but its database isn't ready: it doesn't exist,
+    /// [`Tenants::provision`](crate::Tenants::provision) hasn't finished, or a deprovision has
+    /// started dropping it. Renders as `503` by default; see
+    /// [`TenancyConfig::not_ready_status`](crate::TenancyConfig::not_ready_status).
+    #[error("tenant `{key}` isn't ready: its database isn't provisioned yet, or is being dropped")]
     TenantNotReady {
         /// The tenant's key.
         key: String,

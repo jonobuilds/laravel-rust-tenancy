@@ -128,7 +128,13 @@ Each process (each web server, queue worker or command) keeps its own record of 
 
 `Tenants::deprovision(&tenant)` closes this process's pools for the tenant and drops its database. It **refuses the central and template connections' databases**, as `tenants:drop-database` does. A request still running for the tenant loses its database: its next query fails, and never reaches another database. Later requests for a tenant whose row remains get `TenantNotReady`. Then delete the row.
 
-`Tenants::deprovision` also clears the tenant's [stored database identity](/database/database-identity) first, through the finder, so every process refuses the tenant from its next request. If the row can't be written, nothing is dropped.
+Before it changes anything, `Tenants::deprovision` checks that the database under the tenant's name is the tenant's: its marker must carry the identity stored for the tenant (any marker that isn't pending for a tenant that doesn't track identities). Otherwise it fails with `DatabaseNotOwned`, having changed nothing. Then, in order:
+
+1. The database's marker says `dropping`, under its migration lock. From then on requests get `TenantNotReady`, and provisioning, `tenants:migrate` and `tenants:mark-ready` refuse it.
+2. The tenant's [stored database identity](/database/database-identity) is cleared, through the finder, so every process refuses the tenant from its next request. If the row can't be written, nothing is dropped.
+3. The database is dropped, then the tenant's accounts and files.
+
+**A deprovision that stops part-way is finished by running it again.** After step 1 or 2 the database is intact and refused everywhere. Run `Tenants::deprovision` (or `tenants:drop-database --tenant=KEY --force`) again: a database whose marker says `dropping` is accepted with no identity stored, since only a deprovision that had checked it writes that, and the drop completes.
 
 Deleting the row first leaves an **orphaned database**. `provision` refuses it for the next tenant that takes the key (`DatabaseExists`). What happens next depends on whether your tenants store their database identity. See [Orphaned databases](#orphaned-databases).
 

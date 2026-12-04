@@ -57,7 +57,7 @@ assert!(error.is::<TenancyError>());
 | `ScopeConnectionMismatch` | 500 | Tenant-scoped code ran inside a tenant scope, but the default connection isn't the tenant's, as when the framework runs a job inline in a fresh context. |
 | `TenantTableOnCentral` | 500 | In database-per-tenant mode, a query on the central connection named a tenant table, or couldn't be read, where the central-connection rule applies. See `CentralTableRule`. |
 | `NoTenancyDecision` | 500 | `BindSessionToTenant` ran before any tenant or central decision, so it couldn't tell which tenant the session belongs to. Put `InitializeTenancy` or `EnsureCentral` before it. |
-| `TenantNotReady` | 503 | The tenant's row exists but its database isn't provisioned yet: it doesn't exist, or provisioning hasn't finished. The status is `TenancyConfig::not_ready_status`. See [Not-ready tenants](/database/creating-and-removing-tenants#not-ready-tenants). |
+| `TenantNotReady` | 503 | The tenant's row exists but its database isn't ready: it doesn't exist, provisioning hasn't finished, or a deprovision has started dropping it. The status is `TenancyConfig::not_ready_status`. See [Not-ready tenants](/database/creating-and-removing-tenants#not-ready-tenants). |
 | `ProtectedDatabase` | 500 | A tenant operation would have dropped or provisioned the central or template connection's database. |
 | `WrongDriver` | 500 | An operation for one driver was given a connection to another. |
 | `MixedDrivers` | 500 | In database-per-tenant mode, the central and template connections use different drivers. The application refuses to boot. |

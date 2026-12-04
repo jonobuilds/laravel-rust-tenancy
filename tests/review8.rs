@@ -103,6 +103,10 @@ const HONEST: u8 = 0;
 /// Writes whatever it's given, without comparing, and says `Written`.
 const BLIND: u8 = 1;
 
+/// When set, the finder's next write that clears an identity makes this directory first: a
+/// directory where SQLite's `-journal` sidecar goes, which a drop refuses.
+static ON_CLEAR: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+
 static HOOK: AtomicU8 = AtomicU8::new(NO_HOOK);
 static STORE_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const NO_HOOK: u8 = 0;
@@ -187,6 +191,14 @@ impl laravel_rust_tenancy::resolvers::TenantFinder for Finder {
     ) -> laravel::Result<IdentityWrite> {
         if identity.is_some() && HOOK.load(Ordering::SeqCst) != NO_HOOK {
             STORE_SEEN.store(true, Ordering::SeqCst);
+        }
+        if identity.is_none()
+            && let Some(dir) = ON_CLEAR
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+        {
+            std::fs::create_dir_all(dir).unwrap();
         }
         let mut rows = rows();
         let mode = FINDER.load(Ordering::SeqCst);
@@ -673,6 +685,56 @@ fn failing_restore_dir() -> std::path::PathBuf {
 }
 
 // Findings --------------------------------------------------------------------------------------
+
+/// R8-2, re-running. Before it clears the identity, a deprovision marks the database
+/// `dropping`; a drop that then fails leaves the tenant refused, and running the deprovision
+/// again finishes it, though no identity is stored any more. (SQLite: the failure is a
+/// directory where the `-journal` sidecar goes, made as the identity is cleared.)
+#[laravel::test(app = plain_app)]
+async fn r8_2_a_deprovision_that_fails_after_clearing_is_finished_by_running_it_again(
+    app: Application,
+) {
+    let test = "r8_2_rerun";
+    if driver() != TestDriver::Sqlite {
+        return skipped(test, "the drop is made to fail on SQLite only");
+    }
+    let Some(url) = support::database_url(test) else {
+        return;
+    };
+    let key = process_key("r82r");
+    let keys = [key.clone()];
+    with_central(&url, None, "plain", &app, &keys, || async {
+        tenants().await.provision(&place(&key, None)).await.unwrap();
+        let blocker =
+            support::sqlite_dir().join(format!("{}.sqlite-journal", tenant_database(&key)));
+        *ON_CLEAR.lock().unwrap_or_else(PoisonError::into_inner) = Some(blocker.clone());
+        let first = tenants().await.deprovision(&placed(&key)).await;
+        let cleared = rows().get(&key).map(|row| row.1.clone());
+        let between = served(&key).await;
+        // The operator removes what made the drop fail, and runs the deprovision again.
+        let _ = std::fs::remove_dir_all(&blocker);
+        let again = tenants().await.deprovision(&placed(&key)).await;
+        let gone = !exists_on(&url, &tenant_database(&key)).await;
+        let provisioned = tenants().await.provision(&placed(&key)).await;
+        let _ = run(
+            &app,
+            &format!("tenants:drop-database --tenant={key} --force"),
+        )
+        .await;
+
+        assert!(first.is_err(), "the drop was meant to fail: {first:?}");
+        assert_eq!(
+            cleared,
+            Some(None),
+            "the identity was cleared before the drop"
+        );
+        assert!(between.is_err(), "the half-dropped tenant was served");
+        let again = again.expect("running the deprovision again finishes it");
+        assert!(again.dropped && gone, "{again:?}");
+        assert!(provisioned.is_ok(), "{provisioned:?}");
+    })
+    .await;
+}
 
 /// R8-1 (MySQL). A tenant provisioned before `mysql_tenant_users` was on, then given its own
 /// account by `tenants:db-users`, keeps the views, routines and triggers its migrations made

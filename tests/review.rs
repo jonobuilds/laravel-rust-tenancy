@@ -1106,7 +1106,22 @@ async fn f9_drop_database_refuses_a_key_that_is_not_a_tenant(app: Application) {
             .assert_exit_code(1)
             .assert_error_output_contains("--orphan");
 
-        // With --orphan, the orphaned prefixed database is dropped.
+        // Even with --orphan, a database with no marker isn't shown to be a tenant's, and is
+        // refused (R8-2): it merely has the prefix.
+        app.command(&format!(
+            "tenants:drop-database --tenant={key} --force --orphan"
+        ))
+        .await
+        .assert_exit_code(1)
+        .assert_error_output_contains("refusing to touch");
+        assert!(manager.exists(&database).await.unwrap());
+
+        // With --orphan, an orphan as a tenant leaves it, marked ready, is dropped.
+        let direct = support::direct_connection(&url, &database);
+        laravel_rust_tenancy::provisioning::mark_ready(&direct)
+            .await
+            .unwrap();
+        direct.close().await;
         app.command(&format!(
             "tenants:drop-database --tenant={key} --force --orphan"
         ))

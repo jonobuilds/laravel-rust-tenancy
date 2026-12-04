@@ -55,6 +55,10 @@ pub const TABLE: &str = "tenant_provisioning";
 /// The marker status of a pending database.
 pub(crate) const PENDING: &str = "pending";
 
+/// The marker status of a database a deprovision has started to drop: written before the
+/// tenant's identity is cleared, so a deprovision that stops after that can be run again.
+pub(crate) const DROPPING: &str = "dropping";
+
 /// The marker table as PostgreSQL statements name it, schema-qualified, so a temporary table of
 /// the same name (searched before every other schema) is never read or written in its place.
 pub(crate) const QUALIFIED_TABLE: &str = "public.tenant_provisioning";
@@ -100,6 +104,9 @@ pub(crate) enum Readiness {
     /// [`pending`](crate::pending)). Never ready, on any path: requests refuse it, provisioning
     /// and `tenants:mark-ready` won't continue it, and only a claim turns it into a tenant's.
     Pending,
+    /// A deprovision started dropping it: never ready, never continued. Only a deprovision of
+    /// the tenant, run again, finishes it.
+    Dropping,
     /// Neither a marker nor tenant migrations.
     Unprovisioned,
 }
@@ -141,6 +148,7 @@ pub(crate) async fn marker(connection: &AnyConnection) -> laravel::Result<Marker
             readiness: match status.as_deref() {
                 Some("ready") => Readiness::Ready,
                 Some(PENDING) => Readiness::Pending,
+                Some(DROPPING) => Readiness::Dropping,
                 _ => Readiness::Provisioning,
             },
             identity,
@@ -420,6 +428,15 @@ fn refuse_pending(marker: &Marker, database: &str) -> laravel::Result<()> {
         return Err(pending_refusal(database));
     }
     Ok(())
+}
+
+/// A database whose marker says a deprovision started dropping it.
+fn dropping_refusal(key: &TenantKey, database: &str) -> laravel::Error {
+    laravel::Error::msg(format!(
+        "`{database}`'s marker says a deprovision of tenant `{key}` started dropping it, so it \
+         isn't continued: run the deprovision again (`Tenants::deprovision`, or \
+         `tenants:drop-database --tenant={key} --force`) to finish it, then provision the tenant"
+    ))
 }
 
 fn pending_refusal(database: &str) -> laravel::Error {
@@ -775,6 +792,9 @@ async fn write_start(
     let was = marker(connection).await?;
     refuse_pending(&was, database)?;
     owner.check(&was)?;
+    if was.readiness == Readiness::Dropping {
+        return Err(dropping_refusal(&owner.key, database));
+    }
     if refuse_ready && was.readiness == Readiness::Ready {
         return Err(TenancyError::AlreadyProvisioned {
             database: database.to_owned(),
@@ -1492,8 +1512,9 @@ async fn adoption(
     if was.readiness != Readiness::Ready {
         return Err(laravel::Error::msg(format!(
             "{named} isn't ready, so it isn't adopted. If it's this tenant's own \
-             unfinished provisioning, drop it with `tenants:drop-database --tenant=KEY \
-             --force` and provision the tenant again"
+             unfinished provisioning, drop it by hand as the server's admin account (a tenant \
+             with no identity stored can't show it's its own, so `tenants:drop-database` \
+             refuses it) and provision the tenant again"
         )));
     }
     if let Some(identity) = was.identity {
@@ -1584,12 +1605,39 @@ pub(crate) async fn deprovision(
 /// - an untracked tenant, or an orphan with no row (`stored` is `None`), needs a marker that
 ///   isn't pending: there's no identity to compare.
 ///
+/// A database a deprovision started dropping (marker `dropping`) is no one's to read, back up or
+/// restore over: see [`check_droppable`] for the deprovision run again.
+///
 /// Returns the identity the marker carries, if any.
 pub(crate) async fn check_owned(
     key: &TenantKey,
     database: &str,
     stored: Option<&StoredIdentity>,
     operation: &str,
+) -> laravel::Result<Option<String>> {
+    owned(key, database, stored, operation, false).await
+}
+
+/// [`check_owned`] for a deprovision: also a database whose marker says `dropping`, the state a
+/// deprovision that stopped after clearing the identity leaves, so running it again finishes the
+/// drop. Its marker must still carry the stored identity when one is stored; with none stored,
+/// the `dropping` marker is the proof (only a deprovision writes it, after checking the database
+/// was the tenant's).
+pub(crate) async fn check_droppable(
+    key: &TenantKey,
+    database: &str,
+    stored: Option<&StoredIdentity>,
+    operation: &str,
+) -> laravel::Result<Option<String>> {
+    owned(key, database, stored, operation, true).await
+}
+
+async fn owned(
+    key: &TenantKey,
+    database: &str,
+    stored: Option<&StoredIdentity>,
+    operation: &str,
+    dropping: bool,
 ) -> laravel::Result<Option<String>> {
     let connection = crate::connections::pending_connection(database)?;
     let found = Box::pin(marker(&connection)).await;
@@ -1599,16 +1647,25 @@ pub(crate) async fn check_owned(
         Readiness::Ready => Some("ready"),
         Readiness::Provisioning => Some("provisioning"),
         Readiness::Pending => Some(PENDING),
+        Readiness::Dropping => Some(DROPPING),
         Readiness::Unprovisioned => None,
     };
-    let owned = matches!(found.readiness, Readiness::Ready | Readiness::Provisioning)
-        && match stored {
+    let owned = match found.readiness {
+        Readiness::Ready | Readiness::Provisioning => match stored {
             Some(StoredIdentity::Stored(stored)) => {
                 found.identity.as_deref() == Some(stored.as_str())
             }
             Some(StoredIdentity::NotStored) => false,
             Some(StoredIdentity::Untracked) | None => true,
-        };
+        },
+        Readiness::Dropping if dropping => match stored {
+            Some(StoredIdentity::Stored(stored)) => {
+                found.identity.as_deref() == Some(stored.as_str())
+            }
+            Some(StoredIdentity::NotStored | StoredIdentity::Untracked) | None => true,
+        },
+        Readiness::Dropping | Readiness::Pending | Readiness::Unprovisioned => false,
+    };
     if owned {
         return Ok(found.identity);
     }
@@ -1624,6 +1681,57 @@ pub(crate) async fn check_owned(
         found: found.identity,
     }
     .into_error())
+}
+
+/// Before a deprovision clears the identity: `database`'s marker says `dropping`, under its
+/// migration lock, so requests and provisioning refuse it from now on and a deprovision that
+/// stops after the identity is cleared can be run again.
+async fn mark_dropping(database: &str) -> laravel::Result<()> {
+    let connection = crate::connections::pending_connection(database)?;
+    let written = async {
+        let lock = Lock::acquire(&connection).await?;
+        let written = write_dropping(&connection).await;
+        let released = lock.release().await;
+        written?;
+        released
+    }
+    .await;
+    connection.close().await;
+    written
+}
+
+/// Write `dropping` to the marker, made if missing. A `pending` marker is never changed.
+async fn write_dropping(connection: &AnyConnection) -> laravel::Result<()> {
+    create_table(connection).await?;
+    let sql = match connection.driver() {
+        Driver::Postgres => {
+            "INSERT INTO public.tenant_provisioning (id, status) VALUES (1, 'dropping') \
+             ON CONFLICT (id) DO UPDATE SET status = 'dropping', updated_at = now() \
+             WHERE public.tenant_provisioning.status <> 'pending'"
+        }
+        Driver::MySql | Driver::MariaDb => {
+            "INSERT INTO tenant_provisioning (id, status) VALUES (1, 'dropping') \
+             ON DUPLICATE KEY UPDATE \
+             updated_at = IF(status = 'pending', updated_at, CURRENT_TIMESTAMP), \
+             status = IF(status = 'pending', status, 'dropping')"
+        }
+        Driver::Sqlite => {
+            "INSERT INTO tenant_provisioning (id, status) VALUES (1, 'dropping') \
+             ON CONFLICT (id) DO UPDATE SET status = 'dropping', updated_at = CURRENT_TIMESTAMP \
+             WHERE tenant_provisioning.status <> 'pending'"
+        }
+    };
+    connection.query(sql).statement().await?;
+    let status = connection
+        .query(select_marker(connection.driver(), Column::Status))
+        .scalar::<String>()
+        .await?;
+    if status.as_deref() != Some(DROPPING) {
+        return Err(laravel::Error::msg(
+            "the database's marker didn't take `dropping`, so nothing was cleared or dropped",
+        ));
+    }
+    Ok(())
 }
 
 /// [`deprovision`] (on `server`, the registered server the tenant names, `None` for the
@@ -1701,7 +1809,9 @@ async fn check_and_clear(
         None => None,
     };
     if manager.exists(database).await? {
-        Box::pin(check_owned(key, database, stored.as_ref(), operation)).await?;
+        Box::pin(check_droppable(key, database, stored.as_ref(), operation)).await?;
+        // The first change, and only once the database is shown to be the tenant's.
+        Box::pin(mark_dropping(database)).await?;
     }
 
     // Clear the stored identity before anything is dropped: every process refuses the tenant
