@@ -1,12 +1,14 @@
 # Security reviews
 
-The package was reviewed three times before its first release, a fourth time before 0.1.0-beta.3, which added MySQL, SQLite and the tenant lifecycle (whose fixes were then verified), and a fifth time before 0.1.0-beta.4 (whose fixes were also verified). Each review had one question: **can one tenant read, write or affect another tenant's data, or can tenant-scoped code run with no tenant or the wrong one?** Each finding came with a test that asserts the safe behaviour, so it failed until the finding was fixed. Nothing under `src/` was changed by a reviewer.
+## Introduction
 
-**0.1.0-beta.4 was reviewed by REVIEW-5**, which covered its seven features: the database identity, per-tenant MySQL users, impersonation, tenant storage, maintenance mode, `tenants:seed` and `tenants:migrate-fresh`, and tenant URLs. Its findings were fixed or documented before release, and the fixes verified: see [Fifth review](#fifth-review) and [its verification](#verification-of-the-fifth-review-s-fixes).
+This page is the history of the package's security reviews: what each one looked at, what it found, and what was done about it. Every review had one question: **can one tenant read, write or affect another tenant's data, or can tenant-scoped code run with no tenant or the wrong one?**
 
-**0.1.0-beta.6 fixes a finding in released code, made outside the reviews.** On PostgreSQL in database-per-tenant mode, a tenant connection could run server-wide statements its role allowed, such as dropping another tenant's database. The reviews had taken PostgreSQL's per-database connections as the boundary, and that holds for rows only. See the changelog's Security section for 0.1.0-beta.6, and [What a tenant connection's role can do](/database/postgresql#what-a-tenant-connection-s-role-can-do).
+Each finding came with a test that asserts the safe behaviour, so it failed until the finding was fixed. Nothing under `src/` was changed by a reviewer. Finding IDs (`R4-7`, `V7-1`) appear here, in the changelog and in [Known limits](/project/known-limits), where a limit a review found points back to its evidence.
 
-**0.1.0-beta.7 was reviewed by REVIEW-7**, before release. It adds [a PostgreSQL role per tenant](/database/postgresql#a-postgresql-role-per-tenant), the server-side fix for 0.1.0-beta.6's finding. Each statement from that finding was sent raw on a tenant connection, with the package's refusal switched off, on PostgreSQL 18.6, and the server refused each one that reaches beyond the tenant's own data; see [What the server refuses](/database/postgresql#what-the-server-refuses). The review then attacked the roles themselves: see [Seventh review](#seventh-review).
+## Which releases were reviewed {#which-releases-were-reviewed}
+
+The package was reviewed three times before its first release, a fourth time before 0.1.0-beta.3, which added MySQL, SQLite and the tenant lifecycle (whose fixes were then verified), a fifth time before 0.1.0-beta.4 (whose fixes were also verified), a seventh time before 0.1.0-beta.7 (whose fixes were also verified), and an eighth time before 0.2.0-beta.3. Newest first:
 
 **0.2.0-beta.3 was reviewed by REVIEW-8**, before release, by a reviewer who didn't write the package. It covered the pending tenant databases, database servers, lifecycle events, backup and restore, and the identity compare-and-set, on PostgreSQL, MySQL and SQLite. It found no way for a request for one tenant to be served another tenant's database. Its findings were fixed or documented before release: see [Eighth review](#eighth-review). Pending databases and database servers ship without an Experimental label on the strength of it.
 
@@ -16,7 +18,15 @@ The package was reviewed three times before its first release, a fourth time bef
 
 **0.1.0-beta.8 wasn't independently reviewed.** It adds features beside the isolation code without changing it: the tenant guards, connections, provisioning, per-tenant accounts, locks and database managers are as reviewed for 0.1.0-beta.7. Its new commands enter tenants only through the existing scope, and `tenants:restore`, which drops and recreates a tenant's database, is marked experimental for that reason.
 
+**0.1.0-beta.7 was reviewed by REVIEW-7**, before release. It adds [a PostgreSQL role per tenant](/database/postgresql#a-postgresql-role-per-tenant), the server-side fix for 0.1.0-beta.6's finding. Each statement from that finding was sent raw on a tenant connection, with the package's refusal switched off, on PostgreSQL 18.6, and the server refused each one that reaches beyond the tenant's own data; see [What the server refuses](/database/postgresql#what-the-server-refuses). The review then attacked the roles themselves: see [Seventh review](#seventh-review).
+
+**0.1.0-beta.6 fixes a finding in released code, made outside the reviews.** On PostgreSQL in database-per-tenant mode, a tenant connection could run server-wide statements its role allowed, such as dropping another tenant's database. The reviews had taken PostgreSQL's per-database connections as the boundary, and that holds for rows only. See the changelog's Security section for 0.1.0-beta.6, and [What a tenant connection's role can do](/database/postgresql#what-a-tenant-connection-s-role-can-do).
+
 **0.1.0-beta.5 wasn't reviewed again.** It changes no package code: it pins `laravel-rust` 0.1.5, whose changes were compared file by file against what the package relies on (NOTES.md, "Re-pin to 0.1.5").
+
+**0.1.0-beta.4 was reviewed by REVIEW-5**, which covered its seven features: the database identity, per-tenant MySQL users, impersonation, tenant storage, maintenance mode, `tenants:seed` and `tenants:migrate-fresh`, and tenant URLs. Its findings were fixed or documented before release, and the fixes verified: see [Fifth review](#fifth-review) and [its verification](#verification-of-the-fifth-review-s-fixes).
+
+## The reports {#the-reports}
 
 The full reviews, with every finding, its evidence and the author's record of each fix, are in the repository:
 
@@ -29,6 +39,8 @@ The full reviews, with every finding, its evidence and the author's record of ea
 | [REVIEW-5.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/REVIEW-5.md) | 2nd December 2026, branch `beta-4` at `93efa14`, `laravel-rust` 0.1.4 | A reviewer who did not write the package; scope: the seven features of 0.1.0-beta.4 | [`tests/review5.rs`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/tests/review5.rs) |
 | [REVIEW-5-VERIFY.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/REVIEW-5-VERIFY.md) | 2nd December 2026, branch `beta-4` at `1db0e58`, `laravel-rust` 0.1.4 | A reviewer who did not write the package; scope: the fixes for REVIEW-5 | The end of [`tests/review5.rs`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/tests/review5.rs), under "Verification of the fixes" |
 | [REVIEW-4-VERIFY.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/REVIEW-4-VERIFY.md) | 2nd December 2026, branch `beta-3` at `5f89263`, `laravel-rust` 0.1.4 | A reviewer who did not write the package; scope: the fixes for REVIEW-4 | [`tests/review4_verify.rs`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/tests/review4_verify.rs) |
+
+The seventh and eighth reviews' tests are in [`tests/review7.rs`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/tests/review7.rs), [`tests/review7_verify.rs`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/tests/review7_verify.rs), [`tests/review7_followups.rs`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/tests/review7_followups.rs) and [`tests/review8.rs`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/tests/review8.rs); their findings are summarised [below](#seventh-review).
 
 ## First review
 
@@ -86,7 +98,7 @@ A check of the fixes, not a new review. Of the sixteen findings, nine were close
 | V-5: another tenant's schema was listed through `SHOW … FROM` (MySQL; database per tenant) | Low | Fixed. `information_schema` still lists every schema the user can see, as the [MySQL page](/database/mysql#isolation-between-tenants) says |
 | **V-6**: inside the revalidation interval, a database being provisioned again is served (PostgreSQL, MySQL) | Low | **Open until 0.1.0-beta.4.** Documented in [Readiness is per process](/database/creating-and-removing-tenants#readiness-is-per-process); the same key's new database, never another key's |
 
-Both open findings are closed by the same change, a database identity stored on the tenant row: see the [Roadmap](/project/roadmap). Their tests stay ignored with that reason; every other finding's test passes on PostgreSQL, MySQL and SQLite.
+Both open findings were closed in 0.1.0-beta.4 by the same change, a database identity stored on the tenant row, for tenants that store it; untracked tenants keep the old behaviour and a one-time warning. See [Database identity](/database/database-identity). Every finding's test in `tests/review4_verify.rs` now runs, none ignored, and passes on PostgreSQL, MySQL and SQLite.
 
 ## Fifth review
 
@@ -113,9 +125,9 @@ A check of the fixes, not a new review. Of the nine findings, eight were closed 
 | Finding | Severity | Status in 0.1.0-beta.4 |
 |---|---|---|
 | **V5-2**: rotating one tenant's MySQL password three or more times in one process stored a password that didn't work, then left the account accepting an **empty password** (MySQL with `mysql_tenant_users`; introduced by the fix for R5-8) | Medium | **Fixed.** The rotation ran through a cached prepared statement, and MySQL 9.7.4 mishandles a re-executed prepared `ALTER USER … IDENTIFIED BY RANDOM PASSWORD RETAIN CURRENT PASSWORD`, as the `mysql` client alone shows (9.7.4 and 8.4.13 alike). Account statements are now sent as text and never prepared; a new password is logged in with, and an empty one tried, before it's stored, and the account is locked if either check fails; a rotation whose password can't be stored gives the account back the stored one; after any failed account statement the account is checked for an empty password and locked if it accepts one; and `tenants:doctor` lists tenants with a missing or empty credential. See [MySQL](/database/mysql#a-mysql-user-per-tenant). Its test rotates one tenant ten times in one process |
-| V5-1: two provisioning runs for one tenant at once can leave it refused by its own identity | Low | **Fixed** (unreleased): the identity store is a compare-and-set, and the losing run fails with `IdentityConflict` having created nothing. See [Two runs for one tenant at once](/database/creating-and-removing-tenants#two-runs-for-one-tenant-at-once) |
+| V5-1: two provisioning runs for one tenant at once can leave it refused by its own identity | Low | **Fixed in 0.2.0-beta.3**: the identity store is a compare-and-set, and the losing run fails with `IdentityConflict` having created nothing. See [Two runs for one tenant at once](/database/creating-and-removing-tenants#two-runs-for-one-tenant-at-once) |
 
-It also asked for three changes, all made: `tenants:record-identity` gained `--dry-run` and now says whether it recorded the identity a marker carried or wrote a new one; new identities come from `laravel::str::random`, the operating system's secure generator, rather than the standard library's hasher; and the [impersonation page](/features/impersonation#the-tenant-scope-refusal-catches-mistakes-not-deliberate-code) now says that tenant-scoped code can still create a token through `tenancy::central`, because the refusal exists to catch mistakes, not to stop deliberate code.
+It also asked for three changes, all made: `tenants:record-identity` gained `--dry-run` and now says whether it recorded the identity a marker carried or wrote a new one; new identities come from `laravel::str::random`, the operating system's secure generator, rather than the standard library's hasher (earlier releases hashed a counter, the time and the process ID with the standard library's randomly keyed hasher; identities they made stay valid, since any marker identity of 1 to 64 ASCII letters and digits is read as one); and the [impersonation page](/features/impersonation#the-tenant-scope-refusal-catches-mistakes-not-deliberate-code) now says that tenant-scoped code can still create a token through `tenancy::central`, because the refusal exists to catch mistakes, not to stop deliberate code.
 
 The test for R5-3 stays ignored, as a documented limit; every other finding's test, V5-1's and V5-2's included, passes on PostgreSQL, MySQL and SQLite.
 
@@ -189,4 +201,4 @@ TENANCY_TEST_DATABASE_URL=postgres://tenancy_test@127.0.0.1:5432/postgres cargo 
 TENANCY_TEST_DRIVER=sqlite cargo test --all-features --test review4 --test review4_fixes --test review4_verify --test review5
 ```
 
-See [Known limits](./known-limits) for everything that remains.
+See [Known limits](/project/known-limits) for everything that remains.

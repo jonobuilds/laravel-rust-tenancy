@@ -1,12 +1,17 @@
-# Resolvers and middleware
+# Identifying tenants {#resolvers-and-middleware}
 
-A **resolver** reads a tenant key from the request, and a **finder** loads the tenant with that key. `InitializeTenancy` puts the two together and runs the rest of the request as the tenant.
+## Introduction
 
-## Route central and tenant requests
+Every tenant request starts by working out which tenant it's for. A request to `acme.example.com` is for Acme, and a request to `example.com` is for nobody: it's your central application, with the landing page and the signup form.
 
-`InitializeTenancy` resolves the tenant and runs the rest of the request inside it; an unknown tenant is a 404. `EnsureCentral` keeps central routes on the central domains. Add `BindSessionToTenant` to both groups in the `web` group (see [Sessions](./sessions)):
+Two pieces do this. A **resolver** reads a tenant key from the request, such as `acme` from the subdomain. A **finder** loads the tenant with that key, such as the `Team` whose `slug` is `acme`. The `InitializeTenancy` middleware puts the two together and runs the rest of the request as that tenant.
+
+## Routing central and tenant requests {#route-central-and-tenant-requests}
 
 ```rust
+use laravel_rust_tenancy::middleware::{BindSessionToTenant, EnsureCentral, InitializeTenancy};
+use laravel_rust_tenancy::resolvers::SubdomainResolver;
+
 routing.web(|route| {
     route.middleware(EnsureCentral).middleware(BindSessionToTenant).group(|route| {
         route.get("/", landing);
@@ -20,31 +25,15 @@ routing.web(|route| {
 });
 ```
 
-Laravel Rust has no middleware aliases: middleware is attached by value, so its parameters are checked by the compiler.
+The first group is central. `EnsureCentral` answers `404` to any host that isn't a central domain, so `acme.example.com/` doesn't show the landing page.
 
-## Middleware
+The second group is for tenants. `InitializeTenancy` resolves the tenant from the subdomain and runs `projects` as that tenant, on the tenant's own database. A tenant that doesn't exist gets a `404`.
 
-| Middleware | What it does |
-|---|---|
-| `InitializeTenancy::new(resolver, finder)` | Resolves the request's tenant and runs the rest of the stack as that tenant. An invalid key, or one the finder doesn't know, leaves the request unresolved, which responds `404 Not Found` by default |
-| `EnsureCentral` | Keeps routes central: responds `404 Not Found` to requests for any host that isn't a central domain, and runs the rest of the stack with tenancy suspended. Fails closed: with no central domains configured, it responds `500` with `NoCentralDomains` |
-| `InitializeTenancyFromOrigin::new(lookup, finder)` | Identifies the tenant from the browser's `Origin` header, for an API called from tenants' frontends. Identifies, never authorises, and is never central. See [Identify by Origin](./identify-by-origin) |
-| `PreventAccessFromCentralDomains` | Responds `404` to requests for a central domain, so tenant routes aren't reachable there |
-| `BindSessionToTenant` | Binds the session to the tenant it started in. See [Sessions](./sessions) |
-| `ValidateTenantSignature` | Checks a tenant-signed URL. See [Signed URLs](./signed-urls) |
-| `EnsureUserBelongsToTenant::<User>` | Single-database mode only. See [Keep users inside their tenant](/single-database#keep-users-inside-their-tenant) |
+Add `BindSessionToTenant` to both groups in the `web` group, so a session started for one tenant can't be used for another: see [Sessions](./sessions).
 
-What an unresolved request gets is `TenancyConfig::unresolved`: `Unresolved::NotFound` (the default) or `Unresolved::Central`, which continues as the central application with no tenant. Override it for one group with `.unresolved(..)`:
+Laravel Rust has no middleware aliases. Middleware is attached by value, so its parameters are checked by the compiler.
 
-```rust
-let middleware = InitializeTenancy::new(
-    HeaderResolver::new(),
-    find_with(|key: TenantKey| async move { Ok(Some(Team(key.into()))) }),
-)
-.unresolved(Unresolved::Central);
-```
-
-## Resolvers
+## Choosing a resolver {#resolvers}
 
 | Resolver | Reads the key from |
 |---|---|
@@ -54,9 +43,15 @@ let middleware = InitializeTenancy::new(
 | `HeaderResolver::new()` | A request header, `X-Tenant` by default, or `HeaderResolver::named("X-Workspace")`. Read [its warning](#headerresolver) first |
 | `QueryResolver::new()` | A query parameter of the URL, `tenant` by default (`/projects?tenant=acme`), or `QueryResolver::named("team")`. Read [its notes](#queryresolver) first |
 
-**Hosts are compared in one form.** Every resolver and central-domain check goes through `resolvers::normalize_host`: lowercase, no port, no trailing dot. `example.com.` is the central domain `example.com`, and `acme.example.com.` is the tenant `acme`. `DomainResolver` passes that form to your lookup, so store custom domains the same way.
+Subdomains are the usual choice. Use `DomainResolver` when customers bring their own domains, and `PathResolver` when every tenant shares one host.
+
+Whichever you choose, the key it reads must be a valid tenant key, 1 to 64 lowercase letters, digits, `_` or `-`, and not a [reserved key](/database/creating-and-removing-tenants#reserved-keys) such as `www`. Anything else leaves the request unresolved. See [Tenant keys](/features/running-commands#tenant-keys).
+
+### Matching hosts
 
 ```rust
+use laravel_rust_tenancy::resolvers::DomainResolver;
+
 let resolver = DomainResolver::new(|host: String| async move {
     Ok(match host.as_str() {
         "acme.com" => Some("acme".to_owned()),
@@ -64,6 +59,8 @@ let resolver = DomainResolver::new(|host: String| async move {
     })
 });
 ```
+
+**Hosts are compared in one form.** Every resolver and central-domain check goes through `resolvers::normalize_host`: lowercase, no port, no trailing dot. `example.com.` is the central domain `example.com`, and `acme.example.com.` is the tenant `acme`. `DomainResolver` passes that form to your lookup, so store custom domains the same way.
 
 ### `HeaderResolver`
 
@@ -76,7 +73,7 @@ With `HeaderResolver`, a URL signed for one tenant opens the same route for anot
 ### `QueryResolver`
 
 ::: warning `QueryResolver` trusts a parameter the client chooses.
-The query parameter is chosen by whoever makes the request: anyone can change `?tenant=acme` to `?tenant=globex`. It must never be the only thing deciding which tenant an authenticated user reaches. Put it behind a check that the user belongs to the tenant it names, such as `EnsureUserBelongsToTenant` or an API token scoped to one tenant.
+Anyone can change `?tenant=acme` to `?tenant=globex`, so it must never be the only thing deciding which tenant an authenticated user reaches. Put it behind a check that the user belongs to the tenant it names, such as `EnsureUserBelongsToTenant` or an API token scoped to one tenant.
 :::
 
 `QueryResolver` is opt-in. Nothing in the package uses it unless you pass it to `InitializeTenancy` yourself, and no default or configuration value selects it.
@@ -84,13 +81,51 @@ The query parameter is chosen by whoever makes the request: anyone can change `?
 - **The parameter is read exactly as the URL carries it.** The name must match byte for byte (`Tenant` and `tenant[]` aren't `tenant`), and the value isn't percent-decoded, so `%61cme` and `ac+me` aren't valid keys and leave the request unresolved. An empty value names no tenant.
 - **A parameter given more than once fails the request** with `AmbiguousTenantParameter` (`400`), even where unresolved requests continue centrally: `?tenant=acme&tenant=globex` is never read as either.
 - **The parameter is part of the URL**, so Laravel's URL signature covers it: a URL signed for one tenant doesn't open the route for another.
-- Links the application builds must carry the parameter themselves: the [tenant URL](./tenant-urls) helpers build URLs on the tenant's host.
+- **Links the application builds must carry the parameter themselves.** The [tenant URL](./tenant-urls) helpers build URLs on the tenant's host.
 
-## Finders
+## Handling requests with no tenant {#handling-requests-with-no-tenant}
+
+```rust
+use laravel_rust_tenancy::Unresolved;
+
+let middleware = InitializeTenancy::new(SubdomainResolver::new(), Teams)
+    .unresolved(Unresolved::Central);
+```
+
+An invalid key, or one the finder doesn't know, leaves the request **unresolved**. What it gets is `TenancyConfig::unresolved`:
+
+- `Unresolved::NotFound`, the default, responds `404 Not Found`.
+- `Unresolved::Central` continues as the central application, with no tenant.
+
+`.unresolved(..)` overrides the setting for one group, as above.
+
+## The middleware {#middleware}
+
+| Middleware | What it does |
+|---|---|
+| `InitializeTenancy::new(resolver, finder)` | Resolves the request's tenant and runs the rest of the stack as that tenant. An unresolved request responds `404 Not Found` by default ([above](#handling-requests-with-no-tenant)) |
+| `EnsureCentral` | Keeps routes central: responds `404 Not Found` to requests for any host that isn't a central domain, and runs the rest of the stack with tenancy suspended. Fails closed: with no central domains configured, it responds `500` with `NoCentralDomains` |
+| `InitializeTenancyFromOrigin::new(lookup, finder)` | Identifies the tenant from the browser's `Origin` header, for an API called from tenants' frontends. Identifies, never authorises, and is never central. See [Identify by Origin](./identify-by-origin) |
+| `PreventAccessFromCentralDomains` | Responds `404` to requests for a central domain, so tenant routes aren't reachable there |
+| `BindSessionToTenant` | Binds the session to the tenant it started in. See [Sessions](./sessions) |
+| `ScopeSessionCookies::new(resolver, finder)` | Gives each tenant its own session and `XSRF-TOKEN` cookies, by renaming them with the tenant's key. See [Sessions](./sessions) |
+| `RedirectToPrimaryDomain::<Team>::new()` | Redirects a tenant's `GET` and `HEAD` requests on its other hosts to its primary domain. See [Custom domains](./custom-domains) |
+| `ValidateTenantSignature` | Checks a tenant-signed URL. See [Signed URLs](./signed-urls) |
+| `EnsureUserBelongsToTenant::<User>` | Single-database mode only. See [Keep users inside their tenant](/single-database#keep-users-inside-their-tenant) |
+
+## Writing a finder {#finders}
+
+Most applications don't write a finder by hand: [`tenant_finder!`](/database/creating-and-removing-tenants#the-row-and-the-finder) writes `Teams` from one line. Write one yourself when the tenant isn't one row found by one column, such as a soft-deleted row or a key spread over several columns.
 
 A finder implements `TenantFinder`. Implement `chunk` too, as a keyset query, so the `tenants:*` commands can walk every tenant:
 
 ```rust
+use std::num::NonZeroUsize;
+
+use laravel::db::col;
+use laravel_rust_tenancy::TenantKey;
+use laravel_rust_tenancy::resolvers::TenantFinder;
+
 impl TenantFinder for Teams {
     type Tenant = Team;
 
@@ -105,18 +140,18 @@ impl TenantFinder for Teams {
 }
 ```
 
-`chunk` returns up to `limit` tenants whose keys sort after `after`, in ascending key order. The package checks that each chunk is in ascending key order after `after`, and fails with `ChunkOutOfOrder` otherwise rather than loop. Without `chunk`, the commands fail with `NotEnumerable`.
+`chunk` returns up to `limit` tenants whose keys sort after `after`, in ascending key order. The package checks that each chunk is in ascending key order after `after`, and fails with `ChunkOutOfOrder` otherwise rather than loop. Without `chunk`, the commands fail with `NotEnumerable`. Give the key column a [binary collation](/database/creating-and-removing-tenants#the-row-and-the-finder), so the database orders keys as the package does.
 
 For a finder made from closures, use `find_with`, and add enumeration with `chunk_with`:
 
 ```rust
-let finder = find_with(|key: TenantKey| async move { Ok(Some(Team(key.into()))) })
-    .chunk_with(|after: Option<TenantKey>, limit: NonZeroUsize| async move {
-        Ok(KEYS
-            .iter()
-            .filter(|key| after.as_ref().is_none_or(|after| **key > after.as_str()))
-            .take(limit.get())
-            .map(|key| Team((*key).into()))
-            .collect())
-    });
+use laravel_rust_tenancy::resolvers::find_with;
+
+let finder = find_with(|key: TenantKey| async move {
+    Team::query().filter(col("slug").eq(key.as_str().to_owned())).first().await
+})
+.chunk_with(|after: Option<TenantKey>, limit: NonZeroUsize| async move {
+    let after = after.map_or_else(String::new, |key| key.as_str().to_owned());
+    Team::query().filter(col("slug").gt(after)).order_by("slug").limit(limit.get() as u64).get().await
+});
 ```

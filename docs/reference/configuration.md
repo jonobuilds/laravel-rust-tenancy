@@ -1,8 +1,13 @@
 # Configuration
 
-The package's settings are the `TenancyConfig` section. `TenancyServiceProvider` sets the defaults. Change them in the application's config, which runs after the provider's:
+## Introduction
+
+Every setting the package has lives in one config section, `TenancyConfig`. `TenancyServiceProvider` fills it with the defaults below, and you change what you need in your application's config, which runs after the provider's:
 
 ```rust
+use laravel::Application;
+use laravel_rust_tenancy::{Mode, TenancyConfig, TenancyServiceProvider};
+
 let app = Application::configure()
     .with_providers(|providers| {
         providers.add(TenancyServiceProvider);
@@ -15,45 +20,100 @@ let app = Application::configure()
     .create();
 ```
 
-The package reads no environment variables. Tenancy settings (mode, central connection, prefix, rules) are deployment structure, set in `src/app.rs`, not per-environment secrets.
+The package itself reads no environment variables. Tenancy settings (the mode, the central connection, the prefix, the rules) are the shape of your deployment, so they're set in `src/app.rs` rather than per environment. The `src/tenancy.rs` that [`tenancy:install`](/guide/installation#or-let-tenancy-install-write-the-setup) writes is your own code, and it reads two settings from the environment: `central_domains` from `TENANCY_CENTRAL_DOMAINS` (comma-separated) and `database_prefix` from `TENANCY_DATABASE_PREFIX`.
+
+This page lists every field, grouped by what you're setting up. The [framework settings the boot check requires](#framework-settings-the-boot-check-requires) are at the end.
 
 ## `TenancyConfig`
 
+### The mode and the central application {#mode-and-central}
+
 | Field | Default | What it does |
 |---|---|---|
-| `mode` | `Mode::Database` | How tenants are isolated: `Mode::Database` (each tenant has its own database, reached through its own connection) or `Mode::SingleDatabase` (tenants share one database, and rows carry a tenant column). See [Single-database mode](/single-database) |
-| `central_domains` | empty | Hosts that serve the central application rather than a tenant, such as `example.com` |
+| `mode` | `Mode::Database` | How tenants are isolated: `Mode::Database` (each tenant has its own database, reached through its own connection) or `Mode::SingleDatabase` (tenants share one database, and rows carry a tenant column). See [Choosing a mode](/database/choosing-a-mode) and [Single-database mode](/single-database) |
+| `central_domains` | empty | Hosts that serve the central application rather than a tenant, such as `example.com`. Compared after normalising, so case, a port and a trailing dot don't matter |
 | `central_connection` | `None` | The connection that holds central data, such as the tenants table, sessions and jobs. `None` uses the application's default connection |
-| `template_connection` | `"tenant_template"` | In database-per-tenant mode, the connection that tenant connections copy, with the database name swapped. See [Connections](/database/connections) |
-| `database_prefix` | `"tenant_"` | In database-per-tenant mode, the prefix of every tenant database's name: tenant `acme` uses database `tenant_acme`. The database managers' `from_config` refuse to create or drop any database whose name doesn't start with it. Must not be empty in this mode |
-| `verify_tenant_database` | `true` | In database-per-tenant mode, whether a tenant's connection is checked to reach the tenant's database: the package connects and fails with `DatabaseMismatch` unless the server reports the tenant's database (on SQLite, its file's canonical path). Independent of `check_tenant_readiness`. Turn it off only in tests that register connections without a server; it also turns off the [maintenance](/features/maintenance) check, which reads the same marker |
-| `check_tenant_readiness` | `true` | In database-per-tenant mode, whether a tenant's connection is registered for a request only when its database exists and its marker says ready (otherwise `TenantNotReady`), and checked again on `readiness_revalidate_interval`. See [Not-ready tenants](/database/creating-and-removing-tenants#not-ready-tenants). Turn it off only in tests that register connections without a server; it also turns off the [maintenance](/features/maintenance) check, which reads the same marker |
-| `check_tenant_maintenance_per_request` | `false` | Read a tenant's [maintenance](/features/maintenance) state on every request and job, with one query on its connection. Off, each process reads it with the marker at registration and every `readiness_revalidate_interval`, so `tenants:down` reaches other processes within that interval |
-| `readiness_revalidate_interval` | 30 seconds | How long a registered tenant connection is trusted before the next scope entry checks its database again (still ready, same identity); a failed query on it also makes the next entry check. See [Readiness is per process](/database/creating-and-removing-tenants#readiness-is-per-process) |
-| `migration_lock_timeout` | 30 seconds | How long tenant migrations wait for the tenant's migration lock, on every driver, before failing with `MigrationLockTimeout`, which names the session holding it. See [PostgreSQL](/database/postgresql#migrations), [MySQL](/database/mysql#migrations-mysql-can-t-roll-back-schema-changes) and [SQLite](/database/sqlite#migrations). With per-tenant database users, also how long changing a tenant's account waits for another process changing it |
-| `tenant_database_users` | `false` | In database-per-tenant mode, give each tenant its own database account and connect tenants as it: on PostgreSQL 16 or later [a role per tenant](/database/postgresql#a-postgresql-role-per-tenant), on MySQL [a user per tenant](/database/mysql#a-mysql-user-per-tenant). Needs `mysql_users::migrations()`. Refused on SQLite and in single-database mode |
-| `pending_pool_size` | `0` | In database-per-tenant mode on PostgreSQL or SQLite, how many [pending databases](/database/pending-databases) `tenants:pending-create --fill` keeps made and migrated ahead of time, for `Tenants::provision_from_pending`. `0` turns the pool off. Above `0`, the application refuses to boot on MySQL, in single-database mode, or with a pending prefix that clashes |
-| `pending_database_prefix` | `"pending_"` | The prefix of pending databases' names, followed by 24 random lowercase letters and digits. Must not be empty, and neither it nor `database_prefix` may start with the other (compared without case), so no tenant key names a pending database. The central and template connections' databases must not start with it |
-| `mysql_tenant_users` | `false` | The same switch as `tenant_database_users`, under its name before 0.1.0-beta.7. Refused on a driver other than MySQL |
-| `mysql_tenant_user_host` | `"%"` | The host part of tenants' MySQL accounts |
-| `mysql_tenant_user_prefix` | `"tnt_"` | The start of tenants' account names, followed by 12 random letters and digits: 1 to 20 lowercase letters, digits or `_` on MySQL, 1 to 18 on PostgreSQL |
-| `sql_backstop` | `true` | On MySQL with a user per tenant, `false` turns off the package's SQL backstop. Refused otherwise. See [MySQL](/database/mysql#the-sql-backstop) |
-| `host_source` | `HostSource::Host` | Where resolvers and central-domain checks read the host: `HostSource::Host` reads the `Host` header and ignores `X-Forwarded-Host` even from a trusted proxy; `HostSource::ForwardedHost` follows a trusted proxy's `X-Forwarded-Host` and refuses a request with more than one value (`AmbiguousHost`, `400`). See [Behind a proxy](/features/custom-domains#behind-a-proxy) |
-| `reserved_keys` | `www`, `api`, `admin`, `app`, `mail`, `ftp`, `static`, `assets`, `cdn`, `status`, `docs`, `central` | Keys that are never tenants. `TenantKey::parse` refuses them with `ReservedKey` (`404`), so they never resolve, can't be entered and can't be provisioned. See [Reserved keys](/database/creating-and-removing-tenants#reserved-keys) |
-| `sqlite_directory` | `None` | In database-per-tenant mode on SQLite, the absolute path of the directory that holds tenant databases: tenant `acme` is `tenant_acme.sqlite` in it. The application refuses to boot without a usable one. See [SQLite](/database/sqlite) |
-| `tenant_tables` | empty | Tables that exist only in tenant databases, in addition to the tables of models declared with `tenant_model!` or `belongs_to_tenant!`. List tables reached only through raw SQL here |
-| `shared_tables` | empty | Tenant tables whose name also exists in the central database on purpose, such as `users`. `CentralTableRule::Always` doesn't refuse them on the central connection. `CentralTableRule::WhileInTenantScope` ignores this list |
-| `central_table_rule` | `CentralTableRule::WhileInTenantScope` | In database-per-tenant mode, when a query on the central connection that names a tenant table is refused. See [the central-connection rule](/database/tenant-tables#the-central-connection-rule) |
 | `tenant_column` | `"tenant_id"` | In single-database mode, the column that holds the tenant key |
-| `connection_cache_size` | 100 | The most idle tenant connections kept registered at once. See [Connections](/database/connections#connection-cache-size-bounds-idle-connections-not-open-connections) |
-| `storage_prefix` | `"tenants"` | The directory each tenant's files go under on a disk: `{storage_prefix}/{key}/`. See [Tenant storage](/features/storage) |
-| `delete_storage_on_deprovision` | empty | Disks whose tenant directory `Tenants::deprovision` deletes after dropping the database. See [Tenant storage](/features/storage#deleting-a-tenant-s-files-on-deprovision) |
-| `tenant_url_scheme` | `None` | The scheme of tenant URLs built by `urls`: `http` or `https`. `None` uses `APP_URL`'s. See [Tenant URLs](/features/tenant-urls) |
-| `tenant_url_domain` | `None` | The domain tenants are subdomains of in URLs built by `urls`, such as `example.com`. `None` uses `APP_URL`'s host and port |
+
+### Identifying tenants {#identifying-tenants}
+
+| Field | Default | What it does |
+|---|---|---|
+| `host_source` | `HostSource::Host` | Where resolvers and central-domain checks read the host. `HostSource::Host` reads the `Host` header (over HTTP/2, `:authority`) and ignores `X-Forwarded-Host`, even from a trusted proxy. `HostSource::ForwardedHost` follows a trusted proxy's first `X-Forwarded-Host`, falling back to `Host`, and refuses a request with more than one value (`AmbiguousHost`, `400`): choose it only when every proxy in front of the application overwrites the header. See [Behind a proxy](/features/custom-domains#behind-a-proxy) |
 | `unresolved` | `Unresolved::NotFound` | What a request for an unknown tenant gets: `Unresolved::NotFound` responds `404`, `Unresolved::Central` continues as the central application, with no tenant |
+| `reserved_keys` | `www`, `api`, `admin`, `app`, `mail`, `ftp`, `static`, `assets`, `cdn`, `status`, `docs`, `central` | Keys that are never tenants. `TenantKey::parse` refuses them with `ReservedKey` (`404`), so they never resolve, can't be entered and can't be provisioned. Each entry is compared with the key exactly; keys are lower case. See [Reserved keys](/database/creating-and-removing-tenants#reserved-keys) |
 | `not_ready_status` | `503` | The status a request gets for a tenant whose row exists but whose database isn't provisioned yet (`TenantNotReady`). See [Not-ready tenants](/database/creating-and-removing-tenants#not-ready-tenants) |
+
+### Tenant databases and connections {#tenant-databases}
+
+These apply in database-per-tenant mode.
+
+| Field | Default | What it does |
+|---|---|---|
+| `template_connection` | `"tenant_template"` | The connection that tenant connections copy, with the database name swapped. See [Connections](/database/connections) |
+| `database_prefix` | `"tenant_"` | The prefix of every tenant database's name: tenant `acme` uses database `tenant_acme`. ASCII letters, digits and `_` (otherwise `InvalidDatabasePrefix`). Must not be empty in this mode: the application refuses to boot with `EmptyDatabasePrefix`. The database managers' `from_config` refuse to create or drop any database whose name doesn't start with it |
+| `sqlite_directory` | `None` | On SQLite, the absolute path of an existing directory that holds tenant databases: tenant `acme` is `tenant_acme.sqlite` in it. Every file the package creates, opens or deletes is checked to resolve inside it, symlinks included. The application refuses to boot without a usable one (`SqliteDirectory`). Not used by other drivers. See [SQLite](/database/sqlite) |
+| `connection_cache_size` | 100 | The most idle tenant connections kept registered at once. See [Connections](/database/connections#connection-cache-size-bounds-idle-connections-not-open-connections) |
+| `migration_lock_timeout` | 30 seconds | How long tenant migrations wait for the tenant's migration lock, on every driver, before failing with `MigrationLockTimeout`, which names the session holding it when the server says. With per-tenant database accounts, also how long creating, rotating, discarding or dropping a tenant's account waits for that tenant's lock. See [PostgreSQL](/database/postgresql#migrations), [MySQL](/database/mysql#migrations-mysql-can-t-roll-back-schema-changes) and [SQLite](/database/sqlite#migrations) |
+
+### Checks on tenant databases {#checks}
+
+These apply in database-per-tenant mode. Turn the first two off only in tests that register connections without a server.
+
+| Field | Default | What it does |
+|---|---|---|
+| `verify_tenant_database` | `true` | Whether a tenant's connection is checked, when it's first registered, to reach the tenant's database: the package connects once and fails with `DatabaseMismatch` unless the server reports the tenant's database (on SQLite, its file's canonical path). Independent of `check_tenant_readiness`. A tenant that [stores its database identity](/database/database-identity) still has its marker read and compared with both checks off |
+| `check_tenant_readiness` | `true` | Whether a tenant's connection is registered for a request only when its database exists and its marker says ready (otherwise `TenantNotReady`), and checked again on `readiness_revalidate_interval`. It needs a connection to the tenant's database. Turning it off also turns off the [maintenance](/features/maintenance) check, which reads the same marker. See [Not-ready tenants](/database/creating-and-removing-tenants#not-ready-tenants) |
+| `readiness_revalidate_interval` | 30 seconds | How long a registered tenant connection is trusted before the next scope entry checks its database again (still ready, with the same identity in its marker). A failed query on it also makes the next entry check. On SQLite the file's path and inode are also checked on every entry. See [Readiness is per process](/database/creating-and-removing-tenants#readiness-is-per-process) |
+| `check_tenant_maintenance_per_request` | `false` | Read a tenant's [maintenance](/features/maintenance) state on every request and job, with one query on its connection. Off, each process reads it with the rest of the marker, at registration and every `readiness_revalidate_interval`, so `tenants:down` reaches other processes within that interval |
+
+### Per-tenant database accounts {#per-tenant-database-accounts}
+
+| Field | Default | What it does |
+|---|---|---|
+| `tenant_database_users` | `false` | In database-per-tenant mode, give each tenant its own database account and connect tenants as it: on MySQL [a user per tenant](/database/mysql#a-mysql-user-per-tenant), granted that database only; on PostgreSQL 16 or later [a role per tenant](/database/postgresql#a-postgresql-role-per-tenant). Needs `mysql_users::migrations()`. On MySQL the central connection's user needs `CREATE USER` and `GRANT OPTION` on the tenant databases. On PostgreSQL the template connection's role becomes the admin account and needs `CREATEDB` and `CREATEROLE`; the application refuses to boot on an older server or without `CREATEROLE`. Refused on SQLite, which has no accounts, and in single-database mode |
+| `mysql_tenant_users` | `false` | The older name of `tenant_database_users`; either one turns the switch on. Only with MySQL tenant connections: on another driver the application refuses to boot (`MySqlTenantUsers`) |
+| `mysql_tenant_user_host` | `"%"` | The host part of tenants' MySQL accounts, such as `%`, `10.0.%` or `localhost` |
+| `mysql_tenant_user_prefix` | `"tnt_"` | The start of tenants' account names, followed by 12 random letters and digits: 1 to 20 lowercase letters, digits or `_` on MySQL, and 1 to 18 on PostgreSQL, where the login roles add `_1` or `_2` |
+| `sql_backstop` | `true` | Whether the SQL backstop runs on MySQL and SQLite tenant connections (refusing statements that name another database). It can be turned off only with a user per tenant on MySQL, where the server refuses other databases itself; the application refuses to boot otherwise, and in single-database mode. On PostgreSQL tenant connections the refusal of server-wide statements always runs, whatever this says. See [MySQL](/database/mysql#the-sql-backstop) |
+
+There is also a hidden `tenant_temporary_tables` field. It isn't available: the application refuses to boot with it on, on every driver (`PostgresTenantRoles`), because a temporary object can shadow what a `SECURITY DEFINER` routine owned by the admin account looks up. See [Known limits](/project/known-limits#database-per-tenant).
+
+### Pending databases {#pending-databases}
+
+| Field | Default | What it does |
+|---|---|---|
+| `pending_pool_size` | `0` | How many [pending databases](/database/pending-databases) `tenants:pending-create --fill` keeps made and migrated ahead of time, so `Tenants::provision_from_pending` can hand one to a new tenant by renaming it. `0` turns the pool off. Database-per-tenant mode on PostgreSQL or SQLite only: above `0`, the application refuses to boot on MySQL, in single-database mode, or with a pending prefix that clashes (`PendingDatabases`) |
+| `pending_database_prefix` | `"pending_"` | The prefix of pending databases' names, followed by 24 random lowercase letters and digits. ASCII letters, digits and `_`, and not empty. Neither it nor `database_prefix` may start with the other (compared without case), so no tenant key names a pending database. The central and template connections' databases must not start with it, and a pending name must fit the driver's limit. Checked at boot when the pool is on, and before every pending operation |
+
+### Tenant tables {#tenant-tables}
+
+| Field | Default | What it does |
+|---|---|---|
+| `tenant_tables` | empty | Tables that exist only in tenant databases, in addition to the tables of models declared with `tenant_model!` or `belongs_to_tenant!`. List tables reached only through raw SQL here |
+| `shared_tables` | empty | Tenant tables whose name also exists in the central database on purpose, such as `users`. `CentralTableRule::Always` doesn't refuse them on the central connection. `CentralTableRule::WhileInTenantScope` ignores this list: inside a tenant scope, reach a central table through `tenancy::central` |
+| `central_table_rule` | `CentralTableRule::WhileInTenantScope` | In database-per-tenant mode, when a query on the central connection that names a tenant table is refused: `WhileInTenantScope` while a tenant scope is active, `Always` always (except `shared_tables`). See [the central-connection rule](/database/tenant-tables#the-central-connection-rule) |
+
+### Cache {#cache}
+
+| Field | Default | What it does |
+|---|---|---|
 | `tenant_cache_drivers` | empty | Cache drivers the application registered that keep tenants' keys apart, such as its own driver that returns a `TenantStore`. The package's own `tenancy-memory` and `tenancy-redis` drivers always count. Read by the default-cache boot check in database-per-tenant mode |
-| `allow_shared_default_cache` | `false` | Lets a database-per-tenant application boot with a default cache store that doesn't keep tenants' keys apart. Set it only when nothing tenant-specific uses the default store. See [Cache, locks and rate limits](/features/cache) |
+| `allow_shared_default_cache` | `false` | Lets a database-per-tenant application boot with a default cache store that doesn't keep tenants' keys apart. Off, the application refuses to boot with `SharedDefaultCacheStore`, because framework features that cache through the default store (password resets, rate limiting, `remember`) would share entries between tenants whose user IDs repeat. Set it only when nothing tenant-specific uses the default store. See [Cache, locks and rate limits](/features/cache) |
+
+### Storage {#storage}
+
+| Field | Default | What it does |
+|---|---|---|
+| `storage_prefix` | `"tenants"` | The directory each tenant's files go under on a disk: `{storage_prefix}/{key}/`. An empty value puts each tenant's directory at the disk's root. See [Tenant storage](/features/storage) |
+| `delete_storage_on_deprovision` | empty | Disks whose tenant directory `Tenants::deprovision` (and `tenants:drop-database`) deletes after dropping the database. Empty: files are kept. See [Tenant storage](/features/storage#deleting-a-tenant-s-files-on-deprovision) |
+
+### Tenant URLs {#tenant-urls}
+
+| Field | Default | What it does |
+|---|---|---|
+| `tenant_url_scheme` | `None` | The scheme of tenant URLs built outside a request by `urls`: `http` or `https`. `None` uses `APP_URL`'s. See [Tenant URLs](/features/tenant-urls) |
+| `tenant_url_domain` | `None` | The domain tenants are subdomains of in URLs built by `urls`, such as `example.com`, with a port if needed. `None` uses `APP_URL`'s host and port |
 
 ## `RedisStoreSettings`
 
@@ -63,7 +123,7 @@ The settings of a `tenancy-redis` cache store (the `redis` feature):
 |---|---|---|
 | `connection` | `"cache"` | The Redis connection for values |
 | `lock_connection` | `"default"` | The Redis connection for locks |
-| `prefix` | empty | The prefix of every key the store writes. `flush` deletes only keys with this prefix, so it must not be empty. Empty means the application's cache prefix |
+| `prefix` | empty | The prefix of every key the store writes. `flush` deletes only keys with this prefix, so it must not be empty. Empty means the application's cache prefix; if that's empty too, the store fails with `EmptyCachePrefix` |
 
 ```rust
 config.cache.add_store("tenant", StoreConfig::custom(cache::REDIS_DRIVER).settings(RedisStoreSettings {
@@ -75,4 +135,4 @@ config.cache.default = "tenant".into();
 
 ## Framework settings the boot check requires
 
-In database-per-tenant mode the application refuses to boot unless every database-backed framework driver is pinned to the central connection, and the default cache store keeps tenants apart. See [Pinning central drivers](/database/pinning-central-drivers) and [Cache, locks and rate limits](/features/cache).
+In database-per-tenant mode the application refuses to boot unless every database-backed framework driver is pinned to the central connection (`CentralConnectionsUnset`), and the default cache store keeps tenants apart (`SharedDefaultCacheStore`). See [Pinning central drivers](/database/pinning-central-drivers) and [Cache, locks and rate limits](/features/cache).

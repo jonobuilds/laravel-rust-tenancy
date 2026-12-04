@@ -1,16 +1,16 @@
-# Syncing central rows into tenants
+# Syncing central rows <Badge type="warning" text="Experimental" /> {#syncing-central-rows-into-tenants}
 
-::: danger Experimental
-Resource syncing is experimental. It writes into every tenant that holds a copy, and has not had an independent review. Its API may change in a later beta.
-:::
+## Introduction
 
 Some rows live centrally but also need a copy in each tenant that uses them. A common case is a user who signs in centrally and belongs to several teams, each with its own `members` table. The `syncing` module keeps those copies in step with the central row.
 
-**The central row is the source of truth.** Syncing goes one way: a copy changed in a tenant is overwritten by the next push. A tenant can't change the central row, which other tenants see.
+**The central row is the source of truth.** Syncing goes one way: a copy changed in a tenant is overwritten by the next push, and a tenant can't change the central row, which other tenants see.
 
 It works on PostgreSQL, MySQL and SQLite, in both modes.
 
-## Describe the resource
+Resource syncing is experimental because it writes into every tenant that holds a copy, and it hasn't had an independent review; its API may change.
+
+## Describing a synced resource {#describe-the-resource}
 
 Implement `SyncedResource` for each kind of central row. It reads the central row, and writes or deletes the current tenant's copy with your own tenant model:
 
@@ -54,9 +54,9 @@ impl SyncedResource for Accounts {
 - `save_copy` and `delete_copy` run **inside the tenant's scope**, as a request for the tenant would. In database-per-tenant mode they write to the tenant's database. In single-database mode they go through the tenant model's checks, so the copy carries the tenant's key and can't touch another tenant's row. With `belongs_to_tenant!`, delete copies one row at a time, as the hooks check each row.
 - The global id is your own stable identifier for the central row, 1 to 191 bytes. A UUID works well.
 
-## Attach, push and detach
+## Attaching, pushing and detaching copies {#attach-push-and-detach}
 
-Register the migration that creates the central `tenant_resources` table, which records which tenants hold which rows:
+Register the migration that creates the central `tenant_resources` table, which records which tenants hold which rows, and run `migrate`:
 
 ```rust
 Application::configure().with_migrations(laravel_rust_tenancy::syncing::migrations());
@@ -77,10 +77,11 @@ syncing::forget_tenant("acme").await?;                         // when the tenan
 - **`push`** writes the central row into each tenant recorded as holding it, one tenant at a time. **When the central row is gone, it deletes the copies instead**, and their records: call it after deleting the central row too. One tenant's failure doesn't stop the others. Each tenant's result is in the returned `TenantResults`.
 - **`detach`** deletes the copy first, then the record. If deleting fails, the record stays, so `detach` can be retried.
 - **`forget_tenant`** removes every record of a deleted tenant. Until then, `push` and `tenants:sync` report it as `NoSuchTenant`.
+- **`tenants_of::<R>(global_id)`** lists the tenants recorded as holding a copy, in key order.
 
-**These functions refuse to run inside a tenant scope**, with `SyncInTenantScope`: they choose their tenants themselves, and tenant code shouldn't write into other tenants. Like the impersonation check, it catches mistakes, not deliberate code: code that calls `tenancy::central` first isn't in a tenant scope.
+**These functions refuse to run inside a tenant scope**, with `SyncInTenantScope`: they choose their tenants themselves, and tenant code shouldn't write into other tenants. Like [the impersonation check](/features/impersonation#the-tenant-scope-refusal-catches-mistakes-not-deliberate-code), it catches mistakes, not deliberate code: code that calls `tenancy::central` first isn't in a tenant scope.
 
-## `tenants:sync`
+## Repairing copies with `tenants:sync` {#tenants-sync}
 
 `tenants:sync` pushes every recorded copy again: after a push failed, or to repair copies changed or deleted in a tenant. Register the resources it may push:
 
@@ -99,7 +100,7 @@ cargo run -- tenants:sync --resource=accounts --tenant=acme
 
 It prints a line for each copy that failed and a summary on stderr, and exits with 1 if any failed. It refuses a `--resource` that isn't registered.
 
-## What it doesn't do
+## What it doesn't do {#what-it-doesn-t-do}
 
 - **No syncing back.** A tenant's change to its copy doesn't reach the central row or other tenants. Let users change the central row, then push.
 - **No automatic pushes.** Call `push` where your code changes or deletes the central row, or run `tenants:sync` on a schedule.

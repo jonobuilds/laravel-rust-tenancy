@@ -1,6 +1,14 @@
 # Version pairing
 
-**The package's minor version follows the framework's.** `laravel-rust-tenancy` 0.2 pairs with `laravel-rust` 0.2, starting with 0.2.0-beta.1 for `laravel-rust` 0.2.0. 0.1.0-beta.10 is the last release for `laravel-rust` 0.1 (0.1.6), and stays available for applications that haven't moved. 
+## Introduction
+
+Each release of `laravel-rust-tenancy` is built and tested against exactly one release of `laravel-rust`, and pins it with `=`. This page says which package version to use with your framework version, and why the two move together.
+
+**The package's minor version follows the framework's.** `laravel-rust-tenancy` 0.2 pairs with `laravel-rust` 0.2, starting with 0.2.0-beta.1 for `laravel-rust` 0.2.0. 0.1.0-beta.10 is the last release for `laravel-rust` 0.1 (0.1.6), and stays available for applications that haven't moved.
+
+## Choosing versions {#choosing-versions}
+
+Put the two lines for your framework version in `Cargo.toml`:
 
 ```toml
 # laravel-rust 0.2
@@ -14,7 +22,9 @@ laravel-rust-tenancy = "0.1.0-beta.10"
 
 Cargo reads `"0.2.0-beta.3"` as `^0.2.0-beta.3`: later 0.2 releases, never 0.3. `"0.1.0-beta.10"` never resolves to a 0.2 release. Each package release still pins one exact framework version, so keep the two lines together.
 
-Each release of `laravel-rust-tenancy` supports exactly one `laravel-rust` version, and pins it with `=`. The package relies on a few hidden framework APIs and on framework behaviour that can change in a patch release while Laravel Rust is in beta, so a version it hasn't been checked against isn't allowed to build.
+The package relies on a few hidden framework APIs, and on framework behaviour that can change in a patch release while Laravel Rust is in beta, so a framework version it hasn't been checked against isn't allowed to build.
+
+## Which versions pair {#which-versions-pair}
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
@@ -32,15 +42,21 @@ Each release of `laravel-rust-tenancy` supports exactly one `laravel-rust` versi
 | 0.1.0-beta.2 | 0.1.4 |
 | 0.1.0-beta.1 | 0.1.4 |
 
-**A new `laravel-rust` release needs a new `laravel-rust-tenancy` release**, made by working through the [re-pin checklist](/project/upgrade-guide#re-pinning-laravel-rust-for-maintainers). Upgrade the two together. A daily workflow tests the package against the newest framework release. When it breaks, it opens a "Framework re-pin needed" issue; when everything passes against a newer release, it opens a pull request that bumps the pin, the version, these tables and the changelog. A maintainer reviews and merges it; nothing is merged or published automatically.
+## Upgrading the framework {#upgrading-the-framework}
 
-## Hidden and undocumented framework APIs relied on
+**A new `laravel-rust` release needs a new `laravel-rust-tenancy` release.** Upgrade the two together.
+
+A daily workflow tests the package against the newest framework release. When it breaks, it opens a "Framework re-pin needed" issue. When everything passes against a newer release, it opens a pull request that bumps the pin, the version, these tables and the changelog. A maintainer reviews and merges it; nothing is merged or published automatically. Maintainers work through the [re-pin checklist](/project/upgrade-guide#re-pinning-laravel-rust-for-maintainers).
+
+## Under the hood
+
+### Hidden and undocumented framework APIs relied on {#hidden-and-undocumented-framework-apis-relied-on}
 
 Checked against `laravel-rust` 0.1.2 on 1st December 2026, and again against 0.1.3, 0.1.4, 0.1.5, 0.1.6 and 0.2.0 after each re-pin. The framework lines are unchanged through 0.2.0 (`expr.rs`, `lib.rs` and `auth/mod.rs` are identical in 0.2.0, at the same lines, and `UserProvider` is identical). The package lines were rechecked on 4th December 2026 for 0.2.0. Recheck every item on each re-pin; a hidden item can change or disappear in a patch release. Paths on the framework side are relative to each crate in `~/.cargo/registry/src/index.crates.io-*/`.
 
 | API | Status | Framework | Used in the package | Why |
 |---|---|---|---|---|
-| `laravel::db::Raw::__verbatim(SqlStr)` | `#[doc(hidden)]` | `laravel-rust-database-0.2.0/src/db/builder/expr.rs:1523-1524` | `src/models.rs:565` (`literal_predicate`, called by `scoped_predicate` for `for_tenant()`); `src/resolvers.rs:407` (`__byte_ordered`, which the finder `tenant_finder!` generates calls to) | The only way to put runtime SQL text into a builder condition. The single-database guard can't see bound values, so `for_tenant()` writes the tenant key as a literal; the key is re-validated as a `TenantKey` immediately before. The finder macro's `chunk` orders and compares keys by their bytes (`COLLATE "C"`, `CAST(… AS BINARY)`), which the builder has no method for; the column is an identifier from the macro, not runtime input (R4-14) |
+| `laravel::db::Raw::__verbatim(SqlStr)` | `#[doc(hidden)]` | `laravel-rust-database-0.2.0/src/db/builder/expr.rs:1523-1524` | `src/models.rs:565` (`literal_predicate`, called by `scoped_predicate` for `for_tenant()`); `src/resolvers.rs:499` (`__byte_ordered`, which the finder `tenant_finder!` generates calls to) | The only way to put runtime SQL text into a builder condition. The single-database guard can't see bound values, so `for_tenant()` writes the tenant key as a literal; the key is re-validated as a `TenantKey` immediately before. The finder macro's `chunk` orders and compares keys by their bytes (`COLLATE "C"`, `CAST(… AS BINARY)`), which the builder has no method for; the column is an identifier from the macro, not runtime input (R4-14) |
 | `UserProvider::__id_column()` | `#[doc(hidden)]` trait method with a default | `laravel-rust-http-0.2.0/src/auth/mod.rs:430-431` | `src/auth.rs:195` (`TenantUsers<P>` forwards it) | `model::Users` overrides it to return the model's key column. Without forwarding, `TenantUsers<model::Users>` would report `id` |
 | `UserProvider::__resolve(Container)` | `#[doc(hidden)]` trait method with a default | `laravel-rust-http-0.2.0/src/auth/mod.rs:437-438` | `src/auth.rs:201` (`TenantUsers<P>` forwards it) | `model::Users` builds itself rather than coming from the container. Without forwarding, resolving `TenantUsers<model::Users>` fails |
 | `laravel::axum` (re-export of the `axum` crate) | Public, but the re-export has no documentation | `laravel-rust-0.2.0/src/lib.rs:140` | `src/models.rs:54-55` (`TenantBound<M>` implements `FromRequestParts`), `src/auth.rs:31` (the `Auth` extractor, to log a mismatched user out), `src/impersonation.rs:58` (the `Auth` extractor, to sign the impersonated user in) | The framework's route-model binding and `Auth` extractor are `axum` extractors; there's no framework-level trait to implement instead |
@@ -49,7 +65,7 @@ Checked against `laravel-rust` 0.1.2 on 1st December 2026, and again against 0.1
 
 The full list of what was checked, including the framework behaviour the package relies on, is in [NOTES.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/NOTES.md#hidden-and-undocumented-framework-apis-relied-on).
 
-## Departures from the package development guide
+### Departures from the package development guide {#departures-from-the-package-development-guide}
 
 Where this package departs from Laravel Rust's package development guide (`docs/packages.md` in the framework crate), and why:
 
