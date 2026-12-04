@@ -1,6 +1,9 @@
 //! Scheduled deletion: remove a tenant after a grace period, so a cancelled account can still be
 //! restored for a while.
 //!
+//! **Experimental.** It drops tenant databases and accounts unattended, from the
+//! scheduler, and has not had an independent review.
+//!
 //! [`schedule`] records that a tenant is to be deleted after `grace`, in the central
 //! `tenant_deletions` table that [`migrations`] creates. Until then nothing changes: the tenant is
 //! served as before, and [`cancel`] forgets the deletion. Once the time has passed,
@@ -471,7 +474,10 @@ async fn delete_one(
 // Commands
 // ---------------------------------------------------------------------------------------------
 
-/// Schedule a tenant's deletion after a grace period (`tenants:schedule-deletion`).
+/// Experimental: schedule a tenant's deletion after a grace period.
+///
+/// Scheduled deletion is experimental: it drops tenant databases and accounts unattended, from
+/// the scheduler, and has not had an independent review.
 #[derive(Debug, clap::Parser)]
 #[command(name = "tenants:schedule-deletion")]
 pub struct ScheduleDeletion {
@@ -500,7 +506,10 @@ impl ScheduleDeletion {
     }
 }
 
-/// Cancel a tenant's scheduled deletion (`tenants:cancel-deletion`).
+/// Experimental: cancel a tenant's scheduled deletion.
+///
+/// Scheduled deletion is experimental: it drops tenant databases and accounts unattended, from
+/// the scheduler, and has not had an independent review.
 #[derive(Debug, clap::Parser)]
 #[command(name = "tenants:cancel-deletion")]
 pub struct CancelDeletion {
@@ -524,8 +533,11 @@ impl CancelDeletion {
     }
 }
 
-/// Delete every tenant whose scheduled deletion is due (`tenants:delete-due`). Run it from the
-/// scheduler.
+/// Experimental: delete every tenant whose scheduled deletion is due.
+///
+/// Scheduled deletion is experimental: it drops tenant databases and accounts unattended, from
+/// the scheduler, and has not had an independent review.
+/// Run it from the scheduler.
 #[derive(Debug, clap::Parser)]
 #[command(name = "tenants:delete-due")]
 pub struct DeleteDueTenants {

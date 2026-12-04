@@ -1,5 +1,9 @@
 # Scheduled deletion
 
+::: danger Experimental
+Scheduled deletion is experimental. It drops tenant databases and accounts unattended, from the scheduler, and has not had an independent review. Its API may change in a later beta.
+:::
+
 Delete a tenant after a grace period, so an account that's closed can still be restored for a while. The `deletion` module records when each tenant becomes due, in one central table, and `tenants:delete-due`, run from the scheduler, deletes the due tenants. It works on PostgreSQL, MySQL and SQLite, in both modes.
 
 ## Set up
@@ -89,4 +93,4 @@ A step that fails leaves the deletion claimed. The run reports it and exits with
 - **A tenant whose row is deleted before the sweep keeps its database** in database-per-tenant mode: the sweep can't find its connection without the row, so it calls your handler and forgets the deletion. `tenants:doctor` lists the database as an orphan; `tenants:drop-database --orphan` drops it. Delete tenants through the sweep.
 - **Files and anything outside the database** are deleted only if your handler deletes them, or, in database-per-tenant mode, if the disk is in [`delete_storage_on_deprovision`](/features/storage).
 
-Tested on PostgreSQL, MySQL and SQLite, in both modes: the grace period, cancelling and rescheduling, the refusal inside a tenant scope, a failing handler retried after the claim timeout, and two runs at once deleting each tenant exactly once. On MySQL with per-tenant users, a tenant whose account can't be dropped: its deletion stays claimed, every run reports it and exits `1`, and the handler is called only on the retry that drops the account. PostgreSQL's per-tenant roles take the same path, but their drop failing isn't tested.
+Tested on PostgreSQL, MySQL and SQLite, in both modes: the grace period, cancelling and rescheduling, the refusal inside a tenant scope, a failing handler retried after the claim timeout, and two runs at once deleting each tenant exactly once. With per-tenant MySQL users and with a PostgreSQL role per tenant, a tenant whose account can't be dropped: its deletion stays claimed, every run reports it and exits `1`, and the handler is called only on the retry that drops the account.

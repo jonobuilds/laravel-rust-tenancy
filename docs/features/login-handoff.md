@@ -1,6 +1,10 @@
 
 A user who signs in on the central domain, `example.com`, isn't signed in on their tenant's domain, `acme.example.com` or `acme.com`: browsers don't send one host's cookies to another. A **login handoff** carries the sign-in across with a one-time link. It uses the same tokens as [impersonation](./impersonation), and the same checks, but the user is signed in **as themselves**: the session isn't marked impersonated.
 
+::: danger Experimental
+Login handoff is experimental. It signs a user in on a tenant's domain from a token made on the central domain, and has not had an independent review. Its API may change in a later beta.
+:::
+
 It works in both modes and on every driver.
 
 ::: warning The application decides who is handed off

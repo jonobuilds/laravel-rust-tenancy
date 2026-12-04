@@ -1,6 +1,9 @@
 //! Login handoff: a user signed in on the central domain continues, signed in, on their
 //! tenant's own domain.
 //!
+//! **Experimental.** It signs a user in on a tenant's domain from a token made on the central
+//! domain, and has not had an independent review.
+//!
 //! Cookies don't cross from `example.com` to `acme.example.com` or `acme.com`, so a sign-in on
 //! the central domain doesn't reach the tenant. A handoff carries it across with the same
 //! one-time tokens as [impersonation](crate::impersonation), and the same checks, but the
