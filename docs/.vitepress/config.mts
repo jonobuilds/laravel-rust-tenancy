@@ -81,6 +81,7 @@ export default defineConfig({
           { text: 'Syncing central rows into tenants (experimental)', link: '/features/resource-syncing' },
           { text: 'Commands, code and schedules for tenants', link: '/features/running-commands' },
           { text: 'Custom domains', link: '/features/custom-domains' },
+          { text: 'Logs, traces and reported errors', link: '/features/logs-and-errors' },
           { text: 'Testing', link: '/features/testing' },
         ],
       },

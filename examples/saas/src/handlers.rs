@@ -102,7 +102,8 @@ pub async fn create_project(Json(input): Json<NewProject>) -> laravel::Result<St
     let project = Project::create().name(input.name).await?;
     // To this team's channel only: `private-tenant.{team}.projects`.
     // The project exists either way: a broadcast that can't be published is reported, not
-    // returned as the request's error.
+    // returned as the request's error. The report is logged inside the team's `tenant` span, so
+    // it carries the team's key.
     let created = crate::events::ProjectCreated {
         project_id: project.id,
     };
