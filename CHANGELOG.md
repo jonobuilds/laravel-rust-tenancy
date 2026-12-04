@@ -4,6 +4,24 @@ All notable changes to `laravel-rust-tenancy` are recorded here. The format foll
 
 ## [Unreleased]
 
+## [0.2.0-beta.1] - 2026-12-04
+
+**The package's minor version now follows the framework's.** `laravel-rust-tenancy` 0.2 pairs with `laravel-rust` 0.2, starting with this release for `laravel-rust` 0.2.0. 0.1.0-beta.10 is the last release for `laravel-rust` 0.1 (0.1.6), and stays available: applications that stay on 0.1 keep `laravel-rust-tenancy = "0.1.0-beta.10"`, which never resolves to a 0.2 release.
+
+Pins `laravel-rust` `=0.2.0` ([crate](https://crates.io/crates/laravel-rust/0.2.0)). No package API changed and no feature was added: the only code change follows the framework's new `migrations!` form. Requires `laravel-rust` `=0.2.0`. Read the framework's [upgrade guide](https://github.com/laravel/rust-framework/blob/v0.2.0/docs/upgrade.md) and [UPGRADE.md](UPGRADE.md).
+
+### Changed
+
+- **Requires `laravel-rust` `=0.2.0`** (was `=0.1.6`).
+- **The migration functions use the module-level `migrations!`.** `default_tenant::migrations()`, `default_tenant::domain_migrations()`, `impersonation::migrations()`, `mysql_users::migrations()` and `syncing::migrations()` keep their names and return the same migrations. The example app declares its central migrations with `laravel::db::migrations!(fn migrations = "database/migrations");`.
+- **Sticky reads on the central connection**: `laravel-rust` 0.2.0 turns them on by default. With read replicas on the central connection and `DB_STICKY=false`, a tenant read back from a replica right after provisioning can be refused with `DatabaseIdentityMismatch`; it fails closed. Keep them on. Documented in the upgrade guide and the known limits.
+- Docs, the roadmap, the known limits and test ignore reasons no longer give planned work (row-level security, the per-tenant owner role, opaque database names) a version number.
+
+### Repository
+
+- **The re-pin workflow tests what it reports.** `scripts/repin_relax.sh` relaxes both `laravel-rust` pins (the dev-dependency was left at the old version, so the run tested two framework versions at once and reported the old one), refuses a graph with more than one, and reports the version tested. The workflow sets `TENANCY_TEST_ROLES_URL` and makes the same ordinary PostgreSQL admin and client tools as CI. `scripts/repin_bump.py` refuses a new framework minor, which starts a new package line by hand, and leaves a snippet that pins an older line alone.
+- The re-pin checklist in UPGRADE.md starts with the framework's `docs/upgrade.md`. NOTES.md records the comparison of 0.1.6 and 0.2.0.
+
 ## [0.1.0-beta.10] - 2026-12-03
 
 Pins `laravel-rust` `=0.1.6` ([crate](https://crates.io/crates/laravel-rust/0.1.6)). **No package code changed**: the library is built and tested against the new framework version unchanged. Besides the pin, the version and the version tables, only comments and docs that name the current framework version changed. Requires `laravel-rust` `=0.1.6`.

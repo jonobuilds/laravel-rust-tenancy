@@ -359,12 +359,16 @@ fn refused(host: &str) -> laravel::Result<Option<&'static str>> {
 /// they run with the application's `migrate`.
 #[must_use]
 pub fn migrations() -> laravel::db::Migrations {
-    laravel::db::migrations!("src/default_tenant/migrations/tenants")
+    tenant_table_migrations()
 }
+
+laravel::db::migrations!(fn tenant_table_migrations = "src/default_tenant/migrations/tenants");
 
 /// The migration that creates the optional central `tenant_domains` table, which needs
 /// [`migrations`]'s `tenants` table. Register it after [`migrations`].
 #[must_use]
 pub fn domain_migrations() -> laravel::db::Migrations {
-    laravel::db::migrations!("src/default_tenant/migrations/domains")
+    domain_table_migrations()
 }
+
+laravel::db::migrations!(fn domain_table_migrations = "src/default_tenant/migrations/domains");

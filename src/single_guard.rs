@@ -34,7 +34,7 @@
 //! mentions its name anywhere outside strings and comments, not only where the reader expects a
 //! table.
 //!
-//! Single-database mode stays experimental. On PostgreSQL, row-level security is planned for 0.2;
+//! Single-database mode stays experimental. On PostgreSQL, row-level security is planned;
 //! on MySQL and SQLite this guard is the only check, and no database-enforced isolation is
 //! planned.
 

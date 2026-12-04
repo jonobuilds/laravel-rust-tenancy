@@ -2,8 +2,8 @@
 #
 # The package pins one exact laravel-rust version (see UPGRADE.md). This workflow relaxes that pin,
 # builds and tests against the newest laravel-rust release on PostgreSQL, MySQL and SQLite, and
-# runs the UserProvider tripwire. It
-# is separate from CI, so it never blocks a push or pull request. When it fails, it opens a single
+# runs the UserProvider tripwire (scripts/repin_relax.sh relaxes both pins and reports the
+# version actually tested). It is separate from CI, so it never blocks a push or pull request. When it fails, it opens a single
 # issue titled "Framework re-pin needed", or comments on that issue if it's already open.
 #
 # When every driver passes against a laravel-rust newer than the pin, it opens (or updates) a pull
@@ -42,12 +42,18 @@ jobs:
       matrix:
         driver: [postgres, mysql, sqlite]
         include:
+          # As in ci.yml: PostgreSQL tests connect as `tenancy_admin`, an ordinary role with
+          # CREATEDB and CREATEROLE, and the runtime-role tests need TENANCY_TEST_ROLES_URL (with
+          # CI=true they fail without it rather than skip).
           - driver: postgres
-            database_url: postgres://tenancy:tenancy@127.0.0.1:5432/postgres
+            database_url: postgres://tenancy_admin:tenancy@127.0.0.1:5432/postgres
+            roles_url: postgres://tenancy_admin:tenancy@127.0.0.1:5432/postgres
           - driver: mysql
             database_url: mysql://tenancy:tenancy@127.0.0.1:3306/information_schema
+            roles_url: ""
           - driver: sqlite
             database_url: ""
+            roles_url: ""
 
     services:
       postgres:
@@ -87,6 +93,7 @@ jobs:
     env:
       TENANCY_TEST_DRIVER: ${{ matrix.driver }}
       TENANCY_TEST_DATABASE_URL: ${{ matrix.database_url }}
+      TENANCY_TEST_ROLES_URL: ${{ matrix.roles_url }}
       TENANCY_TEST_REDIS_URL: redis://127.0.0.1:6379/15
 
     steps:
@@ -107,17 +114,41 @@ jobs:
             SET PERSIST log_bin_trust_function_creators = 1;
             SHOW GRANTS FOR 'tenancy'@'%';"
 
+      # Keep these two identical to ci.yml's too.
+      - name: A PostgreSQL admin with CREATEDB and CREATEROLE, not a superuser
+        if: matrix.driver == 'postgres'
+        env:
+          PGPASSWORD: tenancy
+        run: |
+          psql -h 127.0.0.1 -U tenancy -d postgres -v ON_ERROR_STOP=1 -c \
+            "CREATE ROLE tenancy_admin LOGIN PASSWORD 'tenancy' CREATEDB CREATEROLE NOSUPERUSER NOREPLICATION NOBYPASSRLS;"
+          checked=$(PGPASSWORD=tenancy psql -h 127.0.0.1 -U tenancy_admin -d postgres -v ON_ERROR_STOP=1 -At \
+            -c "SELECT rolname, rolsuper, rolcreatedb, rolcreaterole FROM pg_roles WHERE rolname = current_user;")
+          echo "$checked"
+          grep -qx 'tenancy_admin|f|t|t' <<<"$checked"
+
+      - name: PostgreSQL client tools matching the server
+        if: matrix.driver == 'postgres'
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSLo /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update -q
+          sudo apt-get install -yq postgresql-client-18
+          echo "TENANCY_TEST_PG_BIN=/usr/lib/postgresql/18/bin" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Relax the pin and resolve the newest laravel-rust
+        # Both pins (the dependency and the dev-dependency), and a check that one framework
+        # version is in the graph: the version reported is the one the tests use.
         run: |
-          pinned=$(grep -oE 'version = "=[0-9][^"]*", package = "laravel-rust"' Cargo.toml | grep -oE '=[0-9][^"]*' | tr -d '=')
-          sed -i -E 's/version = "=[0-9][^"]*", package = "laravel-rust"/version = ">='"$pinned"'", package = "laravel-rust"/' Cargo.toml
-          cargo update -p laravel-rust
-          latest=$(cargo metadata --format-version 1 | jq -r '.packages[] | select(.name == "laravel-rust") | .version')
-          echo "Pinned laravel-rust $pinned; testing against $latest on ${{ matrix.driver }}" >> "$GITHUB_STEP_SUMMARY"
+          scripts/repin_relax.sh > "$RUNNER_TEMP/resolved"
+          . "$RUNNER_TEMP/resolved"
+          echo "Pinned laravel-rust $pinned; tested against $latest on ${{ matrix.driver }}" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build
         run: cargo build --all-targets --all-features
@@ -143,13 +174,7 @@ jobs:
 
       - name: Resolve the pinned and newest versions
         id: resolve
-        run: |
-          pinned=$(grep -oE 'version = "=[0-9][^"]*", package = "laravel-rust"' Cargo.toml | grep -oE '=[0-9][^"]*' | tr -d '=')
-          sed -i -E 's/version = "=[0-9][^"]*", package = "laravel-rust"/version = ">='"$pinned"'", package = "laravel-rust"/' Cargo.toml
-          cargo update -p laravel-rust
-          latest=$(cargo metadata --format-version 1 | jq -r '.packages[] | select(.name == "laravel-rust") | .version')
-          echo "pinned=$pinned" >> "$GITHUB_OUTPUT"
-          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+        run: scripts/repin_relax.sh >> "$GITHUB_OUTPUT"
 
       - name: Open or update the issue
         env:
@@ -197,11 +222,9 @@ jobs:
       - name: Resolve the newest laravel-rust
         id: resolve
         run: |
-          pinned=$(grep -oE 'version = "=[0-9][^"]*", package = "laravel-rust"' Cargo.toml | grep -oE '=[0-9][^"]*' | tr -d '=')
           cp Cargo.toml "$RUNNER_TEMP/Cargo.toml.pinned"
-          sed -i -E 's/version = "=[0-9][^"]*", package = "laravel-rust"/version = ">='"$pinned"'", package = "laravel-rust"/' Cargo.toml
-          cargo update -p laravel-rust
-          latest=$(cargo metadata --format-version 1 | jq -r '.packages[] | select(.name == "laravel-rust") | .version')
+          scripts/repin_relax.sh > "$RUNNER_TEMP/resolved"
+          . "$RUNNER_TEMP/resolved"
           cp "$RUNNER_TEMP/Cargo.toml.pinned" Cargo.toml
           git checkout -- Cargo.lock
           echo "pinned=$pinned" >> "$GITHUB_OUTPUT"

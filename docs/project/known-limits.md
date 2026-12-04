@@ -1,6 +1,6 @@
 # Known limits
 
-What the package can't check or prevent in v0.1, collected in one place. Each links to where it's explained. The [Roadmap](/project/roadmap) says which release closes which.
+What the package can't check or prevent in this version, collected in one place. Each links to where it's explained. The [Roadmap](/project/roadmap) says which release closes which.
 
 ## Both modes
 
@@ -38,6 +38,7 @@ What the package can't check or prevent in v0.1, collected in one place. Each li
 - **Readiness is per process**, and checked again only every `readiness_revalidate_interval` (30 seconds by default) or after a failed query. Within that window a process can enter a tenant whose database another process just dropped by hand. Its queries fail only while the database is missing or lacks what they ask for. A tenant that [stores its database identity](/database/database-identity) is checked at once when `Tenants::deprovision` or `Tenants::provision` changes its row; a change made outside them is seen at the next check. See [Readiness is per process](/database/creating-and-removing-tenants#readiness-is-per-process).
 - **Tenants that don't store their database identity** (`StoredIdentity::Untracked`, the default) keep the limits of 0.1.0-beta.3: a database left behind after its tenant's row is deleted is served to the next tenant created with that key, and within the revalidation interval a tenant re-provisioned under the same key can be served mid-provisioning. The package logs a warning once per process. Store the identity; see [Database identity](/database/database-identity).
 - **`tenants:record-identity` adopts databases.** It stores each selected tenant's existing database's identity on its row, trusting that the database is the tenant's. Run it once on upgrade, after `tenants:doctor`. See [Database identity](/database/database-identity#upgrading-existing-tenants).
+- **Read replicas on the central connection need sticky reads** (`DB_STICKY`, on by default since `laravel-rust` 0.2.0). With them off, a tenant read back from a replica right after provisioning can lack the identity just stored, and is refused with `DatabaseIdentityMismatch` until the replica catches up. It fails closed. Sticky reads cover one request, job or command, so a request that follows provisioning can still read a lagging replica. Tenant templates with read or write endpoints are refused. See the [upgrade guide](/project/upgrade-guide#upgrading-to-0-2-0-beta-1).
 - **The central and template connections must use one driver.** Mixed drivers refuse to boot. MariaDB isn't supported.
 - **MySQL can't roll back schema changes.** A tenant migration that fails part-way is reported as partially applied and must be repaired by hand. See [MySQL](/database/mysql#migrations-mysql-can-t-roll-back-schema-changes).
 - **SQLite allows one writer per tenant file**, and an open connection keeps working on a deleted file until it closes. See [SQLite](/database/sqlite).
@@ -48,12 +49,12 @@ What the package can't check or prevent in v0.1, collected in one place. Each li
 
 ## Single database (experimental)
 
-- **Single-database mode is experimental on every driver.** Reads are scoped only through `for_tenant()`; the write guard is best effort and not a boundary against raw SQL; a model whose key is reassigned can update or delete another tenant's row; a task that loses the scope looks central. On PostgreSQL, row-level security in 0.2 addresses these. **On MySQL and SQLite no database-enforced isolation is planned**: scoping stays at the application level, which protects code that goes through the package and cannot stop a raw or unscoped query from crossing tenants. See [Single-database mode](/single-database).
-- **Relations and eager loads aren't tenant-scoped.** Deferred to row-level security in 0.2 on PostgreSQL, with composite foreign keys documented meanwhile; on MySQL and SQLite, use composite foreign keys.
+- **Single-database mode is experimental on every driver.** Reads are scoped only through `for_tenant()`; the write guard is best effort and not a boundary against raw SQL; a model whose key is reassigned can update or delete another tenant's row; a task that loses the scope looks central. On PostgreSQL, the planned row-level security addresses these. **On MySQL and SQLite no database-enforced isolation is planned**: scoping stays at the application level, which protects code that goes through the package and cannot stop a raw or unscoped query from crossing tenants. See [Single-database mode](/single-database).
+- **Relations and eager loads aren't tenant-scoped.** Deferred to the planned row-level security on PostgreSQL, with composite foreign keys documented meanwhile; on MySQL and SQLite, use composite foreign keys.
 - **MySQL collations** that pad with spaces make `'acme'` equal `'acme '`. Give the tenant column a binary collation. See [MySQL](/database/mysql#collation-and-the-tenant-column).
 
-## Row-level security in 0.2 (PostgreSQL only)
+## Planned: row-level security (PostgreSQL only)
 
-The intended design is a transaction-scoped helper that runs `SELECT set_config('app.tenant_id', $1, true)` with the tenant key as a **bound parameter**, as the first statement of each tenant transaction. The third argument, `is_local = true`, scopes the setting to that transaction, so it can't leak to the next user of the pooled connection. That makes it safe behind a transaction-mode PgBouncer, and it needs no per-tenant pools. Open questions for 0.2: how to make sure every tenant query runs inside such a transaction (with a `before_executing` guard?), and the `FORCE ROW LEVEL SECURITY` migration helper.
+The intended design is a transaction-scoped helper that runs `SELECT set_config('app.tenant_id', $1, true)` with the tenant key as a **bound parameter**, as the first statement of each tenant transaction. The third argument, `is_local = true`, scopes the setting to that transaction, so it can't leak to the next user of the pooled connection. That makes it safe behind a transaction-mode PgBouncer, and it needs no per-tenant pools. Open questions: how to make sure every tenant query runs inside such a transaction (with a `before_executing` guard?), and the `FORCE ROW LEVEL SECURITY` migration helper.
 
 The framework changes the package would need are drafted in [`UPSTREAM_ISSUE.md`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPSTREAM_ISSUE.md).

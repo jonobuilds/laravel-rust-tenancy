@@ -1,7 +1,7 @@
 # Single-database mode (experimental)
 
-::: danger Experimental in v0.1. For strong isolation, use database-per-tenant mode.
-Laravel Rust has no global query scopes, so the package can only check writes it can see, and can't scope reads it doesn't start. On PostgreSQL, **database-enforced isolation arrives with row-level security in 0.2**. On MySQL and SQLite, **none is planned**: scoping stays at the application level, which protects code that goes through the package and **cannot stop a raw or unscoped query from crossing tenants**. Known limits, on every driver until then:
+::: danger Experimental. For strong isolation, use database-per-tenant mode.
+Laravel Rust has no global query scopes, so the package can only check writes it can see, and can't scope reads it doesn't start. On PostgreSQL, **database-enforced isolation is planned, through row-level security**. On MySQL and SQLite, **none is planned**: scoping stays at the application level, which protects code that goes through the package and **cannot stop a raw or unscoped query from crossing tenants**. Known limits, on every driver until then:
 
 - Reads are scoped only where you use `for_tenant()`. `Post::query()`, `find`, relations and eager loads read every tenant's rows.
 - The write guard is best effort, and **not a boundary against raw SQL** (below).
@@ -33,7 +33,7 @@ belongs_to_tenant!(Post, tenant_id);
   Everything else the query builder can produce on a tenant table is refused inside a tenant scope, including `insert`, `insert_get_id`, `upsert`, `truncate`, updates through a table alias, and writes in a CTE. Central code isn't restricted. Reads aren't restricted either, so scope them with `for_tenant()`.
 
   ::: warning The guard is best effort, and it is not a boundary against raw SQL.
-  It reads the statement's text, without its bound values, with a small lexer (comments are stripped, strings and dollar quotes skipped) and refuses what it can't recognise, including `UPDATE ONLY`, `DELETE FROM ONLY`, `table*` and row assignments such as `SET (a, b) = (…)`. But SQL has more ways to write a statement than the guard can read, so **raw SQL on a tenant table is not safe because the guard let it through**, whether or not it spells out the tenant. Native SQLx queries through `laravel::db::sqlx` bypass the guard entirely. Write tenant data with models and `for_tenant()`. Row-level security in 0.2 replaces the guard.
+  It reads the statement's text, without its bound values, with a small lexer (comments are stripped, strings and dollar quotes skipped) and refuses what it can't recognise, including `UPDATE ONLY`, `DELETE FROM ONLY`, `table*` and row assignments such as `SET (a, b) = (…)`. But SQL has more ways to write a statement than the guard can read, so **raw SQL on a tenant table is not safe because the guard let it through**, whether or not it spells out the tenant. Native SQLx queries through `laravel::db::sqlx` bypass the guard entirely. Write tenant data with models and `for_tenant()`. Row-level security, which is planned, would replace the guard.
   :::
 - **Use the scoped helpers** that `belongs_to_tenant!` adds:
 

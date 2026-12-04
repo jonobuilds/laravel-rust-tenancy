@@ -4,8 +4,8 @@ PostgreSQL is the default driver: the `postgres` feature is on unless you turn d
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "=0.1.6", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.1.0-beta.10"
+laravel = { package = "laravel-rust", version = "=0.2.0", default-features = false, features = ["database-postgres"] }
+laravel-rust-tenancy = "0.2.0-beta.1"
 ```
 
 ## Tenant databases
@@ -238,4 +238,4 @@ The guards read statements as PostgreSQL does: nested `/* */` comments, `"…"` 
 
 ## Single-database mode
 
-Experimental, as on every driver. PostgreSQL is the one driver where **row-level security is planned for 0.2**, giving database-enforced isolation. Until then the package scopes at the application level only. See [Single-database mode](/single-database).
+Experimental, as on every driver. PostgreSQL is the one driver where **row-level security is planned**, giving database-enforced isolation. Until then the package scopes at the application level only. See [Single-database mode](/single-database).

@@ -1,10 +1,25 @@
 # Version pairing
 
+**The package's minor version follows the framework's.** `laravel-rust-tenancy` 0.2 pairs with `laravel-rust` 0.2, starting with 0.2.0-beta.1 for `laravel-rust` 0.2.0. 0.1.0-beta.10 is the last release for `laravel-rust` 0.1 (0.1.6), and stays available for applications that haven't moved. 
+
+```toml
+# laravel-rust 0.2
+laravel = { package = "laravel-rust", version = "=0.2.0", default-features = false, features = ["database-postgres"] }
+laravel-rust-tenancy = "0.2.0-beta.1"
+
+# laravel-rust 0.1 (no further releases)
+laravel = { package = "laravel-rust", version = "=0.1.6", default-features = false, features = ["database-postgres"] }
+laravel-rust-tenancy = "0.1.0-beta.10"
+```
+
+Cargo reads `"0.2.0-beta.1"` as `^0.2.0-beta.1`: later 0.2 releases, never 0.3. `"0.1.0-beta.10"` never resolves to a 0.2 release. Each package release still pins one exact framework version, so keep the two lines together.
+
 Each release of `laravel-rust-tenancy` supports exactly one `laravel-rust` version, and pins it with `=`. The package relies on a few hidden framework APIs and on framework behaviour that can change in a patch release while Laravel Rust is in beta, so a version it hasn't been checked against isn't allowed to build.
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
-| 0.1.0-beta.10 | 0.1.6 |
+| 0.2.0-beta.1 | 0.2.0 |
+| 0.1.0-beta.10 | 0.1.6 (last release for 0.1) |
 | 0.1.0-beta.9 | 0.1.5 |
 | 0.1.0-beta.8 | 0.1.5 |
 | 0.1.0-beta.7 | 0.1.5 |
@@ -19,14 +34,14 @@ Each release of `laravel-rust-tenancy` supports exactly one `laravel-rust` versi
 
 ## Hidden and undocumented framework APIs relied on
 
-Checked against `laravel-rust` 0.1.2 on 1st December 2026, and again against 0.1.3, 0.1.4, 0.1.5 and 0.1.6 after each re-pin. The framework lines are unchanged through 0.1.6 (`expr.rs` and `lib.rs` are identical; `auth/mod.rs` changed elsewhere in 0.1.5 and is identical in 0.1.6, and `UserProvider` is identical). The package lines were rechecked on 3rd December 2026, again for 0.1.6. Recheck every item on each re-pin; a hidden item can change or disappear in a patch release. Paths on the framework side are relative to each crate in `~/.cargo/registry/src/index.crates.io-*/`.
+Checked against `laravel-rust` 0.1.2 on 1st December 2026, and again against 0.1.3, 0.1.4, 0.1.5, 0.1.6 and 0.2.0 after each re-pin. The framework lines are unchanged through 0.2.0 (`expr.rs`, `lib.rs` and `auth/mod.rs` are identical in 0.2.0, at the same lines, and `UserProvider` is identical). The package lines were rechecked on 4th December 2026 for 0.2.0. Recheck every item on each re-pin; a hidden item can change or disappear in a patch release. Paths on the framework side are relative to each crate in `~/.cargo/registry/src/index.crates.io-*/`.
 
 | API | Status | Framework | Used in the package | Why |
 |---|---|---|---|---|
-| `laravel::db::Raw::__verbatim(SqlStr)` | `#[doc(hidden)]` | `laravel-rust-database-0.1.6/src/db/builder/expr.rs:1523-1524` | `src/models.rs:565` (`literal_predicate`, called by `scoped_predicate` for `for_tenant()`); `src/resolvers.rs:407` (`__byte_ordered`, which the finder `tenant_finder!` generates calls to) | The only way to put runtime SQL text into a builder condition. The single-database guard can't see bound values, so `for_tenant()` writes the tenant key as a literal; the key is re-validated as a `TenantKey` immediately before. The finder macro's `chunk` orders and compares keys by their bytes (`COLLATE "C"`, `CAST(… AS BINARY)`), which the builder has no method for; the column is an identifier from the macro, not runtime input (R4-14) |
-| `UserProvider::__id_column()` | `#[doc(hidden)]` trait method with a default | `laravel-rust-http-0.1.6/src/auth/mod.rs:430-431` | `src/auth.rs:195` (`TenantUsers<P>` forwards it) | `model::Users` overrides it to return the model's key column. Without forwarding, `TenantUsers<model::Users>` would report `id` |
-| `UserProvider::__resolve(Container)` | `#[doc(hidden)]` trait method with a default | `laravel-rust-http-0.1.6/src/auth/mod.rs:437-438` | `src/auth.rs:201` (`TenantUsers<P>` forwards it) | `model::Users` builds itself rather than coming from the container. Without forwarding, resolving `TenantUsers<model::Users>` fails |
-| `laravel::axum` (re-export of the `axum` crate) | Public, but the re-export has no documentation | `laravel-rust-0.1.6/src/lib.rs:140` | `src/models.rs:54-55` (`TenantBound<M>` implements `FromRequestParts`), `src/auth.rs:31` (the `Auth` extractor, to log a mismatched user out), `src/impersonation.rs:58` (the `Auth` extractor, to sign the impersonated user in) | The framework's route-model binding and `Auth` extractor are `axum` extractors; there's no framework-level trait to implement instead |
+| `laravel::db::Raw::__verbatim(SqlStr)` | `#[doc(hidden)]` | `laravel-rust-database-0.2.0/src/db/builder/expr.rs:1523-1524` | `src/models.rs:565` (`literal_predicate`, called by `scoped_predicate` for `for_tenant()`); `src/resolvers.rs:407` (`__byte_ordered`, which the finder `tenant_finder!` generates calls to) | The only way to put runtime SQL text into a builder condition. The single-database guard can't see bound values, so `for_tenant()` writes the tenant key as a literal; the key is re-validated as a `TenantKey` immediately before. The finder macro's `chunk` orders and compares keys by their bytes (`COLLATE "C"`, `CAST(… AS BINARY)`), which the builder has no method for; the column is an identifier from the macro, not runtime input (R4-14) |
+| `UserProvider::__id_column()` | `#[doc(hidden)]` trait method with a default | `laravel-rust-http-0.2.0/src/auth/mod.rs:430-431` | `src/auth.rs:195` (`TenantUsers<P>` forwards it) | `model::Users` overrides it to return the model's key column. Without forwarding, `TenantUsers<model::Users>` would report `id` |
+| `UserProvider::__resolve(Container)` | `#[doc(hidden)]` trait method with a default | `laravel-rust-http-0.2.0/src/auth/mod.rs:437-438` | `src/auth.rs:201` (`TenantUsers<P>` forwards it) | `model::Users` builds itself rather than coming from the container. Without forwarding, resolving `TenantUsers<model::Users>` fails |
+| `laravel::axum` (re-export of the `axum` crate) | Public, but the re-export has no documentation | `laravel-rust-0.2.0/src/lib.rs:140` | `src/models.rs:54-55` (`TenantBound<M>` implements `FromRequestParts`), `src/auth.rs:31` (the `Auth` extractor, to log a mismatched user out), `src/impersonation.rs:58` (the `Auth` extractor, to sign the impersonated user in) | The framework's route-model binding and `Auth` extractor are `axum` extractors; there's no framework-level trait to implement instead |
 
 **Tripwire:** `tests/tripwire.rs` reads `UserProvider` from the framework source this crate builds against (found with `cargo metadata`) and compares its items with a reviewed snapshot. It fails, with instructions to review `TenantUsers`, when the framework adds, removes or renames an item, which catches a new defaulted method that `TenantUsers` would otherwise silently not forward.
 
@@ -38,9 +53,9 @@ Where this package departs from Laravel Rust's package development guide (`docs/
 
 | Guide says | This package | Why |
 |---|---|---|
-| Depend on `laravel-rust = { version = "0.1", default-features = false, … }` | `laravel = { package = "laravel-rust", version = "=0.1.6", default-features = false, features = ["database"] }` | An exact pin: the package relies on `#[doc(hidden)]` items and on framework behaviour (see above), which can change in a patch release. The dependency is renamed to `laravel` to match the crate's library name, as every example writes `laravel::` |
+| Depend on `laravel-rust = { version = "0.1", default-features = false, … }` | `laravel = { package = "laravel-rust", version = "=0.2.0", default-features = false, features = ["database"] }` | An exact pin: the package relies on `#[doc(hidden)]` items and on framework behaviour (see above), which can change in a patch release. The dependency is renamed to `laravel` to match the crate's library name, as every example writes `laravel::` |
 | Derive `Section` with `#[env(..)]` fields and call `config.discover(env!("CARGO_CRATE_NAME"), env)` | `config.set(TenancyConfig::default())` in `ServiceProvider::config`; no environment variables | The guide allows `config.set` for sections built in Rust. Tenancy settings (mode, central connection, prefix, rules) are deployment structure, set in `src/app.rs`, not per-environment secrets. Env support could be added without breaking anything |
-| Ship migrations with `app.migrations().add(laravel::db::migrations!(..))`; `migrate` runs them | Tenant migrations are a `TenantMigrations` service, run per tenant by `tenants:migrate` with the package's own migrator | Tenant tables live in every tenant database, not the application's. The framework's migrator isn't public and runs only against the default connection (upstream issue 1) |
-| Give domain errors a status with `#[derive(Status)]` | `TenancyError` derives `thiserror::Error` and maps statuses itself (`TenancyError::status`), returned as `laravel::Error` through `into_error()` | Written before the guide was available. `#[derive(Status)]` fits a struct per error with a fixed status; `TenancyError` is one enum with per-variant statuses. Worth revisiting for 0.2 so applications can use `?` on `TenancyError` directly |
+| Ship migrations with `laravel::db::migrations!(fn name = "dir");` and `app.migrations().add(name())`; `migrate` runs them | Tenant migrations are a `TenantMigrations` service, run per tenant by `tenants:migrate` with the package's own migrator | Tenant tables live in every tenant database, not the application's. The framework's migrator isn't public and runs only against the default connection (upstream issue 1) |
+| Give domain errors a status with `#[derive(Status)]` | `TenancyError` derives `thiserror::Error` and maps statuses itself (`TenancyError::status`), returned as `laravel::Error` through `into_error()` | Written before the guide was available. `#[derive(Status)]` fits a struct per error with a fixed status; `TenancyError` is one enum with per-variant statuses. Worth revisiting so applications can use `?` on `TenancyError` directly |
 | Reserve `boot` for startup checks; keep registrations in `register` | `boot` also installs the query hooks (`DatabaseManager::before_executing`) and resolves `TenantConnections` | The hooks need the resolved `DatabaseManager`, which `register` can't resolve (services are lazy). There is no `register`-time builder for query hooks |
 | A package may add its middleware with `app.middleware()` | The package adds none; the application adds `InitializeTenancy`, `BindSessionToTenant`, `EnsureUserBelongsToTenant` and the rest to its own groups | Order is security-relevant (after `StartSession`, before authentication), and only some routes are tenant routes. Adding them globally would be wrong for central routes |

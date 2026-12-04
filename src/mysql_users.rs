@@ -43,8 +43,10 @@ const MAX_USER: usize = 32;
 /// [`mysql_tenant_users`](crate::TenancyConfig::mysql_tenant_users) is on.
 #[must_use]
 pub fn migrations() -> laravel::db::Migrations {
-    laravel::db::migrations!("src/mysql_users/migrations")
+    user_table_migrations()
 }
+
+laravel::db::migrations!(fn user_table_migrations = "src/mysql_users/migrations");
 
 /// A tenant's database user, as stored.
 #[derive(Clone)]

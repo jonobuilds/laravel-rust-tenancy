@@ -28,7 +28,7 @@ config.cache.add_store("tenant", StoreConfig::custom(cache::REDIS_DRIVER).settin
 config.cache.default = "tenant".into();
 ```
 
-To wrap a store of your own, register a driver that returns `TenantStore::new(your_store)` and list it in `tenant_cache_drivers`. **Laravel Rust 0.1.6 doesn't let a package wrap its built-in `database` or `redis` store** (see [`UPSTREAM_ISSUE.md`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPSTREAM_ISSUE.md), issue 3), which is why `tenancy-redis` is a store of its own.
+To wrap a store of your own, register a driver that returns `TenantStore::new(your_store)` and list it in `tenant_cache_drivers`. **Laravel Rust 0.2.0 doesn't let a package wrap its built-in `database` or `redis` store** (see [`UPSTREAM_ISSUE.md`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPSTREAM_ISSUE.md), issue 3), which is why `tenancy-redis` is a store of its own.
 
 ## `TenantCache`
 

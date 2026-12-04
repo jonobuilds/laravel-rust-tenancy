@@ -10,15 +10,20 @@ What it changes (UPGRADE.md's re-pin checklist, step 6, the parts a script can d
 
 - the pin `=OLD` in Cargo.toml, examples/saas/Cargo.toml, the install snippets in README.md and
   docs/guide/, and the departures table in docs/reference/version-pairing.md;
-- the package's own version, when the CHANGELOG has nothing unreleased: `0.1.0-beta.N` becomes
-  `0.1.0-beta.N+1`, any other version gets its patch number bumped. Cargo.toml, the install
+- the package's own version, when the CHANGELOG has nothing unreleased: `0.N.0-beta.M` becomes
+  `0.N.0-beta.M+1`, any other version gets its patch number bumped. Cargo.toml, the install
   snippets and docs/.vitepress/config.mts follow it. With unreleased changes waiting, the version
   is left for the release that ships them, and the re-pin is recorded under Unreleased;
 - a row in the pairing tables of UPGRADE.md, README.md and docs/reference/version-pairing.md;
 - an "Upgrading to" section in UPGRADE.md and a CHANGELOG entry saying no package code changed.
 
-It refuses, changing nothing, when the pin is already NEW, when NEW isn't newer, or when a file
-doesn't look as expected, so a surprise never becomes a half-edited pull request.
+The package's minor version follows the framework's, so only a patch release of the framework
+(0.2.0 to 0.2.1) is re-pinned here. A new framework minor (0.2 to 0.3) starts a new package line
+at `0.3.0-beta.1` and comes with an upgrade guide to read (the framework's `docs/upgrade.md`): the
+script refuses it, and a maintainer re-pins it by hand.
+
+It refuses, changing nothing, when the pin is already NEW, when NEW isn't newer, when NEW is a new
+framework minor or major, or when a file doesn't look as expected, so a surprise never becomes a half-edited pull request.
 """
 
 from __future__ import annotations
@@ -53,6 +58,13 @@ def next_version(current: str) -> str:
         return f"{beta.group(1)}-beta.{int(beta.group(2)) + 1}"
     major, minor, patch = parse(current)
     return f"{major}.{minor}.{patch + 1}"
+
+
+def bump_pin(match: re.Match[str], old: str, new: str) -> str:
+    """A pin snippet moved to `new` if it pins `old`; any other (an older line's, say) as it is."""
+    if match.group(2) != old:
+        return match.group(0)
+    return f"{match.group(1)}={new}{match.group(3)}"
 
 
 def unreleased_body(changelog: str) -> str | None:
@@ -97,6 +109,12 @@ def main() -> int:
     old = pin.group(1)
     if parse(new) <= parse(old):
         raise Refused(f"laravel-rust {new} isn't newer than the pinned {old}")
+    if parse(new)[:2] != parse(old)[:2]:
+        raise Refused(
+            f"laravel-rust {new} is a new minor or major after {old}: the package starts a new "
+            "line for it, re-pinned by hand (UPGRADE.md's checklist; read the framework's "
+            "docs/upgrade.md)"
+        )
     current = PACKAGE_VERSION.search(cargo)
     if not current:
         raise Refused("Cargo.toml: no package version")
@@ -114,7 +132,7 @@ def main() -> int:
     # The pin, wherever the current one is written.
     # Every pin in Cargo.toml: the dependency, and the dev-dependency that writes `package` first.
     cargo = PIN.sub(f'version = "={new}", package = "laravel-rust"', cargo)
-    cargo = PIN_SNIPPET.sub(lambda m: f"{m.group(1)}={new}{m.group(3)}", cargo)
+    cargo = PIN_SNIPPET.sub(lambda m: bump_pin(m, old, new), cargo)
     if f'"={old}"' in cargo:
         raise Refused(f"Cargo.toml: a laravel-rust pin `={old}` is written in a form this script doesn't know")
     files["Cargo.toml"] = cargo
@@ -129,7 +147,7 @@ def main() -> int:
         "docs/database/sqlite.md",
     ]:
         text = read(name)
-        changed = PIN_SNIPPET.sub(lambda m: f"{m.group(1)}={new}{m.group(3)}", text)
+        changed = PIN_SNIPPET.sub(lambda m: bump_pin(m, old, new), text)
         if changed == text:
             raise Refused(f"{name}: the pin `={old}` isn't there")
         files[name] = changed.replace(f"`laravel-rust` `={old}`", f"`laravel-rust` `={new}`")
