@@ -1570,6 +1570,57 @@ pub(crate) async fn deprovision(
     Ok(report)
 }
 
+/// Fail with [`TenancyError::DatabaseNotOwned`] unless `database`, which exists on the current
+/// server, is shown to be tenant `key`'s, before anything destructive or data-reading is done to
+/// it. Its marker is read as the template's account, and:
+///
+/// - a pending database, or one with no marker, is never a tenant's;
+/// - with an identity stored (`stored` is `Stored`), the marker must carry exactly it;
+/// - a tracked tenant with none stored owns no existing database (`tenants:record-identity`
+///   adopts one first);
+/// - an untracked tenant, or an orphan with no row (`stored` is `None`), needs a marker that
+///   isn't pending: there's no identity to compare.
+pub(crate) async fn check_owned(
+    key: &TenantKey,
+    database: &str,
+    stored: Option<&StoredIdentity>,
+    operation: &str,
+) -> laravel::Result<()> {
+    let connection = crate::connections::pending_connection(database)?;
+    let found = Box::pin(marker(&connection)).await;
+    connection.close().await;
+    let found = found?;
+    let status = match found.readiness {
+        Readiness::Ready => Some("ready"),
+        Readiness::Provisioning => Some("provisioning"),
+        Readiness::Pending => Some(PENDING),
+        Readiness::Unprovisioned => None,
+    };
+    let owned = matches!(found.readiness, Readiness::Ready | Readiness::Provisioning)
+        && match stored {
+            Some(StoredIdentity::Stored(stored)) => {
+                found.identity.as_deref() == Some(stored.as_str())
+            }
+            Some(StoredIdentity::NotStored) => false,
+            Some(StoredIdentity::Untracked) | None => true,
+        };
+    if owned {
+        return Ok(());
+    }
+    Err(TenancyError::DatabaseNotOwned {
+        key: key.to_string(),
+        database: database.to_owned(),
+        operation: operation.to_owned(),
+        stored: match stored {
+            Some(StoredIdentity::Stored(stored)) => Some(stored.clone()),
+            _ => None,
+        },
+        marker: status.map(str::to_owned),
+        found: found.identity,
+    }
+    .into_error())
+}
+
 /// [`deprovision`] (on `server`, the registered server the tenant names, `None` for the
 /// default), deleting the tenant's files on the configured disks only when
 /// `purge_files`: `tenants:migrate-fresh` recreates the database and keeps the files.
@@ -1584,7 +1635,13 @@ pub(crate) async fn drop_database(
     require_database_mode(operation)?;
     Box::pin(crate::servers::scoped(
         server,
-        Box::pin(drop_database_in(key, connection, tenants, purge_files)),
+        Box::pin(drop_database_in(
+            key,
+            connection,
+            operation,
+            tenants,
+            purge_files,
+        )),
     ))
     .await?
 }
@@ -1593,6 +1650,7 @@ pub(crate) async fn drop_database(
 async fn drop_database_in(
     key: &TenantKey,
     connection: &str,
+    operation: &str,
     tenants: Option<&Tenants>,
     purge_files: bool,
 ) -> laravel::Result<DeprovisionReport> {
@@ -1601,18 +1659,26 @@ async fn drop_database_in(
     Box::pin(may_change(&config, &database)).await?;
     let manager = AnyDatabaseManager::from_config()?;
 
+    // What the row holds now. Before anything is cleared or dropped, a database under the name
+    // must be shown to be this tenant's: a row changed to name another server must never reach
+    // a database of the same name there.
+    let stored = match tenants {
+        Some(tenants) => Box::pin(tenants.find(key))
+            .await?
+            .map(|entry| entry.database_identity().clone()),
+        None => None,
+    };
+    if manager.exists(&database).await? {
+        Box::pin(check_owned(key, &database, stored.as_ref(), operation)).await?;
+    }
+
     // Clear the stored identity before anything is dropped: every process refuses the tenant
     // from its next request, and a database provisioned again under the key is never served on
     // the old identity. If it can't be cleared, nothing is dropped.
-    if let Some(tenants) = tenants {
-        // By compare-and-set against what the row holds now: a concurrent change is refused
-        // rather than overwritten, and nothing is dropped.
-        let current = Box::pin(tenants.find(key)).await?;
-        if let Some(StoredIdentity::Stored(stored)) =
-            current.as_ref().map(TenantEntry::database_identity)
-        {
-            tenants.swap_identity(key, Some(stored), None).await?;
-        }
+    if let (Some(tenants), Some(StoredIdentity::Stored(stored))) = (tenants, &stored) {
+        // By compare-and-set against what the row held: a concurrent change is refused rather
+        // than overwritten, and nothing is dropped.
+        tenants.swap_identity(key, Some(stored), None).await?;
     }
 
     // Close this process's pools for the tenant first. A request that registers the connection

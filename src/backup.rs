@@ -169,8 +169,7 @@ impl BackupTenants {
             let mut walk = tenants.walk(self.chunk);
             while let Some(chunk) = walk.next_chunk().await? {
                 for entry in chunk {
-                    let result =
-                        Box::pin(backup(entry.key(), entry.database_server(), &self.to)).await;
+                    let result = Box::pin(backup(&entry, &self.to)).await;
                     record(console, entry.key(), result);
                 }
             }
@@ -182,7 +181,7 @@ impl BackupTenants {
                 .collect::<laravel::Result<Vec<_>>>()?;
             for key in keys {
                 let result = match tenants.find(&key).await? {
-                    Some(entry) => Box::pin(backup(&key, entry.database_server(), &self.to)).await,
+                    Some(entry) => Box::pin(backup(&entry, &self.to)).await,
                     None => Err(failure("no such tenant")),
                 };
                 record(console, &key, result);
@@ -344,27 +343,32 @@ fn sha256(path: &Path) -> laravel::Result<(u64, String)> {
     Ok((bytes, hex))
 }
 
-/// Back up `key`'s database, on `server` (`None`: the default server), into `directory`.
-async fn backup(
-    key: &TenantKey,
-    server: Option<&str>,
-    directory: &Path,
-) -> laravel::Result<String> {
+/// Back up `entry`'s database, on the server it names, into `directory`.
+async fn backup(entry: &TenantEntry, directory: &Path) -> laravel::Result<String> {
     Box::pin(crate::servers::scoped(
-        server,
-        Box::pin(backup_here(key, directory)),
+        entry.database_server(),
+        Box::pin(backup_here(entry, directory)),
     ))
     .await?
 }
 
 /// [`backup`] on the tenant's server.
-async fn backup_here(key: &TenantKey, directory: &Path) -> laravel::Result<String> {
+async fn backup_here(entry: &TenantEntry, directory: &Path) -> laravel::Result<String> {
+    let key = entry.key();
     let config = with_config(Clone::clone)?;
     let database = crate::driver::database_name(&config, key)?;
     let manager = AnyDatabaseManager::from_config()?;
     if !manager.exists(&database).await? {
         return Err(failure("the tenant has no database"));
     }
+    // Only a database shown to be the tenant's is read.
+    Box::pin(crate::provisioning::check_owned(
+        key,
+        &database,
+        Some(entry.database_identity()),
+        "tenants:backup",
+    ))
+    .await?;
     let driver = manager.driver();
     let file = directory.join(format!("{key}.{}", extension(driver)));
     let manifest = manifest_path(&file);
@@ -530,6 +534,16 @@ async fn restore(
 
     // A database the configuration protects, such as the central one, is never replaced.
     Box::pin(crate::protected::refuse(config, &database)).await?;
+    // Nor one that isn't shown to be the tenant's.
+    if manager.exists(&database).await? {
+        Box::pin(crate::provisioning::check_owned(
+            key,
+            &database,
+            Some(entry.database_identity()),
+            "tenants:restore",
+        ))
+        .await?;
+    }
 
     // Close this process's pools for the tenant, before the drop and again after the load, so
     // no request keeps a connection to the database that was replaced.

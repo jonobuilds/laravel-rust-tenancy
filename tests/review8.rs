@@ -706,7 +706,6 @@ async fn r8_1_an_adopted_mysql_tenants_account_reads_no_other_tenant_through_a_v
 /// `tenants:drop-database` and `tenants:restore`) goes to the server the row names now and
 /// drops the database of that name there, without comparing its identity.
 #[laravel::test(app = plain_app)]
-#[ignore = "R8-2: fails on PostgreSQL and MySQL: a changed server name sends the drop to another server's same-named database"]
 async fn r8_2_a_changed_server_name_drops_nothing_on_the_other_server(app: Application) {
     let test = "r8_2";
     let Some(url) = support::database_url(test) else {
@@ -742,6 +741,116 @@ async fn r8_2_a_changed_server_name_drops_nothing_on_the_other_server(app: Appli
             survived,
             "deprovisioning dropped {name} on the second server, which was never this tenant's: {report:?}"
         );
+    })
+    .await;
+}
+
+/// R8-2, the other paths. With the tenant's row changed to name a server where a database of
+/// its name belongs to someone else, `tenants:drop-database`, `tenants:delete-due`,
+/// `tenants:restore`, `tenants:backup` and `tenants:usage` each refuse it before anything is
+/// dropped or read: the other database is still there, no backup of it is written, and the
+/// tenant's row is untouched.
+#[laravel::test(app = plain_app)]
+async fn r8_2_no_command_drops_or_reads_the_other_servers_database(app: Application) {
+    let test = "r8_2_commands";
+    let Some(url) = support::database_url(test) else {
+        return;
+    };
+    let Some((server, password)) = second_server(test) else {
+        return;
+    };
+    let server_admin = logging_in(&server, &password, admin_database());
+    let key = process_key("r82c");
+    let keys = [key.clone()];
+    with_central(&url, Some(&server_admin), "plain", &app, &keys, || async {
+        let (code, out) = run(&app, &add_command("second", &server)).await;
+        assert_eq!(code, 0, "{out}");
+        tenants().await.provision(&place(&key, None)).await.unwrap();
+        let name = tenant_database(&key);
+        // A backup of the tenant's own database, taken while its row names its own server.
+        let dir =
+            std::env::temp_dir().join(format!("tenancy_test_r8_2_{}_{}", std::process::id(), key));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (code, out) = run(
+            &app,
+            &format!(
+                "tenants:backup --to={} --tenant={key}",
+                dir.join("own").display()
+            ),
+        )
+        .await;
+        assert_eq!(code, 0, "{out}");
+        let file = std::fs::read_dir(dir.join("own"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.extension().is_some_and(|ext| ext != "manifest"))
+            .expect("the backup file");
+
+        let (manager, admin) = support::admin_manager(&server_admin);
+        manager.create(&name).await.unwrap();
+        if let Some(admin) = admin {
+            admin.close().await;
+        }
+        let identity = rows().get(&key).and_then(|row| row.1.clone());
+        if let Some(row) = rows().get_mut(&key) {
+            row.0 = Some("second".to_owned());
+        }
+        laravel_rust_tenancy::deletion::schedule(&*tenants().await, &key, Duration::ZERO)
+            .await
+            .unwrap();
+
+        let commands = [
+            format!("tenants:usage --tenant={key}"),
+            format!(
+                "tenants:backup --to={} --tenant={key}",
+                dir.join("other").display()
+            ),
+            format!(
+                "tenants:restore --tenant={key} --from={} --force",
+                file.display()
+            ),
+            format!("tenants:drop-database --tenant={key} --force"),
+            "tenants:delete-due".to_owned(),
+        ];
+        let mut outcomes = Vec::new();
+        for command in &commands {
+            let (code, out) = run(&app, command).await;
+            outcomes.push((command.clone(), code, out));
+        }
+        let survived = exists_on(&server_admin, &name).await;
+        let written = std::fs::read_dir(dir.join("other")).map_or(0, Iterator::count);
+        let kept = rows().get(&key).and_then(|row| row.1.clone());
+        let handled = DELETED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&key);
+        let _ = laravel::db::connection(support::CENTRAL)
+            .unwrap()
+            .query(support::q("DELETE FROM tenant_deletions"))
+            .statement()
+            .await;
+        if let Some(row) = rows().get_mut(&key) {
+            row.0 = None;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        for (command, code, out) in &outcomes {
+            assert_ne!(*code, 0, "`{command}` succeeded: {out}");
+            assert!(
+                out.contains("refusing to touch"),
+                "`{command}` didn't refuse for want of the tenant's identity: {out}"
+            );
+        }
+        assert!(
+            survived,
+            "{name} on the second server was dropped: {outcomes:?}"
+        );
+        assert_eq!(
+            written, 0,
+            "a backup of the other server's database was written"
+        );
+        assert_eq!(kept, identity, "the tenant's stored identity changed");
+        assert!(!handled, "the deletion handler ran");
     })
     .await;
 }

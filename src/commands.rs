@@ -306,14 +306,26 @@ impl TenantUsage {
         &self,
         per_tenant: bool,
         server: Option<&str>,
-        key: &TenantKey,
+        tenant: &TenantEntry,
         usage: &mut Usage,
     ) -> laravel::Result<()> {
+        let key = tenant.key();
         if per_tenant {
             let database = database_name(key)?;
-            // On the tenant's server.
+            // On the tenant's server, and only a database shown to be the tenant's.
             usage.database_bytes = Box::pin(crate::servers::scoped(server, async {
-                AnyDatabaseManager::from_config()?.size(&database).await
+                let manager = AnyDatabaseManager::from_config()?;
+                if !manager.exists(&database).await? {
+                    return Ok(None);
+                }
+                Box::pin(crate::provisioning::check_owned(
+                    key,
+                    &database,
+                    Some(tenant.database_identity()),
+                    "tenants:usage",
+                ))
+                .await?;
+                manager.size(&database).await
             }))
             .await??;
             usage.database = Some(database);
@@ -350,10 +362,7 @@ impl TenantUsage {
                     storage: std::collections::BTreeMap::new(),
                     error: None,
                 };
-                if let Err(error) = self
-                    .measure(per_tenant, server, tenant.key(), &mut usage)
-                    .await
-                {
+                if let Err(error) = self.measure(per_tenant, server, &tenant, &mut usage).await {
                     console.error(format!("{}: failed: {error}", tenant.key()));
                     usage.error = Some(error.to_string());
                     failed += 1;

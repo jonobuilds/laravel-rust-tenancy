@@ -110,7 +110,9 @@ Moving a tenant between servers isn't supported. A tenant whose `database_server
 - by a connection this process registered on the old server
 - by its stored account, recorded under the old server's name
 
-Nothing is copied or dropped. To move a tenant, copy its database to the new server yourself while it's [down](/features/maintenance), deprovision it on the old one, and then provision it on the new one with that data. `tenants:doctor` lists a database on one server whose tenant names another.
+Nothing is copied or dropped. Every command that drops or reads a tenant's database first reads the marker of the database under the tenant's name on the server the tenant names now, and refuses unless it carries the identity stored for the tenant: `Tenants::deprovision`, `tenants:drop-database`, `tenants:delete-due`, `tenants:restore`, `tenants:backup` and `tenants:usage`. A database of the same name on the other server, someone else's, is refused with `DatabaseNotOwned`, naming both identities, and nothing is dropped, cleared or read. This needs a finder that stores identities: for a tenant whose application doesn't track them, any database with a marker under its name is taken as its own.
+
+To move a tenant, copy its database to the new server yourself while it's [down](/features/maintenance), deprovision it on the old one, and then provision it on the new one with that data. `tenants:doctor` lists a database on one server whose tenant names another.
 
 ## Backups
 
