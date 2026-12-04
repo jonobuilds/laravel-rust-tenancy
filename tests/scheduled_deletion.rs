@@ -51,7 +51,15 @@ fn builder(
     label: &'static str,
     configure: impl FnOnce(&mut TenancyConfig) + 'static,
 ) -> ApplicationBuilder {
-    let url = url_or_unreachable();
+    builder_on(&url_or_unreachable(), label, configure)
+}
+
+fn builder_on(
+    url: &str,
+    label: &'static str,
+    configure: impl FnOnce(&mut TenancyConfig) + 'static,
+) -> ApplicationBuilder {
+    let url = url.to_owned();
     database_builder_on(&url, &with_database_name(&url, &central(label)), configure)
         .replace_env(Env::from_iter([
             ("APP_ENV", "testing"),
@@ -74,7 +82,7 @@ fn builder(
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
                 // The account tenant's handler is called only once its database account is gone.
-                if key.as_str().starts_with("delacct") {
+                if key.as_str().contains("acct") {
                     assert_eq!(
                         stored_user(key.as_str()).await,
                         None,
@@ -415,37 +423,133 @@ fn accounts_app() -> Application {
     .create()
 }
 
+/// The PostgreSQL server whose admin role may create roles (`TENANCY_TEST_ROLES_URL`), on the
+/// PostgreSQL driver; required on CI.
+fn roles_url() -> Option<String> {
+    if driver() != TestDriver::Postgres {
+        return None;
+    }
+    match std::env::var("TENANCY_TEST_ROLES_URL") {
+        Ok(url) if !url.is_empty() => Some(url),
+        _ if std::env::var("CI").as_deref() == Ok("true") => {
+            panic!("TENANCY_TEST_ROLES_URL must be set when CI=true")
+        }
+        _ => None,
+    }
+}
+
+fn roles_accounts_app() -> Application {
+    let url = roles_url();
+    let on = url.is_some();
+    builder_on(
+        &url.unwrap_or_else(support::unreachable_url),
+        "pgacct",
+        move |config| {
+            config.tenant_database_users = on;
+            config.mysql_tenant_user_prefix = format!("{PREFIX}u");
+        },
+    )
+    .with_migrations(laravel_rust_tenancy::mysql_users::migrations())
+    .create()
+}
+
+/// `n`th bind placeholder in the driver's syntax.
+fn placeholder(n: usize) -> String {
+    if driver() == TestDriver::Postgres {
+        format!("${n}")
+    } else {
+        "?".to_owned()
+    }
+}
+
 async fn stored_user(key: &str) -> Option<String> {
     laravel::db::connection(support::CENTRAL)
         .unwrap()
-        .query("SELECT username FROM tenant_database_users WHERE tenant_key = ?")
-        .bind(key)
+        .query(AssertSqlSafe(format!(
+            "SELECT username FROM tenant_database_users WHERE tenant_key = {}",
+            placeholder(1)
+        )))
+        .bind(key.to_owned())
         .scalar::<String>()
         .await
         .unwrap()
 }
 
-/// Point the package's record of `key`'s account at `username`. A name the package wouldn't
-/// make is never put in SQL, so its drop fails while the real account stays on the server.
-async fn record_username(key: &str, username: &str) {
-    laravel::db::connection(support::CENTRAL)
-        .unwrap()
-        .query(AssertSqlSafe(
-            "UPDATE tenant_database_users SET username = ? WHERE tenant_key = ?".to_owned(),
-        ))
-        .bind(username.to_owned())
-        .bind(key.to_owned())
-        .statement()
-        .await
-        .unwrap();
+/// How a test stops the tenant's account from being dropped, and lets it be dropped again.
+#[derive(Clone, Copy)]
+enum Stub {
+    /// MySQL: point the package's record of the account at a name it wouldn't make, which is
+    /// never put in SQL, so the drop fails while the real account stays on the server.
+    MySqlName,
+    /// PostgreSQL: grant the tenant's login role a privilege on a central table, so the server
+    /// refuses `DROP ROLE` while the privilege is there.
+    PostgresGrant,
 }
 
-async fn account_exists(user: &str) -> bool {
-    let admin = laravel::db::connection(support::CENTRAL).unwrap();
-    support::leftover_mysql_users(&admin)
-        .await
-        .iter()
-        .any(|(name, _)| name == user)
+impl Stub {
+    async fn central(sql: String, binds: &[&str]) {
+        let connection = laravel::db::connection(support::CENTRAL).unwrap();
+        let mut query = connection.query(AssertSqlSafe(sql));
+        for bind in binds {
+            query = query.bind((*bind).to_owned());
+        }
+        query.statement().await.unwrap();
+    }
+
+    async fn block(self, key: &str, user: &str) {
+        match self {
+            Self::MySqlName => {
+                Self::central(
+                    "UPDATE tenant_database_users SET username = ? WHERE tenant_key = ?".into(),
+                    &[&format!("{user}'x"), key],
+                )
+                .await;
+            }
+            Self::PostgresGrant => {
+                Self::central(
+                    format!("GRANT SELECT ON tenant_deletions TO \"{user}\""),
+                    &[],
+                )
+                .await;
+            }
+        }
+    }
+
+    async fn unblock(self, key: &str, user: &str) {
+        match self {
+            Self::MySqlName => {
+                Self::central(
+                    "UPDATE tenant_database_users SET username = ? WHERE tenant_key = ?".into(),
+                    &[user, key],
+                )
+                .await;
+            }
+            Self::PostgresGrant => {
+                Self::central(
+                    format!("REVOKE SELECT ON tenant_deletions FROM \"{user}\""),
+                    &[],
+                )
+                .await;
+            }
+        }
+    }
+
+    async fn account_exists(self, user: &str) -> bool {
+        let admin = laravel::db::connection(support::CENTRAL).unwrap();
+        match self {
+            Self::MySqlName => support::leftover_mysql_users(&admin)
+                .await
+                .iter()
+                .any(|(name, _)| name == user),
+            Self::PostgresGrant => admin
+                .query("SELECT rolname::text FROM pg_roles WHERE rolname = $1")
+                .bind(user.to_owned())
+                .scalar::<String>()
+                .await
+                .unwrap()
+                .is_some(),
+        }
+    }
 }
 
 /// The deletion's claim time, which a retry moves.
@@ -458,28 +562,21 @@ async fn claimed_at(key: &str) -> laravel::time::Timestamp {
         .expect("the deletion stays claimed")
 }
 
-/// A tenant whose database account can't be dropped (MySQL, per-tenant users): its database
-/// goes, but the deletion stays claimed, the run reports the failure and exits `1`, a retry
-/// after the claim timeout fails the same way while the account is still there, and the handler
-/// that deletes the tenant's row is called only once the account is gone.
-#[laravel::test(app = accounts_app)]
-async fn an_account_that_cannot_be_dropped_holds_back_the_handler(app: Application) {
-    if driver() != TestDriver::MySql {
-        return;
-    }
-    let Some(url) = database_url("an_account_that_cannot_be_dropped_holds_back_the_handler") else {
-        return;
-    };
-    with_database(&url, &central("acct"), async {
+/// A tenant whose database account can't be dropped: its database goes, but the deletion stays
+/// claimed, the run reports the failure and exits `1`, a retry after the claim timeout fails the
+/// same way while the account is still there, and the handler that deletes the tenant's row is
+/// called only once the account is gone.
+async fn undroppable_account(app: &Application, url: &str, label: &'static str, stub: Stub) {
+    with_database(url, &central(label), async {
         app.command("migrate").await.assert_successful();
-        let key = key("acct", "d");
-        support::with_cleanup(&url, std::slice::from_ref(&key), async {
+        let key = key(label, "d");
+        support::with_cleanup(url, std::slice::from_ref(&key), async {
             let tenants = laravel::resolve::<Tenants>().await.unwrap();
             rows().insert(key.clone());
             tenants.provision(&Team(key.clone())).await.unwrap();
             let user = stored_user(&key).await.expect("a per-tenant account");
-            assert!(account_exists(&user).await);
-            record_username(&key, &format!("{user}'x")).await;
+            assert!(stub.account_exists(&user).await);
+            stub.block(&key, &user).await;
             deletion::schedule(&tenants, &key, Duration::ZERO)
                 .await
                 .unwrap();
@@ -495,7 +592,7 @@ async fn an_account_that_cannot_be_dropped_holds_back_the_handler(app: Applicati
             assert_eq!(times_handled(&key), 0, "the handler waits for the account");
             assert!(rows().contains(&key));
             assert_eq!(database_exists(Mode::Database, &key).await, Some(false));
-            assert!(account_exists(&user).await);
+            assert!(stub.account_exists(&user).await);
             let first = claimed_at(&key).await;
 
             // Claimed: left alone by the next run, and not cancellable.
@@ -514,16 +611,16 @@ async fn an_account_that_cannot_be_dropped_holds_back_the_handler(app: Applicati
             assert!(claimed_at(&key).await > first, "claimed again by the retry");
             assert_eq!(times_handled(&key), 0, "the handler still waits");
             assert!(rows().contains(&key));
-            assert!(account_exists(&user).await);
+            assert!(stub.account_exists(&user).await);
 
             // Repaired: the next retry drops the account, and only then calls the handler.
-            record_username(&key, &user).await;
+            stub.unblock(&key, &user).await;
             app.travel(16.minutes());
             app.command("tenants:delete-due")
                 .await
                 .assert_successful()
                 .assert_output_contains(&format!("Deleted tenant `{key}`"));
-            assert!(!account_exists(&user).await);
+            assert!(!stub.account_exists(&user).await);
             assert_eq!(stored_user(&key).await, None);
             assert_eq!(times_handled(&key), 1);
             assert!(!rows().contains(&key));
@@ -533,4 +630,25 @@ async fn an_account_that_cannot_be_dropped_holds_back_the_handler(app: Applicati
         .await;
     })
     .await;
+}
+
+/// MySQL, per-tenant users.
+#[laravel::test(app = accounts_app)]
+async fn an_account_that_cannot_be_dropped_holds_back_the_handler(app: Application) {
+    if driver() != TestDriver::MySql {
+        return;
+    }
+    let Some(url) = database_url("an_account_that_cannot_be_dropped_holds_back_the_handler") else {
+        return;
+    };
+    undroppable_account(&app, &url, "acct", Stub::MySqlName).await;
+}
+
+/// PostgreSQL, a role per tenant, on the server whose admin may create roles.
+#[laravel::test(app = roles_accounts_app)]
+async fn a_role_that_cannot_be_dropped_holds_back_the_handler(app: Application) {
+    let Some(url) = roles_url() else {
+        return;
+    };
+    undroppable_account(&app, &url, "pgacct", Stub::PostgresGrant).await;
 }
