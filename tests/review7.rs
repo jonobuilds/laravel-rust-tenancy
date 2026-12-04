@@ -104,7 +104,7 @@ fn roles_app(
         &with_database_name(&url, &central_for(label)),
         move |config| {
             config.tenant_database_users = on;
-            config.mysql_tenant_user_prefix = ROLE_PREFIX.into();
+            config.tenant_user_prefix = ROLE_PREFIX.into();
             configure(config);
         },
     )
@@ -115,7 +115,7 @@ fn roles_app(
             "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
         ),
     ]))
-    .with_migrations(laravel_rust_tenancy::mysql_users::migrations())
+    .with_migrations(laravel_rust_tenancy::tenant_users::migrations())
     .with_services(move |app| {
         app.instance(Tenants::new(find_with(|key: TenantKey| async move {
             Ok(Some(Team(key.into())))

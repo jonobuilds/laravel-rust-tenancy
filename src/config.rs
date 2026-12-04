@@ -141,19 +141,20 @@ pub struct TenancyConfig {
     /// The domain tenants are subdomains of, for [`urls`](crate::urls), such as `example.com`
     /// (with a port if needed). `None` (the default) uses `APP_URL`'s host and port.
     pub tenant_url_domain: Option<String>,
-    /// On MySQL in database-per-tenant mode, give each tenant database its own MySQL user,
-    /// granted that database only, and connect tenants as it: see
-    /// [`mysql_users`](crate::mysql_users). Off by default. Needs the central connection's user
-    /// to have `CREATE USER` and `GRANT OPTION` on the tenant databases.
-    ///
-    /// [`tenant_database_users`](Self::tenant_database_users) is the same switch under the name
-    /// that covers both drivers; either one turns it on.
+    /// The earlier name of [`tenant_database_users`](Self::tenant_database_users), from when
+    /// per-tenant accounts were MySQL only. Either one turns them on, but this one only on MySQL:
+    /// with PostgreSQL or SQLite tenant connections the application refuses to boot with it on.
+    #[deprecated(
+        since = "0.2.0-beta.4",
+        note = "use `tenant_database_users`, which covers MySQL and PostgreSQL"
+    )]
     pub mysql_tenant_users: bool,
     /// In database-per-tenant mode, give each tenant its own database account and connect
     /// tenants as it. Off by default; nothing changes until it's turned on.
     ///
-    /// - On MySQL: a user per tenant, as [`mysql_tenant_users`](Self::mysql_tenant_users) (an
-    ///   alias of this switch) describes.
+    /// - On MySQL: a MySQL user per tenant database, granted that database only: see
+    ///   [`tenant_users`](crate::tenant_users). Needs the central connection's user to have
+    ///   `CREATE USER` and `GRANT OPTION` on the tenant databases.
     /// - On PostgreSQL 16 or later: a `NOLOGIN` group role per tenant holding the tenant's
     ///   privileges, and two login roles in it that rotation alternates between: see
     ///   [`postgres_roles`](crate::postgres_roles). The template connection's role becomes the
@@ -173,17 +174,21 @@ pub struct TenancyConfig {
     /// The host part of tenants' MySQL accounts, such as `%`, `10.0.%` or `localhost`. The
     /// default is `%`.
     pub mysql_tenant_user_host: String,
-    /// The start of tenants' MySQL user names, followed by 12 random letters and digits: 1 to
-    /// 20 lowercase letters, digits or `_`. The default is `tnt_`. On PostgreSQL it starts
-    /// tenants' role names the same way, and may be 1 to 18 characters, since the login roles
-    /// add `_1` or `_2`.
+    /// The start of tenants' account names, followed by 12 random letters and digits: lowercase
+    /// letters, digits or `_`. The default is `tnt_`. On MySQL it starts each tenant's user
+    /// name, and may be 1 to 20 characters. On PostgreSQL it starts each tenant's role names,
+    /// and may be 1 to 18 characters, since the login roles add `_1` or `_2`.
+    pub tenant_user_prefix: String,
+    /// The earlier name of [`tenant_user_prefix`](Self::tenant_user_prefix). It's used only
+    /// while `tenant_user_prefix` is left at its default.
+    #[deprecated(since = "0.2.0-beta.4", note = "use `tenant_user_prefix`")]
     pub mysql_tenant_user_prefix: String,
     /// Whether the SQL backstop runs on MySQL and SQLite tenant connections (refusing statements
     /// that name another database). On by default. It can be turned off only with
-    /// [`mysql_tenant_users`](Self::mysql_tenant_users) on MySQL, where the server refuses
+    /// [`tenant_database_users`](Self::tenant_database_users) on MySQL, where the server refuses
     /// other databases itself; the application refuses to boot otherwise. On PostgreSQL tenant
     /// connections the refusal of server-wide statements always runs, whatever this says: see
-    /// "What a tenant connection's role can do" on the PostgreSQL database page.
+    /// "Running without a role per tenant" on the PostgreSQL database page.
     pub sql_backstop: bool,
     /// Read a tenant's [maintenance](crate::maintenance) state on every request and job, with
     /// one query on its connection. Off by default: each process reads it with the rest of the
@@ -203,6 +208,31 @@ pub struct TenancyConfig {
     pub pending_database_prefix: String,
 }
 
+/// The default [`TenancyConfig::tenant_user_prefix`].
+const DEFAULT_TENANT_USER_PREFIX: &str = "tnt_";
+
+impl TenancyConfig {
+    /// The prefix tenants' account names start with:
+    /// [`tenant_user_prefix`](Self::tenant_user_prefix), or the deprecated
+    /// `mysql_tenant_user_prefix` while the new one is left at its default.
+    #[allow(deprecated)]
+    pub(crate) fn account_prefix(&self) -> &str {
+        if self.tenant_user_prefix == DEFAULT_TENANT_USER_PREFIX {
+            &self.mysql_tenant_user_prefix
+        } else {
+            &self.tenant_user_prefix
+        }
+    }
+
+    /// Whether per-tenant accounts are switched on: by
+    /// [`tenant_database_users`](Self::tenant_database_users), or by its deprecated MySQL-only
+    /// name.
+    #[allow(deprecated)]
+    pub(crate) fn accounts_switched_on(&self) -> bool {
+        self.tenant_database_users || self.mysql_tenant_users
+    }
+}
+
 impl Default for TenancyConfig {
     /// ```
     /// use laravel_rust_tenancy::{Mode, TenancyConfig};
@@ -212,6 +242,7 @@ impl Default for TenancyConfig {
     /// assert_eq!(config.tenant_column, "tenant_id");
     /// assert_eq!(config.connection_cache_size.get(), 100);
     /// ```
+    #[allow(deprecated)]
     fn default() -> Self {
         Self {
             mode: Mode::Database,
@@ -248,7 +279,8 @@ impl Default for TenancyConfig {
             tenant_database_users: false,
             tenant_temporary_tables: false,
             mysql_tenant_user_host: "%".into(),
-            mysql_tenant_user_prefix: "tnt_".into(),
+            tenant_user_prefix: DEFAULT_TENANT_USER_PREFIX.into(),
+            mysql_tenant_user_prefix: DEFAULT_TENANT_USER_PREFIX.into(),
             sql_backstop: true,
             check_tenant_maintenance_per_request: false,
             pending_pool_size: 0,
@@ -469,4 +501,30 @@ pub enum HostSource {
     /// [`TenancyError::AmbiguousHost`](crate::TenancyError::AmbiguousHost), because a proxy that
     /// appends instead of overwriting leaves the client's value first.
     ForwardedHost,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TenancyConfig;
+
+    #[test]
+    #[allow(deprecated)]
+    fn the_deprecated_names_still_work() {
+        let mut config = TenancyConfig::default();
+        assert_eq!(config.account_prefix(), "tnt_");
+        assert!(!config.accounts_switched_on());
+
+        // The old prefix is used while the new one is at its default.
+        config.mysql_tenant_user_prefix = "old_".into();
+        assert_eq!(config.account_prefix(), "old_");
+        // The new one wins once it's set.
+        config.tenant_user_prefix = "new_".into();
+        assert_eq!(config.account_prefix(), "new_");
+
+        config.mysql_tenant_users = true;
+        assert!(config.accounts_switched_on());
+        config.mysql_tenant_users = false;
+        config.tenant_database_users = true;
+        assert!(config.accounts_switched_on());
+    }
 }

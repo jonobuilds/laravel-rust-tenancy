@@ -99,7 +99,7 @@ fn app_as(var_name: &'static str, label: &str) -> Application {
         &with_database_name(&url, &central),
         move |config: &mut TenancyConfig| {
             config.tenant_database_users = on;
-            config.mysql_tenant_user_prefix = "tenancy_test_u".into();
+            config.tenant_user_prefix = "tenancy_test_u".into();
         },
     )
     .replace_env(laravel::config::Env::from_iter([
@@ -109,7 +109,7 @@ fn app_as(var_name: &'static str, label: &str) -> Application {
             "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
         ),
     ]))
-    .with_migrations(laravel_rust_tenancy::mysql_users::migrations())
+    .with_migrations(laravel_rust_tenancy::tenant_users::migrations())
     .with_services(|app| {
         app.instance(Tenants::new(find_with(|key: TenantKey| async move {
             Ok(Some(Team(key.into())))

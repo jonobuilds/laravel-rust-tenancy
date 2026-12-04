@@ -296,7 +296,7 @@ fn app_on(
         &with_database_name(url, &central_for(label)),
         move |config: &mut TenancyConfig| {
             config.database_prefix = TENANT_PREFIX.into();
-            config.mysql_tenant_user_prefix = "tenancy_test_u".into();
+            config.tenant_user_prefix = "tenancy_test_u".into();
             config.migration_lock_timeout = Duration::from_secs(10);
             configure(config);
         },
@@ -313,7 +313,7 @@ fn app_on(
             config.set(tools);
         }
     })
-    .with_migrations(laravel_rust_tenancy::mysql_users::migrations())
+    .with_migrations(laravel_rust_tenancy::tenant_users::migrations())
     .with_migrations(laravel_rust_tenancy::servers::migrations())
     .with_migrations(laravel_rust_tenancy::settings::migrations())
     .with_migrations(laravel_rust_tenancy::deletion::migrations())

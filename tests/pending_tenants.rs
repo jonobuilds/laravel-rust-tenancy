@@ -223,7 +223,7 @@ fn pool_app(label: &str, roles: bool, set: Set) -> Application {
             config.pending_database_prefix = PENDING_PREFIX.into();
             config.pending_pool_size = size;
             config.tenant_database_users = roles && driver() == TestDriver::Postgres;
-            config.mysql_tenant_user_prefix = "tenancy_test_u".into();
+            config.tenant_user_prefix = "tenancy_test_u".into();
             config.migration_lock_timeout = Duration::from_secs(10);
         },
     )
@@ -234,7 +234,7 @@ fn pool_app(label: &str, roles: bool, set: Set) -> Application {
             "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
         ),
     ]))
-    .with_migrations(laravel_rust_tenancy::mysql_users::migrations())
+    .with_migrations(laravel_rust_tenancy::tenant_users::migrations())
     .with_migrations(laravel_rust_tenancy::pending::migrations())
     .with_migrations(laravel_rust_tenancy::settings::migrations())
     .with_migrations(laravel_rust_tenancy::deletion::migrations())

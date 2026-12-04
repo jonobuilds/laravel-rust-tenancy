@@ -1,5 +1,5 @@
 //! The central `tenant_database_users` table, for
-//! [`mysql_users`](crate::mysql_users).
+//! [`tenant_users`](crate::tenant_users).
 
 use laravel::db::AnyTransaction;
 

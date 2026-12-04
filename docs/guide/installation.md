@@ -19,7 +19,7 @@ Add the package beside `laravel-rust` in `Cargo.toml`:
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.2.0", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.2.0-beta.3"
+laravel-rust-tenancy = "0.2.0-beta.4"
 ```
 
 That's PostgreSQL, the default. For MySQL or SQLite, swap both features as the driver pages show: [PostgreSQL](/database/postgresql), [MySQL](/database/mysql), [SQLite](/database/sqlite). The central and template connections must use the same driver, or the application refuses to boot.
@@ -97,7 +97,13 @@ When it's done, the command prints the steps that are left:
    cargo run -- tenants:create-database --migrate
    ```
 
-   In single-database mode, run `migrate` only. Every tenant table then needs a column that holds the tenant's key, `tenant_id` by default ([`tenant_column`](/reference/configuration)), even though the installer's message calls it `tenant_key`: see [Single-database mode](/single-database).
+   In single-database mode, run `migrate` only. Every tenant table then needs a column that holds the tenant's key, `tenant_id` by default ([`tenant_column`](/reference/configuration)): see [Single-database mode](/single-database).
+
+5. If `.env` has no `APP_KEY`, generate one. The `web` route group needs it, and every request there fails without it:
+
+   ```bash
+   cargo run -- key:generate
+   ```
 
 Then route tenant requests through `InitializeTenancy`, as the [Quick start](./quick-start#configuring-the-application) shows.
 
@@ -144,7 +150,7 @@ Turn `testing` on in dev-dependencies only, with your driver's feature:
 
 ```toml
 [dev-dependencies]
-laravel-rust-tenancy = { version = "0.2.0-beta.3", features = ["testing"] }
+laravel-rust-tenancy = { version = "0.2.0-beta.4", features = ["testing"] }
 ```
 
 Next: the [Quick start](./quick-start).

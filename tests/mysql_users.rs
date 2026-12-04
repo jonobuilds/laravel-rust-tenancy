@@ -55,7 +55,7 @@ async fn the_settings_are_refused_where_they_cannot_hold() {
     // Single-database mode has no tenant connections.
     let error = app_with(|config| {
         config.mode = Mode::SingleDatabase;
-        config.mysql_tenant_users = true;
+        config.tenant_database_users = true;
     })
     .boot()
     .await
@@ -65,15 +65,15 @@ async fn the_settings_are_refused_where_they_cannot_hold() {
     if driver() == TestDriver::MySql {
         // A prefix that leaves no room in MySQL's 32 characters.
         let error = app_with(|config| {
-            config.mysql_tenant_users = true;
-            config.mysql_tenant_user_prefix = "a_prefix_that_is_much_too_long_".into();
+            config.tenant_database_users = true;
+            config.tenant_user_prefix = "a_prefix_that_is_much_too_long_".into();
         })
         .boot()
         .await
         .unwrap_err();
         assert!(users_error(&error), "{error}");
         let error = app_with(|config| {
-            config.mysql_tenant_users = true;
+            config.tenant_database_users = true;
             config.mysql_tenant_user_host = "x' OR '1".into();
         })
         .boot()
@@ -81,7 +81,8 @@ async fn the_settings_are_refused_where_they_cannot_hold() {
         .unwrap_err();
         assert!(users_error(&error), "{error}");
     } else {
-        // Not MySQL: refused.
+        // Not MySQL: the deprecated MySQL-only switch is refused.
+        #[allow(deprecated)]
         let error = app_with(|config| config.mysql_tenant_users = true)
             .boot()
             .await
@@ -100,8 +101,8 @@ fn users_app(label: &'static str) -> Application {
         &url,
         &with_database_name(&url, &central_for(label)),
         |config| {
-            config.mysql_tenant_users = driver() == TestDriver::MySql;
-            config.mysql_tenant_user_prefix = format!("{PREFIX}u");
+            config.tenant_database_users = driver() == TestDriver::MySql;
+            config.tenant_user_prefix = format!("{PREFIX}u");
             config.mysql_tenant_user_host = "%".into();
             // The server is the boundary: R4-7 must hold without the package's SQL backstop.
             config.sql_backstop = driver() != TestDriver::MySql;
@@ -114,7 +115,7 @@ fn users_app(label: &'static str) -> Application {
             "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
         ),
     ]))
-    .with_migrations(laravel_rust_tenancy::mysql_users::migrations())
+    .with_migrations(laravel_rust_tenancy::tenant_users::migrations())
     .with_services(|app| {
         app.instance(Tenants::new(find_with(|key: TenantKey| async move {
             Ok(Some(Team(key.into())))
@@ -552,8 +553,8 @@ fn locks_app() -> Application {
         &url,
         &with_database_name(&url, &central_for("locks")),
         |config| {
-            config.mysql_tenant_users = driver() == TestDriver::MySql;
-            config.mysql_tenant_user_prefix = format!("{PREFIX}u");
+            config.tenant_database_users = driver() == TestDriver::MySql;
+            config.tenant_user_prefix = format!("{PREFIX}u");
             config.mysql_tenant_user_host = "%".into();
             config.migration_lock_timeout = std::time::Duration::from_secs(2);
         },
@@ -565,7 +566,7 @@ fn locks_app() -> Application {
             "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
         ),
     ]))
-    .with_migrations(laravel_rust_tenancy::mysql_users::migrations())
+    .with_migrations(laravel_rust_tenancy::tenant_users::migrations())
     .with_services(|app| {
         app.instance(Tenants::new(find_with(|key: TenantKey| async move {
             Ok(Some(Team(key.into())))
@@ -721,8 +722,8 @@ fn unmigrated_app() -> Application {
         &url,
         &with_database_name(&url, &central_for("unmig")),
         |config| {
-            config.mysql_tenant_users = driver() == TestDriver::MySql;
-            config.mysql_tenant_user_prefix = format!("{PREFIX}u");
+            config.tenant_database_users = driver() == TestDriver::MySql;
+            config.tenant_user_prefix = format!("{PREFIX}u");
             config.mysql_tenant_user_host = "%".into();
         },
     )
@@ -733,7 +734,7 @@ fn unmigrated_app() -> Application {
             "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
         ),
     ]))
-    .with_migrations(laravel_rust_tenancy::mysql_users::migrations())
+    .with_migrations(laravel_rust_tenancy::tenant_users::migrations())
     .with_services(|app| {
         app.instance(Tenants::new(find_with(|key: TenantKey| async move {
             Ok(Some(Team(key.into())))

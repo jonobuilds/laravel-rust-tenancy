@@ -245,7 +245,7 @@ fn users_app(label: &'static str) -> Application {
         &with_database_name(&url, &central_for(label)),
         move |config| {
             config.tenant_database_users = on;
-            config.mysql_tenant_user_prefix = USER_PREFIX.into();
+            config.tenant_user_prefix = USER_PREFIX.into();
             config.mysql_tenant_user_host = "%".into();
             config.central_domains = vec!["saas.test".into()];
             config.delete_storage_on_deprovision = vec!["files".into()];
@@ -271,7 +271,7 @@ fn users_app(label: &'static str) -> Application {
         }
         config.queue.batches.connection = Some(support::CENTRAL.into());
     })
-    .with_migrations(laravel_rust_tenancy::mysql_users::migrations())
+    .with_migrations(laravel_rust_tenancy::tenant_users::migrations())
     .with_migrations(impersonation::migrations())
     .with_auth(|auth, _config| {
         auth.session::<TenantUsers<model::Users<User>>>();

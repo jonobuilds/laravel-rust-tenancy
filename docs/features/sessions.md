@@ -6,6 +6,8 @@ Sessions work as they do in any Laravel Rust application: the `web` group starts
 
 The binding matters because Laravel's session middleware runs before `InitializeTenancy`, and one session store (or, with the default `cookie` driver, one `APP_KEY`) serves every tenant. Without it, a session cookie from `acme` is accepted on `globex`'s host, and in database-per-tenant mode it resolves to the user with the same ID in `globex`'s database.
 
+An application whose routes keep no session, like the [example app](https://github.com/jonobuilds/laravel-rust-tenancy/tree/main/examples/saas), doesn't need `BindSessionToTenant`, but every route in the `web` group does.
+
 ## Binding sessions to the tenant {#binding-sessions-to-the-tenant}
 
 Add `BindSessionToTenant` to every route group in the `web` group, central routes included, after `InitializeTenancy` or `EnsureCentral`:

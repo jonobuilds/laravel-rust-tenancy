@@ -435,7 +435,7 @@ fn accounts_app() -> Application {
         &with_database_name(&url, &accounts_central()),
         move |config| {
             config.tenant_database_users = on;
-            config.mysql_tenant_user_prefix = format!("{PREFIX}u");
+            config.tenant_user_prefix = format!("{PREFIX}u");
             config.mysql_tenant_user_host = "%".into();
             config.migration_lock_timeout = std::time::Duration::from_secs(2);
         },
@@ -449,7 +449,7 @@ fn accounts_app() -> Application {
             config.set(tools);
         }
     })
-    .with_migrations(laravel_rust_tenancy::mysql_users::migrations())
+    .with_migrations(laravel_rust_tenancy::tenant_users::migrations())
     .with_services(|app| {
         app.instance(directory(vec![process_key("backup_acct")]));
         app.instance(

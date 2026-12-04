@@ -530,9 +530,12 @@ fn next_steps(plan: &Plan) -> String {
     } else {
         let _ = write!(
             out,
-            "\n2. Run the central migrations:\n\n       cargo run -- migrate\n\n   In single-database mode, every tenant table needs a `tenant_key` column: see https://jonobuilds.github.io/laravel-rust-tenancy/single-database\n"
+            "\n2. Run the central migrations:\n\n       cargo run -- migrate\n\n   In single-database mode, every tenant table needs a `tenant_id` column (`TenancyConfig::tenant_column`): see https://jonobuilds.github.io/laravel-rust-tenancy/single-database\n"
         );
     }
+    out.push_str(
+        "\nIf `.env` has no `APP_KEY`, generate one: the `web` route group needs it, and every request there fails without it.\n\n       cargo run -- key:generate\n",
+    );
     out.push_str(
         "\nThen route tenant requests through `InitializeTenancy`: https://jonobuilds.github.io/laravel-rust-tenancy/guide/quick-start\n",
     );

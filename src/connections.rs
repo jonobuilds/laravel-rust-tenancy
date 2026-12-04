@@ -630,10 +630,10 @@ async fn credentials_for(
     key: &TenantKey,
     config: &TenancyConfig,
     purpose: Purpose,
-) -> laravel::Result<Option<crate::mysql_users::Credentials>> {
-    if driver == Driver::MySql && crate::mysql_users::enabled(config) {
+) -> laravel::Result<Option<crate::tenant_users::Credentials>> {
+    if driver == Driver::MySql && crate::tenant_users::enabled(config) {
         crate::tenant_lock::require_table(config).await?;
-        Ok(Some(crate::mysql_users::require(key).await?))
+        Ok(Some(crate::tenant_users::require(key).await?))
     } else if driver == Driver::Postgres
         && purpose == Purpose::Request
         && crate::postgres_roles::enabled(config)
@@ -1005,7 +1005,7 @@ fn tenant_config(
     mut template: ConnectionConfig,
     target: &Target,
     config: &TenancyConfig,
-    credentials: Option<&crate::mysql_users::Credentials>,
+    credentials: Option<&crate::tenant_users::Credentials>,
 ) -> laravel::Result<ConnectionConfig> {
     // A reader or writer endpoint has its own URL, which would still point at the template's
     // database. Refuse rather than send tenant queries there.
@@ -1093,7 +1093,7 @@ pub(crate) fn pending_connection(database: &str) -> laravel::Result<laravel::db:
 #[cfg(feature = "mysql")]
 pub(crate) fn mysql_login_options(
     database: &str,
-    credentials: &crate::mysql_users::Credentials,
+    credentials: &crate::tenant_users::Credentials,
 ) -> laravel::Result<laravel::db::sqlx::mysql::MySqlConnectOptions> {
     let config = with_config(Clone::clone)?;
     let template = crate::servers::template_config(&config)?;
@@ -1120,7 +1120,7 @@ pub(crate) fn mysql_login_options(
 #[cfg(feature = "postgres")]
 pub(crate) fn postgres_login_options(
     database: &str,
-    credentials: Option<&crate::mysql_users::Credentials>,
+    credentials: Option<&crate::tenant_users::Credentials>,
 ) -> laravel::Result<laravel::db::sqlx::postgres::PgConnectOptions> {
     let config = with_config(Clone::clone)?;
     let template = crate::servers::template_config(&config)?;
@@ -1151,7 +1151,7 @@ pub(crate) fn postgres_login_options(
 /// and `_`; the password is the server's, generated with punctuation, so it's percent-encoded.
 fn with_credentials(
     url: &str,
-    credentials: &crate::mysql_users::Credentials,
+    credentials: &crate::tenant_users::Credentials,
 ) -> Result<String, &'static str> {
     let mut url = url::Url::parse(url).map_err(|_| "its URL can't be parsed")?;
     url.set_username(&credentials.username)
@@ -1215,7 +1215,7 @@ mod tests {
         assert_eq!(percent_encoded("%4f@:/ x"), "%254f%40%3A%2F%20x");
         let url = with_credentials(
             "mysql://template@127.0.0.1:3306/tenant_a",
-            &crate::mysql_users::Credentials {
+            &crate::tenant_users::Credentials {
                 username: "tnt_abc".into(),
                 password: "p%4f@d/s".into(),
             },

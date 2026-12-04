@@ -10,11 +10,11 @@ Database servers work with **PostgreSQL and MySQL** tenants. SQLite tenants have
 
 ## Setting it up {#setting-it-up}
 
-1. Register the central tables and run `migrate`. The registry is `servers::migrations()`. Tenant accounts are stored in `tenant_database_users`, from `mysql_users::migrations()`, which gains a `server` column:
+1. Register the central tables and run `migrate`. The registry is `servers::migrations()`. Tenant accounts are stored in `tenant_database_users`, from `tenant_users::migrations()`, which gains a `server` column:
 
    ```rust
    Application::configure()
-       .with_migrations(laravel_rust_tenancy::mysql_users::migrations())
+       .with_migrations(laravel_rust_tenancy::tenant_users::migrations())
        .with_migrations(laravel_rust_tenancy::servers::migrations())
    ```
 

@@ -501,7 +501,7 @@ pub enum TenancyError {
         found: Option<String>,
     },
 
-    /// A problem with [per-tenant MySQL users](crate::mysql_users): the settings are invalid or
+    /// A problem with [per-tenant MySQL users](crate::tenant_users): the settings are invalid or
     /// used without MySQL, the backstop is off without them, a tenant has no user yet, or its
     /// password can't be decrypted.
     #[error("MySQL tenant users: {reason}")]

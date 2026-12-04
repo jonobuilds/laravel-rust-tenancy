@@ -4,7 +4,7 @@
 //! A stored object runs with its definer's rights (`SQL SECURITY DEFINER`, the default). Tenant
 //! migrations run as the tenant's own account once it has one, so what they make has that
 //! account as its definer. A tenant migrated before it had one (an adopted tenant: provisioned
-//! before `mysql_tenant_users` was on, given its account by `tenants:db-users` later) has
+//! before `tenant_database_users` was on, given its account by `tenants:db-users` later) has
 //! objects whose definer is the admin account, which can read every tenant database on the
 //! server. The tenant's account holds `ALL` on its own database, so it could put a function of
 //! its own under such an object and run it with the admin account's rights.

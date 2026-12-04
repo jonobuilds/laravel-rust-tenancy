@@ -587,7 +587,8 @@ fn scope_response_cookies(
 /// Add it among the tenant routes, after [`InitializeTenancy`], naming the application's tenant
 /// type:
 ///
-/// ```no_run
+#[cfg_attr(feature = "default-tenant", doc = "```no_run")]
+#[cfg_attr(not(feature = "default-tenant"), doc = "```ignore")]
 /// use laravel::routing::Router;
 /// use laravel_rust_tenancy::default_tenant::{TenantRecord, TenantRecords};
 /// use laravel_rust_tenancy::middleware::{InitializeTenancy, RedirectToPrimaryDomain};

@@ -113,7 +113,7 @@ fn roles_app_with(
         &with_database_name(&url, &central_for(label)),
         move |config| {
             config.tenant_database_users = on;
-            config.mysql_tenant_user_prefix = ROLE_PREFIX.into();
+            config.tenant_user_prefix = ROLE_PREFIX.into();
             configure(config);
         },
     )
@@ -124,7 +124,7 @@ fn roles_app_with(
             "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
         ),
     ]))
-    .with_migrations(laravel_rust_tenancy::mysql_users::migrations())
+    .with_migrations(laravel_rust_tenancy::tenant_users::migrations())
     .with_services(move |app| {
         app.instance(Tenants::new(
             find_with(|key: TenantKey| async move { Ok(Some(Team(key.into()))) }).chunk_with(
@@ -882,7 +882,7 @@ async fn boot_needs_createrole() {
     };
     let app = database_builder_on(&url, &url, |config| {
         config.tenant_database_users = true;
-        config.mysql_tenant_user_prefix = ROLE_PREFIX.into();
+        config.tenant_user_prefix = ROLE_PREFIX.into();
     })
     .create();
     let createrole: String = {

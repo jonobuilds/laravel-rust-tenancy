@@ -53,9 +53,9 @@ On MySQL without per-tenant users, and on SQLite, database per tenant still keep
 
 | Setup | Needs |
 |---|---|
-| PostgreSQL, role per tenant | PostgreSQL 16 or later; an admin account with `CREATEDB` and `CREATEROLE`, not a superuser; `mysql_users::migrations()` and an `APP_KEY`. See [Turning it on](/database/postgresql#setting-it-up) |
+| PostgreSQL, role per tenant | PostgreSQL 16 or later; an admin account with `CREATEDB` and `CREATEROLE`, not a superuser; `tenant_users::migrations()` and an `APP_KEY`. See [Turning it on](/database/postgresql#setting-it-up) |
 | PostgreSQL, shared role | A central role with `CREATEDB`. See [Tenant databases](/database/postgresql#tenant-databases) |
-| MySQL, user per tenant | MySQL (CI tests 8.4); a central user with `CREATE USER` and its privileges on the tenant databases `WITH GRANT OPTION`; `mysql_users::migrations()` and an `APP_KEY`. See [Turning it on](/database/mysql#turning-it-on) |
+| MySQL, user per tenant | MySQL (CI tests 8.4); a central user with `CREATE USER` and its privileges on the tenant databases `WITH GRANT OPTION`; `tenant_users::migrations()` and an `APP_KEY`. See [Turning it on](/database/mysql#turning-it-on) |
 | MySQL, shared user | A central user granted the tenant databases. See [Tenant databases](/database/mysql#tenant-databases) |
 | SQLite | A directory for tenant files, in `sqlite_directory`. See [Choosing where tenant files live](/database/sqlite#tenant-databases-are-files) |
 | Single database | `Mode::SingleDatabase`, a tenant column on each tenant table, and `for_tenant()` on every read. See [Single-database mode](/single-database) |

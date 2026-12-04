@@ -313,7 +313,7 @@ fn build_with(
         move |config: &mut TenancyConfig| {
             config.database_prefix = TENANT_PREFIX.into();
             config.pending_database_prefix = PENDING_PREFIX.into();
-            config.mysql_tenant_user_prefix = "tenancy_test_u".into();
+            config.tenant_user_prefix = "tenancy_test_u".into();
             config.mysql_tenant_user_host = "%".into();
             config.migration_lock_timeout = Duration::from_secs(10);
             configure(config);
@@ -345,7 +345,7 @@ fn build_with(
             },
         );
     })
-    .with_migrations(laravel_rust_tenancy::mysql_users::migrations())
+    .with_migrations(laravel_rust_tenancy::tenant_users::migrations())
     .with_migrations(laravel_rust_tenancy::servers::migrations())
     .with_migrations(laravel_rust_tenancy::pending::migrations())
     .with_migrations(laravel_rust_tenancy::settings::migrations())
@@ -590,13 +590,13 @@ fn adopted_off_app() -> Application {
 
 fn adopted_app() -> Application {
     build("adopted", Set::MysqlDefiners, |config| {
-        config.mysql_tenant_users = driver() == TestDriver::MySql;
+        config.tenant_database_users = driver() == TestDriver::MySql;
     })
 }
 
 fn mysql_users_app() -> Application {
     build("myusers", Set::MysqlViewTrigger, |config| {
-        config.mysql_tenant_users = driver() == TestDriver::MySql;
+        config.tenant_database_users = driver() == TestDriver::MySql;
     })
 }
 
@@ -604,7 +604,6 @@ fn accounts_app() -> Application {
     build("accounts", Set::Notes, |config| {
         // SQLite refuses to boot with accounts.
         config.tenant_database_users = driver() != TestDriver::Sqlite;
-        config.mysql_tenant_users = driver() == TestDriver::MySql;
     })
 }
 
@@ -644,7 +643,7 @@ fn wrapped_tools_app() -> Application {
 
 fn mysql_routines_app() -> Application {
     build("myroutines", Set::MysqlDefiners, |config| {
-        config.mysql_tenant_users = driver() == TestDriver::MySql;
+        config.tenant_database_users = driver() == TestDriver::MySql;
     })
 }
 

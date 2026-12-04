@@ -1,12 +1,19 @@
-//! A MySQL user per tenant database, behind
-//! [`TenancyConfig::mysql_tenant_users`](crate::TenancyConfig::mysql_tenant_users).
+//! Per-tenant database accounts, behind
+//! [`TenancyConfig::tenant_database_users`](crate::TenancyConfig::tenant_database_users):
+//! the central table that holds them, and a MySQL user per tenant database. On PostgreSQL the
+//! accounts are roles, made by [`postgres_roles`](crate::postgres_roles), with their credentials
+//! in the same table.
+//!
+//! This module was called `mysql_users` before 0.2.0-beta.4. That name still works, deprecated.
+//!
+//! # On MySQL
 //!
 //! Without it, every MySQL tenant connection logs in as the template connection's user, which
 //! can name any database it was granted; the package's SQL backstop refuses the statements it
 //! recognises as reaching another database, but that's a backstop, not a boundary. With it:
 //!
 //! - provisioning creates a user for the tenant's database, named
-//!   [`mysql_tenant_user_prefix`](crate::TenancyConfig::mysql_tenant_user_prefix) plus 12
+//!   [`tenant_user_prefix`](crate::TenancyConfig::tenant_user_prefix) plus 12
 //!   random letters and digits, with a random 40-character password, and grants it **that
 //!   database only**;
 //! - the tenant's connection logs in as that user, so the server itself refuses any other
@@ -38,15 +45,16 @@ const USER_SUFFIX: usize = 12;
 /// The longest user name MySQL accepts.
 const MAX_USER: usize = 32;
 
-/// The migration that creates the central `tenant_database_users` table. Register it with
-/// `Application::configure().with_migrations(..)` when
-/// [`mysql_tenant_users`](crate::TenancyConfig::mysql_tenant_users) is on.
+/// The migrations that create the central `tenant_database_users` table and its lock table.
+/// Register them with `Application::configure().with_migrations(..)` when
+/// [`tenant_database_users`](crate::TenancyConfig::tenant_database_users) is on, on MySQL or
+/// PostgreSQL.
 #[must_use]
 pub fn migrations() -> laravel::db::Migrations {
     user_table_migrations()
 }
 
-laravel::db::migrations!(fn user_table_migrations = "src/mysql_users/migrations");
+laravel::db::migrations!(fn user_table_migrations = "src/tenant_users/migrations");
 
 pub(crate) mod definers;
 
@@ -86,7 +94,7 @@ pub(crate) fn enabled(config: &TenancyConfig) -> bool {
     config.mode == crate::Mode::Database
         && match crate::servers::current() {
             Some(server) => server.tenant_accounts(),
-            None => config.mysql_tenant_users || config.tenant_database_users,
+            None => config.accounts_switched_on(),
         }
 }
 
@@ -96,7 +104,7 @@ pub(crate) fn check_settings(config: &TenancyConfig) -> laravel::Result<()> {
         return Ok(());
     }
     let refuse = |reason: String| Err(TenancyError::MySqlTenantUsers { reason }.into_error());
-    let prefix = &config.mysql_tenant_user_prefix;
+    let prefix = config.account_prefix();
     if prefix.is_empty()
         || prefix.len() + USER_SUFFIX > MAX_USER
         || !prefix
@@ -104,7 +112,7 @@ pub(crate) fn check_settings(config: &TenancyConfig) -> laravel::Result<()> {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
     {
         return refuse(format!(
-            "`mysql_tenant_user_prefix` must be 1 to {} lowercase letters, digits or `_`",
+            "`tenant_user_prefix` must be 1 to {} lowercase letters, digits or `_`",
             MAX_USER - USER_SUFFIX
         ));
     }
@@ -578,7 +586,7 @@ async fn create_locked(
     }
     let username = format!(
         "{}{}",
-        config.mysql_tenant_user_prefix,
+        config.account_prefix(),
         laravel::str::random(USER_SUFFIX).to_ascii_lowercase()
     );
     let account = account(&username, &config.mysql_tenant_user_host);
