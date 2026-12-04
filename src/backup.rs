@@ -1394,20 +1394,31 @@ impl Invocation {
     /// it as `--defaults-extra-file`, the first argument.
     fn option_file(&mut self, password: &str) -> laravel::Result<()> {
         use std::io::Write as _;
-        let unique = format!(
-            "laravel_rust_tenancy_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |elapsed| elapsed.as_nanos())
-        );
-        let directory = std::env::temp_dir().join(unique);
+        // A random name, made new (never reused): two runs at once in one process each get
+        // their own. The process id and a timestamp weren't enough, as the clock's resolution
+        // let two runs in the same microsecond pick the same name (R8-14).
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder
-            .create(&directory)
-            .map_err(|error| failure(format!("couldn't create a private directory: {error}")))?;
+        let mut attempts = 0;
+        let directory = loop {
+            let directory = std::env::temp_dir().join(format!(
+                "laravel_rust_tenancy_{}_{}",
+                std::process::id(),
+                laravel::str::random(16)
+            ));
+            match builder.create(&directory) {
+                Ok(()) => break directory,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && attempts < 3 => {
+                    attempts += 1;
+                }
+                Err(error) => {
+                    return Err(failure(format!(
+                        "couldn't create a private directory: {error}"
+                    )));
+                }
+            }
+        };
         self.option_dir = Some(directory.clone());
         let path = directory.join("client.cnf");
         let escaped = password.replace('\\', "\\\\").replace('"', "\\\"");
@@ -1495,6 +1506,40 @@ impl Drop for Invocation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R8-14. Option files made at the same instant, from threads of one process, each get a
+    /// directory of their own: none fails on a name another took.
+    #[test]
+    fn option_files_made_at_once_never_share_a_directory() {
+        const THREADS: usize = 16;
+        for _ in 0..50 {
+            let start = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+            let made: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    let start = std::sync::Arc::clone(&start);
+                    std::thread::spawn(move || {
+                        let mut invocation = Invocation::new(Path::new("mysqldump"));
+                        start.wait();
+                        invocation
+                            .option_file("secret")
+                            .map(|()| invocation)
+                            .map_err(|error| error.to_string())
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .collect();
+            let mut directories = Vec::new();
+            for invocation in &made {
+                let invocation = invocation.as_ref().expect("an option file of its own");
+                directories.push(invocation.option_dir.clone().unwrap());
+            }
+            directories.sort();
+            directories.dedup();
+            assert_eq!(directories.len(), THREADS);
+        }
+    }
 
     /// A backup `VACUUM INTO` wrote is in rollback-journal mode; restored, it's in WAL mode as
     /// a new tenant file is, before any tenant connection opens it.

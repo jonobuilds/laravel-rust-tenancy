@@ -135,11 +135,13 @@ fn backup_app_for(listed: Vec<String>) -> Application {
         .create()
 }
 
-/// A fresh directory for backups.
+/// A fresh directory for backups, its name never used before in this run (R8-14).
 fn backup_dir(label: &str) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let directory = std::env::temp_dir().join(format!(
-        "laravel_rust_tenancy_backups_{label}_{}",
-        std::process::id()
+        "laravel_rust_tenancy_backups_{label}_{}_{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     let _ = std::fs::remove_dir_all(&directory);
     directory
