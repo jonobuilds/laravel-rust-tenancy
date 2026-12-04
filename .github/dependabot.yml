@@ -1,0 +1,12 @@
+# Keeps the workflows' actions current. Cargo dependencies aren't listed here: laravel-rust is
+# pinned exactly and moved by the scheduled re-pin check (.github/workflows/repin.yml), and
+# Dependabot security updates still raise pull requests for vulnerable crates.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]

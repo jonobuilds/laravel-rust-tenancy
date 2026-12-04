@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/jonobuilds/laravel-rust-tenancy/security/advisories/new
+    about: Report it privately, not in a public issue. See SECURITY.md.
+  - name: Documentation
+    url: https://jonobuilds.github.io/laravel-rust-tenancy/
+    about: Guides, the drivers, and the known limits.
