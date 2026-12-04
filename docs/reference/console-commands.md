@@ -4,6 +4,7 @@ The commands need a driver feature (`postgres`, on by default, `mysql` or `sqlit
 
 | Command | What it does |
 |---|---|
+| `tenancy:install [--model=NAME] [--key=COLUMN] [--single-database] [--dry-run] …` | Write `src/tenancy.rs` and the tenants' central migration into a new application. Registered by `install::Installer`, not by `TenancyServiceProvider`. Never overwrites a file. See [Installation](/guide/installation#or-let-tenancy-install-write-the-setup) |
 | `tenants:list [--tenant=KEY] [--json]` | Each tenant's key, connection, database and whether the database exists. In single-database mode, the key and connection only. `--json` prints a JSON array for scripts: see [Output for scripts](#output-for-scripts) |
 | `tenants:usage [--tenant=KEY] [--disk=NAME]... [--json]` | Each tenant's database size (database-per-tenant mode) and, for each disk named, how many files it has there and their size. An unknown disk is refused before any tenant is read. A tenant that can't be measured is reported and the rest go on; exits with 1 if any failed. See [Output for scripts](#output-for-scripts) |
 | `tenants:migrate [--tenant=KEY]` | Run pending tenant migrations, one tenant at a time, and mark each tenant ready when its run finishes. It continues past failures, prints a summary, and exits with 1 if any tenant failed |
