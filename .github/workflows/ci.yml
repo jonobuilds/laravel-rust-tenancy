@@ -354,7 +354,19 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # The toolchain version is the minimum this job checks, not an action version: Dependabot
+      # is told to leave this action alone (.github/dependabot.yml).
       - uses: dtolnay/rust-toolchain@1.99
+
+      - name: The toolchain is Cargo.toml's rust-version
+        run: |
+          want=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          have=$(rustc --version | cut -d' ' -f2)
+          echo "Cargo.toml rust-version: ${want:-missing}; rustc: $have"
+          case "$have" in
+            "$want" | "$want".*) [ -n "$want" ] ;;
+            *) echo "::error::the MSRV job installed rustc $have, but Cargo.toml says rust-version = \"$want\""; exit 1 ;;
+          esac
 
       - uses: Swatinem/rust-cache@v2
 

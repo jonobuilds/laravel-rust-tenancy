@@ -10,3 +10,7 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+    ignore:
+      # Its version is the Rust toolchain a job installs: `@1.99` in the MSRV job is Cargo.toml's
+      # `rust-version`, and the other jobs use `@stable`. A bump would test the wrong Rust.
+      - dependency-name: dtolnay/rust-toolchain
