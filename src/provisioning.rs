@@ -1662,8 +1662,35 @@ async fn drop_database_in(
     let config = with_config(Clone::clone)?;
     let database = crate::driver::database_name(&config, key)?;
     Box::pin(may_change(&config, &database)).await?;
-    let manager = AnyDatabaseManager::from_config()?;
 
+    // A claim of the key from the pending pool and this never interleave: the claim stores an
+    // identity, then renames a database to the tenant's name, both under this lock.
+    let guard = Box::pin(crate::pending::ClaimGuard::take(&config, key)).await?;
+    let dropped = Box::pin(drop_guarded(
+        key,
+        &config,
+        database,
+        connection,
+        tenants,
+        purge_files,
+        operation,
+    ))
+    .await;
+    if let Some(guard) = guard {
+        guard.release().await;
+    }
+    dropped
+}
+
+/// Before anything is dropped: a database under the tenant's name is shown to be its own, then
+/// the stored identity is cleared.
+async fn check_and_clear(
+    key: &TenantKey,
+    database: &str,
+    manager: &AnyDatabaseManager,
+    operation: &str,
+    tenants: Option<&Tenants>,
+) -> laravel::Result<()> {
     // What the row holds now. Before anything is cleared or dropped, a database under the name
     // must be shown to be this tenant's: a row changed to name another server must never reach
     // a database of the same name there.
@@ -1673,8 +1700,8 @@ async fn drop_database_in(
             .map(|entry| entry.database_identity().clone()),
         None => None,
     };
-    if manager.exists(&database).await? {
-        Box::pin(check_owned(key, &database, stored.as_ref(), operation)).await?;
+    if manager.exists(database).await? {
+        Box::pin(check_owned(key, database, stored.as_ref(), operation)).await?;
     }
 
     // Clear the stored identity before anything is dropped: every process refuses the tenant
@@ -1685,21 +1712,46 @@ async fn drop_database_in(
         // than overwritten, and nothing is dropped.
         tenants.swap_identity(key, Some(stored), None).await?;
     }
+    Ok(())
+}
 
-    // Close this process's pools for the tenant first. A request that registers the connection
-    // again before the drop is forgotten again after it, so later requests find the database
-    // missing and get `TenantNotReady`.
+/// [`drop_database_in`], under the claim lock.
+async fn drop_guarded(
+    key: &TenantKey,
+    config: &crate::TenancyConfig,
+    database: String,
+    connection: &str,
+    tenants: Option<&Tenants>,
+    purge_files: bool,
+    operation: &str,
+) -> laravel::Result<DeprovisionReport> {
+    let manager = AnyDatabaseManager::from_config()?;
     let connections: Arc<TenantConnections> = laravel::resolve::<TenantConnections>().await?.into();
     let admin = crate::connections::admin_connection_name(connection);
-    connections.forget(connection);
-    connections.forget(&admin);
     // Per-tenant PostgreSQL roles: the admin may end their sessions only while it holds their
-    // privileges, granted here under the tenant's lock and gone with the roles.
-    let roles = if crate::postgres_roles::enabled(&config) {
+    // privileges, granted here under the tenant's lock and gone with the roles. Taken before
+    // anything is checked or cleared, so a lock that isn't free leaves everything as it was.
+    let roles = if crate::postgres_roles::enabled(config) {
         Box::pin(crate::postgres_roles::before_drop(key)).await?
     } else {
         None
     };
+    let checked = Box::pin(check_and_clear(
+        key, &database, &manager, operation, tenants,
+    ))
+    .await;
+    if let Err(error) = checked {
+        if let Some(roles) = roles {
+            let _ = Box::pin(roles.finish(false)).await;
+        }
+        return Err(error);
+    }
+
+    // Close this process's pools for the tenant first. A request that registers the connection
+    // again before the drop is forgotten again after it, so later requests find the database
+    // missing and get `TenantNotReady`.
+    connections.forget(connection);
+    connections.forget(&admin);
     let dropped = async {
         Ok::<_, laravel::Error>(if manager.exists(&database).await? {
             manager.drop(&database).await?;
@@ -1722,7 +1774,7 @@ async fn drop_database_in(
     connections.forget(&admin);
     // The account and its grants go whether or not its password still decrypts. A failure here
     // is reported, not returned: the database is gone, and the rest still has to happen.
-    let mysql_user_left = if uses_mysql_users(&config)? {
+    let mysql_user_left = if uses_mysql_users(config)? {
         match Box::pin(crate::mysql_users::drop(key)).await {
             Ok(_) => None,
             Err(error) => {

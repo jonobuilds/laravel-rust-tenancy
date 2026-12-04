@@ -76,8 +76,6 @@ type Rows = std::collections::BTreeMap<String, (Option<String>, Option<String>)>
 
 static ROWS: LazyLock<Mutex<Rows>> = LazyLock::new(Mutex::default);
 static DELETED: Mutex<Vec<String>> = Mutex::new(Vec::new());
-/// Backup tools that replace the ones found, for the test that wraps them.
-static TOOLS: Mutex<Option<laravel_rust_tenancy::backup::BackupTools>> = Mutex::new(None);
 
 fn rows() -> MutexGuard<'static, Rows> {
     ROWS.lock().unwrap_or_else(PoisonError::into_inner)
@@ -286,6 +284,16 @@ fn build(
     set: Set,
     configure: impl FnOnce(&mut TenancyConfig) + 'static,
 ) -> Application {
+    build_with(label, set, None, configure)
+}
+
+/// [`build`], with `tools` (a wrapped tool) in place of the ones on `PATH`.
+fn build_with(
+    label: &str,
+    set: Set,
+    tools: Option<laravel_rust_tenancy::backup::BackupTools>,
+    configure: impl FnOnce(&mut TenancyConfig) + 'static,
+) -> Application {
     let url = support::url_or_unreachable();
     database_builder_on(
         &url,
@@ -306,9 +314,8 @@ fn build(
             "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
         ),
     ]))
-    .with_config(|config, _env| {
-        let wrapped = TOOLS.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        if let Some(tools) = wrapped.or_else(backup_tools) {
+    .with_config(move |config, _env| {
+        if let Some(tools) = tools.clone().or_else(backup_tools) {
             config.set(tools);
         }
     })
@@ -618,11 +625,9 @@ fn wrapped_tools_app() -> Application {
         } else {
             tools.mysqldump = script;
         }
-        *TOOLS.lock().unwrap_or_else(PoisonError::into_inner) = Some(tools);
+        return build_with("wrapped", Set::Notes, Some(tools), |_| {});
     }
-    let app = build("wrapped", Set::Notes, |_| {});
-    *TOOLS.lock().unwrap_or_else(PoisonError::into_inner) = None;
-    app
+    build("wrapped", Set::Notes, |_| {})
 }
 
 fn mysql_routines_app() -> Application {
@@ -658,11 +663,9 @@ fn failing_restore_app() -> Application {
         } else {
             tools.mysql = script;
         }
-        *TOOLS.lock().unwrap_or_else(PoisonError::into_inner) = Some(tools);
+        return build_with("failing", Set::Notes, Some(tools), |_| {});
     }
-    let app = build("failing", Set::Notes, |_| {});
-    *TOOLS.lock().unwrap_or_else(PoisonError::into_inner) = None;
-    app
+    build("failing", Set::Notes, |_| {})
 }
 
 fn failing_restore_dir() -> std::path::PathBuf {
@@ -990,7 +993,6 @@ async fn r8_2_no_command_drops_or_reads_the_other_servers_database(app: Applicat
 /// goes on, never looks at the row again, and reports a ready tenant. The tenant is then
 /// refused: its database carries an identity its row no longer holds.
 #[laravel::test(app = pool_app)]
-#[ignore = "R8-3: fails on PostgreSQL and SQLite: a claim racing a deprovision reports a ready tenant that is refused"]
 async fn r8_3_a_claim_that_reports_success_leaves_a_tenant_that_is_served(app: Application) {
     let test = "r8_3";
     if driver() == TestDriver::MySql {

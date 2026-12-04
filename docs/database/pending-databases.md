@@ -71,7 +71,7 @@ A failure at any step drops the database and the row.
 
 ## Claiming one
 
-`Tenants::provision_from_pending` is for a **new** tenant: one with no database identity stored. A tenant with an identity stored is refused; use `Tenants::resume_provisioning` for one whose provisioning stopped part-way. Under the tenant's lock (`roles:{key}` in the central lock table):
+`Tenants::provision_from_pending` is for a **new** tenant: one with no database identity stored. A tenant with an identity stored is refused; use `Tenants::resume_provisioning` for one whose provisioning stopped part-way. Under the tenant's claim lock (`claim:{key}` in the central lock table, and with a role per tenant its `roles:{key}` lock as well):
 
 1. If the tenant's database already exists, it fails with `DatabaseExists`. **An existing database is never adopted**, and nothing falls back.
 2. It takes the oldest `available` row with one conditional update to `claiming`, so two claims never take the same one.
@@ -79,8 +79,9 @@ A failure at any step drops the database and the row.
 4. A new identity is stored on the tenant's row before the database is the tenant's.
 5. **Spoiled:** under its migration lock, its marker must still say `pending`, with exactly the identity its row recorded, compared byte for byte. It then says `provisioning` with the tenant's identity. Otherwise it's spoiled: dropped with a warning and a `PendingDatabaseDiscarded` event, and the next one is tried.
 6. It's renamed to `{database_prefix}{key}`. If a database with that name appeared meanwhile, the claim fails with `DatabaseExists`, the stored identity is removed again, and the pending database is dropped.
-7. With a role per tenant, the tenant's roles are created inside the tenant's lock. The step ends by logging in with the stored credential.
-8. Provisioning then continues as `Tenants::resume_provisioning` would: migrations added since the database was built, the grant run (with its checks again), and `ready`.
+7. The tenant's row is read again. If it no longer stores the identity the claim stored (something that doesn't take the claim lock changed it, such as the application's own code), the database is dropped and the claim fails with `IdentityConflict`: it never reports a tenant whose identity is gone.
+8. With a role per tenant, the tenant's roles are created inside the tenant's lock. The step ends by logging in with the stored credential.
+9. Provisioning then continues as `Tenants::resume_provisioning` would: migrations added since the database was built, the grant run (with its checks again), and `ready`.
 
 **An empty pool falls back** to ordinary provisioning, and the report has `from_pool: false`. So does a pool whose every candidate was stale or spoiled. With the pool off (`pending_pool_size = 0`), `provision_from_pending` is `provision`.
 
@@ -98,10 +99,12 @@ Listen for it to alert on spoiled databases: a pending database whose marker cha
 
 | Central database | The pool's lock | A claim's lock |
 |---|---|---|
-| PostgreSQL, MySQL | the row `pending:pool` of `tenant_database_user_locks` | the tenant's row, `roles:{key}` |
+| PostgreSQL, MySQL | the row `pending:pool` of `tenant_database_user_locks` | the tenant's row, `claim:{key}` |
 | SQLite | a lock file, `{pending_database_prefix}pool-lock`, in `sqlite_directory` | one lock file for every claim, `{pending_database_prefix}claims-lock` |
 
 On a SQLite central database the lock table can't be locked by row, so claims there are serialised through one file.
+
+**A deprovision waits for a claim.** While the pool is on (`pending_pool_size` above `0`), `Tenants::deprovision`, `tenants:drop-database`, scheduled deletion and `tenants:migrate-fresh` take the tenant's claim lock before they read its row, and hold it until the database is dropped. A claim and a deprovision of one tenant therefore never interleave: one runs wholly before the other. A deprovision that can't take the lock within `migration_lock_timeout` fails having changed nothing, and can be run again.
 
 ## Checking and clearing
 

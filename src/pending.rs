@@ -82,7 +82,7 @@ use crate::config::with_config;
 use crate::database::{AnyDatabaseManager, TenantDatabaseManager as _};
 use crate::migrations::TenantMigrations;
 use crate::provisioning::{Existing, IfReady, ProvisionReport, Readiness, Steps};
-use crate::{Mode, StoredIdentity, TenancyConfig, TenancyError, TenantEntry, Tenants};
+use crate::{Mode, StoredIdentity, TenancyConfig, TenancyError, TenantEntry, TenantKey, Tenants};
 
 /// The central table.
 pub(crate) const TABLE: &str = "tenant_pending_databases";
@@ -339,7 +339,32 @@ impl PoolLock {
     }
 }
 
-/// Take the lock `name` (`pending:pool`, or `roles:{key}` for a claim), waiting at most
+/// The lock a deprovision of a tenant holds while the pending pool is in use: a claim of the
+/// same key holds it from before it stores the identity until the database has its name, so a
+/// deprovision runs wholly before or wholly after a claim.
+pub(crate) struct ClaimGuard(PoolLock);
+
+impl ClaimGuard {
+    /// Take `key`'s claim lock, when the pending pool is in use (`None` when it isn't: there's
+    /// no claim to wait for).
+    pub(crate) async fn take(
+        config: &TenancyConfig,
+        key: &TenantKey,
+    ) -> laravel::Result<Option<Self>> {
+        if config.pending_pool_size == 0 || check_settings(config).is_err() {
+            return Ok(None);
+        }
+        Ok(Some(Self(
+            lock(config, crate::tenant_lock::claim(key), "claims").await?,
+        )))
+    }
+
+    pub(crate) async fn release(self) {
+        self.0.release().await;
+    }
+}
+
+/// Take the lock `name` (`pending:pool`, or `claim:{key}` for a claim), waiting at most
 /// [`migration_lock_timeout`](TenancyConfig::migration_lock_timeout). On a SQLite central
 /// database, `file` names the lock file instead (`pool` or `claims`).
 async fn lock(config: &TenancyConfig, name: String, file: &str) -> laravel::Result<PoolLock> {
@@ -693,13 +718,25 @@ pub(crate) async fn provision(
         return Err(exists());
     }
     let roles = crate::postgres_roles::enabled(&config);
+    // A deprovision of the key holds this lock from before it reads the row until the database
+    // is dropped (`ClaimGuard`): the claim and it never interleave.
+    let guard = lock(&config, crate::tenant_lock::claim(&key), "claims").await?;
     let held = if roles {
-        PoolLock::Central(Box::pin(crate::postgres_roles::claim_lock(&key)).await?)
+        match Box::pin(crate::postgres_roles::claim_lock(&key)).await {
+            Ok(held) => Some(held),
+            Err(error) => {
+                guard.release().await;
+                return Err(error);
+            }
+        }
     } else {
-        lock(&config, crate::tenant_lock::roles(&key), "claims").await?
+        None
     };
     let claimed = Box::pin(claim(&manager, tenant, tenants, &target, roles)).await;
-    held.release().await;
+    if let Some(held) = held {
+        held.release().await;
+    }
+    guard.release().await;
     match claimed? {
         Some(identity) => {
             let continuing = if tenant.database_identity().is_tracked() {
@@ -728,6 +765,25 @@ pub(crate) async fn provision(
     }
 }
 
+/// After a claim's rename, the tenant's row is read again: a change to it that didn't take the
+/// claim lock (the application's own code, say) must never leave a tenant whose database
+/// carries an identity nothing stores. The database is the claim's own, and is dropped.
+async fn still_held(
+    manager: &AnyDatabaseManager,
+    tenants: &Tenants,
+    key: &TenantKey,
+    target: &str,
+    row: &str,
+    identity: &str,
+) -> laravel::Result<()> {
+    let held = tenants.verify_identity(key, Some(identity)).await;
+    if held.is_err() {
+        let _ = manager.drop(target).await;
+        let _ = delete_row(row).await;
+    }
+    held
+}
+
 /// Ordinary provisioning, reported as not from the pool.
 async fn fall_back(tenant: &TenantEntry, tenants: &Tenants) -> laravel::Result<ProvisionReport> {
     let mut report = tenants.provision_entry(tenant).await?;
@@ -737,6 +793,10 @@ async fn fall_back(tenant: &TenantEntry, tenants: &Tenants) -> laravel::Result<P
 
 /// Under the tenant's lock: claim a pending database for `tenant` and rename it to `target`.
 /// Returns the identity its marker now carries, or `None` when no candidate was left.
+#[expect(
+    clippy::too_many_lines,
+    reason = "a claim's steps, each undoing the ones before it on failure, read best in order"
+)]
 async fn claim(
     manager: &AnyDatabaseManager,
     tenant: &TenantEntry,
@@ -841,6 +901,12 @@ async fn claim(
                 .await;
                 continue;
             }
+        }
+        if tracked {
+            Box::pin(still_held(
+                manager, tenants, key, target, &row.name, &identity,
+            ))
+            .await?;
         }
         delete_row(&row.name).await?;
         if roles {

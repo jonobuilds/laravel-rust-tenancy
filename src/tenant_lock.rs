@@ -29,6 +29,12 @@ pub(crate) fn roles(key: &TenantKey) -> String {
     format!("roles:{key}")
 }
 
+/// The lock a claim from the pending pool and a deprovision of `key` both hold, so the two
+/// never interleave.
+pub(crate) fn claim(key: &TenantKey) -> String {
+    format!("claim:{key}")
+}
+
 /// The lock around migrating `database`, where it's a central row.
 pub(crate) fn migrate(database: &str) -> String {
     format!("migrate:{database}")
