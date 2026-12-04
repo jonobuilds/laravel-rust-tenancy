@@ -5,19 +5,20 @@
 ```toml
 # laravel-rust 0.2
 laravel = { package = "laravel-rust", version = "=0.2.0", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.2.0-beta.1"
+laravel-rust-tenancy = "0.2.0-beta.2"
 
 # laravel-rust 0.1 (no further releases)
 laravel = { package = "laravel-rust", version = "=0.1.6", default-features = false, features = ["database-postgres"] }
 laravel-rust-tenancy = "0.1.0-beta.10"
 ```
 
-Cargo reads `"0.2.0-beta.1"` as `^0.2.0-beta.1`: later 0.2 releases, never 0.3. `"0.1.0-beta.10"` never resolves to a 0.2 release. Each package release still pins one exact framework version, so keep the two lines together.
+Cargo reads `"0.2.0-beta.2"` as `^0.2.0-beta.2`: later 0.2 releases, never 0.3. `"0.1.0-beta.10"` never resolves to a 0.2 release. Each package release still pins one exact framework version, so keep the two lines together.
 
 Each release of `laravel-rust-tenancy` supports exactly one `laravel-rust` version, and pins it with `=`. The package relies on a few hidden framework APIs and on framework behaviour that can change in a patch release while Laravel Rust is in beta, so a version it hasn't been checked against isn't allowed to build.
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.2.0-beta.2 | 0.2.0 |
 | 0.2.0-beta.1 | 0.2.0 |
 | 0.1.0-beta.10 | 0.1.6 (last release for 0.1) |
 | 0.1.0-beta.9 | 0.1.5 |

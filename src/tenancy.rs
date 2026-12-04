@@ -14,6 +14,18 @@
 //! [`current_key`], [`require_key`] or [`current`]. Queued jobs carry their tenant in their own
 //! data, not in this value.
 //!
+//! # The `tenant` span
+//!
+//! Every tenant scope also runs in a `tracing` span named `tenant`, with the key in its `tenant`
+//! field (target `laravel_rust_tenancy`, level `ERROR`, so a filter that keeps errors keeps it).
+//! Unlike the context value, a span belongs to the work it wraps, so it stays right while several
+//! tenants run at once: log lines, the errors Laravel reports at a handler's boundary, and
+//! exported traces from a tenant's work carry its key. [`spawn`] and [`stream`] keep it.
+//! [`central`] work inside a tenant scope keeps it too: it's done on that tenant's behalf. Errors
+//! reported outside the scope, such as a middleware refusing to resolve a tenant, have none. A
+//! reporter registered with `report_all` can also call [`current_key`]: reporters run in the
+//! task that reports.
+//!
 //! # Spawned tasks
 //!
 //! Raw `tokio::spawn` **and** `laravel::task::spawn` start a task without the tenant scope.
@@ -214,6 +226,7 @@ pub(crate) async fn run_as<T: Tenant, F: Future>(
     future: F,
 ) -> laravel::Result<F::Output> {
     let key = TenantKey::parse(tenant.tenant_key())?;
+    let span = tenant_span(&key);
     let connection = match Context::current() {
         Some(_) => tenant_connection(tenant, &key, purpose).await?,
         None => None,
@@ -230,12 +243,22 @@ pub(crate) async fn run_as<T: Tenant, F: Future>(
         lease,
         writes: std::sync::Mutex::default(),
     }));
-    let scoped = SCOPE.scope(scope, future);
+    let scoped = tracing::Instrument::instrument(SCOPE.scope(scope, future), span);
 
     Ok(match name {
         Some(name) => laravel::db::using_connection(name, scoped).await,
         None => scoped.await,
     })
+}
+
+/// The span every tenant scope runs in: `tenant` with the key as its `tenant` field, so log
+/// lines, reported errors and exported traces from the tenant's work carry the key, even while
+/// several tenants run at once in one task.
+///
+/// It's an `ERROR`-level span so that a filter that lets errors through keeps it: an error
+/// logged inside the scope is never left without its tenant.
+fn tenant_span(key: &TenantKey) -> tracing::Span {
+    tracing::error_span!(target: "laravel_rust_tenancy", "tenant", tenant = key.as_str())
 }
 
 /// In database-per-tenant mode, register the tenant's connection and lease it.
@@ -541,6 +564,7 @@ pub fn stream<S: laravel::stream::Stream>(stream: S) -> TenantStream<S> {
         inner: Box::pin(stream),
         scope: SCOPE.try_with(Clone::clone).ok(),
         context: Context::current(),
+        span: tracing::Span::current(),
     }
 }
 
@@ -550,6 +574,8 @@ pub struct TenantStream<S> {
     inner: std::pin::Pin<Box<S>>,
     scope: Option<Scope>,
     context: Option<Context>,
+    /// The span the stream was created in: a tenant's, inside a tenant scope.
+    span: tracing::Span,
 }
 
 impl<S> std::fmt::Debug for TenantStream<S> {
@@ -566,6 +592,7 @@ impl<S: laravel::stream::Stream> laravel::stream::Stream for TenantStream<S> {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<S::Item>> {
         let this = self.get_mut();
+        let _entered = this.span.enter();
         let inner = &mut this.inner;
         let next = std::future::poll_fn(|cx| inner.as_mut().poll_next(cx));
 

@@ -53,11 +53,14 @@ pub mod database;
     any(feature = "postgres", feature = "mysql", feature = "sqlite")
 ))]
 pub mod default_tenant;
+pub mod deletion;
 mod directory;
 mod driver;
 mod error;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
+pub mod handoff;
 pub mod impersonation;
+pub mod install;
 pub mod jobs;
 mod key;
 pub mod maintenance;
@@ -73,6 +76,7 @@ mod provider;
 pub mod provisioning;
 pub mod resolvers;
 pub mod seeders;
+pub mod settings;
 pub mod signed;
 mod single_guard;
 mod sql;

@@ -80,6 +80,16 @@ curl http://acme.localhost:8000/export
 curl http://acme.localhost:8000/share      # a link only acme can open (needs APP_KEY)
 ```
 
+Each team keeps its own settings in the package's central `tenant_settings` table. Set acme's, and globex still shows the configured `APP_NAME`:
+
+```bash
+curl -X POST -H 'content-type: application/json' -d '{"app_name":"Acme Portal","mail_from":"hello@acme.test"}' http://acme.localhost:8000/settings
+```
+
+```bash
+curl http://globex.localhost:8000/settings
+```
+
 Acme sees only its own projects, and each team counts its own visits under the same cache key. `/export` writes the team's projects to `storage/app/private/tenants/acme/exports/projects.csv`, inside its own directory. `http://umbrella.localhost:8000/projects` (no such team), `http://localhost:8000/projects` (a tenant route on the central domain) and `http://acme.localhost:8000/` (a central route on a tenant's domain) are all 404s. Browsers and curl send `*.localhost` to your machine without any `/etc/hosts` entries.
 
 Sign a new team up. One call creates its row in the central database and provisions its own database (`example_tenant_initech`), migrated and ready:
@@ -89,9 +99,21 @@ curl -X POST -H 'content-type: application/json' -d '{"slug":"initech","name":"I
 curl http://initech.localhost:8000/projects
 ```
 
+Close a team's account with a grace period. Until it's due, the team is served as before and the deletion can be cancelled; after that, `tenants:delete-due`, which the scheduler runs every hour (`cargo run -- schedule:work`), drops its database and deletes its row and settings (`src/app.rs` registers what it deletes):
+
+```bash
+cargo run -- tenants:schedule-deletion --tenant=initech --days=30
+```
+
+```bash
+cargo run -- tenants:cancel-deletion --tenant=initech
+```
+
+`--days=0` makes it due at once; `cargo run -- tenants:delete-due` deletes it then.
+
 A team whose row exists but whose database isn't provisioned yet gets `503`, never another team's data. Busy applications dispatch the package's `ProvisionTenant` job from the signup route instead, and answer straight away.
 
-Other commands to try: `cargo run -- tenants:seed` (adds a welcome project to every team), `cargo run -- tenants:migrate-fresh --tenant=acme --force --seed` (local only: drops and rebuilds acme's database), `cargo run -- tenants:down --tenant=acme` (then `/projects` on acme answers `503` while globex carries on, until `tenants:up --tenant=acme`), `cargo run -- tenants:run projects:count` (the example's own command, run as each team in turn: see `src/commands.rs`), `cargo run -- schedule:list` (shows the daily `tenants:run projects:count` task the example schedules), `cargo run -- projects:report` (a central command that counts every team's projects, four teams at once, with `Tenants::run_each_concurrent`), `cargo run -- tenants:backup --to=backups/today` (a backup of each team's database with its encrypted manifest, using `pg_dump` from PostgreSQL 18 on your `PATH`; then `tenants:down --tenant=acme`, `tenants:restore --tenant=acme --from=backups/today/acme.pgdump --force`, and `tenants:up --tenant=acme` put acme back as it was), `cargo run -- tenants:list`, `cargo run -- tenants:migrate:status`, `cargo run -- tenants:doctor`, and `cargo run -- tenants:drop-database --tenant=acme --force`.
+Other commands to try: `cargo run -- tenants:seed` (adds a welcome project to every team), `cargo run -- tenants:migrate-fresh --tenant=acme --force --seed` (local only: drops and rebuilds acme's database), `cargo run -- tenants:down --tenant=acme` (then `/projects` on acme answers `503` while globex carries on, until `tenants:up --tenant=acme`), `cargo run -- tenants:run projects:count` (the example's own command, run as each team in turn: see `src/commands.rs`), `cargo run -- schedule:list` (shows the daily `tenants:run projects:count` task the example schedules), `cargo run -- projects:report` (a central command that counts every team's projects, four teams at once, with `Tenants::run_each_concurrent`), `cargo run -- tenants:backup --to=backups/today` (a backup of each team's database with its encrypted manifest, using `pg_dump` from PostgreSQL 18 on your `PATH`; then `tenants:down --tenant=acme`, `tenants:restore --tenant=acme --from=backups/today/acme.pgdump --force`, and `tenants:up --tenant=acme` put acme back as it was), `cargo run -- tenants:list` (`--json` for scripts), `cargo run -- tenants:usage --disk=local` (each team's database size, and its files once it has an `/export`), `cargo run -- tenants:migrate:status`, `cargo run -- tenants:doctor`, and `cargo run -- tenants:drop-database --tenant=acme --force`.
 
 ## Behind Laravel Herd
 

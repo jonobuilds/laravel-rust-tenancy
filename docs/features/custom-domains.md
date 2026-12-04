@@ -48,6 +48,37 @@ There's no foreign key from `tenants.primary_domain` to `tenant_domains`. One wo
 
 **Run `migrate` when you upgrade**: `default_tenant::migrations()` adds the `primary_domain` column, and `TenantRecord` reads it. Until it exists, finding a tenant fails.
 
+### Redirecting to the primary domain
+
+To serve every page of a tenant from one host, add `RedirectToPrimaryDomain` among the tenant routes, after `InitializeTenancy`, naming your tenant type:
+
+```rust
+use laravel::routing::Router;
+use laravel_rust_tenancy::default_tenant::{TenantRecord, TenantRecords};
+use laravel_rust_tenancy::middleware::{InitializeTenancy, RedirectToPrimaryDomain};
+use laravel_rust_tenancy::resolvers::SubdomainResolver;
+
+fn routes(route: &mut Router) {
+    route
+        .middleware(InitializeTenancy::new(SubdomainResolver::new(), TenantRecords))
+        .middleware(RedirectToPrimaryDomain::<TenantRecord>::new().except("/.well-known/"))
+        .group(|route| {
+            route.get("/dashboard", || async { "Dashboard" });
+        });
+}
+```
+
+| Request | What happens |
+|---|---|
+| `GET` or `HEAD` on another of the tenant's hosts, or its subdomain | Redirected to the same path and query on the primary domain: `302 Found`, or `301 Moved Permanently` after `.permanent()` |
+| Already on the primary domain (any case, trailing dot or port) | Served |
+| Any other method (`POST`, `PUT`, `PATCH`, `DELETE`) | Served where it is, so a form's body is never lost to a redirect |
+| A path starting with an `.except(prefix)` | Served where it is, such as `/.well-known/` for certificate challenges on every domain |
+| A tenant without a primary domain | Served where it is |
+| A primary domain the package refuses (a central domain, another tenant's subdomain, not a host name) | Served on the host that resolved the tenant, with a warning logged: a primary domain that can't be used never redirects anywhere else |
+
+The target is built by [`urls::origin`](/features/tenant-urls), the same scheme and port as every tenant URL. Browsers keep a `301` even after the primary domain changes, so use `.permanent()` only for a domain that won't. Outside a tenant scope the middleware fails with `NoTenant`, and with a tenant of another type with `WrongTenantType` (both `500`): it never serves or redirects a request it can't place. It works the same in both modes and on every driver, as it reads only the tenant.
+
 ## Behind a proxy
 
 Every resolver and central-domain check (`SubdomainResolver`, `DomainResolver`, `PreventAccessFromCentralDomains`, `EnsureCentral`) reads the host the same way, through `resolvers::request_host`. Use it in your own resolvers too.

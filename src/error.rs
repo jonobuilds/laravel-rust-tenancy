@@ -659,6 +659,27 @@ pub enum TenancyError {
         scope: String,
     },
 
+    /// A scheduled-deletion function ([`deletion`](crate::deletion)) was called inside a tenant
+    /// scope. Deletions are scheduled, cancelled and carried out from central code only, so
+    /// tenant code can't delete another tenant, or itself. Renders as `500`: it's a mistake in the
+    /// application.
+    #[error(
+        "scheduled deletion runs from central code only; this call ran inside tenant `{scope}`'s scope"
+    )]
+    DeletionInTenantScope {
+        /// The tenant whose scope the call ran in.
+        scope: String,
+    },
+
+    /// A run of `tenants:delete-due` has claimed this tenant's deletion, so it can no longer be
+    /// cancelled or rescheduled. A claim that doesn't finish is tried again after
+    /// [`CLAIM_TIMEOUT`](crate::deletion::CLAIM_TIMEOUT).
+    #[error("tenant `{key}` is being deleted; its deletion can't be cancelled or rescheduled now")]
+    DeletionInProgress {
+        /// The tenant's key.
+        key: String,
+    },
+
     /// A synced resource has no central row with this global id, so there's nothing to copy.
     #[error("synced resource `{resource}` has no central row `{global_id}`")]
     SyncedResourceNotFound {
@@ -666,6 +687,15 @@ pub enum TenancyError {
         resource: String,
         /// The global id looked for.
         global_id: String,
+    },
+
+    /// A tenant setting's name or value was refused: see [`settings`](crate::settings).
+    #[error("tenant setting `{name}` refused: {reason}")]
+    InvalidSetting {
+        /// The setting's name.
+        name: String,
+        /// Why.
+        reason: &'static str,
     },
 
     /// The tenant directory doesn't know this tenant.
@@ -735,9 +765,12 @@ impl TenancyError {
             Self::TenantNotReady { .. } | Self::TenantInMaintenance { .. } => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
-            Self::DatabaseExists { .. } | Self::AlreadyProvisioned { .. } => StatusCode::CONFLICT,
+            Self::DatabaseExists { .. }
+            | Self::AlreadyProvisioned { .. }
+            | Self::DeletionInProgress { .. } => StatusCode::CONFLICT,
             Self::DomainNotAllowed { .. }
             | Self::DomainNotAttached { .. }
+            | Self::InvalidSetting { .. }
             | Self::InvalidRedirectPath { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             Self::AmbiguousHost { .. } | Self::AmbiguousTenantParameter { .. } => {
                 StatusCode::BAD_REQUEST
@@ -787,6 +820,7 @@ impl TenancyError {
             | Self::FinderReturnedOtherTenant { .. }
             | Self::ImpersonationInTenantScope { .. }
             | Self::SyncInTenantScope { .. }
+            | Self::DeletionInTenantScope { .. }
             | Self::NotPostgres { .. }
             | Self::WrongDriver { .. }
             | Self::MixedDrivers { .. }

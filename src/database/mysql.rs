@@ -103,6 +103,27 @@ impl MySqlDatabaseManager {
         self.prefix.as_deref()
     }
 
+    /// The bytes `database`'s tables and indexes take, as `information_schema.TABLES` estimates
+    /// them, or `None` when it doesn't exist. The server caches the estimate for
+    /// `information_schema_stats_expiry` seconds (a day by default).
+    pub(crate) async fn size(&self, database: &str) -> laravel::Result<Option<u64>> {
+        if !self.exists(database).await? {
+            return Ok(None);
+        }
+        let size = self
+            .admin
+            .query(
+                "SELECT CAST(COALESCE(SUM(DATA_LENGTH + INDEX_LENGTH), 0) AS SIGNED) \
+                 FROM information_schema.TABLES WHERE TABLE_SCHEMA = ?",
+            )
+            .bind(database)
+            .scalar::<i64>()
+            .await?;
+        Ok(Some(
+            size.map_or(0, |size| u64::try_from(size).unwrap_or(0)),
+        ))
+    }
+
     /// Every database the central user can see whose name starts with the prefix (compared
     /// without regard to case, as MySQL may store names), in name order. Empty when the manager
     /// has no prefix.

@@ -1,0 +1,96 @@
+# Scheduled deletion
+
+::: danger Experimental
+Scheduled deletion is experimental. It drops tenant databases and accounts unattended, from the scheduler, and has not had an independent review. Its API may change in a later beta.
+:::
+
+Delete a tenant after a grace period, so an account that's closed can still be restored for a while. The `deletion` module records when each tenant becomes due, in one central table, and `tenants:delete-due`, run from the scheduler, deletes the due tenants. It works on PostgreSQL, MySQL and SQLite, in both modes.
+
+## Set up
+
+Register the migration and run `migrate`. It creates the central `tenant_deletions` table:
+
+```rust
+laravel::Application::configure()
+    .with_migrations(laravel_rust_tenancy::deletion::migrations());
+```
+
+```bash
+cargo run -- migrate
+```
+
+Register what deleting a tenant means for your application, and run the sweep every hour:
+
+```rust
+use laravel_rust_tenancy::TenantKey;
+use laravel_rust_tenancy::deletion::TenantDeletions;
+use laravel_rust_tenancy::settings::TenantSetting;
+
+// In `with_services`:
+app.instance(TenantDeletions::new(|key: TenantKey| async move {
+    TenantSetting::query()
+        .filter(TenantSetting::tenant_key.eq(key.to_string()))
+        .delete()
+        .await?;
+    Team::query()
+        .filter(Team::slug.eq(key.to_string()))
+        .delete()
+        .await?;
+    Ok(())
+}));
+
+// In `with_schedule`:
+schedule
+    .command("tenants:delete-due")
+    .hourly()
+    .on_one_runner();
+```
+
+The handler runs centrally, outside any tenant scope. **It may run more than once for one tenant**: a deletion that fails part-way is tried again from the start, so deleting what's already gone must succeed. Delete everything your application keeps for the tenant centrally: its row, in single-database mode its rows in shared tables, its [settings](/features/settings), its [synced copies' records](/features/resource-syncing) (`syncing::forget_tenant`), its files.
+
+## Schedule and cancel
+
+```rust
+use std::time::Duration;
+use laravel_rust_tenancy::deletion;
+
+// Central code, such as the handler of a "close my account" form on the central domain:
+let scheduled = deletion::schedule(&tenants, "acme", Duration::from_hours(30 * 24)).await?;
+// scheduled.delete_after: when it becomes due.
+
+deletion::cancel("acme").await?;            // true if one was scheduled
+deletion::scheduled("acme").await?;         // Option<ScheduledDeletion>
+deletion::all().await?;                     // every scheduled deletion, soonest first
+```
+
+Or from the command line:
+
+```bash
+cargo run -- tenants:schedule-deletion --tenant=acme --days=30
+cargo run -- tenants:cancel-deletion --tenant=acme
+cargo run -- tenants:delete-due --dry-run
+```
+
+- **Until it's due, nothing changes.** The tenant is served, and its data is there to export.
+- **Scheduling again moves the time**, sooner or later. A grace of zero (`--days=0`, the default) makes it due at once.
+- **Only a tenant the directory knows can be scheduled** (`NoSuchTenant` otherwise).
+- **Every function refuses to run inside a tenant scope** (`DeletionInTenantScope`, `500`): tenant code can't schedule, cancel or carry out another tenant's deletion, or its own. A tenant route that lets a team close its own account schedules it with `tenancy::central(..)`, after checking the user may.
+
+## What `tenants:delete-due` does
+
+For each tenant whose time has passed, one at a time:
+
+1. **Claims the deletion.** A compare-and-set on its row, so two runs at once never delete one tenant twice. From here it can't be cancelled or rescheduled (`DeletionInProgress`, `409`).
+2. **In database-per-tenant mode, deprovisions the tenant**, as `Tenants::deprovision` does: its stored identity is cleared, so every process refuses it from its next request, and its database is dropped. With [a role per tenant](/database/postgresql#a-postgresql-role-per-tenant) or [per-tenant MySQL users](/database/mysql), its accounts go too; if one can't be dropped, the step fails and is retried, before your handler deletes the row. Disks in [`delete_storage_on_deprovision`](/features/storage) lose the tenant's directory. Single-database mode has no database to drop.
+3. **Calls your handler**, to delete the tenant's row and the rest.
+4. **Forgets the deletion.**
+
+A step that fails leaves the deletion claimed. The run reports it and exits with `1`, so `schedule:run` reports the task as failed, and the next run after `deletion::CLAIM_TIMEOUT` (15 minutes) tries it again from step 1. A deletion cancelled, rescheduled or claimed by another run after this one read it is left alone.
+
+## Limits
+
+- **A tenant is served until the sweep deletes it**, even after its time has passed, for up to the sweep's interval. Check `deletion::scheduled` in your own middleware if a closed account must stop sooner.
+- **A tenant whose row is deleted before the sweep keeps its database** in database-per-tenant mode: the sweep can't find its connection without the row, so it calls your handler and forgets the deletion. `tenants:doctor` lists the database as an orphan; `tenants:drop-database --orphan` drops it. Delete tenants through the sweep.
+- **Files and anything outside the database** are deleted only if your handler deletes them, or, in database-per-tenant mode, if the disk is in [`delete_storage_on_deprovision`](/features/storage).
+
+Tested on PostgreSQL, MySQL and SQLite, in both modes: the grace period, cancelling and rescheduling, the refusal inside a tenant scope, a failing handler retried after the claim timeout, and two runs at once deleting each tenant exactly once. With per-tenant MySQL users and with a PostgreSQL role per tenant, a tenant whose account can't be dropped: its deletion stays claimed, every run reports it and exits `1`, and the handler is called only on the retry that drops the account.

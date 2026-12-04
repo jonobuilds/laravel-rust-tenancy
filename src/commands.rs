@@ -7,7 +7,8 @@
 //!
 //! | Command | What it does |
 //! |---|---|
-//! | `tenants:list` | Each tenant's key, connection, database and whether the database exists |
+//! | `tenants:list [--json]` | Each tenant's key, connection, database and whether the database exists |
+//! | `tenants:usage [--disk=NAME]... [--json]` | Each tenant's database size and its files on the disks named |
 //! | `tenants:migrate [--tenant=KEY]` | Run the [`TenantMigrations`] service's pending migrations |
 //! | `tenants:migrate:status [--tenant=KEY]` | Each tenant migration's batch, or `Pending` |
 //! | `tenants:mark-ready [--tenant=KEY]` | Mark fully migrated databases ready (for upgrades from beta.1 and beta.2) |
@@ -33,7 +34,7 @@ use laravel::container::Inject;
 use crate::config::with_config;
 use crate::database::{AnyDatabaseManager, TenantDatabaseManager};
 use crate::migrations::{MigrationStatus, TenantMigrations};
-use crate::{TenancyError, TenantEntry, TenantKey, Tenants};
+use crate::{Mode, TenancyError, TenantEntry, TenantKey, Tenants};
 
 /// The options every command that walks tenants shares.
 #[derive(Debug, clap::Args)]
@@ -158,43 +159,247 @@ async fn tenant_migrations() -> laravel::Result<Arc<TenantMigrations>> {
 }
 
 /// List tenants with their connection and database.
+///
+/// With `--json`, prints one JSON array on standard output and nothing else there: an object per
+/// tenant with `key`, `connection`, `database` and `database_exists`. In single-database mode a
+/// tenant has no database of its own, so both are `null` (and the table leaves them out).
 #[derive(Debug, clap::Parser)]
 #[command(name = "tenants:list")]
 pub struct ListTenants {
     #[command(flatten)]
     selection: Selection,
+    /// Print a JSON array instead of a table, for scripts.
+    #[arg(long)]
+    json: bool,
+}
+
+/// One tenant in `tenants:list --json`.
+#[derive(Debug, serde::Serialize)]
+struct ListedTenant {
+    key: String,
+    connection: String,
+    database: Option<String>,
+    database_exists: Option<bool>,
 }
 
 #[command]
 impl ListTenants {
     async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
-        let manager = AnyDatabaseManager::from_config()?;
+        let per_tenant = with_config(|config| config.mode)? == Mode::Database;
+        let manager = if per_tenant {
+            Some(AnyDatabaseManager::from_config()?)
+        } else {
+            None
+        };
         let mut targets = Targets::new(&tenants, &self.selection)?;
-        let mut rows = Vec::new();
+        let mut listed = Vec::new();
         while let Some(chunk) = targets.next_chunk().await? {
             for tenant in chunk {
-                let database = database_name(tenant.key())?;
-                let exists = if manager.exists(&database).await? {
-                    "yes"
-                } else {
-                    "no"
+                let (database, database_exists) = match &manager {
+                    Some(manager) => {
+                        let database = database_name(tenant.key())?;
+                        let exists = manager.exists(&database).await?;
+                        (Some(database), Some(exists))
+                    }
+                    None => (None, None),
                 };
-                rows.push([
-                    tenant.key().to_string(),
-                    tenant.connection_name().to_owned(),
+                listed.push(ListedTenant {
+                    key: tenant.key().to_string(),
+                    connection: tenant.connection_name().to_owned(),
                     database,
-                    exists.to_owned(),
-                ]);
+                    database_exists,
+                });
             }
         }
 
-        if rows.is_empty() {
+        if self.json {
+            console.line(serde_json::to_string(&listed)?);
+        } else if listed.is_empty() {
             console.info("No tenants.");
+        } else if per_tenant {
+            console.table(
+                ["Tenant", "Connection", "Database", "Exists"],
+                listed.into_iter().map(|tenant| {
+                    [
+                        tenant.key,
+                        tenant.connection,
+                        tenant.database.unwrap_or_default(),
+                        if tenant.database_exists == Some(true) {
+                            "yes"
+                        } else {
+                            "no"
+                        }
+                        .to_owned(),
+                    ]
+                }),
+            );
         } else {
-            console.table(["Tenant", "Connection", "Database", "Exists"], rows);
+            console.table(
+                ["Tenant", "Connection"],
+                listed
+                    .into_iter()
+                    .map(|tenant| [tenant.key, tenant.connection]),
+            );
         }
         Ok(0)
     }
+}
+
+/// Each tenant's database size and, for the disks named, its files.
+///
+/// With `--json`, prints one JSON array on standard output and nothing else there: an object per
+/// tenant with `key`, `database`, `database_bytes`, `storage` (per disk named, `files` and
+/// `bytes`) and `error`. A tenant that fails is reported and the rest go on; the command exits
+/// with `1` if any failed.
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:usage")]
+pub struct TenantUsage {
+    #[command(flatten)]
+    selection: Selection,
+    /// Also count the tenant's files on this disk. Repeat for more. Reads each file's size.
+    #[arg(long = "disk", value_name = "NAME")]
+    disks: Vec<String>,
+    /// Print a JSON array instead of a table, for scripts.
+    #[arg(long)]
+    json: bool,
+}
+
+/// One tenant in `tenants:usage --json`.
+#[derive(Debug, serde::Serialize)]
+struct Usage {
+    key: String,
+    database: Option<String>,
+    database_bytes: Option<u64>,
+    storage: std::collections::BTreeMap<String, DiskUsage>,
+    error: Option<String>,
+}
+
+/// A tenant's files on one disk.
+#[derive(Debug, serde::Serialize)]
+struct DiskUsage {
+    files: u64,
+    bytes: u64,
+}
+
+impl TenantUsage {
+    async fn measure(
+        &self,
+        manager: Option<&AnyDatabaseManager>,
+        key: &TenantKey,
+        usage: &mut Usage,
+    ) -> laravel::Result<()> {
+        if let Some(manager) = manager {
+            let database = database_name(key)?;
+            usage.database_bytes = manager.size(&database).await?;
+            usage.database = Some(database);
+        }
+        for disk in &self.disks {
+            let (files, bytes) = crate::storage::usage(key, disk).await?;
+            usage
+                .storage
+                .insert(disk.clone(), DiskUsage { files, bytes });
+        }
+        Ok(())
+    }
+}
+
+#[command]
+impl TenantUsage {
+    async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
+        // An unknown disk is refused before any tenant is read.
+        for disk in &self.disks {
+            laravel::storage::disk(disk)?;
+        }
+        let manager = if with_config(|config| config.mode)? == Mode::Database {
+            Some(AnyDatabaseManager::from_config()?)
+        } else {
+            None
+        };
+        let mut targets = Targets::new(&tenants, &self.selection)?;
+        let mut measured = Vec::new();
+        let mut failed = 0_usize;
+        while let Some(chunk) = targets.next_chunk().await? {
+            for tenant in chunk {
+                let mut usage = Usage {
+                    key: tenant.key().to_string(),
+                    database: None,
+                    database_bytes: None,
+                    storage: std::collections::BTreeMap::new(),
+                    error: None,
+                };
+                if let Err(error) = self
+                    .measure(manager.as_ref(), tenant.key(), &mut usage)
+                    .await
+                {
+                    console.error(format!("{}: failed: {error}", tenant.key()));
+                    usage.error = Some(error.to_string());
+                    failed += 1;
+                }
+                measured.push(usage);
+            }
+        }
+
+        if self.json {
+            console.line(serde_json::to_string(&measured)?);
+        } else if measured.is_empty() {
+            console.info("No tenants.");
+        } else {
+            let files = |usage: &Usage| {
+                if self.disks.is_empty() {
+                    return "-".to_owned();
+                }
+                self.disks
+                    .iter()
+                    .map(|disk| match usage.storage.get(disk) {
+                        Some(found) => format!(
+                            "{disk}: {} files, {}",
+                            found.files,
+                            human_bytes(found.bytes)
+                        ),
+                        None => format!("{disk}: -"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            };
+            if manager.is_some() {
+                let rows: Vec<[String; 3]> = measured
+                    .iter()
+                    .map(|usage| {
+                        let database = match (&usage.error, usage.database_bytes) {
+                            (Some(_), _) => "failed".to_owned(),
+                            (None, Some(bytes)) => human_bytes(bytes),
+                            (None, None) => "missing".to_owned(),
+                        };
+                        [usage.key.clone(), database, files(usage)]
+                    })
+                    .collect();
+                console.table(["Tenant", "Database", "Files"], rows);
+            } else {
+                let rows: Vec<[String; 2]> = measured
+                    .iter()
+                    .map(|usage| [usage.key.clone(), files(usage)])
+                    .collect();
+                console.table(["Tenant", "Files"], rows);
+            }
+        }
+        Ok(u8::from(failed > 0))
+    }
+}
+
+/// `bytes` for people: `512 B`, `1.5 KiB`, `20.0 MiB`.
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    #[expect(clippy::cast_precision_loss, reason = "one decimal place is shown")]
+    let mut size = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while size >= 1024.0 && unit < UNITS.len() - 1 {
+        size /= 1024.0;
+        unit += 1;
+    }
+    format!("{size:.1} {}", UNITS[unit])
 }
 
 /// Run pending tenant migrations, one tenant at a time.
@@ -1170,7 +1375,7 @@ impl Doctor {
             }
         }
 
-        if with_config(|config| config.mode == crate::Mode::Database)? {
+        if with_config(|config| config.mode == Mode::Database)? {
             failed |= Box::pin(report_orphans(console, self.revoke_admin_memberships)).await?;
             // A warning, not a failure, in 0.1.0-beta.6.
             #[cfg(feature = "postgres")]

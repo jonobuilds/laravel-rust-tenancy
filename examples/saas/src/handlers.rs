@@ -102,7 +102,8 @@ pub async fn create_project(Json(input): Json<NewProject>) -> laravel::Result<St
     let project = Project::create().name(input.name).await?;
     // To this team's channel only: `private-tenant.{team}.projects`.
     // The project exists either way: a broadcast that can't be published is reported, not
-    // returned as the request's error.
+    // returned as the request's error. The report is logged inside the team's `tenant` span, so
+    // it carries the team's key.
     let created = crate::events::ProjectCreated {
         project_id: project.id,
     };
@@ -113,6 +114,33 @@ pub async fn create_project(Json(input): Json<NewProject>) -> laravel::Result<St
         "created project {} ({})\n",
         project.id, project.name
     ))
+}
+
+/// `GET http://{team}.localhost:8000/settings`: this team's name for the app and its email
+/// sender, from the package's per-tenant settings, or the configured `APP_NAME` and
+/// `MAIL_FROM_ADDRESS` until the team sets its own.
+pub async fn settings() -> laravel::Result<String> {
+    let name = laravel_rust_tenancy::settings::app_name().await?;
+    let from = laravel_rust_tenancy::settings::mail_from().await?;
+    Ok(format!("app name: {name}\nmail from: {from}\n"))
+}
+
+/// The input to [`update_settings`].
+#[derive(Deserialize, laravel::validation::Validate)]
+pub struct NewSettings {
+    pub app_name: String,
+    pub mail_from: Option<String>,
+}
+
+/// `POST http://{team}.localhost:8000/settings` with `{"app_name": "…", "mail_from": "…"}`: set
+/// this team's settings. Only this team's: the scope decides whose they are. A real app would
+/// check that the user may change them.
+pub async fn update_settings(Json(input): Json<NewSettings>) -> laravel::Result<String> {
+    laravel_rust_tenancy::settings::set_app_name(&input.app_name).await?;
+    if let Some(address) = input.mail_from {
+        laravel_rust_tenancy::settings::set_mail_from(&address, None).await?;
+    }
+    settings().await
 }
 
 /// `GET http://{team}.localhost:8000/visits`: a counter in the default cache store, which is

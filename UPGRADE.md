@@ -4,6 +4,7 @@
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.2.0-beta.2 | `=0.2.0` |
 | 0.2.0-beta.1 | `=0.2.0` |
 | 0.1.0-beta.10 | `=0.1.6` (last release for 0.1) |
 | 0.1.0-beta.9 | `=0.1.5` |
@@ -15,6 +16,29 @@
 | 0.1.0-beta.3 | `=0.1.4` |
 | 0.1.0-beta.2 | `=0.1.4` |
 | 0.1.0-beta.1 | `=0.1.4` |
+
+## Upgrading to 0.2.0-beta.2
+
+It still pins `laravel-rust` `=0.2.0`:
+
+```toml
+laravel-rust-tenancy = "0.2.0-beta.2"
+```
+
+Nothing you already use needs changing except as below. What to check:
+
+- **Run `migrate` if you register the new tables.** [Tenant settings](https://jonobuilds.github.io/laravel-rust-tenancy/features/settings) store values in a central `tenant_settings` table, and [scheduled deletion](https://jonobuilds.github.io/laravel-rust-tenancy/features/scheduled-deletion) records due deletions in a central `tenant_deletions` table. Register each module's migrations, then run `migrate`:
+
+  ```rust
+  .with_migrations(laravel_rust_tenancy::settings::migrations())
+  .with_migrations(laravel_rust_tenancy::deletion::migrations())
+  ```
+
+  Login handoff adds a `purpose` column to `tenant_impersonation_tokens`, which `impersonation::migrations()` creates: **if you register those, run `migrate`** too. Existing tokens are impersonation tokens.
+- **`tenants:list` in single-database mode** no longer lists a database for each tenant (it listed a name no tenant uses, always as missing): the table has `Tenant` and `Connection` only. Database-per-tenant mode is unchanged. A script that read the old table in single-database mode should use `tenants:list --json`, where `database` and `database_exists` are `null`.
+- **New commands:** `tenants:list --json`, `tenants:usage`, and, experimental, `tenants:schedule-deletion`, `tenants:cancel-deletion` and `tenants:delete-due`. `tenancy:install` is registered only by the new `install::Installer` provider, for new applications; an application that's set up doesn't need it. See [Console commands](https://jonobuilds.github.io/laravel-rust-tenancy/reference/console-commands).
+- **New `TenancyError` variants:** `InvalidSetting` (`422`), `DeletionInTenantScope` (`500`) and `DeletionInProgress` (`409`). `TenancyError` is `#[non_exhaustive]`, so a `match` on it already has a catch-all arm; add arms if you report these differently.
+- **Experimental:** scheduled deletion and login handoff haven't had an independent review. See [Security reviews](https://jonobuilds.github.io/laravel-rust-tenancy/project/security-reviews).
 
 ## Upgrading to 0.2.0-beta.1
 

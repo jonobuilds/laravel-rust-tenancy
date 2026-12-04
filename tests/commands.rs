@@ -52,6 +52,15 @@ fn directory(mut keys: Vec<String>) -> Tenants {
     )
 }
 
+/// `tenants:list --json` with `args`: standard output must be one JSON array and nothing else.
+async fn listed(app: &Application, args: &str) -> Vec<serde_json::Value> {
+    let result = app.command(&format!("tenants:list --json {args}")).await;
+    result.assert_successful();
+    let listed: serde_json::Value = serde_json::from_str(result.output())
+        .unwrap_or_else(|error| panic!("not JSON ({error}): {:?}", result.output()));
+    listed.as_array().expect("a JSON array").clone()
+}
+
 async fn create_projects(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
     tx.query(support::q(
         "CREATE TABLE projects (id BIGSERIAL PRIMARY KEY)",
@@ -364,6 +373,26 @@ async fn tenants_migrate_continues_past_a_failing_tenant_and_exits_non_zero(app:
             list.assert_output_contains(&format!("{PREFIX}{}", team.0));
         }
 
+        // As JSON: every tenant in key order, its database there.
+        let json = listed(&app, "").await;
+        let config = laravel::config();
+        let tenancy = config.section::<laravel_rust_tenancy::TenancyConfig>();
+        let mut sorted: Vec<&Team> = teams.iter().collect();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(json.len(), sorted.len());
+        for (tenant, team) in json.iter().zip(sorted) {
+            assert_eq!(tenant["key"], team.0.as_str());
+            assert_eq!(tenant["connection"], format!("tenant_{}", team.0).as_str());
+            assert_eq!(
+                tenant["database"],
+                support::database_name(tenancy, &team.0).as_str()
+            );
+            assert_eq!(tenant["database_exists"], true);
+        }
+        let one = listed(&app, &format!("--tenant={}", good_a.0)).await;
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0]["key"], good_a.0.as_str());
+
         app.command(&format!("tenants:migrate --tenant={}", good_a.0))
             .await
             .assert_successful()
@@ -508,6 +537,62 @@ async fn drop_database_drops_one_tenant_and_is_idempotent(app: Application) {
             .await
             .assert_successful()
             .assert_output_contains("no");
+        let json = listed(&app, &format!("--tenant={key}")).await;
+        assert_eq!(json[0]["database_exists"], false);
     })
     .await;
+}
+
+// tenants:list in single-database mode: no database of a tenant's own.
+
+fn single_list_app() -> Application {
+    let keys = ["list_a", "list_b"].map(process_key).to_vec();
+    database_builder(&url_or_unreachable(), |config| {
+        config.mode = laravel_rust_tenancy::Mode::SingleDatabase;
+    })
+    .with_services(move |app| {
+        app.instance(directory(keys));
+    })
+    .create()
+}
+
+#[laravel::test(app = single_list_app)]
+async fn tenants_list_in_single_database_mode(app: Application) {
+    if database_url("tenants_list_in_single_database_mode").is_none() {
+        return;
+    }
+    let json = listed(&app, "").await;
+    assert_eq!(json.len(), 2);
+    for (tenant, label) in json.iter().zip(["list_a", "list_b"]) {
+        assert_eq!(tenant["key"], process_key(label).as_str());
+        assert!(tenant["database"].is_null(), "{tenant}");
+        assert!(tenant["database_exists"].is_null(), "{tenant}");
+    }
+    app.command("tenants:list")
+        .await
+        .assert_successful()
+        .assert_output_contains(&process_key("list_a"))
+        .assert_output_missing("Database")
+        .assert_output_missing(PREFIX);
+}
+
+fn empty_list_app() -> Application {
+    database_builder(&url_or_unreachable(), |_| {})
+        .with_services(|app| {
+            app.instance(directory(Vec::new()));
+        })
+        .create()
+}
+
+/// No tenants: an empty array, still valid JSON, and the table says so.
+#[laravel::test(app = empty_list_app)]
+async fn tenants_list_with_no_tenants(app: Application) {
+    if database_url("tenants_list_with_no_tenants").is_none() {
+        return;
+    }
+    assert_eq!(listed(&app, "").await, Vec::<serde_json::Value>::new());
+    app.command("tenants:list")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("No tenants.");
 }

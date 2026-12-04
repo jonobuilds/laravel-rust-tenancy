@@ -638,7 +638,7 @@ impl Tenants {
     /// In database-per-tenant mode each running tenant holds a connection to its own database,
     /// so `limit` is also how many tenant databases are open at once. The `tenant` log context
     /// value shows whichever scope wrote it last while tenants run at once: it's a log label
-    /// only (see [`tenancy`]).
+    /// only (see [`tenancy`]). The `tenant` tracing span is each tenant's own.
     ///
     /// # Errors
     ///

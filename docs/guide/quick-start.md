@@ -7,7 +7,7 @@ The [example app](https://github.com/jonobuilds/laravel-rust-tenancy/tree/main/e
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.2.0", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.2.0-beta.1"
+laravel-rust-tenancy = "0.2.0-beta.2"
 ```
 
 These steps use PostgreSQL. For MySQL or SQLite, swap the features as [MySQL](/database/mysql) and [SQLite](/database/sqlite) show; SQLite also needs `sqlite_directory`.
