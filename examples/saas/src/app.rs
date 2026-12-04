@@ -14,6 +14,9 @@ use crate::commands::tenant_commands;
 use crate::handlers;
 use crate::tenants::{Teams, tenant_migrations, tenant_seeders};
 
+// The central migrations in `database/migrations`, as `migrations()`.
+laravel::db::migrations!(fn migrations = "database/migrations");
+
 /// The proxies whose `X-Forwarded-*` headers the app trusts, from `TRUSTED_PROXIES`.
 #[derive(Debug, Clone, Default)]
 struct TrustedProxies(Vec<String>);
@@ -25,7 +28,7 @@ pub fn configure() -> ApplicationBuilder {
             providers.add(TenancyServiceProvider);
         })
         // Central migrations. Tenant migrations are registered with the package below.
-        .with_migrations(laravel::db::migrations!("database/migrations"))
+        .with_migrations(migrations())
         .with_config(|config, env| {
             // `postgres` is the connection DATABASE_URL defines: the central database.
             let central = config.database.default.clone();

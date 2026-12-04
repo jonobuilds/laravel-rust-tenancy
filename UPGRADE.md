@@ -4,7 +4,8 @@
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
-| 0.1.0-beta.10 | `=0.1.6` |
+| 0.2.0-beta.1 | `=0.2.0` |
+| 0.1.0-beta.10 | `=0.1.6` (last release for 0.1) |
 | 0.1.0-beta.9 | `=0.1.5` |
 | 0.1.0-beta.8 | `=0.1.5` |
 | 0.1.0-beta.7 | `=0.1.5` |
@@ -14,6 +15,27 @@
 | 0.1.0-beta.3 | `=0.1.4` |
 | 0.1.0-beta.2 | `=0.1.4` |
 | 0.1.0-beta.1 | `=0.1.4` |
+
+## Upgrading to 0.2.0-beta.1
+
+**The package's minor version follows the framework's.** `laravel-rust-tenancy` 0.2 pairs with `laravel-rust` 0.2, starting with 0.2.0-beta.1 for `laravel-rust` 0.2.0. 0.1.0-beta.10 is the last release for `laravel-rust` 0.1 (0.1.6), and stays available for applications that haven't moved. To stay on `laravel-rust` 0.1, keep `laravel-rust-tenancy = "0.1.0-beta.10"`.
+
+It pins `laravel-rust` `=0.2.0`. Move both together in your `Cargo.toml`:
+
+```toml
+laravel = { package = "laravel-rust", version = "=0.2.0", default-features = false, features = ["database-postgres"] }
+laravel-rust-tenancy = "0.2.0-beta.1"
+```
+
+Keep your own driver feature in place of `database-postgres`. Then work through the framework's own guide for 0.2.0, [`docs/upgrade.md`](https://github.com/laravel/rust-framework/blob/v0.2.0/docs/upgrade.md) in its repository. The change every application makes:
+
+- **`laravel::db::migrations!` is declared at module level.** `.with_migrations(laravel::db::migrations!("database/migrations"))` becomes `laravel::db::migrations!(fn migrations = "database/migrations");` beside `configure`, and `.with_migrations(migrations())`. The package's own migration functions (`default_tenant::migrations()`, `default_tenant::domain_migrations()`, `impersonation::migrations()`, `mysql_users::migrations()`, `syncing::migrations()`) keep their names: register them as before.
+
+No other package code changed, and no package API changed. Framework changes your application may notice:
+
+- **Sticky reads are on by default.** After a request, job or command writes to a connection with read replicas, its later reads use the writer. **If your central connection has read replicas and you set `DB_STICKY=false`**, a tenant read back from a replica right after provisioning can be missing the database identity just stored, and the tenant is then refused with `DatabaseIdentityMismatch` although nothing is wrong (the planned compare-and-set identity write will report the same lag as `IdentityConflict`). Either way it fails closed: nothing is served from or created in the wrong database, and a retry succeeds once the replica catches up. Keep sticky reads on for the central connection. Sticky reads cover one request, job or command only: a request that follows provisioning can still read a lagging replica, so send it to the writer if you provision and serve the tenant back to back. Tenant connections can't have replicas: the package refuses read and write endpoints on the tenant template.
+- `first_or_create` and `update_or_create` (and the package's `*_for_tenant` versions) read from the writer.
+- A zero decimal keeps its scale (`"0.00"`); a JSON body's keys are capped at ten times `LimitBody`; `queue::tables!()` indexes `jobs` on `(queue, id)`.
 
 ## Upgrading to 0.1.0-beta.10
 
@@ -250,13 +272,14 @@ Name the pre-release version in full. A requirement of `"0.1"`, which earlier in
 A daily workflow (`.github/workflows/repin.yml`) builds and tests against the newest `laravel-rust` with the pin relaxed, including the `UserProvider` tripwire. It never blocks CI, and it never merges, tags or publishes anything.
 
 - **When it fails**, it opens or updates the issue "Framework re-pin needed". That is the signal to start this checklist.
-- **When every driver passes** against a version newer than the pin, it opens (or updates) a pull request from `repin/laravel-rust-X.Y.Z` that does step 6 for you with `scripts/repin_bump.py`: the pin in `Cargo.toml` and `examples/saas/Cargo.toml` and both lockfiles, the install snippets, the pairing tables, and a CHANGELOG entry saying no package code changed, linking the framework's release. When the CHANGELOG has nothing unreleased it bumps the package version (`0.1.0-beta.N` to `beta.N+1`) and adds an "Upgrading to" section; otherwise it leaves the version for the release that ships the unreleased work and records the re-pin under Unreleased. Its description says `Closes #N` for an open "Framework re-pin needed" issue, so merging it closes the issue. **Review it against steps 2 to 5, 8 and 9 before merging**: passing tests don't check the hidden APIs or the framework's new behaviour.
+- **When every driver passes** against a version newer than the pin, it opens (or updates) a pull request from `repin/laravel-rust-X.Y.Z` that does step 6 for you with `scripts/repin_bump.py`: the pin in `Cargo.toml` and `examples/saas/Cargo.toml` and both lockfiles, the install snippets, the pairing tables, and a CHANGELOG entry saying no package code changed, linking the framework's release. When the CHANGELOG has nothing unreleased it bumps the package version (`0.N.0-beta.M` to `beta.M+1` for a patch release of the framework, `0.N+1.0-beta.1` for a new minor) and adds an "Upgrading to" section; otherwise it leaves the version for the release that ships the unreleased work and records the re-pin under Unreleased. Its description says `Closes #N` for an open "Framework re-pin needed" issue, so merging it closes the issue. **Review it against steps 2 to 5, 8 and 9 before merging**: passing tests don't check the hidden APIs or the framework's new behaviour.
 - A pull request opened with the workflow's own token doesn't start CI. Add a repository secret `REPIN_TOKEN` (a fine-grained token with contents and pull-requests write on this repository only) and the workflow opens it with that; without it, close and reopen the pull request. The repository setting "Allow GitHub Actions to create and approve pull requests" must be on.
 
 Do this for every new `laravel-rust` version, before releasing a `laravel-rust-tenancy` that pins it. Work on a branch.
 
 1. **Triage the workflow's run.** Open its log, not just the issue: a failure can be the workflow rather than the framework. Its service setup (the MySQL user's grants especially) must match `ci.yml`'s; the first real run, for 0.1.5, failed on MySQL only because it didn't.
 2. **Get the new source and diff it.** Bump the pin (step 6) and run `cargo update -p laravel-rust` so every framework crate is in `~/.cargo/registry/src/*/`. Compare every crate's `src/` between the old and new version, **and** each crate's `Cargo.toml` (a dependency's features unify into this package's build: 0.1.5 swapped `serde_json`'s `arbitrary_precision` for `raw_value`). The 0.1.2 → 0.1.3 diff was empty (0.1.3 only ships the guides); 0.1.3 → 0.1.4 changed seven files; 0.1.4 → 0.1.5 changed 72 (NOTES.md). Don't assume the next one is small.
+   - **Read the framework's `docs/upgrade.md`** for the new version (its upgrade guide; 0.2.0 started it, and `UPGRADE.md` there stops at 0.1). List every breaking and behaviour change it names, and check each against the package and `examples/saas` before trusting the diff alone.
 3. **Check the behaviour the safety model rests on.** These would fail unsafely and silently if they changed, so check them first, and stop before changing package code if one did:
    - `DatabaseManager::before_executing` is called for every builder and raw `query` statement, with its final SQL text and connection name, including any new bulk, cursor or unprepared API. Both query guards and the execution-time scope check are built on it.
    - `Context::current()` captures the database defaults and `Context::scope` restores them. `tenancy::stream` and the scope check depend on it.
@@ -266,7 +289,7 @@ Do this for every new `laravel-rust` version, before releasing a `laravel-rust-t
    - Anything the framework now accepts that the package allowlists or refuses (0.1.5's new SQLite URL options against `check_template_source`, say).
 4. **Check the hidden APIs** in NOTES.md's table (`Raw::__verbatim`, used by `for_tenant()` and by the finder macro `tenant_finder!` through `resolvers::__byte_ordered`; `UserProvider::__id_column` and `__resolve`; the `laravel::axum` re-export). Update the line numbers on both sides, and copy the table to `docs/reference/version-pairing.md`, which must match it. `the_generated_finder_walks_a_linguistic_column_in_byte_order` in `tests/review4_fixes.rs` and `holds_the_generated_finder_walks_awkward_keys_in_byte_order` in `tests/review4_verify.rs` fail if the finder's byte ordering breaks. `tests/tripwire.rs` fails if the `UserProvider` trait's items change: review `TenantUsers` in `src/auth.rs` before updating its snapshot.
 5. **Re-read the upstream drafts** in UPSTREAM_ISSUE.md, and update each draft's **Version** line. Where the framework now offers what an issue asked for (an exported migrator, a hook for queued mail, wrappable cache stores, middleware around `failed`), plan to adopt it. Check too whether the framework pull requests NOTES.md waits on (`WithoutOverlapping`, laravel/rust-framework#388) have shipped.
-6. **Bump the pin and the version** in `Cargo.toml` (the pin and the package's own `version`), `examples/saas/Cargo.toml` (then `cargo update -p laravel-rust` there), this file's table and a new "Upgrading to" section, the pairing tables in README.md and `docs/reference/version-pairing.md`, the version in `docs/.vitepress/config.mts`, the install snippets in README.md and `docs/`, SPEC.md, and source comments that describe the current framework ("Laravel Rust 0.1.4 doesn't…"). Leave history as it is ("since 0.1.0-beta.4", "in 0.1.4"). Planned work never names a version number (the roadmap says "next feature release" or "0.2"); keep it that way.
+6. **Bump the pin and the version** in `Cargo.toml` (the pin and the package's own `version`: its minor follows the framework's, so a new framework minor starts a new package line at `0.N.0-beta.1`, and a patch release takes the next beta number), `examples/saas/Cargo.toml` (then `cargo update -p laravel-rust` there), this file's table and a new "Upgrading to" section, the pairing tables in README.md and `docs/reference/version-pairing.md`, the version in `docs/.vitepress/config.mts`, the install snippets in README.md and `docs/`, SPEC.md, and source comments that describe the current framework ("Laravel Rust 0.1.4 doesn't…"). Leave history as it is ("since 0.1.0-beta.4", "in 0.1.4"). Planned work never names a version number (the roadmap says "next feature release" or "planned"); keep it that way.
 7. **Run everything,** as CI does, with `CI=true` so missing databases fail rather than skip: `cargo fmt --check`; clippy with `-D warnings` on `--all-features` and on each driver alone; `cargo test --doc --all-features`; rustdoc with `-D warnings`; `cargo test --all-features --tests` on PostgreSQL, MySQL and SQLite, with `TENANCY_TEST_REDIS_URL` set; and in `examples/saas`, `cargo fmt --check`, clippy, `cargo test` and `smoke.sh`.
 8. **Read the new guides** that ship in the crate (`laravel-rust-*/docs/`), especially `packages.md`, and update NOTES.md's list of departures from it.
 9. **Record it:** a "Re-pin to …" section in NOTES.md, a CHANGELOG entry (say plainly when no package code changed; the automated pull request writes one), and the security reviews page if a finding's behaviour changed upstream. Merging the automated pull request closes the "Framework re-pin needed" issue; close it yourself if you re-pinned by hand.

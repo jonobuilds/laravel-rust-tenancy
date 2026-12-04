@@ -623,7 +623,7 @@ async fn v5_another_tenants_schema_is_listed_through_one_part_names(_app: Applic
 /// Split out of V-5 when it was fixed: `information_schema` stays readable on MySQL tenant
 /// connections (the package's own queries read it), and it lists every schema the user can see,
 /// another tenant's included. Metadata, not rows; the MySQL page says so, and per-tenant database
-/// users (0.2) close it. This test records that it is still visible.
+/// users (`tenant_database_users`) close it. This test records that it is still visible.
 #[laravel::test(app = reach_app)]
 async fn documents_information_schema_lists_other_tenants_columns_on_mysql(_app: Application) {
     let Some(url) =

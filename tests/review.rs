@@ -500,7 +500,7 @@ fn f12_app() -> Application {
 }
 
 #[laravel::test(app = f12_app)]
-#[ignore = "REVIEW F12: relation queries aren't tenant-scoped; row-level security closes it on PostgreSQL in 0.2, and no database-enforced fix is planned on MySQL or SQLite"]
+#[ignore = "REVIEW F12: relation queries aren't tenant-scoped; the planned row-level security closes it on PostgreSQL, and no database-enforced fix is planned on MySQL or SQLite"]
 async fn f12_a_relation_only_returns_the_current_tenants_children(_app: Application) {
     with_shared("f12", async {
         // A child row of tenant B that points at A's post, as a bypass such as F3 could write.

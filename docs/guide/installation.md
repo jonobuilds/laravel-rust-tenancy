@@ -1,17 +1,19 @@
 # Installation
 
+**The package's minor version follows the framework's.** `laravel-rust-tenancy` 0.2 pairs with `laravel-rust` 0.2, starting with 0.2.0-beta.1 for `laravel-rust` 0.2.0. 0.1.0-beta.10 is the last release for `laravel-rust` 0.1 (0.1.6), and stays available for applications that haven't moved. See [Version pairing](/reference/version-pairing).
+
 ## Requirements
 
 - Rust 1.99 or newer
-- `laravel-rust` `=0.1.6` (see [Version pairing](/reference/version-pairing))
+- `laravel-rust` `=0.2.0` (see [Version pairing](/reference/version-pairing))
 - PostgreSQL, MySQL (8.4 is tested; not MariaDB) or SQLite
 
 ## Add the package and its provider
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "=0.1.6", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.1.0-beta.10"
+laravel = { package = "laravel-rust", version = "=0.2.0", default-features = false, features = ["database-postgres"] }
+laravel-rust-tenancy = "0.2.0-beta.1"
 ```
 
 For MySQL or SQLite, swap both features, as the driver pages show: [PostgreSQL](/database/postgresql), [MySQL](/database/mysql), [SQLite](/database/sqlite). The central and template connections must use the same driver; the application refuses to boot otherwise.
@@ -38,7 +40,7 @@ Each release of `laravel-rust-tenancy` supports exactly one `laravel-rust` versi
 
 ```toml
 [dev-dependencies]
-laravel-rust-tenancy = { version = "0.1.0-beta.10", features = ["testing"] }
+laravel-rust-tenancy = { version = "0.2.0-beta.1", features = ["testing"] }
 ```
 
 Next: the [Quick start](./quick-start).

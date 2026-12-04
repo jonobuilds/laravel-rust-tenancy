@@ -110,8 +110,10 @@ pub trait SyncedResource: Send + Sync + 'static {
 /// The migration that creates the central `tenant_resources` table.
 #[must_use]
 pub fn migrations() -> laravel::db::Migrations {
-    laravel::db::migrations!("src/syncing/migrations")
+    resource_table_migrations()
 }
+
+laravel::db::migrations!(fn resource_table_migrations = "src/syncing/migrations");
 
 /// A row of `tenant_resources`: the tenant `tenant_key` holds a copy of the central row
 /// `global_id` of the resource `resource`.

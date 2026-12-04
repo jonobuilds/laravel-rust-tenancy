@@ -36,7 +36,7 @@
 //! # Single-database mode is experimental
 //!
 //! Without global scopes or row-level security, the package can only check the writes it can
-//! see. **Enforcement arrives with PostgreSQL row-level security in 0.2.** Until then:
+//! see. **Enforcement is planned, through PostgreSQL row-level security.** Until then:
 //!
 //! - **Single-model writes** (create, update, `delete`, `destroy`, `increment`,
 //!   `update_or_create`) run the hooks, which check the tenant column.

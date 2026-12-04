@@ -1001,7 +1001,7 @@ fn tenant_config(
     if template.read.is_some() || template.write.is_some() {
         return Err(unsupported(
             config,
-            "read and write endpoints aren't supported in v0.1",
+            "read and write endpoints aren't supported on the tenant template",
         ));
     }
 

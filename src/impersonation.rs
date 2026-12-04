@@ -115,8 +115,10 @@ pub struct ImpersonationTokenRecord {
 /// `Application::configure().with_migrations(..)`.
 #[must_use]
 pub fn migrations() -> laravel::db::Migrations {
-    laravel::db::migrations!("src/impersonation/migrations")
+    token_table_migrations()
 }
+
+laravel::db::migrations!(fn token_table_migrations = "src/impersonation/migrations");
 
 /// An impersonation about to be started: see [the module](self).
 #[derive(Debug, Clone)]

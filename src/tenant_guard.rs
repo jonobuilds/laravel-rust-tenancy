@@ -9,8 +9,8 @@
 //! describe), and on SQLite any connection can `ATTACH` any file it can open. This module reads
 //! each statement on a tenant connection and refuses the forms that name another database. It
 //! can't prove a statement stays inside the tenant's database: a form it doesn't know, a stored
-//! routine, or a view defined elsewhere is not seen. Per-tenant database users (planned for 0.2
-//! on MySQL) are the boundary.
+//! routine, or a view defined elsewhere is not seen. Per-tenant database users
+//! (`tenant_database_users`, on MySQL) are the boundary.
 //!
 //! On MySQL a tenant connection's statement is refused when, in either reading of the dialect:
 //!

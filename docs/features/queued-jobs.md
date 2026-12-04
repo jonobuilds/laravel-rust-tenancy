@@ -18,7 +18,7 @@ impl SendInvoice {
 SendInvoice { tenant: JobTenant::require()?, invoice_id: 7 }.dispatch().await?;
 ```
 
-::: warning Queued mail and notifications can't be made tenant-aware in Laravel Rust 0.1.6. Send them from a `TenantAware` job.
+::: warning Queued mail and notifications can't be made tenant-aware in Laravel Rust 0.2.0. Send them from a `TenantAware` job.
 `laravel::mail::queue(..)` and `laravel::notification::to(..).queue(..)` push framework-built delivery jobs (`laravel.mail.deliver.v1`, and one per notification channel). Those jobs carry no `JobTenant` and accept no job middleware, so on the worker they run **with no tenant, on the central connection**, and the package can't change that. The message is rendered when it's queued, so data read while building it comes from the right tenant, but everything at delivery time doesn't: a notification channel whose `send` reads or writes data, delivery failures, retries and anything they log. Instead, dispatch your own job with a `JobTenant` and `TenantAware`, and send inline from its `handle` with `laravel::mail::to(..).send(..)` or `laravel::notification::to(..).send(..)`:
 
 ```rust
