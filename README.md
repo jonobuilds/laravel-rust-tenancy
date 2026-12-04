@@ -134,6 +134,14 @@ Enable the pre-commit hook once per clone. It runs the same checks as CI:
 git config core.hooksPath .githooks
 ```
 
+When a commit touches `docs/` or a Markdown file, the hook also builds the docs site and checks its links and `#anchors` (`scripts/docs-check.sh`), which needs the site's dependencies once:
+
+```bash
+cd docs && npm ci
+```
+
+**Before every release**, run `scripts/docs-check.sh` along with the test suite: a release isn't ready until the docs site builds with no dead link or anchor. CI's "Docs site" check runs it on every pull request.
+
 The design is in [SPEC.md](SPEC.md), findings from the framework source in [NOTES.md](NOTES.md), and the three security reviews in [REVIEW.md](REVIEW.md), [REVIEW-2.md](REVIEW-2.md) and [REVIEW-3.md](REVIEW-3.md). More in [Testing](https://jonobuilds.github.io/laravel-rust-tenancy/features/testing#contributing).
 
 ## Licence
