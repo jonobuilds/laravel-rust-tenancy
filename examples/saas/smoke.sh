@@ -23,6 +23,7 @@ cleanup() {
         wait "$server" 2>/dev/null || true
     fi
     for team in acme globex initech; do run tenants:drop-database --tenant="$team" --force >/dev/null 2>&1 || true; done
+    rm -rf storage/app/private/tenants/acme/exports
 }
 trap cleanup EXIT
 
@@ -68,6 +69,14 @@ expect "acme's sender" "$(curl -sf "$(url acme /settings)")" "Acme Portal <hello
 grep -qF "Acme Portal" <<<"$(curl -sf "$(url globex /settings)")" && fail "globex sees acme's settings"
 
 status() { curl -s -o /dev/null -w "%{http_code}" "$@"; }
+
+# Each team's usage: acme exports a CSV to its own directory of the `local` disk, and
+# `tenants:usage` counts it, with each team's database size.
+curl -sf "$(url acme /export)" >/dev/null
+usage=$(run tenants:usage --disk=local --json --tenant=acme 2>/dev/null)
+expect "acme's files" "$usage" '"local":{"files":1,'
+expect "acme's database size" "$usage" '"database_bytes":'
+grep -qF '"database_bytes":null' <<<"$usage" && fail "acme's database has no size"
 [ "$(status -X POST -H 'content-type: application/json' -d '{"app_name":"A\nBcc: x"}' "$(url acme /settings)")" = 422 ] || fail "a name with a line break was accepted"
 [ "$(status "$(url umbrella /projects)")" = 404 ] || fail "an unknown team wasn't a 404"
 

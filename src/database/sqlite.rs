@@ -184,6 +184,17 @@ impl TenantDatabaseManager for SqliteDatabaseManager {
 }
 
 impl SqliteDatabaseManager {
+    /// The bytes `database` takes on disk: its file and its write-ahead log, or `None` when it
+    /// doesn't exist. Links aren't followed.
+    pub(crate) fn size(&self, database: &str) -> laravel::Result<Option<u64>> {
+        let path = self.path(database)?;
+        let Some(main) = file_len(&path)? else {
+            return Ok(None);
+        };
+        let wal = file_len(&self.directory.join(file_name(database, "-wal")))?.unwrap_or(0);
+        Ok(Some(main + wal))
+    }
+
     /// Every `{prefix}….sqlite` file in the directory, as database names (without the
     /// extension), in name order. Empty when the manager has no prefix.
     pub(crate) fn prefixed_databases(&self) -> laravel::Result<Vec<String>> {
@@ -380,6 +391,16 @@ pub(crate) fn identity(path: &Path) -> Option<FileIdentity> {
 }
 
 /// Whether the checked `path` exists.
+/// The length of the regular file at `path`, or `None` when there's none.
+fn file_len(path: &Path) -> laravel::Result<Option<u64>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(Some(metadata.len())),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io_error(path, &error)),
+    }
+}
+
 fn exists(path: &Path) -> laravel::Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Ok(true),

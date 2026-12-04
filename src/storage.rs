@@ -387,6 +387,23 @@ impl TenantDisk {
     }
 }
 
+/// `tenants:usage`: how many files `key` has on the disk `name`, and their bytes. Reads every
+/// file's size, so it costs a request per file on a remote disk.
+pub(crate) async fn usage(key: &TenantKey, name: &str) -> laravel::Result<(u64, u64)> {
+    Box::pin(tenancy::central(async {
+        let disk = TenantDisk::for_tenant(key, name)?;
+        let mut files = disk.all_files("")?;
+        let (mut count, mut bytes) = (0_u64, 0_u64);
+        while let Some(path) = files.next().await {
+            let path = path?;
+            bytes = bytes.saturating_add(disk.size(&path).await?);
+            count += 1;
+        }
+        Ok((count, bytes))
+    }))
+    .await
+}
+
 /// Deprovisioning: delete `key`'s prefix on each disk in
 /// [`TenancyConfig::delete_storage_on_deprovision`](crate::TenancyConfig::delete_storage_on_deprovision).
 /// Returns the disks it cleared.

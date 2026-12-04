@@ -5,6 +5,7 @@ The commands need a driver feature (`postgres`, on by default, `mysql` or `sqlit
 | Command | What it does |
 |---|---|
 | `tenants:list [--tenant=KEY] [--json]` | Each tenant's key, connection, database and whether the database exists. In single-database mode, the key and connection only. `--json` prints a JSON array for scripts: see [Output for scripts](#output-for-scripts) |
+| `tenants:usage [--tenant=KEY] [--disk=NAME]... [--json]` | Each tenant's database size (database-per-tenant mode) and, for each disk named, how many files it has there and their size. An unknown disk is refused before any tenant is read. A tenant that can't be measured is reported and the rest go on; exits with 1 if any failed. See [Output for scripts](#output-for-scripts) |
 | `tenants:migrate [--tenant=KEY]` | Run pending tenant migrations, one tenant at a time, and mark each tenant ready when its run finishes. It continues past failures, prints a summary, and exits with 1 if any tenant failed |
 | `tenants:migrate:status [--tenant=KEY]` | Each tenant migration's batch, `Pending`, or on MySQL `Partially applied` |
 | `tenants:mark-ready [--tenant=KEY]` | Give each fully migrated tenant database a `ready` marker, with an identity, after checking every registered tenant migration is recorded as applied; report and skip the rest, for `tenants:migrate`. Run it once after upgrading from 0.1.0-beta.1 or beta.2, and for a database restored from a backup. Exits with 1 if any tenant was skipped |
@@ -26,8 +27,8 @@ The commands need a driver feature (`postgres`, on by default, `mysql` or `sqlit
 
 | Option | Commands | Meaning |
 |---|---|---|
-| `--tenant=KEY` | `tenants:list`, `tenants:migrate`, `tenants:migrate:status`, `tenants:mark-ready`, `tenants:create-database` | Only this tenant, by key |
-| `--chunk=COUNT` | The same five | How many tenants to read at a time. Default 100 |
+| `--tenant=KEY` | `tenants:list`, `tenants:usage`, `tenants:migrate`, `tenants:migrate:status`, `tenants:mark-ready`, `tenants:create-database` | Only this tenant, by key |
+| `--chunk=COUNT` | The same six | How many tenants to read at a time. Default 100 |
 | `--tenant=KEY`, `--all` | `tenants:record-identity` | One tenant, or every tenant; one is required. `--chunk` applies too |
 | `--migrate` | `tenants:create-database` | Run tenant migrations after creating each database, or on databases that already exist |
 | `--tenant=KEY` | `tenants:drop-database` | Required. The tenant whose database to drop |
@@ -49,5 +50,18 @@ Console success and info messages go to standard error, so a script that checks 
 ```
 
 In single-database mode `database` and `database_exists` are `null`: a tenant has no database of its own. No tenants prints `[]`. `--tenant` and `--chunk` apply as for the table.
+
+`tenants:usage --json` prints the same kind of array, with each tenant's sizes in bytes:
+
+```json
+[
+  {"key": "acme", "database": "tenant_acme", "database_bytes": 7655939,
+   "storage": {"local": {"files": 1, "bytes": 52}}, "error": null}
+]
+```
+
+- **`database_bytes`** is PostgreSQL's `pg_database_size`; on MySQL, the tables' and indexes' sizes as `information_schema.TABLES` estimates them, which the server caches for `information_schema_stats_expiry` (a day by default), so recent writes may not show; on SQLite, the database file and its write-ahead log. `null` when the database doesn't exist, and in single-database mode, where `database` is `null` too.
+- **`storage`** has an entry per `--disk`, counting every file under the tenant's [storage prefix](/features/storage). It reads each file's size, which on a remote disk is a request per file: name only the disks you need. Without `--disk` it's `{}`.
+- **`error`** says why a tenant couldn't be measured; the command then exits with `1`. What was measured before the failure is still in the object.
 
 `tenants:run` runs only commands registered with `TenantCommands`: the framework has no public API for one command to run any other, so the package keeps its own list of the commands it may run, and runs each in this process. See [Running commands for tenants](/features/running-commands).

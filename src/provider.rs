@@ -72,6 +72,7 @@ impl ServiceProvider for TenancyServiceProvider {
         #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
         app.commands()
             .add::<crate::commands::ListTenants>()
+            .add::<crate::commands::TenantUsage>()
             .add::<crate::commands::MigrateTenants>()
             .add::<crate::commands::TenantMigrationStatus>()
             .add::<crate::commands::MarkTenantsReady>()

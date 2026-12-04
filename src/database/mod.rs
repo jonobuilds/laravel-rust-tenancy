@@ -178,6 +178,34 @@ mod any {
             }
         }
 
+        /// The bytes the database `database` takes, or `None` when it doesn't exist: on
+        /// PostgreSQL `pg_database_size`; on MySQL its tables' and indexes' sizes as
+        /// `information_schema.TABLES` estimates them, which the server caches for
+        /// `information_schema_stats_expiry` (a day by default); on SQLite its file and
+        /// write-ahead log.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error when the name is invalid or the server or file can't be read.
+        #[cfg_attr(
+            not(any(feature = "postgres", feature = "mysql")),
+            allow(
+                clippy::unused_async,
+                clippy::unused_async_trait_impl,
+                reason = "SQLite reads file sizes without waiting"
+            )
+        )]
+        pub async fn size(&self, database: &str) -> laravel::Result<Option<u64>> {
+            match self {
+                #[cfg(feature = "postgres")]
+                Self::Postgres(manager) => manager.size(database).await,
+                #[cfg(feature = "mysql")]
+                Self::MySql(manager) => manager.size(database).await,
+                #[cfg(feature = "sqlite")]
+                Self::Sqlite(manager) => manager.size(database),
+            }
+        }
+
         /// Every database under the manager's prefix: on PostgreSQL and MySQL those the central
         /// user can see on the server, on SQLite the files in the directory.
         #[cfg_attr(

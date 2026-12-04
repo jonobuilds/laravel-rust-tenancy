@@ -105,6 +105,19 @@ impl PostgresDatabaseManager {
     /// Validate `database` for `action` before any SQL is built.
     /// Every database on the server whose name starts with the prefix, in name order. Empty when
     /// the manager has no prefix.
+    /// `database`'s size in bytes, as `pg_database_size` reports it, or `None` when it doesn't
+    /// exist.
+    pub(crate) async fn size(&self, database: &str) -> laravel::Result<Option<u64>> {
+        check_database_name(database, Driver::Postgres)?;
+        let size = self
+            .admin
+            .query("SELECT pg_database_size(datname)::bigint FROM pg_database WHERE datname = $1")
+            .bind(database)
+            .scalar::<i64>()
+            .await?;
+        Ok(size.map(|size| u64::try_from(size).unwrap_or(0)))
+    }
+
     pub(crate) async fn prefixed_databases(&self) -> laravel::Result<Vec<String>> {
         let Some(prefix) = &self.prefix else {
             return Ok(Vec::new());
