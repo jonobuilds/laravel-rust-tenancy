@@ -224,6 +224,53 @@ impl SqliteDatabaseManager {
         Ok(())
     }
 
+    /// Whether a claim stopped between the two steps of [`rename_pending`](Self::rename_pending)
+    /// (the hard link to `to`, then the unlink of `from`): `from` and `to` are one regular file
+    /// under exactly these two names. Every other path refuses such a file, as a file with
+    /// another link; this is the one that recognises it.
+    pub(crate) fn half_renamed(&self, from: &str, to: &str) -> laravel::Result<bool> {
+        super::check_pending_rename(
+            from,
+            to,
+            self.prefix.as_deref(),
+            self.pending_prefix.as_deref(),
+            Driver::Sqlite,
+        )?;
+        let source = plain_path(&self.directory, &file_name(from, ""))?;
+        let target = plain_path(&self.directory, &file_name(to, ""))?;
+        one_file_two_names(&source, &target).map_err(|error| io_error(&source, &error))
+    }
+
+    /// Finish a rename a claim stopped half-way ([`half_renamed`](Self::half_renamed)): `from`,
+    /// the pending name, is removed, leaving the file under `to` alone. `false`, with nothing
+    /// changed, when the two names aren't in that state. Refused while SQLite keeps a `-wal`,
+    /// `-shm` or `-journal` file beside either name: the file is open.
+    pub(crate) fn finish_rename(&self, from: &str, to: &str) -> laravel::Result<bool> {
+        if !self.half_renamed(from, to)? {
+            return Ok(false);
+        }
+        for name in [from, to] {
+            for suffix in SIDECARS {
+                let sidecar = plain_path(&self.directory, &file_name(name, suffix))?;
+                if exists(&sidecar)? {
+                    return Err(laravel::Error::msg(format!(
+                        "`{}` is open (SQLite keeps `{}` beside it), so its rename isn't finished",
+                        self.directory.join(file_name(to, "")).display(),
+                        sidecar.display()
+                    )));
+                }
+            }
+        }
+        let source = plain_path(&self.directory, &file_name(from, ""))?;
+        std::fs::remove_file(&source).map_err(|error| io_error(&source, &error))?;
+        for suffix in [LOCK_SUFFIX.to_owned(), format!("{LOCK_SUFFIX}-journal")] {
+            remove_if_present(&self.directory, &file_name(from, &suffix))?;
+        }
+        // The tenant's name now passes every check.
+        checked_file(&self.directory, &file_name(to, ""))?;
+        Ok(true)
+    }
+
     /// Every `{pending prefix}….sqlite` file, as database names, in name order. Empty when the
     /// manager has no pending prefix.
     pub(crate) fn pending_databases(&self) -> laravel::Result<Vec<String>> {
@@ -412,7 +459,7 @@ pub(crate) fn canonical_directory(directory: &Path) -> laravel::Result<PathBuf> 
 /// directory must still canonicalise to itself, so a directory swapped for a symlink after boot
 /// is refused.
 pub(crate) fn checked_file(directory: &Path, file_name: &str) -> laravel::Result<PathBuf> {
-    let candidate = directory.join(file_name);
+    let candidate = plain_path(directory, file_name)?;
     let refuse = || {
         TenancyError::OutsideDirectory {
             path: candidate.display().to_string(),
@@ -420,17 +467,6 @@ pub(crate) fn checked_file(directory: &Path, file_name: &str) -> laravel::Result
         }
         .into_error()
     };
-    let is_plain = !file_name.is_empty()
-        && !file_name.contains(['/', '\\', '\0'])
-        && file_name != "."
-        && file_name != ".."
-        && Path::new(file_name).file_name() == Some(file_name.as_ref());
-    if !is_plain {
-        return Err(refuse());
-    }
-    if std::fs::canonicalize(directory).ok().as_deref() != Some(directory) {
-        return Err(refuse());
-    }
 
     match std::fs::symlink_metadata(&candidate) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(candidate),
@@ -460,6 +496,52 @@ pub(crate) fn checked_file(directory: &Path, file_name: &str) -> laravel::Result
             Ok(canonical)
         }
     }
+}
+
+/// `directory/file_name`, where `file_name` is one plain component and `directory` still
+/// canonicalises to itself; the file itself isn't looked at.
+fn plain_path(directory: &Path, file_name: &str) -> laravel::Result<PathBuf> {
+    let candidate = directory.join(file_name);
+    let is_plain = !file_name.is_empty()
+        && !file_name.contains(['/', '\\', '\0'])
+        && file_name != "."
+        && file_name != ".."
+        && Path::new(file_name).file_name() == Some(file_name.as_ref());
+    if !is_plain || std::fs::canonicalize(directory).ok().as_deref() != Some(directory) {
+        return Err(TenancyError::OutsideDirectory {
+            path: candidate.display().to_string(),
+            directory: directory.display().to_string(),
+        }
+        .into_error());
+    }
+    Ok(candidate)
+}
+
+/// Whether `a` and `b` are one regular file with exactly two links, these two names. Never
+/// follows a link.
+#[cfg(unix)]
+fn one_file_two_names(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+    let look = |path: &Path| match std::fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    };
+    let (Some(a), Some(b)) = (look(a)?, look(b)?) else {
+        return Ok(false);
+    };
+    Ok(a.file_type().is_file()
+        && b.file_type().is_file()
+        && a.nlink() == 2
+        && b.nlink() == 2
+        && a.dev() == b.dev()
+        && a.ino() == b.ino())
+}
+
+/// Elsewhere a rename is never left half-way by a hard link the package can recognise.
+#[cfg(not(unix))]
+fn one_file_two_names(_a: &Path, _b: &Path) -> std::io::Result<bool> {
+    Ok(false)
 }
 
 /// What makes a file the same file however it's reached: its device and inode on Unix, its

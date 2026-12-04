@@ -953,82 +953,150 @@ async fn mark_claimed(row: &Row, identity: &str) -> laravel::Result<bool> {
 
 // Clearing --------------------------------------------------------------------------------------
 
-/// What `tenants:pending-clear` did, one line per database.
-pub(crate) async fn clear(
-    stale: Option<Duration>,
-    unrecorded: bool,
-) -> laravel::Result<Vec<String>> {
+/// What `tenants:pending-clear` did, one line per database, and what it left as it was, one
+/// line each with the reason.
+pub(crate) struct Cleared {
+    pub(crate) done: Vec<String>,
+    pub(crate) left: Vec<String>,
+}
+
+/// `tenants:pending-clear`. A database that can't be cleared is reported in
+/// [`Cleared::left`], and the rest of the pool is cleared all the same.
+pub(crate) async fn clear(stale: Option<Duration>, unrecorded: bool) -> laravel::Result<Cleared> {
     let config = with_config(Clone::clone)?;
     check_settings(&config)?;
     let manager = AnyDatabaseManager::for_pending()?;
     let held = lock(&config, "pending:pool".to_owned(), "pool").await?;
-    let cleared = Box::pin(clear_locked(&manager, stale, unrecorded)).await;
+    let cleared = Box::pin(clear_locked(&config, &manager, stale, unrecorded)).await;
     held.release().await;
     cleared
 }
 
 async fn clear_locked(
+    config: &TenancyConfig,
     manager: &AnyDatabaseManager,
     stale: Option<Duration>,
     unrecorded: bool,
-) -> laravel::Result<Vec<String>> {
-    let mut said = Vec::new();
+) -> laravel::Result<Cleared> {
+    let mut cleared = Cleared {
+        done: Vec::new(),
+        left: Vec::new(),
+    };
     let stale_names = match stale {
         Some(age) => stale_claims(age).await?,
         None => Vec::new(),
     };
     let rows = rows().await?;
     for row in &rows {
-        let exists = manager.exists(&row.name).await?;
-        if row.state == "claiming" {
-            if !stale_names.contains(&row.name) {
-                continue;
-            }
-            let key = row.claimed_by.clone().unwrap_or_default();
-            if exists {
-                manager.drop(&row.name).await?;
-                delete_row(&row.name).await?;
-                said.push(format!(
-                    "{}: a claim by `{key}` that never finished, before its rename: dropped. \
-                     The tenant may have an identity stored with no database: provision it \
-                     again",
-                    row.name
-                ));
-            } else {
-                delete_row(&row.name).await?;
-                said.push(format!(
-                    "{}: a claim by `{key}` that never finished, after its rename: row removed. \
-                     Finish the tenant with `tenants:migrate --tenant={key}`",
-                    row.name
-                ));
-            }
-            continue;
+        match Box::pin(clear_row(config, manager, row, &stale_names)).await {
+            Ok(Some(line)) => cleared.done.push(line),
+            Ok(None) => {}
+            Err(error) => cleared
+                .left
+                .push(format!("{}: left as it is: {error}", row.name)),
         }
-        if exists {
-            manager.drop(&row.name).await?;
-        }
-        delete_row(&row.name).await?;
-        said.push(format!(
-            "{}: {} pending database {}",
-            row.name,
-            row.state,
-            if exists {
-                "dropped"
-            } else {
-                "had no database; row removed"
-            }
-        ));
     }
     if unrecorded {
         let recorded: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
         for name in manager.pending_databases().await? {
             if !recorded.contains(&name.as_str()) {
-                manager.drop(&name).await?;
-                said.push(format!("{name}: no row recorded it: dropped"));
+                match manager.drop(&name).await {
+                    Ok(()) => cleared
+                        .done
+                        .push(format!("{name}: no row recorded it: dropped")),
+                    Err(error) => cleared.left.push(format!("{name}: left as it is: {error}")),
+                }
             }
         }
     }
-    Ok(said)
+    Ok(cleared)
+}
+
+/// The tenant database a claiming row's claim renames to, when its key is still a valid key.
+fn claim_target(config: &TenancyConfig, row: &Row) -> Option<(String, String)> {
+    let key = row.claimed_by.as_deref()?;
+    let parsed = TenantKey::parse(key).ok()?;
+    let target = crate::driver::database_name(config, &parsed).ok()?;
+    Some((key.to_owned(), target))
+}
+
+/// Clear one row's database and the row, saying what was done; `None` for a claim that isn't
+/// stale, which is left alone.
+async fn clear_row(
+    config: &TenancyConfig,
+    manager: &AnyDatabaseManager,
+    row: &Row,
+    stale_names: &[String],
+) -> laravel::Result<Option<String>> {
+    if row.state == "claiming" {
+        if !stale_names.contains(&row.name) {
+            return Ok(None);
+        }
+        // A SQLite claim stopped between the hard link and the unlink of its rename: the file
+        // is under both names, and the tenant's name is the one it was going to keep.
+        if let Some((key, target)) = claim_target(config, row)
+            && manager.finish_rename(&row.name, &target)?
+        {
+            // Killed before its marker said it was the tenant's (the claim marks it first, so
+            // only a database changed by hand is in this state): still a pending database, now
+            // under the tenant's name, which nothing would ever use. It goes.
+            let connection = crate::connections::pending_connection(&target)?;
+            let found = Box::pin(crate::provisioning::marker(&connection)).await;
+            connection.close().await;
+            let found = found?;
+            if found.readiness == Readiness::Pending
+                && found.identity.as_deref() == Some(row.identity.as_str())
+            {
+                manager.drop(&target).await?;
+                delete_row(&row.name).await?;
+                return Ok(Some(format!(
+                    "{}: a claim by `{key}` stopped in the middle of its rename, before it \
+                     marked the database as the tenant's: dropped. The tenant may have an \
+                     identity stored with no database: provision it again",
+                    row.name
+                )));
+            }
+            delete_row(&row.name).await?;
+            return Ok(Some(format!(
+                "{}: a claim by `{key}` stopped in the middle of its rename: the rename was \
+                 finished, and `{target}` is the tenant's. Finish the tenant with \
+                 `tenants:migrate --tenant={key}`",
+                row.name
+            )));
+        }
+        let key = row.claimed_by.clone().unwrap_or_default();
+        let exists = manager.exists(&row.name).await?;
+        if exists {
+            manager.drop(&row.name).await?;
+            delete_row(&row.name).await?;
+            return Ok(Some(format!(
+                "{}: a claim by `{key}` that never finished, before its rename: dropped. The \
+                 tenant may have an identity stored with no database: provision it again",
+                row.name
+            )));
+        }
+        delete_row(&row.name).await?;
+        return Ok(Some(format!(
+            "{}: a claim by `{key}` that never finished, after its rename: row removed. Finish \
+             the tenant with `tenants:migrate --tenant={key}`",
+            row.name
+        )));
+    }
+    let exists = manager.exists(&row.name).await?;
+    if exists {
+        manager.drop(&row.name).await?;
+    }
+    delete_row(&row.name).await?;
+    Ok(Some(format!(
+        "{}: {} pending database {}",
+        row.name,
+        row.state,
+        if exists {
+            "dropped"
+        } else {
+            "had no database; row removed"
+        }
+    )))
 }
 
 /// The rows in state `claiming` whose claim started more than `age` ago.
@@ -1069,7 +1137,9 @@ async fn stale_claims(age: Duration) -> laravel::Result<Vec<String>> {
 /// exists and whether its migrations are still the start of the registered ones, and every
 /// database under the pending prefix that no row records.
 pub(crate) struct Report {
-    pub(crate) rows: Vec<(Row, bool, bool)>,
+    /// Each row, whether its database exists, whether it's current, and what's wrong with it
+    /// when it can't be looked at as usual.
+    pub(crate) rows: Vec<(Row, bool, bool, Option<String>)>,
     pub(crate) unrecorded: Vec<String>,
 }
 
@@ -1080,15 +1150,34 @@ pub(crate) async fn report() -> laravel::Result<Report> {
     let registered = registered().await;
     let mut rows = Vec::new();
     for row in self::rows().await? {
-        let exists = manager.exists(&row.name).await?;
         let current = built_with_prefix(&row.migrations, &registered);
-        rows.push((row, exists, current));
+        // One row whose file can't be looked at never stops the others being listed.
+        let half_renamed = match claim_target(&config, &row) {
+            Some((key, target)) if row.state == "claiming" => manager
+                .half_renamed(&row.name, &target)
+                .unwrap_or(false)
+                .then(|| {
+                    format!(
+                        "a claim by `{key}` stopped in the middle of its rename: one file under \
+                         both names. `tenants:pending-clear --stale=MINUTES` finishes it"
+                    )
+                }),
+            _ => None,
+        };
+        let (exists, problem) = match half_renamed {
+            Some(problem) => (true, Some(problem)),
+            None => match manager.exists(&row.name).await {
+                Ok(exists) => (exists, None),
+                Err(error) => (false, Some(format!("can't be looked at: {error}"))),
+            },
+        };
+        rows.push((row, exists, current, problem));
     }
     let unrecorded = manager
         .pending_databases()
         .await?
         .into_iter()
-        .filter(|name| !rows.iter().any(|(row, _, _)| &row.name == name))
+        .filter(|name| !rows.iter().any(|(row, _, _, _)| &row.name == name))
         .collect();
     Ok(Report { rows, unrecorded })
 }

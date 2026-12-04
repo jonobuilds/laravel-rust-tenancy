@@ -1251,7 +1251,6 @@ async fn r8_4_a_failed_restore_leaves_the_live_database_or_is_finished_by_runnin
 /// file under both names. Every path then refuses it as "not a regular file", the commands the
 /// documentation gives for a stale claim included.
 #[laravel::test(app = pool_app)]
-#[ignore = "R8-5: fails on SQLite: a claim killed mid-rename can't be cleared or finished by any command"]
 async fn r8_5_a_sqlite_claim_killed_mid_rename_can_be_cleared(app: Application) {
     let test = "r8_5";
     if driver() != TestDriver::Sqlite {
@@ -1307,6 +1306,146 @@ async fn r8_5_a_sqlite_claim_killed_mid_rename_can_be_cleared(app: Application) 
         );
     })
     .await;
+}
+
+/// R8-5 (SQLite). A file the pool can't use (a claim stopped in the middle of its rename, a
+/// symlink under the pending prefix) never stops `tenants:pending-list` or
+/// `tenants:pending-clear` for the rest of the pool; `--stale` then finishes the rename, and
+/// `tenants:migrate` the tenant.
+#[laravel::test(app = pool_app)]
+async fn r8_5_one_file_the_pool_cannot_use_never_blocks_the_rest(app: Application) {
+    let test = "r8_5";
+    if driver() != TestDriver::Sqlite {
+        return skipped(test, "SQLite only");
+    }
+    let Some(url) = support::database_url(test) else {
+        return;
+    };
+    let key = process_key("r85b");
+    let keys = [key.clone()];
+    with_central(&url, None, "pool", &app, &keys, || async {
+        let (code, out) = run(&app, "tenants:pending-create 3").await;
+        assert_eq!(code, 0, "{out}");
+        let names = pool_names().await;
+        let (stuck, other, swapped) = (names[0].clone(), names[1].clone(), names[2].clone());
+        let dir = support::sqlite_dir();
+        let from = dir.join(format!("{stuck}.sqlite"));
+        let to = dir.join(format!("{}.sqlite", tenant_database(&key)));
+        let other_file = dir.join(format!("{other}.sqlite"));
+        // A claim of `stuck` killed between the link and the unlink, two hours ago.
+        place(&key, None);
+        let central = laravel::db::connection(support::CENTRAL).unwrap();
+        central
+            .query(support::q(
+                "UPDATE tenant_pending_databases SET state = 'claiming', claimed_by = ?, \
+                 claimed_at = datetime('now', '-2 hours') WHERE name = ?",
+            ))
+            .bind(key.as_str())
+            .bind(stuck.as_str())
+            .statement()
+            .await
+            .unwrap();
+        let identity = central
+            .query(support::q(
+                "SELECT identity FROM tenant_pending_databases WHERE name = ?",
+            ))
+            .bind(stuck.as_str())
+            .scalar::<String>()
+            .await
+            .unwrap()
+            .unwrap();
+        tenancy::run(&placed(&key), async {}).await.ok();
+        // The claim had stored the identity and marked the database as the tenant's.
+        if let Some(row) = rows().get_mut(&key) {
+            row.1 = Some(identity.clone());
+        }
+        {
+            use laravel::db::sqlx::Connection as _;
+            let options = laravel::db::sqlx::sqlite::SqliteConnectOptions::new().filename(&from);
+            let mut connection =
+                laravel::db::sqlx::sqlite::SqliteConnection::connect_with(&options)
+                    .await
+                    .unwrap();
+            laravel::db::sqlx::raw_sql(laravel::db::sqlx::AssertSqlSafe(
+                "UPDATE tenant_provisioning SET status = 'provisioning' WHERE id = 1".to_owned(),
+            ))
+            .execute(&mut connection)
+            .await
+            .ok();
+            connection.close().await.unwrap();
+        }
+        std::fs::hard_link(&from, &to).unwrap();
+        // And a symlink under the pending prefix, to a file outside the directory.
+        let outside =
+            std::env::temp_dir().join(format!("tenancy_test_r8_5_{}", std::process::id()));
+        std::fs::write(&outside, b"not a database").unwrap();
+        let link = dir.join(format!("{PENDING_PREFIX}zzlink.sqlite"));
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        // And a recorded pending database whose file was swapped for a symlink to it.
+        let swapped_file = dir.join(format!("{swapped}.sqlite"));
+        std::fs::remove_file(&swapped_file).unwrap();
+        std::os::unix::fs::symlink(&outside, &swapped_file).unwrap();
+
+        let listed = run(&app, "tenants:pending-list").await;
+        let cleared = run(&app, "tenants:pending-clear --unrecorded").await;
+        let other_left = other_file.exists();
+        let link_left = std::fs::symlink_metadata(&link).is_ok()
+            && std::fs::symlink_metadata(&swapped_file).is_ok();
+        let outside_left = outside.exists();
+        let both_names = from.exists() && to.exists();
+        let finished = run(&app, "tenants:pending-clear --stale=60").await;
+        let renamed = !from.exists() && to.exists();
+        let migrated = run(&app, &format!("tenants:migrate --tenant={key}")).await;
+        let now = served(&key).await;
+
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_file(&swapped_file);
+        let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_file(&from);
+        let _ = std::fs::remove_file(&to);
+        let _ = central
+            .query(support::q("DELETE FROM tenant_pending_databases"))
+            .statement()
+            .await;
+
+        assert_eq!(listed.0, 0, "pending-list stopped: {}", listed.1);
+        assert!(
+            listed.1.contains(&other)
+                && listed.1.contains("stopped in the middle of its rename")
+                && listed.1.contains("can't be looked at"),
+            "pending-list didn't list the pool: {}",
+            listed.1
+        );
+        assert!(
+            !other_left,
+            "pending-clear didn't clear the rest of the pool: {cleared:?}"
+        );
+        assert!(
+            link_left && outside_left && both_names,
+            "pending-clear touched what it can't use: {cleared:?}"
+        );
+        assert!(
+            cleared.1.contains(&format!("{swapped}: left as it is"))
+                && cleared
+                    .1
+                    .contains(&format!("{PENDING_PREFIX}zzlink: left as it is")),
+            "pending-clear didn't say what it left: {cleared:?}"
+        );
+        assert_ne!(
+            cleared.0, 0,
+            "pending-clear left two and succeeded: {cleared:?}"
+        );
+        assert!(
+            finished.1.contains("the rename was finished"),
+            "--stale didn't finish the rename: {finished:?}"
+        );
+        assert!(renamed, "--stale didn't finish the rename: {}", finished.1);
+        assert_eq!(migrated.0, 0, "the tenant wasn't finished: {}", migrated.1);
+        assert_eq!(now.as_deref(), Ok("served"), "{migrated:?}");
+    })
+    .await;
+    let _ = run(&app, "tenants:pending-clear").await;
 }
 
 /// R8-6 (every driver; the same order of steps is in 0.2.0-beta.2). A provisioning run killed

@@ -117,6 +117,10 @@ On a SQLite central database the lock table can't be locked by row, so claims th
   These are warnings: doctor never calls a pending database an orphan.
 - `tenants:pending-clear` drops every pending database that isn't being claimed. `--stale=MINUTES` also clears claims older than that which never finished, and says what to do for the tenant that made them. `--unrecorded` also drops databases under the pending prefix that no row records.
 
+**One database the pool can't use never stops the rest.** A file that isn't a plain SQLite file with one name (a symlink, or a file with another hard link) is refused by every path, as it always was. `tenants:pending-list` and `tenants:doctor` now list it with the reason and go on; `tenants:pending-clear` leaves it as it is, says why, clears everything else, and exits `1`. Remove such a file by hand once you know what it is.
+
+**A SQLite claim stopped in the middle of its rename.** SQLite's rename is a hard link to the tenant's name, then the removal of the pending name. A claim killed between the two leaves one file under both names, which every other path refuses. `tenants:pending-list` shows the row as "stopped in the middle of its rename", and `tenants:pending-clear --stale=MINUTES` (once the claim is older than that) recognises exactly this state, one regular file with these two names and no others, no `-wal`, `-shm` or `-journal` beside it, and finishes the rename by removing the pending name. Then finish the tenant with `tenants:migrate --tenant=KEY`. If the claim was killed before it marked the database as the tenant's, which only a database changed by hand can be, the database is dropped instead and the tenant provisioned again.
+
 ## With a role per tenant
 
 On PostgreSQL with `tenant_database_users`:

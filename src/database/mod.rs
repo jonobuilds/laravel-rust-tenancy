@@ -318,6 +318,34 @@ mod any {
             }
         }
 
+        /// Whether a claim stopped half-way through renaming the pending database `from` to
+        /// `to`: one SQLite file under both names. Never on PostgreSQL, whose rename is one
+        /// statement.
+        pub(crate) fn half_renamed(&self, from: &str, to: &str) -> laravel::Result<bool> {
+            match self {
+                #[cfg(feature = "sqlite")]
+                Self::Sqlite(manager) => manager.half_renamed(from, to),
+                #[allow(unreachable_patterns, reason = "a build with only some drivers")]
+                _ => {
+                    let _ = (from, to);
+                    Ok(false)
+                }
+            }
+        }
+
+        /// Finish a rename [`half_renamed`](Self::half_renamed) found: `true` when it was.
+        pub(crate) fn finish_rename(&self, from: &str, to: &str) -> laravel::Result<bool> {
+            match self {
+                #[cfg(feature = "sqlite")]
+                Self::Sqlite(manager) => manager.finish_rename(from, to),
+                #[allow(unreachable_patterns, reason = "a build with only some drivers")]
+                _ => {
+                    let _ = (from, to);
+                    Ok(false)
+                }
+            }
+        }
+
         /// The prefix the manager is restricted to, if any.
         #[must_use]
         pub fn prefix(&self) -> Option<&str> {

@@ -2059,19 +2059,32 @@ pub struct ClearPendingDatabases {
 impl ClearPendingDatabases {
     async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
         require_database_mode("tenants:pending-clear")?;
-        let said = crate::pending::clear(
+        let cleared = crate::pending::clear(
             self.stale
                 .map(|minutes| std::time::Duration::from_secs(minutes.saturating_mul(60))),
             self.unrecorded,
         )
         .await?;
-        if said.is_empty() {
+        for line in &cleared.done {
+            console.info(line);
+        }
+        for line in &cleared.left {
+            console.warn(line);
+        }
+        if cleared.done.is_empty() && cleared.left.is_empty() {
             console.success("Nothing to clear.");
+        } else if cleared.left.is_empty() {
+            console.success(format!(
+                "Cleared {} pending database(s).",
+                cleared.done.len()
+            ));
         } else {
-            for line in &said {
-                console.info(line);
-            }
-            console.success(format!("Cleared {} pending database(s).", said.len()));
+            console.error(format!(
+                "Cleared {} pending database(s); {} left as they are (see above).",
+                cleared.done.len(),
+                cleared.left.len()
+            ));
+            return Ok(1);
         }
         Ok(0)
     }
@@ -2099,12 +2112,13 @@ impl ListPendingDatabases {
 fn print_pending(console: &mut Console, report: &crate::pending::Report) {
     let mut counts: Vec<(&str, usize)> = Vec::new();
     let mut rows = Vec::new();
-    for (row, exists, current) in &report.rows {
+    for (row, exists, current, problem) in &report.rows {
         match counts.iter_mut().find(|(state, _)| *state == row.state) {
             Some((_, count)) => *count += 1,
             None => counts.push((&row.state, 1)),
         }
         let note = match (exists, current) {
+            _ if problem.is_some() => problem.clone().unwrap_or_default(),
             (false, _) if row.state == "claiming" => format!(
                 "claimed by `{}`; its database was renamed or never made",
                 row.claimed_by.as_deref().unwrap_or("?")
@@ -2136,7 +2150,7 @@ fn print_pending(console: &mut Console, report: &crate::pending::Report) {
     let missing = report
         .rows
         .iter()
-        .filter(|(row, exists, _)| !exists && row.state != "claiming")
+        .filter(|(row, exists, _, problem)| !exists && problem.is_none() && row.state != "claiming")
         .count();
     if missing > 0 {
         console.warn(format!(
@@ -2146,7 +2160,7 @@ fn print_pending(console: &mut Console, report: &crate::pending::Report) {
     let stale = report
         .rows
         .iter()
-        .filter(|(_, exists, current)| *exists && !current)
+        .filter(|(_, exists, current, _)| *exists && !current)
         .count();
     if stale > 0 {
         console.warn(format!(
