@@ -321,6 +321,10 @@ mod any {
         /// Whether a claim stopped half-way through renaming the pending database `from` to
         /// `to`: one SQLite file under both names. Never on PostgreSQL, whose rename is one
         /// statement.
+        #[cfg_attr(
+            not(feature = "sqlite"),
+            allow(clippy::unnecessary_wraps, reason = "fallible on SQLite only")
+        )]
         pub(crate) fn half_renamed(&self, from: &str, to: &str) -> laravel::Result<bool> {
             match self {
                 #[cfg(feature = "sqlite")]
@@ -334,6 +338,10 @@ mod any {
         }
 
         /// Finish a rename [`half_renamed`](Self::half_renamed) found: `true` when it was.
+        #[cfg_attr(
+            not(feature = "sqlite"),
+            allow(clippy::unnecessary_wraps, reason = "fallible on SQLite only")
+        )]
         pub(crate) fn finish_rename(&self, from: &str, to: &str) -> laravel::Result<bool> {
             match self {
                 #[cfg(feature = "sqlite")]

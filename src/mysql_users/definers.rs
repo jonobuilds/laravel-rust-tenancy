@@ -257,12 +257,14 @@ async fn again(
 }
 
 /// A name in backticks.
+#[cfg(feature = "mysql")]
 fn quote(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
 }
 
 /// `statement` with its first `DEFINER=user@host` clause removed, or `None` without one. The
 /// clause is in the statement's head, before any body, so the first one is it.
+#[cfg(any(feature = "mysql", test))]
 pub(crate) fn without_definer(statement: &str) -> Option<String> {
     let (start, end) = definer_clause(statement)?;
     let mut out = String::with_capacity(statement.len());
@@ -272,6 +274,7 @@ pub(crate) fn without_definer(statement: &str) -> Option<String> {
 }
 
 /// The byte range of the first `DEFINER=…@… ` clause in `text`, and the definer it names.
+#[cfg(any(feature = "mysql", test))]
 fn definer_clause(text: &str) -> Option<(usize, usize)> {
     let start = text.find("DEFINER=")?;
     let (_, end) = parse_definer(&text[start + "DEFINER=".len()..])?;

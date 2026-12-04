@@ -622,7 +622,7 @@ fn wrapped_tools_app() -> Application {
         let script = dir.join("dump");
         let body = format!(
             "#!/bin/sh\n\"{}\" \"$@\"; code=$?\nfor a in \"$@\"; do case \"$a\" in \
-             --file=*|--result-file=*) f=\"${{a#*=}}\"; (stat -f '%Lp' \"$f\" 2>/dev/null || stat -c '%a' \"$f\") > \"{}\";; \
+             --file=*|--result-file=*) f=\"${{a#*=}}\"; (stat -c '%a' \"$f\" 2>/dev/null || stat -f '%Lp' \"$f\") > \"{}\";; \
              esac; done\nexit $code\n",
             real.display(),
             dir.join("mode").display()
