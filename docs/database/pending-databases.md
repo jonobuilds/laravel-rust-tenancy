@@ -115,7 +115,7 @@ On a SQLite central database the lock table can't be locked by row, so claims th
   - databases under the pending prefix that no row records
 
   These are warnings: doctor never calls a pending database an orphan.
-- `tenants:pending-clear` drops every pending database that isn't being claimed. `--stale=MINUTES` also clears claims older than that which never finished, and says what to do for the tenant that made them. `--unrecorded` also drops databases under the pending prefix that no row records.
+- `tenants:pending-clear` drops every pending database that isn't being claimed. `--stale=MINUTES` also clears claims older than that which never finished, and says what to do for the tenant that made them. `--unrecorded` also drops databases under the pending prefix that no row records, but only those whose marker says `pending`: a database that merely has the prefix, such as one made by hand, is left as it is and reported, and the command exits `1`. Another application's pool on the same server with the same prefix does carry pending markers, so give each application its own `pending_database_prefix`.
 
 **One database the pool can't use never stops the rest.** A file that isn't a plain SQLite file with one name (a symlink, or a file with another hard link) is refused by every path, as it always was. `tenants:pending-list` and `tenants:doctor` now list it with the reason and go on; `tenants:pending-clear` leaves it as it is, says why, clears everything else, and exits `1`. Remove such a file by hand once you know what it is.
 

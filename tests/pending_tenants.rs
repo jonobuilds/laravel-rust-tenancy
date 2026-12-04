@@ -958,8 +958,34 @@ async fn doctor_lists_the_pool_by_state_and_clear_empties_it(app: Application) {
             pending_on_server(url_ref).await,
             std::slice::from_ref(&stray)
         );
-        let (code, said) = run(app_ref, "tenants:pending-clear --unrecorded").await;
+        // A pending database whose row was lost: unrecorded, and its marker says `pending`.
+        let (code, said) = run(app_ref, "tenants:pending-create 1").await;
         assert_eq!(code, 0, "{said}");
+        laravel::db::connection(support::CENTRAL)
+            .unwrap()
+            .query(support::q("DELETE FROM tenant_pending_databases"))
+            .statement()
+            .await
+            .unwrap();
+        assert_eq!(pending_on_server(url_ref).await.len(), 2);
+
+        // `--unrecorded` drops it, and leaves the stray, which has only the prefix (R8-11).
+        let (code, said) = run(app_ref, "tenants:pending-clear --unrecorded").await;
+        assert_eq!(code, 1, "{said}");
+        assert!(
+            said.contains(&format!("{stray}: left as it is"))
+                && said.contains("isn't a pending database"),
+            "{said}"
+        );
+        assert_eq!(
+            pending_on_server(url_ref).await,
+            std::slice::from_ref(&stray)
+        );
+        let (manager, admin) = support::admin_manager(url_ref);
+        manager.drop(&stray).await.unwrap();
+        if let Some(admin) = admin {
+            admin.close().await;
+        }
         assert_eq!(pending_on_server(url_ref).await, Vec::<String>::new());
     })
     .await;

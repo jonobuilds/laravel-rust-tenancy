@@ -1000,7 +1000,7 @@ async fn clear_locked(
         let recorded: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
         for name in manager.pending_databases().await? {
             if !recorded.contains(&name.as_str()) {
-                match manager.drop(&name).await {
+                match Box::pin(drop_unrecorded(manager, &name)).await {
                     Ok(()) => cleared
                         .done
                         .push(format!("{name}: no row recorded it: dropped")),
@@ -1010,6 +1010,22 @@ async fn clear_locked(
         }
     }
     Ok(cleared)
+}
+
+/// Drop `name`, under the pending prefix with no row, only when its marker says `pending`: a
+/// database that merely has the prefix (another application's, or one made by hand) isn't the
+/// pool's to drop.
+async fn drop_unrecorded(manager: &AnyDatabaseManager, name: &str) -> laravel::Result<()> {
+    let connection = crate::connections::pending_connection(name)?;
+    let found = Box::pin(crate::provisioning::marker(&connection)).await;
+    connection.close().await;
+    if found?.readiness != Readiness::Pending {
+        return Err(refusal(
+            "its marker doesn't say `pending`, so it isn't a pending database; it has only the \
+             prefix",
+        ));
+    }
+    manager.drop(name).await
 }
 
 /// The tenant database a claiming row's claim renames to, when its key is still a valid key.

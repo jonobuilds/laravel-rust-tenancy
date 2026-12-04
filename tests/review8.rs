@@ -1712,7 +1712,6 @@ async fn r8_10_fill_does_not_count_a_row_left_creating(app: Application) {
 /// pending marker: another application's pool on the same server, or any database that merely
 /// has the prefix.
 #[laravel::test(app = pool_app)]
-#[ignore = "R8-11: fails on PostgreSQL and SQLite: --unrecorded drops a database that carries no pending marker"]
 async fn r8_11_unrecorded_drops_only_what_carries_a_pending_marker(app: Application) {
     let test = "r8_11";
     if driver() == TestDriver::MySql {
