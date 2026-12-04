@@ -252,7 +252,7 @@ Large objects (`lo_create`, `lo_from_bytea`) belong to the login role whose sess
 
 A large object the previous role's sessions make after a rotation is unreadable to the new role until `--discard-old`, which ends those sessions and moves it. Large objects the admin account owns, such as ones requests made before the switch to a role per tenant, aren't moved: see [Known limits](/project/known-limits). A login role can make nothing else that outlives its session, and no temporary objects at all.
 
-### How rotation works {#how-rotation-works}
+### Rotating passwords, step by step {#how-rotation-works}
 
 `tenants:db-users --rotate` first logs in with the stored password. When it works, the idle login role gets a new password and becomes the stored one; the previous role keeps working, with its sessions, so connections other processes open meanwhile still log in.
 
