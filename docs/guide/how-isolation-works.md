@@ -151,6 +151,26 @@ On a PostgreSQL tenant connection the server keeps reads and writes in the tenan
 
 **What a user sees:** the query returns the error instead of running, and nothing reaches the database. In a request, unless the application handles the error, the response is `500`; in production the body is the framework's generic error page, and the message (for example ``refused a statement inside a tenant scope (tenant table `(none named)`): it has quoting, comments or characters the guard can't read reliably on this database``) goes to the log. In a job or command, the error is returned like any other query error. Rewrite the statement without the form, such as an ASCII alias for `café`, or run it from central code where that's appropriate.
 
+### Server-wide statements on PostgreSQL {#server-wide-statements-on-postgresql}
+
+The package reads every statement on a PostgreSQL tenant connection, and in [single-database mode](/single-database) every statement inside a tenant scope, and refuses with `OutsideTenantDatabase`:
+
+- `CREATE`, `ALTER` or `DROP` of a `DATABASE`, `ROLE`, `USER`, `GROUP` or `TABLESPACE` (`CREATE USER MAPPING` too);
+- `ALTER SYSTEM`, `REASSIGN OWNED` and `DROP OWNED`;
+- `GRANT` and `REVOKE` of role membership, and of privileges `ON DATABASE` or `ON TABLESPACE`;
+- a statement the package [can't read](#statements-the-package-can-t-read): a control character, a character outside ASCII outside quotes, a `U&` string or name. (In single-database mode the write guard also refuses these inside a tenant scope, with `UncheckedTenantWrite`.)
+
+It finds them in any case, with comments or quoted names inside, in any statement of a call that sends several, and in prepared statements. `CREATE EXTENSION`, schemas, `DO` blocks, functions, and `GRANT` or `REVOKE` on tables, schemas and other objects inside the tenant's database aren't affected, so tenant migrations work as usual.
+
+**This is a text filter, a backstop, not a boundary.** It doesn't see:
+
+- **SQL built at run time**: a `DO` block, or a function a tenant creates, that runs `EXECUTE 'ALTER DATABASE …'`, or `EXECUTE 'ALTER ROLE CURRENT_USER PASSWORD …'`. The refusal catches only the plain statement. Checked on PostgreSQL 18: from a `DO` block, the role's own password changes, so every new connection with the old password fails (the central connection's too, when it uses the same role), and the attacker holds a working password for the shared role. `DO` isn't refused on PostgreSQL, because tenant migrations use it. From such SQL the role can still rename databases it owns and change their settings and privileges, and change its own defaults and its own password. PostgreSQL refuses `CREATE DATABASE` and `DROP DATABASE` inside a function, so creating or dropping a database still needs a plain statement, which is refused.
+- **Functions that act on the server**: `pg_terminate_backend` and `pg_cancel_backend` end or cancel the role's other sessions, in any database.
+- **`dblink` and `postgres_fdw`**, if a superuser installed one in a tenant database: they open connections of their own, which the package never sees. Only a superuser can install them.
+
+The tests `known_limit_a_do_block_runs_server_statements_unseen` and `known_limit_functions_act_on_the_server_unseen` in `tests/postgres_server_statements.rs` record this. They're ignored by design, and pass when run. With [a role per tenant](/database/postgresql#a-postgresql-role-per-tenant) the server refuses these statements itself, and the text refusal stays as a second layer.
+
+
 ## What "fails closed" costs you
 
 The trade-off is that some ordinary-looking code errors instead of working, and you have to fix it the package's way:

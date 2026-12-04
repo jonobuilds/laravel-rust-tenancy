@@ -50,6 +50,25 @@ What the package can't check or prevent in this version, collected in one place.
 - **The central-connection rule watches the central connection by name**: a separate connection to the same database, on-demand or under another name, isn't watched. See [Tenant tables and the central rule](/database/tenant-tables#the-central-connection-rule).
 - **`connection_cache_size` bounds idle connections, not open connections.** See [Connections](/database/connections).
 
+### PostgreSQL without a role per tenant {#postgresql-without-a-role-per-tenant}
+
+Without [a role per tenant](/database/postgresql#a-postgresql-role-per-tenant), tenant connections log in as the template connection's role, which usually also created every tenant database, so it owns them, and often owns the central database too. A tenant connection reaches only its own database's rows: PostgreSQL gives a connection no way to read or write a table in another database. **Server-wide statements aren't bound that way.** What that role may do on the server, a tenant connection may do, from any tenant request that runs SQL the attacker chooses (one SQL injection is enough):
+
+| When the role… | a tenant connection can… |
+|---|---|
+| owns the tenant databases (it created them) | alter, rename or drop another tenant's database (`DROP DATABASE … WITH (FORCE)` ends its sessions first), change its settings, and grant or revoke `CONNECT` on it |
+| owns the central database | the same to the central database |
+| has `CREATEDB` | create databases |
+| has `CREATEROLE` | create roles, and change other roles |
+| is a superuser | do anything on the server |
+| is any role | change its own defaults (`ALTER ROLE CURRENT_USER SET …`, or `… IN DATABASE`), which every later connection of the role takes, central ones included; change its own password (`ALTER ROLE CURRENT_USER PASSWORD …`), so every new connection with the old one fails, and the attacker holds a working password for the role; end the role's other sessions (`pg_terminate_backend`) |
+
+None of these reads or writes another tenant's rows directly. A renamed database can, though, be served under another tenant's name: a tenant that [stores its database identity](/database/database-identity) is then refused (`DatabaseIdentityMismatch`), but an untracked one is served it.
+
+At boot, the package logs a warning when this role is a superuser, has `CREATEDB` or `CREATEROLE`, or owns the central database, and `tenants:doctor` prints the same warning without failing. Provisioning needs `CREATEDB`, so the warning stays while tenant connections use the template's role. Turn on [a role per tenant](/database/postgresql#a-postgresql-role-per-tenant) and it stops: tenant connections then log in as roles that have none of these.
+
+[Protecting the central database](/database/postgresql#without-a-role-per-tenant) stops a tenant connection altering, renaming or dropping the central database. Other tenants' databases are still owned by the shared role, so a `DO` block on a tenant connection can still rename them or change their settings, and change the shared role's password. A role per tenant closes those. The package's text refusal, and what it doesn't see, are in [How isolation works](/guide/how-isolation-works#server-wide-statements-on-postgresql).
+
 ## Single database (experimental)
 
 - **Single-database mode is experimental on every driver.** Reads are scoped only through `for_tenant()`; the write guard is best effort and not a boundary against raw SQL; a model whose key is reassigned can update or delete another tenant's row; a task that loses the scope looks central. On PostgreSQL, the planned row-level security addresses these. **On MySQL and SQLite no database-enforced isolation is planned**: scoping stays at the application level, which protects code that goes through the package and cannot stop a raw or unscoped query from crossing tenants. See [Single-database mode](/single-database).

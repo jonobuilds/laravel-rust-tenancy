@@ -9,6 +9,8 @@ export default defineConfig({
   lang: 'en-GB',
   cleanUrls: true,
   lastUpdated: true,
+  // The contributors' style guide, not a page of the site.
+  srcExclude: ['STYLE.md'],
 
   head: [
     ['link', { rel: 'icon', type: 'image/svg+xml', href: '/laravel-rust-tenancy/favicon.svg' }],
