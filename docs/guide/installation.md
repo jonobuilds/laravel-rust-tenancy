@@ -13,7 +13,7 @@
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.2.0", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.2.0-beta.1"
+laravel-rust-tenancy = "0.2.0-beta.2"
 ```
 
 For MySQL or SQLite, swap both features, as the driver pages show: [PostgreSQL](/database/postgresql), [MySQL](/database/mysql), [SQLite](/database/sqlite). The central and template connections must use the same driver; the application refuses to boot otherwise.
@@ -75,7 +75,7 @@ Names are checked before anything is written: Rust type names for the model and 
 
 ```toml
 [dev-dependencies]
-laravel-rust-tenancy = { version = "0.2.0-beta.1", features = ["testing"] }
+laravel-rust-tenancy = { version = "0.2.0-beta.2", features = ["testing"] }
 ```
 
 Next: the [Quick start](./quick-start).
