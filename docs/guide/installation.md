@@ -1,14 +1,20 @@
 # Installation
 
-**The package's minor version follows the framework's.** `laravel-rust-tenancy` 0.2 pairs with `laravel-rust` 0.2, starting with 0.2.0-beta.1 for `laravel-rust` 0.2.0. 0.1.0-beta.10 is the last release for `laravel-rust` 0.1 (0.1.6), and stays available for applications that haven't moved. See [Version pairing](/reference/version-pairing).
+## Introduction
+
+`laravel-rust-tenancy` is a Cargo package you add beside `laravel-rust`, plus one service provider you register in your application. This page lists what you need, the lines for `Cargo.toml`, and the package's optional features.
+
+In a new application, the `tenancy:install` command can also write the tenant model, its finder, its migration and the configuration for you.
 
 ## Requirements
 
-- Rust 1.99 or newer
-- `laravel-rust` `=0.2.0` (see [Version pairing](/reference/version-pairing))
-- PostgreSQL, MySQL (8.4 is tested; not MariaDB) or SQLite
+- Rust 1.99 or newer.
+- `laravel-rust` `=0.2.0`. Each release of this package supports exactly one `laravel-rust` version: see [Version pairing](/reference/version-pairing).
+- PostgreSQL, MySQL or SQLite. CI tests MySQL 8.4. MariaDB isn't supported.
 
-## Add the package and its provider
+## Adding the package {#add-the-package-and-its-provider}
+
+Add the package beside `laravel-rust` in `Cargo.toml`:
 
 ```toml
 [dependencies]
@@ -16,20 +22,27 @@ laravel = { package = "laravel-rust", version = "=0.2.0", default-features = fal
 laravel-rust-tenancy = "0.2.0-beta.3"
 ```
 
-For MySQL or SQLite, swap both features, as the driver pages show: [PostgreSQL](/database/postgresql), [MySQL](/database/mysql), [SQLite](/database/sqlite). The central and template connections must use the same driver; the application refuses to boot otherwise.
+That's PostgreSQL, the default. For MySQL or SQLite, swap both features as the driver pages show: [PostgreSQL](/database/postgresql), [MySQL](/database/mysql), [SQLite](/database/sqlite). The central and template connections must use the same driver, or the application refuses to boot.
+
+Then register the provider in your application's builder:
 
 ```rust
+use laravel::Application;
+use laravel_rust_tenancy::TenancyServiceProvider;
+
 Application::configure()
     .with_providers(|providers| {
         providers.add(TenancyServiceProvider);
     })
 ```
 
-Each release of `laravel-rust-tenancy` supports exactly one `laravel-rust` version. **Upgrade the two together.** See [Version pairing](/reference/version-pairing).
+The provider refuses to boot until tenancy is configured. The [Quick start](./quick-start) shows the configuration.
 
-## Or let `tenancy:install` write the setup
+**Upgrade the two packages together.** The package's minor version follows the framework's: `laravel-rust-tenancy` 0.2 pairs with `laravel-rust` 0.2. [Version pairing](/reference/version-pairing) lists every pair.
 
-In a new application, `tenancy:install` writes the [Quick start](./quick-start)'s first steps for you: a tenant model and its finder, the central migration for its table, and the configuration. `TenancyServiceProvider` refuses to boot until tenancy is configured, and the framework boots every provider before it runs a command, so the installer comes on its own provider, which checks nothing. Add it instead of `TenancyServiceProvider`:
+## Letting the installer write the setup {#or-let-tenancy-install-write-the-setup}
+
+In a new application, `tenancy:install` writes the [Quick start](./quick-start)'s first steps for you. Register its provider, `Installer`, instead of `TenancyServiceProvider`:
 
 ```rust
 Application::configure()
@@ -38,16 +51,57 @@ Application::configure()
     })
 ```
 
+Then run it:
+
 ```bash
 cargo run -- tenancy:install
 ```
 
-It writes two files, and refuses, writing neither, if `src/tenancy.rs` or a migration for the table is already there:
+`Installer` registers only `tenancy:install` and checks nothing. It exists because `TenancyServiceProvider` refuses to boot until tenancy is configured, and the framework boots every provider before it runs a command.
 
-- **`src/tenancy.rs`**: the `Team` model (a `slug` key, a `name`, and in database-per-tenant mode a `database_identity`), its `Teams` finder (`tenant_finder!`), an empty `tenant_migrations()` to add your tenant migrations to, and `configure(builder)`, which adds `TenancyServiceProvider`, the central migrations, the configuration and the finder. The configuration is the Quick start's, for the default connection's driver: the template connection, the cache store, the central connection, `TENANCY_CENTRAL_DOMAINS` and `TENANCY_DATABASE_PREFIX`, and on SQLite a `database/tenants` directory. The central migrations are registered with the framework's module-level `laravel::db::migrations!(fn central_migrations = "database/tenancy_migrations")`, so they don't mix with your own `database/migrations`.
-- **`database/tenancy_migrations/{date}_create_teams_table.rs`**: the tenants' table.
+### What it writes
 
-Then it prints what's left to do: replace `Installer` by passing your builder to `tenancy::configure(..)`, with `mod tenancy;` beside it; in database-per-tenant mode, the `DB_*_CONNECTION` lines for `.env`, which name your central connection; and `migrate` and `tenants:create-database --migrate`. Route tenant requests as the Quick start's step 5 shows.
+It writes two files:
+
+- **`src/tenancy.rs`**: the `Team` model, its `Teams` finder, an empty `tenant_migrations()` for your tenant migrations, and a `configure(builder)` function that adds `TenancyServiceProvider`, the central migrations, the configuration and the finder.
+- **`database/tenancy_migrations/{date}_create_teams_table.rs`**: the central migration for the tenants' table.
+
+It never overwrites a file. If `src/tenancy.rs` exists, or a migration for the table is already in `database/tenancy_migrations`, it stops and writes neither.
+
+The `Team` model has a `slug` key and a `name`, and in database-per-tenant mode a `database_identity` (see [Database identity](/database/database-identity)). The finder is written by `tenant_finder!`.
+
+The configuration is the Quick start's, for your default connection's driver. The default connection becomes the central connection (the one that holds data belonging to no tenant), and the central domains come from `TENANCY_CENTRAL_DOMAINS`. In database-per-tenant mode it also makes a copy of the central connection the template connection, `tenant_template` (the connection every tenant connection copies), sets a default cache store that keeps tenants apart, reads the prefix from `TENANCY_DATABASE_PREFIX`, and on SQLite puts the tenants' files in `database/tenants`.
+
+The central migrations are registered with the framework's `laravel::db::migrations!(fn central_migrations = "database/tenancy_migrations")`, so they stay apart from your own `database/migrations`.
+
+### What to do next
+
+When it's done, the command prints the steps that are left:
+
+1. Replace `Installer` in your builder by passing the builder to `tenancy::configure(..)`, with `mod tenancy;` beside it:
+
+   ```rust
+   mod tenancy;
+
+   tenancy::configure(Application::configure() /* … */)
+   ```
+
+2. On SQLite in database-per-tenant mode, create the `database/tenants` directory.
+
+3. In database-per-tenant mode, add the lines it prints to `.env`. They pin the framework's database-backed drivers to your central connection, without which the application refuses to boot: see [Pinning central drivers](/database/pinning-central-drivers).
+
+4. Run the central migrations, add a team, and create its database:
+
+   ```bash
+   cargo run -- migrate
+   cargo run -- tenants:create-database --migrate
+   ```
+
+   In single-database mode, run `migrate` only. Every tenant table then needs a column that holds the tenant's key, `tenant_id` by default ([`tenant_column`](/reference/configuration)), even though the installer's message calls it `tenant_key`: see [Single-database mode](/single-database).
+
+Then route tenant requests through `InitializeTenancy`, as the [Quick start](./quick-start#configuring-the-application) shows.
+
+### Options
 
 | Option | Default | |
 |---|---|---|
@@ -60,9 +114,22 @@ Then it prints what's left to do: replace `Installer` by passing your builder to
 | `--central-domain=HOST` | `localhost` | A central host; repeat for more. `TENANCY_CENTRAL_DOMAINS` overrides them |
 | `--dry-run` | off | Print the files and write nothing |
 
-Names are checked before anything is written: Rust type names for the model and finder, `snake_case` for the table and key, a prefix of letters, digits and `_`, and plain host names. Tested on PostgreSQL, MySQL and SQLite, in both modes, by building a new application from what it writes, migrating it, and provisioning a tenant ([`scripts/install-check.sh`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/scripts/install-check.sh), which CI runs on PostgreSQL and SQLite).
+For example, a tenant model called `Organization`, keyed by `handle`, served centrally at `example.com`:
 
-## Features
+```bash
+cargo run -- tenancy:install --model=Organization --key=handle --central-domain=example.com
+```
+
+The names are checked before anything is written:
+
+- the model and finder are Rust type names: an upper-case letter, then letters and digits. The finder's name must differ from the model's;
+- the table and key are `snake_case`. The key can't be `id`, `name` or `database_identity`, which the model already has;
+- the prefix is letters, digits and `_`, and can't be empty in database-per-tenant mode;
+- each central domain is a host name: letters, digits, `.`, `-` and an optional `:port`.
+
+It also refuses when the default connection is MariaDB.
+
+## Optional features {#features}
 
 | Feature | Default | What it adds |
 |---|---|---|
@@ -71,7 +138,9 @@ Names are checked before anything is written: Rust type names for the model and 
 | `sqlite` | No | SQLite: `SqliteDatabaseManager` (one file per tenant), the migrator's lock file, and the SQLite dialect. See [SQLite](/database/sqlite) |
 | `default-tenant` | No | A ready-made central tenant model: the `tenants` and optional `tenant_domains` tables, `TenantRecord` and `TenantRecords`. See [Creating and removing tenants](/database/creating-and-removing-tenants#the-built-in-tenant-model) |
 | `redis` | No | The `tenancy-redis` cache driver: a tenant-segmented Redis store. See [Cache, locks and rate limits](/features/cache) |
-| `testing` | No | Test helpers for applications: `testing::as_tenant` and `testing::with_tenant_database`. Enable it in dev-dependencies only, with your driver feature. See [Testing](/features/testing) |
+| `testing` | No | Test helpers for applications: `testing::as_tenant` and `testing::with_tenant_database`. See [Testing](/features/testing) |
+
+Turn `testing` on in dev-dependencies only, with your driver's feature:
 
 ```toml
 [dev-dependencies]
@@ -79,3 +148,9 @@ laravel-rust-tenancy = { version = "0.2.0-beta.3", features = ["testing"] }
 ```
 
 Next: the [Quick start](./quick-start).
+
+## Under the hood
+
+`tenancy:install` is tested on PostgreSQL, MySQL and SQLite, in both modes, by building a new application from what it writes, migrating it, and provisioning a tenant. The script is [`scripts/install-check.sh`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/scripts/install-check.sh), which CI runs on PostgreSQL and SQLite.
+
+The configuration it writes also pins job batches to the central connection (`config.queue.batches.connection`), the one driver with no environment variable. The cache store it sets as the default is the package's in-memory tenant store (`laravel_rust_tenancy::cache::MEMORY_DRIVER`), named `tenant`. If a write fails part-way, it removes the file it had already written, so a second run starts clean.

@@ -1,17 +1,44 @@
-# Migrations and console commands
+# Migrations {#migrations-and-console-commands}
 
-## Creating databases and running tenant migrations
+## Introduction
 
-- `Tenants::provision` creates a tenant's database, migrates it and marks it ready; `Tenants::deprovision` drops it. See [Creating and removing tenants](/database/creating-and-removing-tenants).
-- `database::AnyDatabaseManager::from_config()` is the manager for the template connection's driver: `PostgresDatabaseManager`, `MySqlDatabaseManager` or `SqliteDatabaseManager`. It **refuses to create or drop any database whose name doesn't start with `database_prefix`**.
-- `migrations::TenantMigrations` is a migration set registered explicitly, separate from the application's central migrations. Each migration runs in its own transaction and is recorded in the tenant database's `tenant_migrations` table. A per-tenant lock serialises runs against one tenant: an advisory lock on [PostgreSQL](/database/postgresql#migrations), `GET_LOCK` on [MySQL](/database/mysql#migrations-mysql-can-t-roll-back-schema-changes), and a lock file on [SQLite](/database/sqlite#migrations).
-- **MySQL can't roll back schema changes**, so a migration that fails there is reported as partially applied and must be repaired by hand. See [MySQL](/database/mysql#migrations-mysql-can-t-roll-back-schema-changes).
+Your application has two sets of migrations. **Central migrations** build the central database, with tables such as `teams`, and run with the framework's `migrate` as usual. **Tenant migrations** build each tenant's database, with tables such as `projects`, and run with `tenants:migrate`, once per tenant.
 
-The framework's own migrator isn't public and runs only against the application's migration set, so tenant migrations can't use `migrate`. See [Version pairing](/reference/version-pairing#departures-from-the-package-development-guide).
+The two sets are kept apart on purpose, so a central migration never runs in a tenant's database, and a tenant migration never runs in the central one.
 
-## Register the finder and the tenant migrations
+## Writing a tenant migration {#writing-a-tenant-migration}
 
-Register your finder, with enumeration, and your tenant migrations:
+```rust
+// database/tenant_migrations/2026_12_02_000001_create_projects_table.rs
+use laravel::db::AnyTransaction;
+
+pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+    tx.schema()
+        .create("projects", |table| {
+            table.id();
+            table.string("name");
+        })
+        .await
+}
+```
+
+A tenant migration is an `async fn` that takes the migration's transaction. List each one by name in a `TenantMigrations` set:
+
+```rust
+use laravel_rust_tenancy::migrations::TenantMigrations;
+use laravel_rust_tenancy::tenant_migration;
+
+pub fn tenant_migrations() -> TenantMigrations {
+    TenantMigrations::new().add(
+        "2026_12_02_000001_create_projects_table",
+        tenant_migration!(create_projects_table::migrate),
+    )
+}
+```
+
+Migrations run forward only, in name order, which is why each name starts with its date. Each runs in its own transaction and is recorded in the tenant database's `tenant_migrations` table, so a migration that has run is never run again.
+
+## Registering the finder and the tenant migrations {#register-the-finder-and-the-tenant-migrations}
 
 ```rust
 Application::configure()
@@ -22,18 +49,9 @@ Application::configure()
     })
 ```
 
-Where `tenant_migrations()` lists each migration by name:
+The commands find your tenants through the `Tenants` service, so the finder must be able to list them: see [Walking tenants](#walking-tenants). `tenant_finder!` writes one that can.
 
-```rust
-pub fn tenant_migrations() -> TenantMigrations {
-    TenantMigrations::new().add(
-        "2026_12_02_000001_create_projects_table",
-        tenant_migration!(create_projects_table::migrate),
-    )
-}
-```
-
-## Create the tenant databases and migrate them
+## Creating the tenant databases and migrating them {#create-the-tenant-databases-and-migrate-them}
 
 Run the central migrations with the framework's `migrate`, then create and migrate every tenant's database:
 
@@ -47,10 +65,40 @@ cargo run -- tenants:create-database --migrate
 
 `tenants:create-database --migrate` provisions each tenant, and is idempotent: a database that exists is kept, and migrations that ran are skipped. It's safe to re-run after a partial failure. Until a tenant's run finishes, requests for it get `503`: see [Not-ready tenants](/database/creating-and-removing-tenants#not-ready-tenants).
 
-## Walking tenants
+New tenants don't need this: [`Tenants::provision`](/database/creating-and-removing-tenants#provisioning) creates a tenant's database, migrates it and marks it ready, and `Tenants::deprovision` drops it.
+
+## Running new migrations {#running-new-migrations}
+
+```bash
+cargo run -- tenants:migrate
+cargo run -- tenants:migrate --tenant=acme
+cargo run -- tenants:migrate:status
+```
+
+When you add a tenant migration, deploy it and run `tenants:migrate`. It runs pending migrations one tenant at a time, carries on past a tenant that fails, prints a summary, and exits with 1 if any tenant failed. `tenants:migrate:status` shows each migration's batch, `Pending`, or on MySQL `Partially applied`.
+
+Two runs against one tenant take turns on a per-tenant lock, so a deploy and a stray second run can't migrate one database at once.
+
+::: warning MySQL can't roll back schema changes.
+A tenant migration that fails part-way on MySQL is reported as partially applied, and must be repaired by hand before a run can pass it. See [MySQL](/database/mysql#migrations-mysql-can-t-roll-back-schema-changes).
+:::
+
+## Walking tenants {#walking-tenants}
 
 The commands that walk tenants read them with `TenantFinder::chunk(after, limit)`, `--chunk` at a time (default 100), so they never load every tenant at once. Implement `chunk` as a keyset query such as `WHERE key > $1 ORDER BY key LIMIT $2`, or let [`tenant_finder!`](/database/creating-and-removing-tenants#the-row-and-the-finder) write it.
 
 `tenants:migrate`, `tenants:migrate:status`, `tenants:create-database` and `tenants:drop-database` **only run in database-per-tenant mode**. In single-database mode they fail with `RequiresDatabaseMode`, which names the mode, rather than run tenant migrations on the shared database. Migrate a single-database application with the framework's own `migrate`.
 
 Every command and its options: [Console commands](/reference/console-commands).
+
+## Under the hood
+
+### The pieces {#creating-databases-and-running-tenant-migrations}
+
+- `database::AnyDatabaseManager::from_config()` is the manager for the template connection's driver: `PostgresDatabaseManager`, `MySqlDatabaseManager` or `SqliteDatabaseManager`. It **refuses to create or drop any database whose name doesn't start with `database_prefix`**.
+- `migrations::TenantMigrations` is a migration set registered explicitly, separate from the application's central migrations.
+- The per-tenant lock is, on [PostgreSQL](/database/postgresql#the-migration-lock), an advisory lock, or with a role per tenant a lock table in the tenant's database; on [MySQL](/database/mysql#migrations-mysql-can-t-roll-back-schema-changes), a `GET_LOCK` named after the database; on [SQLite](/database/sqlite#migrations), a `BEGIN IMMEDIATE` transaction on a lock table in a lock file beside the tenant's file.
+
+### Why not `migrate`
+
+The framework's own migrator isn't public and runs only against the application's migration set, so tenant migrations can't use `migrate`. See [Version pairing](/reference/version-pairing#departures-from-the-package-development-guide).

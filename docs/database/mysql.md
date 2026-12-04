@@ -1,6 +1,14 @@
 # MySQL
 
-Enable the `mysql` feature, and the framework's MySQL driver:
+## Introduction
+
+On MySQL each tenant gets its own database on the template connection's server (the connection every tenant connection copies): `acme`'s is `tenant_acme`.
+
+Turn on [a user per tenant](#a-mysql-user-per-tenant) and each tenant's connections log in as a MySQL user granted that tenant's database and nothing else, so the server refuses every other database, however the SQL is written. This is the supported setup. Without it, every tenant connection is the same user and the boundary is the package's own checks, which is [experimental](#isolation-between-tenants).
+
+## Installing
+
+Turn off the package's default features and enable `mysql`, with the framework's MySQL driver:
 
 ```toml
 [dependencies]
@@ -8,18 +16,27 @@ laravel = { package = "laravel-rust", version = "=0.2.0", default-features = fal
 laravel-rust-tenancy = { version = "0.2.0-beta.3", default-features = false, features = ["mysql"] }
 ```
 
-CI tests MySQL 8.4. **MariaDB isn't supported**: it shares the driver but not all of MySQL's SQL. The application refuses to boot on a `mariadb://` connection, and a MariaDB server behind a `mysql://` URL is refused when the package first talks to it (it asks the server's `VERSION()`).
+CI tests MySQL 8.4. **MariaDB isn't supported**: it shares the driver but not all of MySQL's SQL, so a `mariadb://` connection refuses to boot, and a MariaDB server behind a `mysql://` URL is refused when the package first talks to it.
 
-**Database per tenant on MySQL is supported with [a MySQL user per tenant](#a-mysql-user-per-tenant) (`tenant_database_users`, or `mysql_tenant_users`), and experimental without it.** Without it, every tenant connection logs in as one user and the isolation is the application's; read [Isolation between tenants](#isolation-between-tenants).
+## Tenant databases {#tenant-databases}
 
-## A MySQL user per tenant
+Each tenant's database is named `database_prefix` plus the tenant's key. Names are at most **64 characters**, MySQL's limit, checked before any SQL is built.
 
-Turn on `tenant_database_users` (or `mysql_tenant_users`, its name before 0.1.0-beta.7, which still works on MySQL), and each tenant database gets its own MySQL user, granted that database and nothing else. The tenant's connection logs in as it, so **the server itself refuses any other database**, the central one included, whatever the SQL: a qualified name, `USE`, a view, a stored routine, `information_schema` (which lists only the databases a user can see). This is what makes MySQL database-per-tenant mode supported.
+- **The central connection's user needs rights on the tenant databases**, to create and drop them. Grant them on the prefixed names only, with the `_` escaped, since in a grant `_` is a wildcard:
 
-That holds while every view, routine, trigger and event in the tenant's database has the tenant's own account as its definer: such an object runs with its definer's rights (`SQL SECURITY DEFINER`, the default), whoever calls it. **Who the definer is:**
+  ```sql
+  CREATE USER 'app'@'%' IDENTIFIED BY '…';
+  GRANT ALL PRIVILEGES ON `tenant\_%`.* TO 'app'@'%';
+  ```
 
-- **A tenant provisioned with the setting on**: its migrations run as its own account, so what they make has that account as definer.
-- **A tenant adopted by `tenants:db-users`** (provisioned before the setting was on): its migrations ran as the admin account, the definer of what they made. Since 0.2.0-beta.3 `tenants:db-users` makes each such object again with the tenant's own account as definer when it adopts the tenant, and on every later run (`--dry-run` names them), and `tenants:doctor` lists any that remain. Before 0.2.0-beta.3 they kept the admin account as definer, and the tenant's account, which holds `ALL` on its own database, could put a function of its own under one and read other tenants' databases with the admin account's rights (R8-1: see the CHANGELOG's Security section). **Run `tenants:db-users` after upgrading.**
+  The central database needs a grant of its own.
+
+### Naming the central database {#the-central-database}
+
+- **Name the central database in the central connection's URL.** Without one there's no database to protect, so creating, migrating and dropping tenant databases are refused (`CentralDatabaseUnknown`). Entering tenants still works.
+- **Don't give the central or template database the tenant prefix.** A central database called `tenant_app` is the database of the tenant `app`. The package [refuses such a tenant](#how-the-central-database-is-recognised), but keep the two apart anyway, and keep `app` in [`reserved_keys`](/reference/configuration).
+
+## Giving each tenant its own user {#a-mysql-user-per-tenant}
 
 ```rust no_run
 use laravel::Application;
@@ -30,33 +47,20 @@ let app = Application::configure()
     .with_migrations(mysql_users::migrations())
     .with_config(|config, _env| {
         let tenancy = config.section_mut::<TenancyConfig>();
-        tenancy.mysql_tenant_users = true;
+        tenancy.tenant_database_users = true;
         // The host part of the accounts: where the application connects from.
         tenancy.mysql_tenant_user_host = "10.0.%".into();
     })
     .create();
 ```
 
-- **Provisioning** creates the user before anything connects as the tenant: `mysql_tenant_user_prefix` (`tnt_` by default) plus 12 random letters and digits, with a password the server generates (`IDENTIFIED BY RANDOM PASSWORD`, `generated_random_password_length` characters, 20 by default; a server set below 20 is refused), and `GRANT ALL PRIVILEGES ON` the tenant's database only (its `_` escaped, so the grant isn't a pattern). A run that's refused (an orphaned database, say) drops the user it made.
-- **The password never appears in a statement.** The server generates it, on creation and on rotation, and returns it in a result row, so query listeners (`laravel::db::listen`), hooks and SQL logs never see it. It's stored encrypted with the application key, and hidden from `Debug`.
-- **Account statements are never prepared.** `CREATE USER`, `ALTER USER`, `DROP USER` and `GRANT` are sent as text, on a connection of their own outside the pool, so none is executed again from a cached prepared statement. (MySQL 9.7.4 and 8.4.13 both mishandle one prepared `ALTER USER … IDENTIFIED BY RANDOM PASSWORD RETAIN CURRENT PASSWORD` executed a third and fourth time: it returns a password the account doesn't accept, then leaves the account accepting an **empty password**. Through 0.1.0-beta.4's first fix, that happened to a process rotating one tenant three or more times. See V5-2 on [Security reviews](/project/security-reviews).)
-- **A new password is logged in with before it's stored.** After creating or rotating an account, the package opens a connection as it with the new password, and checks that an empty password is refused. If either check fails, the account is **locked** (`ACCOUNT LOCK`), the command fails and says so, and the stored password isn't changed. This needs the process to reach the server from a host `mysql_tenant_user_host` allows, as tenant connections do.
-- **After any account statement fails**, the package checks whether the account accepts an empty password, and locks it if it does; the error says which. `tenants:doctor` lists every tenant whose account has no stored credential, an empty one, or accepts an empty password.
-- **Tenant connections** are the template connection with the database, user and password swapped. A tenant with no user is refused with `MySqlTenantUsers` rather than connect as the template's user.
-- **Deprovisioning** drops the database, then the user (with its grants) and its stored credentials. Dropping the user needs only its name, so it happens even when the stored password can't be decrypted (an `APP_KEY` replaced without `APP_PREVIOUS_KEYS`). If the user can't be dropped once the database has been, deprovisioning still finishes, logs an error, and says so in `DeprovisionReport::mysql_user_left`; `tenants:doctor` lists the account until deprovisioning again (`tenants:drop-database --tenant=KEY --force`) drops it. MySQL keeps a database-level grant when the database is dropped, so don't leave such an account behind.
-- **Turning the setting off again** makes every tenant connection the template's user, silently. The accounts and their rows stay until you drop them.
-- **Locks tenants can't take.** With per-tenant users on, a tenant's migration lock and its account lock are rows in the central `tenant_database_user_locks` table (`mysql_users::migrations()`, so run `migrate` after upgrading: until the table exists, tenants are refused with `MySqlTenantUsers`, and nothing is provisioned or deprovisioned), locked with `SELECT … FOR UPDATE`. Tenant users hold no privilege on the central database, so no tenant can hold another's migrations or account changes back, as it could with `GET_LOCK` (see [Migrations](#migrations-mysql-can-t-roll-back-schema-changes)). Creating, rotating, `--discard-old` and dropping a tenant's account take its lock, read the stored credential inside it, and finish by logging in with what's stored. Deprovisioning removes the tenant's rows.
-- **`tenants:db-users`** creates users for tenants provisioned before the setting was on, and makes each view, routine, trigger and event in a tenant's database whose definer isn't the tenant's account again as that account: the definition read as the admin account, the object dropped and created again on a connection logged in as the tenant (a view replaced in one statement, a trigger with its table locked for writing meanwhile). A server with binary logging on needs `log_bin_trust_function_creators` for the tenant's account to make functions and triggers, as it did for the admin account's migrations. `--rotate` gives each user a new password; the previous one keeps working (`RETAIN CURRENT PASSWORD`), so connections other processes open meanwhile still log in. Once every process has registered the tenant again (after `readiness_revalidate_interval`, or a restart), `--discard-old` stops the previous one. Rotating one tenant any number of times in one process is safe.
-  - If the new password can't be stored, the stored one is made the account's password again (bound to a session variable and quoted by the server, so it never appears in a statement's text), and the command fails. The tenant keeps working on the stored password, however many rotations fail in a row.
-  - When the server rejects the stored password (the account was locked by a failed check, or its password was changed outside the package), plain `--rotate` refuses, changing nothing, and names `--rotate --repair`. `--repair` discards the previous password, gives the account only the new one, and **unlocks** it. That's how to recover an account the package locked. It also unlocks an account you locked yourself, so suspend a tenant centrally rather than by locking its account. `--repair` refuses when the stored password still logs in.
-  - An account that accepts an empty password is open to anyone, so plain `--rotate` closes it the same way, without `--repair`.
-  - Any other failure to log in (too many connections, the server out of reach), or a stored password the application key can't decrypt, changes nothing.
+With `tenant_database_users` on, each tenant database gets its own MySQL user, granted that database only, and the tenant's connections log in as it. So **the server itself refuses any other database**, the central one included, whatever the SQL: a qualified name, `USE`, a view, a stored routine, or `information_schema`, which lists only the databases a user can see.
 
-### Where the credentials are kept
+The older name, `mysql_tenant_users`, still works on MySQL. On PostgreSQL the same switch gives each tenant [a role](/database/postgresql#a-postgresql-role-per-tenant).
 
-In the central `tenant_database_users` table: the tenant key, the user name, and the password **encrypted with the application key** (`laravel::crypt`). Decrypting also tries `APP_PREVIOUS_KEYS`, so rotating `APP_KEY` keeps them readable; rotate the passwords afterwards if the old key may be exposed. They aren't derived from the application key: that would need a keyed hash the framework doesn't offer publicly, and every password would change with the key. Whoever can read the central database and the application key can log in as any tenant's user, as they can already as the template's user: protect both.
+A tenant with no user is refused with `MySqlTenantUsers`, never connected as the template's user. Turning the switch off again makes every tenant connection the template's user, silently; the accounts stay until you drop them.
 
-### What the central user needs
+### What the central user needs {#what-the-central-user-needs}
 
 The central connection's user creates, alters and drops the tenant users, and passes on its privileges on the tenant databases:
 
@@ -67,17 +71,180 @@ GRANT ALL PRIVILEGES ON `tenant\_%`.* TO 'app'@'%' WITH GRANT OPTION;
 
 `CREATE USER` is a server-wide privilege: it lets the central user create, alter and drop any account that doesn't hold `SYSTEM_USER` (MySQL 8.0.16 and later protect accounts that do, `root` among them). Keep administrative accounts on `SYSTEM_USER`, and keep the central user's credentials as safe as the root password.
 
-### The SQL backstop
+You also need the `tenant_database_users` table, from `mysql_users::migrations()`, and an `APP_KEY`: each tenant's password is stored encrypted with it.
 
-With per-tenant users the package's [backstop](#isolation-between-tenants) is redundant: the server enforces more than it can. It stays on by default, and `sql_backstop = false` turns it off, which avoids its false positives (it refuses some harmless statements, such as `PREPARE`). The application refuses to boot with `sql_backstop = false` unless `mysql_tenant_users` is on and tenants are on MySQL.
+### Turning it on {#turning-it-on}
 
-## Isolation between tenants
+1. Grant the central user the privileges above.
+2. Register `mysql_users::migrations()` and set `tenant_database_users = true`, as above. Deploy, and run `cargo run -- migrate`. It creates `tenant_database_users` and `tenant_database_user_locks`, which holds a [lock per tenant](#locks-tenants-can-t-take). Until that table exists, tenants are refused with `MySqlTenantUsers`, and nothing is provisioned or deprovisioned.
+3. Give existing tenants their users. Read the dry run first:
 
-This section is about MySQL **without** `mysql_tenant_users`.
+   ```bash
+   cargo run -- tenants:db-users --dry-run
+   ```
 
-Every tenant connection is the template connection with its database swapped, so **every tenant connection logs in as the same MySQL user**. With the grant below, that user can reach every tenant's database. A MySQL schema *is* a database, and a connection can name any database its user can reach (`` SELECT … FROM `tenant_globex`.invoices ``), so **one shared user gives no isolation between tenants at the database level**: one raw query, or one SQL injection, in a tenant's request can read or write another tenant's data. On PostgreSQL the server refuses cross-database references, which is why only PostgreSQL's database-per-tenant mode is marked supported (for rows: server-wide statements have [a limit of their own](/database/postgresql#what-a-tenant-connection-s-role-can-do)).
+   ```bash
+   cargo run -- tenants:db-users
+   ```
 
-As a **backstop, not a boundary**, the package reads each statement on a MySQL tenant connection and refuses (`OutsideTenantDatabase`):
+4. Run `cargo run -- tenants:doctor`, which lists any account without a working credential and any object the admin account still defines.
+
+Until step 3 has run for a tenant, its requests are refused with `MySqlTenantUsers`. New tenants get their users when they're provisioned.
+
+### Views, routines and triggers {#who-the-definer-is}
+
+A view, routine, trigger or event runs with its definer's rights (`SQL SECURITY DEFINER`, MySQL's default), whoever calls it. So the boundary holds while everything in a tenant's database has the tenant's own account as its definer.
+
+A tenant provisioned with the switch on has that already: its migrations run as its own account. A tenant provisioned before had its migrations run as the admin account (the central user). `tenants:db-users` makes each such object again with the tenant's account as definer, when it adopts the tenant and on every later run; `--dry-run` names them, and `tenants:doctor` lists any that remain.
+
+With binary logging on, the server needs `log_bin_trust_function_creators` for the tenant's account to make functions and triggers, as it did for your migrations. See [How definers are changed](#how-definers-are-changed).
+
+## Rotating passwords {#rotating-passwords}
+
+```bash
+cargo run -- tenants:db-users --rotate
+```
+
+```bash
+cargo run -- tenants:db-users --discard-old
+```
+
+`--rotate` gives each user a new password, while the previous one keeps working (`RETAIN CURRENT PASSWORD`) for connections other processes open meanwhile. Once every process has registered the tenant again (after `readiness_revalidate_interval`, or a restart), `--discard-old` stops the previous password.
+
+Rotating one tenant any number of times in one process is safe, and a rotation that fails leaves the tenant on its stored password: see [How rotation works](#how-rotation-works).
+
+### Recovering a locked account {#recovering-a-locked-account}
+
+```bash
+cargo run -- tenants:db-users --rotate --repair --tenant=acme
+```
+
+The package **locks an account** (`ACCOUNT LOCK`) when a new password doesn't log in, or the account accepts an empty password, and the command fails and says so. When the server rejects the stored password (the account is locked, or its password was changed outside the package), plain `--rotate` refuses, changing nothing, and names `--repair`.
+
+`--repair` gives the account only a new password and **unlocks** it, and refuses when the stored password still logs in. It also unlocks an account you locked yourself, so suspend a tenant centrally, not by locking its account. An account that accepts an empty password is closed by plain `--rotate`, without `--repair`.
+
+## Where the credentials are kept {#where-the-credentials-are-kept}
+
+In the central `tenant_database_users` table: the tenant key, the user name, and the password **encrypted with the application key** (`laravel::crypt`). Decrypting also tries `APP_PREVIOUS_KEYS`, so rotating `APP_KEY` keeps them readable; rotate the passwords afterwards if the old key may be exposed.
+
+Whoever can read the central database and the application key can log in as any tenant's user, as they can already as the template's user: protect both.
+
+## Running without a user per tenant {#isolation-between-tenants}
+
+::: danger Without a user per tenant, one raw query can reach another tenant's data.
+Every tenant connection logs in as the same user, which can name any tenant's database (`` SELECT … FROM `tenant_globex`.invoices ``), so one SQL injection in a tenant's request can read or write another tenant's rows. Turn on [a user per tenant](#a-mysql-user-per-tenant), or use PostgreSQL.
+:::
+
+A MySQL schema *is* a database, and a connection can name any database its user can reach; PostgreSQL's server refuses that, which is [why the two differ](/database/choosing-a-mode#who-enforces-the-boundary).
+
+As a **backstop, not a boundary**, the package refuses (`OutsideTenantDatabase`) the statements it recognises as reaching another database: `USE`, database statements, names qualified with another database, SQL run from a string, and anything it can't read. See [What the backstop refuses](#what-the-backstop-refuses).
+
+It can't prove a statement stays in the tenant's database. A stored routine, a view or a trigger defined elsewhere, or a form it doesn't know, isn't seen, and `information_schema` lists other tenants' columns (metadata, not rows). Nor does it see the raw `SQLx` pool from `AnyConnection::typed()`: see [Connections](/database/connections#what-the-checks-don-t-see).
+
+### Turning the backstop off {#the-sql-backstop}
+
+With a user per tenant the backstop is redundant: the server enforces more than it can. It stays on by default, and `sql_backstop = false` turns it off, which avoids its false positives (it refuses some harmless statements, such as `PREPARE`). The application refuses to boot with `sql_backstop = false` unless per-tenant users are on and tenants are on MySQL.
+
+## Running tenant migrations {#migrations-mysql-can-t-roll-back-schema-changes}
+
+```bash
+cargo run -- tenants:migrate
+```
+
+MySQL commits implicitly around `CREATE`, `ALTER` and `DROP`, so a tenant migration that fails after its first schema change leaves that change in place. It's **reported as partially applied**, never as pending or clean ([how](#partially-applied-migrations)):
+
+- `tenants:migrate:status` prints `1 pending, 1 partially applied` and labels the migration `Partially applied`; `TenantMigrations::status` sets `partially_applied`.
+- Later runs, `Tenants::provision` included, **refuse to go past it** with `TenancyError::PartiallyApplied`, and the tenant stays [not ready](/database/creating-and-removing-tenants#not-ready-tenants).
+
+To repair one, look at what the migration changed, undo or finish it by hand, then delete its row and run again:
+
+```sql
+DELETE FROM tenant_migrations WHERE migration = '2026_12_02_000002_add_owner' AND status <> 'applied';
+```
+
+Keep MySQL migrations to one schema change each, so a failure leaves at most one thing to undo.
+
+Two runs against one tenant take turns. A run waits at most [`migration_lock_timeout`](/reference/configuration) (30 seconds by default), then fails with `MigrationLockTimeout`, having migrated nothing, and names the session holding the lock. Run it again. See [The migration lock](#the-migration-lock).
+
+## Choosing a collation for tenant keys {#collation-and-tenant-keys}
+
+```sql
+slug VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL UNIQUE
+```
+
+Tenant keys may hold `-` and `_`, which MySQL's default collation orders differently from their bytes. The package walks tenants in byte order, so **give your tenants table's key column a binary collation** (`utf8mb4_bin` or `ascii_bin`), so its unique index agrees with the walk.
+
+`tenant_finder!` compares and orders keys with `CAST(… AS BINARY)`, and the `default-tenant` feature declares `tenants.key` with `utf8mb4_bin`. A finder you write by hand must order by bytes, or `ChunkOutOfOrder` stops every command that walks tenants.
+
+## Single-database mode {#single-database-mode}
+
+Single-database mode is experimental on every driver, and on MySQL **no database-enforced isolation is planned**. The package protects code that goes through it (`for_tenant()`, the model hooks, `TenantBound`, the write guard), and **can't stop a raw or unscoped query from reaching another tenant's rows**. See [Single-database mode](/single-database).
+
+### Collation and the tenant column {#collation-and-the-tenant-column}
+
+```sql
+tenant_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL
+```
+
+With a `PAD SPACE` collation (`utf8mb4_unicode_ci`, `utf8mb4_general_ci`), `'acme'` equals `'acme '`. The package never writes such a value, but raw SQL could, so give the tenant column a binary collation. Valid keys are lowercase ASCII letters, digits, `_` and `-`, so under MySQL's default collations, which ignore case, two of them never compare equal.
+
+## Under the hood
+
+### Creating and dropping databases {#creating-and-dropping-databases}
+
+`MySqlDatabaseManager` runs `CREATE DATABASE` and `DROP DATABASE` on the central connection, and checks existence in `information_schema.SCHEMATA`. Names are quoted with backticks; a validated name holds only ASCII letters, digits, `_` and `-`, so the quoting can't be escaped.
+
+`DROP DATABASE` waits for transactions that hold locks on the database's tables, then drops it. Queries a request runs on the tenant's connection afterwards fail.
+
+A new tenant connection is checked once, with `SELECT DATABASE()`, then its [provisioning marker](/database/creating-and-removing-tenants#not-ready-tenants) is read, and checked again on an interval: see [Readiness](/database/creating-and-removing-tenants#readiness-is-per-process).
+
+### How the central database is recognised {#how-the-central-database-is-recognised}
+
+The package refuses a tenant whose database is the central or template database (`TenantIsCentral`, `ProtectedDatabase`). It compares names without regard to case, as MySQL does where `lower_case_table_names` is 1 or 2 (the default on macOS and Windows), and asks the server for the stored name. MariaDB behind a `mysql://` URL is detected by asking the server's `VERSION()`.
+
+### How accounts are made {#how-accounts-are-made}
+
+- **Provisioning** creates the user before anything connects as the tenant: `mysql_tenant_user_prefix` (`tnt_` by default) plus 12 random letters and digits, with a password the server generates (`IDENTIFIED BY RANDOM PASSWORD`, `generated_random_password_length` characters, 20 by default; a server set below 20 is refused), and `GRANT ALL PRIVILEGES ON` the tenant's database only (its `_` escaped, so the grant isn't a pattern). A run that's refused (an orphaned database, say) drops the user it made.
+- **The password never appears in a statement.** The server generates it, on creation and on rotation, and returns it in a result row, so query listeners (`laravel::db::listen`), hooks and SQL logs never see it. It's stored encrypted with the application key, and hidden from `Debug`.
+- **Account statements are never prepared.** `CREATE USER`, `ALTER USER`, `DROP USER` and `GRANT` are sent as text, on a connection of their own outside the pool, so none is executed again from a cached prepared statement. MySQL 9.7.4 and 8.4.13 both mishandle one prepared `ALTER USER … IDENTIFIED BY RANDOM PASSWORD RETAIN CURRENT PASSWORD` executed a third and fourth time: it returns a password the account doesn't accept, then leaves the account accepting an **empty password**. A security review found it: see [Security reviews](/project/security-reviews).
+- **A new password is logged in with before it's stored.** After creating or rotating an account, the package opens a connection as it with the new password, and checks that an empty password is refused. If either check fails, the account is locked, the command fails and says so, and the stored password isn't changed. This needs the process to reach the server from a host `mysql_tenant_user_host` allows, as tenant connections do.
+- **After any account statement fails**, the package checks whether the account accepts an empty password, and locks it if it does; the error says which. `tenants:doctor` lists every tenant whose account has no stored credential, an empty one, or accepts an empty password.
+- **Tenant connections** are the template connection with the database, user and password swapped.
+- **Deprovisioning** drops the database, then the user (with its grants) and its stored credentials. Dropping the user needs only its name, so it happens even when the stored password can't be decrypted (an `APP_KEY` replaced without `APP_PREVIOUS_KEYS`). If the user can't be dropped once the database has been, deprovisioning still finishes, logs an error, and says so in `DeprovisionReport::mysql_user_left`; `tenants:doctor` lists the account until deprovisioning again (`tenants:drop-database --tenant=KEY --force`) drops it. MySQL keeps a database-level grant when the database is dropped, so don't leave such an account behind.
+
+### How definers are changed {#how-definers-are-changed}
+
+`tenants:db-users` makes each view, routine, trigger and event in a tenant's database whose definer isn't the tenant's account again as that account: the definition is read as the admin account, and the object dropped and created again on a connection logged in as the tenant. A view is replaced in one statement, and a trigger's table is locked for writing meanwhile.
+
+An object the admin account defines would let the tenant's account, which holds `ALL` on its own database, put a function of its own under it and read other tenants' databases with the admin account's rights, as a security review found: see [Security reviews](/project/security-reviews).
+
+### How rotation works {#how-rotation-works}
+
+- Passwords aren't derived from the application key: that would need a keyed hash the framework doesn't offer publicly, and every password would change with the key.
+
+- If the new password can't be stored, the stored one is made the account's password again (bound to a session variable and quoted by the server, so it never appears in a statement's text), and the command fails. The tenant keeps working on the stored password.
+- Any failure to log in other than a rejected password (too many connections, the server out of reach), or a stored password the application key can't decrypt, changes nothing.
+
+### Partially applied migrations {#partially-applied-migrations}
+
+On MySQL the migrator records each migration as `running` before it starts, and `applied` only when it finishes. A migration that never reached `applied` is what `tenants:migrate:status` and `TenantMigrations::status` report as partially applied, and what later runs refuse to go past.
+
+### Locks tenants can't take {#locks-tenants-can-t-take}
+
+With per-tenant users on, a tenant's migration lock and its account lock are rows in the central `tenant_database_user_locks` table (from `mysql_users::migrations()`), locked with `SELECT … FOR UPDATE`. Tenant users hold no privilege on the central database, so no tenant can hold another's migrations or account changes back, as it could with `GET_LOCK`.
+
+Creating, rotating, `--discard-old` and dropping a tenant's account take its lock, read the stored credential inside it, and finish by logging in with what's stored. Deprovisioning removes the tenant's rows.
+
+### The migration lock {#the-migration-lock}
+
+Runs against one tenant take turns through a lock held on a connection taken out of the pool.
+
+- **Without per-tenant users**, the lock is `GET_LOCK`. Lock names are shared by the whole server and limited to 64 characters, so the name is derived from a hash of the tenant's database name. Because the names are server-wide, any session (another tenant's, through raw SQL) can take a tenant's lock, which is why the wait is bounded.
+- **With a user per tenant**, the lock is the tenant's row in the central `tenant_database_user_locks` table, which tenant users can't reach.
+
+### What the backstop refuses {#what-the-backstop-refuses}
+
+On a MySQL tenant connection, the package refuses with `OutsideTenantDatabase`:
 
 - `USE`, and statements that create, drop, alter or rename a database or schema;
 - a name with three or more parts, a two-part name in a table position (after `FROM`, `JOIN`, `INTO`, `UPDATE`, `TABLE`, `HANDLER`, …) and a two-part name called as a function, unless the first part is the tenant's own database or `information_schema` (which the package's own queries read);
@@ -87,62 +254,9 @@ As a **backstop, not a boundary**, the package reads each statement on a MySQL t
 - a NUL byte anywhere;
 - anything the reader can't classify: control characters, characters outside ASCII outside quotes or inside backtick quotes, braces (`{OJ …}`), and the rest listed under [The query guards](#the-query-guards).
 
-It can't prove a statement stays in the tenant's database: a stored routine, a view or a trigger defined elsewhere, or a form it doesn't know, isn't seen, and `information_schema` shows every schema the user can see: `SELECT … FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'tenant_globex'` lists another tenant's columns (metadata, not rows). It also doesn't see statements on the raw `SQLx` pool from `AnyConnection::typed()` (see [Connections](/database/connections#what-the-checks-don-t-see)). [A MySQL user per tenant](#a-mysql-user-per-tenant) makes the boundary the server's: if tenants must not be able to reach each other's data through raw SQL, turn it on, or use PostgreSQL.
+`information_schema` shows every schema the user can see: `SELECT … FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'tenant_globex'` lists another tenant's columns.
 
-## The central database
-
-- **Name the central database in the central connection's URL.** A MySQL connection without one has no database for the package to protect, so it refuses to create, migrate or drop any tenant database (`CentralDatabaseUnknown`) until the URL names one. Entering tenants still works.
-- **Don't name the central (or template) database with the tenant prefix.** With the prefix `tenant_`, a central database called `tenant_app` is the database of the tenant `app`. The package refuses such a tenant (`TenantIsCentral`, `ProtectedDatabase`), comparing names without regard to case, as MySQL does where `lower_case_table_names` is 1 or 2 (the default on macOS and Windows), and asking the server for the stored name. Keep the two apart anyway, and keep `app` and the like in [`reserved_keys`](/reference/configuration).
-
-## Tenant databases
-
-- Each tenant is a database on the template connection's server, named `database_prefix` + key. Names are at most **64 characters**, MySQL's limit, checked before any SQL is built, and quoted with backticks. A validated name holds only ASCII letters, digits, `_` and `-`, so the quoting can't be escaped.
-- `MySqlDatabaseManager` runs `CREATE DATABASE` and `DROP DATABASE` on the central connection, and checks existence in `information_schema.SCHEMATA`. Give the central connection's user rights on the prefixed databases only. In a grant, `_` is a wildcard, so escape it:
-
-  ```sql
-  CREATE USER 'app'@'%' IDENTIFIED BY '…';
-  GRANT ALL PRIVILEGES ON `tenant\_%`.* TO 'app'@'%';
-  ```
-
-  The central database itself needs its own grant.
-- `DROP DATABASE` waits for transactions that hold locks on the database's tables, then drops it. Queries a request runs on the tenant's connection afterwards fail.
-- A new tenant connection is checked once, with `SELECT DATABASE()`, then its [provisioning marker](/database/creating-and-removing-tenants#not-ready-tenants) is read, and checked again on an interval: see [Readiness](/database/creating-and-removing-tenants#readiness-is-per-process).
-
-## Migrations: MySQL can't roll back schema changes
-
-MySQL commits implicitly around `CREATE`, `ALTER` and `DROP`. A tenant migration that fails after its first schema change leaves that change in place, whatever the transaction around it.
-
-So on MySQL the migrator records each migration as `running` before it starts, and `applied` only when it finishes. A migration that failed is **reported as partially applied**, never as pending or clean:
-
-- `tenants:migrate:status` prints `1 pending, 1 partially applied` and labels the migration `Partially applied`; `TenantMigrations::status` sets `partially_applied`.
-- Later runs, including `Tenants::provision`, **refuse to go past it** with `TenancyError::PartiallyApplied`, and the tenant stays [not ready](/database/creating-and-removing-tenants#not-ready-tenants).
-
-To repair one: look at what the migration changed, undo or finish it by hand, then delete its row and run again:
-
-```sql
-DELETE FROM tenant_migrations WHERE migration = '2026_12_02_000002_add_owner' AND status <> 'applied';
-```
-
-Keep MySQL migrations to one schema change each, so a failure leaves at most one thing to undo.
-
-Runs against one tenant take turns through a lock held on a connection taken out of the pool. The wait is finite: after [`migration_lock_timeout`](/reference/configuration) (30 seconds by default) the run fails with `MigrationLockTimeout`, having migrated nothing, naming the session that holds the lock. Run it again.
-
-- **Without per-tenant users**, the lock is `GET_LOCK`. Lock names are shared by the whole server and limited to 64 characters, so the name is derived from a hash of the tenant's database name. Because the names are server-wide, any session (another tenant's, through raw SQL) can take a tenant's lock.
-- **With [a user per tenant](#a-mysql-user-per-tenant)**, the lock is the tenant's row in the central `tenant_database_user_locks` table, locked with `SELECT … FOR UPDATE`, which tenant users can't reach.
-
-## Collation and tenant keys
-
-Tenant keys may hold `-` and `_`, which MySQL's default collation orders differently from their bytes. The package walks tenants in byte order, so `tenant_finder!` compares and orders keys with `CAST(… AS BINARY)`, and the `default-tenant` feature declares `tenants.key` with `utf8mb4_bin`. **Give your own tenants table's key column a binary collation too** (`utf8mb4_bin` or `ascii_bin`), so its unique index agrees with the walk; a finder you write by hand must order by bytes, or `ChunkOutOfOrder` stops every command that walks tenants.
-
-## Collation and the tenant column
-
-Comparisons follow the column's collation, and MySQL's defaults ignore case. Tenant keys are lowercase ASCII letters, digits, `_` and `-`, so **two valid keys never compare equal**. But with a `PAD SPACE` collation (`utf8mb4_unicode_ci`, `utf8mb4_general_ci`), `'acme'` equals `'acme '`. The package never writes such a value, but raw SQL could. In single-database mode, give the tenant column a binary collation:
-
-```sql
-tenant_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL
-```
-
-## The query guards
+### The query guards {#the-query-guards}
 
 The guards read statements as MySQL does:
 
@@ -153,7 +267,3 @@ The guards read statements as MySQL does:
 Some of MySQL's SQL depends on `sql_mode` or the server version: `"…"` is a string, or an identifier under `ANSI_QUOTES`; a backslash in a string is an escape unless `NO_BACKSLASH_ESCAPES`; `/*! … */` runs its content on some versions. The guards read such a statement every way it could be read. The central-connection rule watches the tables of every reading. In single-database mode, the write guard refuses a write to a tenant table that holds any of them, since it can't know which reading the server will use.
 
 In single-database mode the write guard also refuses, on tenant tables: `||` and `XOR` (both are `OR` by default), `UPDATE a, b` and `UPDATE a JOIN b` (which write to every table named), `DELETE FROM a, b USING …`, update modifiers, and `REPLACE`.
-
-## Single-database mode
-
-Experimental, as on every driver. On MySQL, **no database-enforced isolation is planned**: the package scopes at the application level only. It protects code that goes through the package (`for_tenant()`, the model hooks, `TenantBound`, the write guard), and **can't stop a raw or unscoped query from reading or changing another tenant's rows**. If tenants must not be able to reach each other's data, use a database per tenant. See [Single-database mode](/single-database).
