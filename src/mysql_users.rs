@@ -48,6 +48,21 @@ pub fn migrations() -> laravel::db::Migrations {
 
 laravel::db::migrations!(fn user_table_migrations = "src/mysql_users/migrations");
 
+pub(crate) mod definers;
+
+/// Make every view, routine, trigger and event in tenant `key`'s `database` whose definer isn't
+/// its own account again as that account, under the tenant's lock (R8-1). For a tenant adopted
+/// by `tenants:db-users`, whose migrations ran as the admin account. Returns what was made again.
+pub(crate) async fn own_definers(
+    key: &TenantKey,
+    database: &str,
+) -> laravel::Result<Vec<definers::Foreign>> {
+    let lock = lock(key).await?;
+    let made = definers::recreate(key, database).await;
+    lock.release().await;
+    made
+}
+
 /// A tenant's database user, as stored.
 #[derive(Clone)]
 pub(crate) struct Credentials {
@@ -652,7 +667,8 @@ pub(crate) async fn after_restore(key: &TenantKey, database: &str) -> laravel::R
     check_settings(&config)?;
     crate::database::check_database_name(database, laravel::db::Driver::MySql)?;
     let Some(username) = username(key).await? else {
-        return create_locked(key, database, &config).await.map(|_| ());
+        create_locked(key, database, &config).await?;
+        return definers::recreate(key, database).await.map(|_| ());
     };
     let account = account(&username, &config.mysql_tenant_user_host);
     let mut admin = Admin::open().await?;
@@ -664,7 +680,10 @@ pub(crate) async fn after_restore(key: &TenantKey, database: &str) -> laravel::R
         .await;
     admin.close().await;
     granted?;
-    prove(key, database).await
+    prove(key, database).await?;
+    // A backup the admin account loaded (one taken before the tenant had an account) brings
+    // objects with that account as definer: made again as the tenant's own.
+    definers::recreate(key, database).await.map(|_| ())
 }
 
 /// Undo a half-made account: drop it, and if that fails, see that it's not open.

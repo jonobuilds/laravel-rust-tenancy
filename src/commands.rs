@@ -1013,16 +1013,23 @@ impl TenantDatabaseUsers {
                 .map(|()| "discarded its previous password".to_owned())
         } else {
             let database = database_name(key)?;
-            Box::pin(crate::mysql_users::create(key, &database))
-                .await
-                .map(|made| {
-                    if made {
-                        "created its user"
-                    } else {
-                        "has a user"
-                    }
-                    .to_owned()
-                })
+            let made = Box::pin(crate::mysql_users::create(key, &database)).await?;
+            let message = if made {
+                "created its user"
+            } else {
+                "has a user"
+            };
+            // An adopted tenant's views, routines, triggers and events have the admin account as
+            // definer: made again as its own (R8-1).
+            let owned = Box::pin(crate::mysql_users::own_definers(key, &database)).await?;
+            Ok(if owned.is_empty() {
+                message.to_owned()
+            } else {
+                format!(
+                    "{message}; made again with its own account as definer: {}",
+                    listed_objects(&owned)
+                )
+            })
         }
     }
 
@@ -1064,6 +1071,31 @@ impl TenantDatabaseUsers {
             .await?
             .iter()
             .any(|(stored, _)| stored == key.as_str());
+        if !self.rotation.rotate && !self.discard_old {
+            let database = database_name(key)?;
+            let foreign = if AnyDatabaseManager::from_config()?.exists(&database).await? {
+                Box::pin(crate::mysql_users::definers::foreign(key, &database)).await?
+            } else {
+                Vec::new()
+            };
+            let first = if has {
+                "has a user"
+            } else {
+                "would create its user"
+            };
+            return Ok(if foreign.is_empty() {
+                if has {
+                    "has a user: nothing to do".to_owned()
+                } else {
+                    first.to_owned()
+                }
+            } else {
+                format!(
+                    "{first}; would make again with its own account as definer: {}",
+                    listed_objects(&foreign)
+                )
+            });
+        }
         Ok(match (has, self.rotation.rotate, self.discard_old) {
             (false, false, false) => "would create its user".to_owned(),
             (false, _, _) => "has no user: would fail".to_owned(),
@@ -1130,6 +1162,15 @@ impl TenantDatabaseUsers {
             format!("has roles: would make {missing} again, then {grants}")
         })
     }
+}
+
+/// Objects whose definer isn't the tenant's account, as a list.
+fn listed_objects(objects: &[crate::mysql_users::definers::Foreign]) -> String {
+    objects
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Show which tenant migrations have run, for each tenant.
@@ -1506,8 +1547,7 @@ async fn report_orphans_here(
     let prefix = manager.prefix().unwrap_or_default().to_owned();
     let mut orphans = Vec::new();
     let mut unrecorded = Vec::new();
-    let mut credentials = Vec::new();
-    let mut privileges = Vec::new();
+    let mut accounts = AccountProblems::default();
     let postgres = with_config(crate::postgres_roles::enabled)?;
     let check_credentials = postgres || with_config(crate::provisioning::uses_mysql_users)??;
     for database in manager.prefixed_databases().await? {
@@ -1532,21 +1572,7 @@ async fn report_orphans_here(
                     unrecorded.push([database.clone(), key.to_string()]);
                 }
                 if tenant.is_some() && check_credentials {
-                    let problem = if postgres {
-                        Box::pin(crate::postgres_roles::credential_problem(&key, &database)).await
-                    } else {
-                        Box::pin(crate::mysql_users::credential_problem(&key, &database)).await
-                    };
-                    if let Some(problem) = problem {
-                        credentials.push([key.to_string(), problem]);
-                    }
-                    if postgres
-                        && let Some(problem) =
-                            Box::pin(crate::postgres_roles::privilege_problem(&key, &database))
-                                .await
-                    {
-                        privileges.push([key.to_string(), problem]);
-                    }
+                    Box::pin(account_problems(&key, &database, postgres, &mut accounts)).await;
                 }
                 (key.to_string(), tenant.is_some())
             }
@@ -1573,8 +1599,9 @@ async fn report_orphans_here(
     }
 
     let mut failed = report_unrecorded(console, unrecorded);
-    failed |= report_credentials(console, credentials, postgres);
-    failed |= report_privileges(console, privileges);
+    failed |= report_credentials(console, accounts.credentials, postgres);
+    failed |= report_privileges(console, accounts.privileges);
+    failed |= report_definers(console, accounts.definers);
     failed |= Box::pin(report_leftover_mysql_users(console, &manager)).await?;
     if postgres {
         failed |= Box::pin(report_leftover_roles(console, &manager)).await?;
@@ -1660,6 +1687,75 @@ fn report_privileges(console: &mut Console, problems: Vec<[String; 2]>) -> bool 
     console.table(["Tenant", "Tenant role's privileges", "Advice"], rows);
     console.error(format!(
         "{count} tenant(s) have a role that can't use their tables, or owns objects."
+    ));
+    true
+}
+
+/// What `tenants:doctor` found wrong with tenants' own accounts, as `[key, problem]` rows.
+#[derive(Default)]
+struct AccountProblems {
+    credentials: Vec<[String; 2]>,
+    privileges: Vec<[String; 2]>,
+    definers: Vec<[String; 2]>,
+}
+
+/// Check tenant `key`'s own account on the server in scope: its stored credential, and on
+/// PostgreSQL its role's privileges, on MySQL the definers of its database's objects (R8-1).
+async fn account_problems(
+    key: &TenantKey,
+    database: &str,
+    postgres: bool,
+    found: &mut AccountProblems,
+) {
+    let problem = if postgres {
+        Box::pin(crate::postgres_roles::credential_problem(key, database)).await
+    } else {
+        Box::pin(crate::mysql_users::credential_problem(key, database)).await
+    };
+    let has_user = problem
+        .as_deref()
+        .is_none_or(|problem| !problem.starts_with("no MySQL user"));
+    if let Some(problem) = problem {
+        found.credentials.push([key.to_string(), problem]);
+    }
+    if postgres {
+        if let Some(problem) =
+            Box::pin(crate::postgres_roles::privilege_problem(key, database)).await
+        {
+            found.privileges.push([key.to_string(), problem]);
+        }
+    } else if has_user {
+        match Box::pin(crate::mysql_users::definers::foreign(key, database)).await {
+            Ok(foreign) if foreign.is_empty() => {}
+            Ok(foreign) => found
+                .definers
+                .push([key.to_string(), listed_objects(&foreign)]),
+            Err(error) => found
+                .definers
+                .push([key.to_string(), format!("couldn't be checked: {error}")]),
+        }
+    }
+}
+
+/// With per-tenant MySQL users: tenants whose views, routines, triggers or events have a definer
+/// other than their own account (R8-1). Returns whether any was found.
+fn report_definers(console: &mut Console, problems: Vec<[String; 2]>) -> bool {
+    if problems.is_empty() {
+        return false;
+    }
+    let count = problems.len();
+    let rows = problems.into_iter().map(|[key, objects]| {
+        [
+            key.clone(),
+            objects,
+            format!(
+                "`tenants:db-users --tenant={key}` makes them again with the tenant's own account as definer; until then the tenant's account can run its own code with the definer's rights"
+            ),
+        ]
+    });
+    console.table(["Tenant", "Objects with another definer", "Advice"], rows);
+    console.error(format!(
+        "{count} tenant(s) have views, routines, triggers or events whose definer isn't their own account."
     ));
     true
 }

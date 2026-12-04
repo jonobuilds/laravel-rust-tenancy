@@ -634,7 +634,6 @@ fn wrapped_tools_app() -> Application {
 /// account's rights. Needs a server that lets the account create a function: binary logging
 /// off, or `log_bin_trust_function_creators` on.
 #[laravel::test(app = adopted_app)]
-#[ignore = "R8-1: fails on MySQL: an adopted tenant's account reads another tenant through an admin-definer view"]
 async fn r8_1_an_adopted_mysql_tenants_account_reads_no_other_tenant_through_a_view(
     app: Application,
 ) {
@@ -697,6 +696,93 @@ async fn r8_1_an_adopted_mysql_tenants_account_reads_no_other_tenant_through_a_v
             !matches!(&leaked, Ok(body) if body.contains("secret of b")),
             "tenant {a}'s own account read tenant {b}'s row through the application's view: {leaked:?}"
         );
+    })
+    .await;
+}
+
+/// R8-1, the rest. `tenants:db-users --dry-run` names every view, procedure and trigger an
+/// adopted tenant's migrations made with the admin account as definer; the real run makes each
+/// again with the tenant's own account as definer, and they still work as that account.
+/// `tenants:doctor` reports an object made with another definer afterwards, and the next
+/// `tenants:db-users` makes it the tenant's own.
+#[laravel::test(app = adopted_app)]
+async fn r8_1_db_users_makes_every_object_the_tenants_own_and_doctor_reports_the_rest(
+    app: Application,
+) {
+    let test = "r8_1_objects";
+    if driver() != TestDriver::MySql {
+        return skipped(test, "MySQL only");
+    }
+    let Some(url) = support::database_url(test) else {
+        return;
+    };
+    let key = process_key("r81o");
+    let keys = [key.clone()];
+    with_central(&url, None, "adopted", &app, &keys, || async {
+        let off = adopted_off_app();
+        place(&key, None);
+        let (code, out) = run(&off, &format!("tenants:create-database --tenant={key} --migrate")).await;
+        assert_eq!(code, 0, "{out}");
+        let database = tenant_database(&key);
+        let (_, admin) = support::admin_manager(&url);
+        let admin = admin.expect("an admin connection");
+        let definers = || async {
+            let mut found = Vec::new();
+            for sql in [
+                "SELECT CONCAT(TABLE_NAME, ' ', DEFINER) FROM information_schema.VIEWS WHERE TABLE_SCHEMA = ?",
+                "SELECT CONCAT(ROUTINE_NAME, ' ', DEFINER) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ?",
+                "SELECT CONCAT(TRIGGER_NAME, ' ', DEFINER) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = ?",
+            ] {
+                let rows = admin.query(support::q(sql)).bind(database.clone()).select().await.unwrap();
+                for row in rows {
+                    found.push(row.try_get::<String>(0usize).unwrap());
+                }
+            }
+            found.sort();
+            found
+        };
+        let before = definers().await;
+        assert_eq!(before.len(), 3, "{before:?}");
+
+        let (code, out) = run(&app, &format!("tenants:db-users --dry-run --tenant={key}")).await;
+        assert_eq!(code, 0, "{out}");
+        for name in ["view `notes_v`", "procedure `notes_touch`", "trigger `notes_bi`"] {
+            assert!(out.contains(name), "the dry run doesn't name {name}: {out}");
+        }
+        assert_eq!(definers().await, before, "the dry run changed a definer");
+
+        let (code, out) = run(&app, &format!("tenants:db-users --tenant={key}")).await;
+        assert_eq!(code, 0, "{out}");
+        let tenant = as_tenant_account(&url, &key).await;
+        let own = text(&tenant, "SELECT CURRENT_USER()").await.unwrap();
+        let after = definers().await;
+        assert_eq!(after.len(), 3, "{after:?}");
+        for object in &after {
+            assert!(object.ends_with(&format!(" {own}")), "{object} isn't the tenant's own: {after:?}");
+        }
+        // They still work, as the tenant's account.
+        try_sql(&tenant, "INSERT INTO notes (id, body) VALUES (7, '  padded  ')").await.unwrap();
+        assert_eq!(text(&tenant, "SELECT body FROM notes_v WHERE id = 7").await.unwrap(), "padded");
+        try_sql(&tenant, "CALL notes_touch()").await.unwrap();
+        tenant.close().await;
+
+        let (code, out) = run(&app, "tenants:doctor").await;
+        assert!(
+            !out.contains("Objects with another definer"),
+            "doctor reports objects after db-users ({code}): {out}"
+        );
+        // One made afterwards by the admin account.
+        try_sql(&admin, &format!("CREATE VIEW `{database}`.later_v AS SELECT id FROM `{database}`.notes"))
+            .await
+            .unwrap();
+        let (code, out) = run(&app, "tenants:doctor").await;
+        assert_ne!(code, 0, "{out}");
+        assert!(out.contains("view `later_v`"), "doctor doesn't report it: {out}");
+        let (code, out) = run(&app, &format!("tenants:db-users --tenant={key}")).await;
+        assert_eq!(code, 0, "{out}");
+        let (_, out) = run(&app, "tenants:doctor").await;
+        assert!(!out.contains("later_v"), "doctor still reports it: {out}");
+        admin.close().await;
     })
     .await;
 }

@@ -49,10 +49,10 @@ On PostgreSQL the admin account needs `CREATEDB` and `CREATEROLE`, and need not 
 
 ### Not a superuser
 
-**`tenants:server-add` refuses an admin account that is a superuser**, unless it's given `--insecure-superuser-admin-account`. The admin account runs tenant migrations, so it owns what they create: tables, and routines, views and triggers too. Those run with their owner's rights:
+**`tenants:server-add` refuses an admin account that is a superuser**, unless it's given `--insecure-superuser-admin-account`. On PostgreSQL the admin account runs tenant migrations, so it owns what they create: tables, and routines, views and triggers too. Those run with their owner's rights, and on MySQL with their definer's:
 
 - **On PostgreSQL**, a `SECURITY DEFINER` routine or a view a migration makes runs as the admin account whoever calls it. A superuser's rights are the whole server's, so one unpinned routine, or a view over the wrong table, hands the tenant the server. A bootstrap superuser also owns every built-in routine.
-- **On MySQL**, a routine, view or trigger runs with its definer's rights by default (`SQL SECURITY DEFINER`), and the definer is the admin account. Unlike PostgreSQL's, the package doesn't check these.
+- **On MySQL**, a routine, view or trigger runs with its definer's rights by default (`SQL SECURITY DEFINER`). A tenant on a registered server has its own account there from the start, and its migrations run as that account, so the definer is the tenant's account, not the admin account. The admin account is still the definer of anything made by hand or by a backup it loaded, which `tenants:db-users` makes the tenant's own and `tenants:doctor` lists (see [Who the definer is](/database/mysql#a-mysql-user-per-tenant)).
 
 On MySQL an account counts as a superuser when it holds, globally, `SUPER`, `SYSTEM_USER`, `SET_ANY_DEFINER`, `SET_USER_ID` or `ALLOW_NONEXISTENT_DEFINER`, or a data privilege on `*.*` (`SELECT`, `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `DROP`, `ALTER`, `EXECUTE`, `CREATE ROUTINE`, `ALTER ROUTINE`, `TRIGGER` or `FILE`): each lets what the admin account owns reach past the tenant databases. Privileges that reach the account only through a role aren't seen.
 
