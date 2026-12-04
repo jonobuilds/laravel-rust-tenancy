@@ -691,16 +691,18 @@ pub enum TenancyError {
         host: String,
     },
 
-    /// The tenant's stored database identity wasn't what this run loaded it with: another
+    /// The tenant's stored database identity isn't the one this run expected: another
     /// provisioning run, `tenants:record-identity` or a deprovisioning changed it first, and the
-    /// compare-and-set ([`TenantFinder::store_database_identity`]) wrote nothing. Or the row,
-    /// loaded again after a write, doesn't hold what was written. Nothing was created or
-    /// dropped. Load the tenant again and retry: a retry continues the database the other run
-    /// created, when its marker carries the identity now stored. Renders as `409`.
+    /// compare-and-set ([`TenantFinder::store_database_identity`]) wrote nothing; or the row,
+    /// loaded again after a write, doesn't hold what was written (another run changed it since,
+    /// or the finder didn't store it). The run leaves nothing of its own behind: a database it
+    /// had created is dropped again, and a run that was dropping one drops nothing. Load the
+    /// tenant again and retry: a retry continues the database the other run created, when its
+    /// marker carries the identity now stored. Renders as `409`.
     ///
     /// [`TenantFinder::store_database_identity`]: crate::resolvers::TenantFinder::store_database_identity
     #[error(
-        "tenant `{key}`'s database identity was changed by another run first (a concurrent provisioning, deprovisioning or `tenants:record-identity`); nothing was created or dropped. Load the tenant again and retry"
+        "tenant `{key}`'s stored database identity isn't the one this run expected: another run changed it (a concurrent provisioning or deprovisioning, or `tenants:record-identity`), or the finder's `store_database_identity` didn't store it. This run left nothing of its own behind. Load the tenant again and retry"
     )]
     IdentityConflict {
         /// The tenant's key.

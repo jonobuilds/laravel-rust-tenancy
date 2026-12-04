@@ -69,7 +69,7 @@ The same store, with the same contract, is used everywhere an identity is writte
 
 ### When another run got there first
 
-`IdentityConflict` (`409`) means nothing was created: the other run owns the database. Retry with `resume_provisioning`, or treat it as "already being set up":
+`IdentityConflict` (`409`) means the run left nothing of its own behind: if it had already created the database when it found the row changed (a deprovision cleared the identity meanwhile, or the finder answered `Ignored` for a tenant that tracks identities), it dropped that database again, after checking its marker carries the run's own identity. The other run owns whatever database is there. Retry with `resume_provisioning`, or treat it as "already being set up":
 
 ```rust no_run
 use laravel_rust_tenancy::{TenancyError, Tenant, Tenants};

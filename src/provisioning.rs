@@ -905,6 +905,7 @@ async fn provision_keeping_in(
     };
     let fresh = prepare_database(&database, steps, &owner).await?;
     let created = fresh.is_some();
+    let fresh_identity = fresh.clone();
     let made = Box::pin(make_accounts(&config, tenant.key(), &database)).await?;
     let roles = crate::postgres_roles::enabled(&config);
     let granted_key = tenant.key().clone();
@@ -968,6 +969,7 @@ async fn provision_keeping_in(
             tenant,
             config: &config,
             database,
+            fresh: fresh_identity,
             created,
             migrate,
             made,
@@ -984,6 +986,8 @@ struct Concluding<'a> {
     tenant: &'a TenantEntry,
     config: &'a crate::TenancyConfig,
     database: String,
+    /// The identity of the database this run created, if it created one.
+    fresh: Option<String>,
     created: bool,
     migrate: bool,
     made: Made,
@@ -1029,10 +1033,50 @@ async fn conclude(
             if let Some(generation) = generation {
                 forget_run(&connections, run.tenant, run.config, generation);
             }
+            // The row no longer holds the identity this run stored, so the database this run
+            // created is no tenant's: nothing would ever serve or continue it. It goes, once
+            // its marker shows it's this run's own.
+            let lost = matches!(
+                error.downcast_ref::<TenancyError>(),
+                Some(TenancyError::IdentityConflict { .. })
+            );
+            let left = match (&run.fresh, lost) {
+                (Some(identity), true) => {
+                    Box::pin(drop_created(run.tenant.key(), &run.database, identity))
+                        .await
+                        .err()
+                }
+                _ => None,
+            };
             Box::pin(drop_accounts(run.tenant.key(), run.made)).await;
-            Err(error)
+            match left {
+                None => Err(error),
+                Some(left) => Err(laravel::Error::msg(format!(
+                    "{error}. But the database `{}` this run created couldn't be dropped \
+                     again ({left}); it carries an identity nothing stores, so drop it by hand",
+                    run.database
+                ))),
+            }
         }
     }
+}
+
+/// Drop `database`, which this provisioning run created and marked with `identity`, after its
+/// marker is shown to carry exactly that.
+async fn drop_created(key: &TenantKey, database: &str, identity: &str) -> laravel::Result<()> {
+    let manager = AnyDatabaseManager::from_config()?;
+    if !manager.exists(database).await? {
+        return Ok(());
+    }
+    let stored = StoredIdentity::Stored(identity.to_owned());
+    Box::pin(check_owned(
+        key,
+        database,
+        Some(&stored),
+        "drop what it created",
+    ))
+    .await?;
+    manager.drop(database).await
 }
 
 /// Which accounts [`make_accounts`] made: a MySQL user, PostgreSQL roles.

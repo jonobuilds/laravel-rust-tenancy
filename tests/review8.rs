@@ -1833,7 +1833,6 @@ async fn r8_11_unrecorded_drops_only_what_carries_a_pending_marker(app: Applicat
 /// `IdentityConflict`, whose message says "nothing was created or dropped". The database it
 /// created is still there, empty and unready, and a retry is refused until an operator drops it.
 #[laravel::test(app = plain_app)]
-#[ignore = "R8-12: fails on every driver: IdentityConflict says nothing was created, and leaves the database it created"]
 async fn r8_12_an_identity_conflict_leaves_nothing_behind(app: Application) {
     let test = "r8_12";
     let Some(url) = support::database_url(test) else {
@@ -1859,6 +1858,59 @@ async fn r8_12_an_identity_conflict_leaves_nothing_behind(app: Application) {
         assert!(
             !(message.contains("nothing was created") && left),
             "the error says nothing was created, and the database is there: {message}"
+        );
+    })
+    .await;
+}
+
+/// R8-12 (every driver). A provisioning run that finds, after creating the database, that the
+/// row doesn't hold the identity it stored (a concurrent deprovision cleared it, or the finder
+/// said `Ignored` for a tenant that tracks identities) drops the database it created, and a
+/// retry provisions the tenant.
+#[laravel::test(app = plain_app)]
+async fn r8_12_a_run_that_loses_removes_the_database_it_created(app: Application) {
+    let test = "r8_12";
+    let Some(url) = support::database_url(test) else {
+        return;
+    };
+    let raced = process_key("r812a");
+    let ignored = process_key("r812b");
+    let keys = [raced.clone(), ignored.clone()];
+    with_central(&url, None, "plain", &app, &keys, || async {
+        // A deprovision between the identity write and the database's creation.
+        let tenant = place(&raced, None);
+        HOOK.store(HOOK_DEPROVISION, Ordering::SeqCst);
+        let made = tenants().await.provision(&tenant).await;
+        HOOK.store(NO_HOOK, Ordering::SeqCst);
+        let raced_error = made.err().map(|error| error.to_string());
+        let raced_left = exists_on(&url, &tenant_database(&raced)).await;
+        let raced_retry = tenants().await.provision(&placed(&raced)).await;
+
+        // A finder that says `Ignored` though its tenants track identities.
+        let tenant = place(&ignored, None);
+        FINDER.store(IGNORES, Ordering::SeqCst);
+        let made = tenants().await.provision(&tenant).await;
+        FINDER.store(HONEST, Ordering::SeqCst);
+        let ignored_error = made.err().map(|error| error.to_string());
+        let ignored_left = exists_on(&url, &tenant_database(&ignored)).await;
+
+        for key in &keys {
+            let _ = run(
+                &app,
+                &format!("tenants:drop-database --tenant={key} --force"),
+            )
+            .await;
+        }
+        let raced_error = raced_error.expect("the race was lost");
+        assert!(
+            raced_error.contains("left nothing of its own behind") && !raced_left,
+            "the run that lost left its database: {raced_error}"
+        );
+        assert!(raced_retry.is_ok(), "the retry failed: {raced_retry:?}");
+        let ignored_error = ignored_error.expect("an ignored write is refused");
+        assert!(
+            ignored_error.contains("left nothing of its own behind") && !ignored_left,
+            "the run whose write was ignored left its database: {ignored_error}"
         );
     })
     .await;
