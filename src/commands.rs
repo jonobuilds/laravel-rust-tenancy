@@ -854,7 +854,7 @@ async fn fresh_here(tenant: &TenantEntry, tenants: &Tenants) -> laravel::Result<
     })
 }
 
-/// Per-tenant database accounts (`tenant_database_users`, or `mysql_tenant_users` on MySQL):
+/// Per-tenant database accounts (`tenant_database_users`):
 /// create them for each selected tenant that has none (tenants provisioned before the setting
 /// was on), or with `--rotate` give each a new password. After a rotation the previous password
 /// keeps working, so connections other processes open meanwhile still log in, until
@@ -1006,14 +1006,14 @@ impl TenantDatabaseUsers {
 
     async fn mysql(&self, key: &TenantKey) -> laravel::Result<String> {
         if self.rotation.rotate {
-            Box::pin(crate::mysql_users::rotate(key, self.rotation.repair)).await
+            Box::pin(crate::tenant_users::rotate(key, self.rotation.repair)).await
         } else if self.discard_old {
-            Box::pin(crate::mysql_users::discard_old(key))
+            Box::pin(crate::tenant_users::discard_old(key))
                 .await
                 .map(|()| "discarded its previous password".to_owned())
         } else {
             let database = database_name(key)?;
-            let made = Box::pin(crate::mysql_users::create(key, &database)).await?;
+            let made = Box::pin(crate::tenant_users::create(key, &database)).await?;
             let message = if made {
                 "created its user"
             } else {
@@ -1021,7 +1021,7 @@ impl TenantDatabaseUsers {
             };
             // An adopted tenant's views, routines, triggers and events have the admin account as
             // definer: made again as its own (R8-1).
-            let owned = Box::pin(crate::mysql_users::own_definers(key, &database)).await?;
+            let owned = Box::pin(crate::tenant_users::own_definers(key, &database)).await?;
             Ok(if owned.is_empty() {
                 message.to_owned()
             } else {
@@ -1067,14 +1067,14 @@ impl TenantDatabaseUsers {
         if postgres {
             return self.planned_postgres(key).await;
         }
-        let has = crate::mysql_users::listed()
+        let has = crate::tenant_users::listed()
             .await?
             .iter()
             .any(|(stored, _)| stored == key.as_str());
         if !self.rotation.rotate && !self.discard_old {
             let database = database_name(key)?;
             let foreign = if AnyDatabaseManager::from_config()?.exists(&database).await? {
-                Box::pin(crate::mysql_users::definers::foreign(key, &database)).await?
+                Box::pin(crate::tenant_users::definers::foreign(key, &database)).await?
             } else {
                 Vec::new()
             };
@@ -1165,7 +1165,7 @@ impl TenantDatabaseUsers {
 }
 
 /// Objects whose definer isn't the tenant's account, as a list.
-fn listed_objects(objects: &[crate::mysql_users::definers::Foreign]) -> String {
+fn listed_objects(objects: &[crate::tenant_users::definers::Foreign]) -> String {
     objects
         .iter()
         .map(ToString::to_string)
@@ -1395,7 +1395,7 @@ impl DropTenantDatabase {
 ///
 /// On PostgreSQL in database-per-tenant mode it also warns, without failing, when the role tenant
 /// connections log in as is a superuser, has `CREATEDB` or `CREATEROLE`, or owns the central
-/// database: see the PostgreSQL database page, "What a tenant connection's role can do".
+/// database: see the PostgreSQL database page, "Running without a role per tenant".
 ///
 /// With per-tenant PostgreSQL roles (`tenant_database_users`) it also checks each tenant's
 /// stored credential logs in, that its role can read its tables and owns nothing, and that no
@@ -1720,7 +1720,7 @@ async fn account_problems(
     let problem = if postgres {
         Box::pin(crate::postgres_roles::credential_problem(key, database)).await
     } else {
-        Box::pin(crate::mysql_users::credential_problem(key, database)).await
+        Box::pin(crate::tenant_users::credential_problem(key, database)).await
     };
     let has_user = problem
         .as_deref()
@@ -1735,7 +1735,7 @@ async fn account_problems(
             found.privileges.push([key.to_string(), problem]);
         }
     } else if has_user {
-        match Box::pin(crate::mysql_users::definers::foreign(key, database)).await {
+        match Box::pin(crate::tenant_users::definers::foreign(key, database)).await {
             Ok(foreign) if foreign.is_empty() => {}
             Ok(foreign) => found
                 .definers
@@ -1920,7 +1920,7 @@ async fn report_leftover_mysql_users(
         return Ok(false);
     }
     let mut left = Vec::new();
-    for (key, username) in crate::mysql_users::listed().await? {
+    for (key, username) in crate::tenant_users::listed().await? {
         let gone = match TenantKey::parse(&key) {
             Ok(parsed) => !manager.exists(&database_name(&parsed)?).await?,
             Err(_) => true,

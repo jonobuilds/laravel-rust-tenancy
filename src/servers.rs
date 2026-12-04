@@ -64,7 +64,7 @@ pub(crate) const MAX_NAME: usize = 32;
 
 /// The central `tenant_database_servers` table. Register it with
 /// `Application::configure().with_migrations(..)`, beside
-/// [`mysql_users::migrations`](crate::mysql_users::migrations), which holds the tenants'
+/// [`tenant_users::migrations`](crate::tenant_users::migrations), which holds the tenants'
 /// accounts and the per-tenant locks.
 #[must_use]
 pub fn migrations() -> laravel::db::Migrations {

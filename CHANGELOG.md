@@ -4,6 +4,30 @@ All notable changes to `laravel-rust-tenancy` are recorded here. The format foll
 
 ## [Unreleased]
 
+## [0.2.0-beta.4] - 2026-12-04
+
+Still pins `laravel-rust` `=0.2.0`. A small release from the documentation rewrite: driver-neutral names for the per-tenant account setup, and messages that were wrong. Nothing you use stops working; the old names are deprecated, so the compiler warns where you use them (see the upgrade guide).
+
+### Added
+
+- **`tenant_users`**, the per-tenant account module under a driver-neutral name: register `tenant_users::migrations()` for the central `tenant_database_users` table on MySQL and PostgreSQL alike.
+- **`TenancyConfig::tenant_user_prefix`**, the driver-neutral name of the prefix tenants' MySQL users and PostgreSQL roles start with (default `tnt_`). The error message for an invalid prefix names it.
+
+### Deprecated
+
+- **`mysql_users`**: use `tenant_users`. The old module re-exports the new one, so `mysql_users::migrations()` still registers the same migrations.
+- **`TenancyConfig::mysql_tenant_user_prefix`**: use `tenant_user_prefix`. The old field is still read while `tenant_user_prefix` is left at its default.
+- **`TenancyConfig::mysql_tenant_users`**: use `tenant_database_users`. It still turns per-tenant accounts on, on MySQL only, as before.
+
+### Fixed
+
+- **The PostgreSQL boot warning without a role per tenant was out of date.** It said the problem couldn't be fixed in the package's settings and that a separate runtime role was planned. It now says to turn on `tenant_database_users` (PostgreSQL 16 or later), and otherwise to have the central database owned by another role, and it names the documentation's current headings. The warning for a superuser admin account names the current heading too.
+- **`tenancy:install` named the wrong column in single-database mode.** It said tenant tables need a `tenant_key` column; the column is `tenant_id` by default (`TenancyConfig::tenant_column`). Its next steps now also say to run `key:generate` when `.env` has no `APP_KEY`, which the `web` route group needs.
+- **`maintenance::status` labelled its errors as `tenants:down`.** They're labelled `maintenance::status`.
+- **The rustdoc example on `middleware::RedirectToPrimaryDomain` failed to compile without the `default-tenant` feature**, so a bare `cargo test --doc` failed. It's compiled only with the feature.
+- The `migrations` module's rustdoc named PostgreSQL's migration lock as an advisory lock only. With a role per tenant it's the `tenant_migration_lock` table.
+- The example app says why its routes don't need `BindSessionToTenant`: they keep no session.
+
 ## [0.2.0-beta.3] - 2026-12-04
 
 Still pins `laravel-rust` `=0.2.0`. Adds pending tenant databases, tenants on their own database servers and lifecycle events, all reviewed independently (REVIEW-8) and none experimental, with that review's findings fixed or documented. **Run `migrate`** before deploying if you use per-tenant database accounts, and **update an application-written finder's `store_database_identity`**, whose signature changed (see Breaking and the upgrade guide). MySQL applications with per-tenant users should run `tenants:db-users` after upgrading (see Security).

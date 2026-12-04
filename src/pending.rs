@@ -6,7 +6,7 @@
 //! # Setting it up
 //!
 //! 1. Register the central table, [`migrations`], beside
-//!    [`mysql_users::migrations`](crate::mysql_users::migrations) (whose
+//!    [`tenant_users::migrations`](crate::tenant_users::migrations) (whose
 //!    `tenant_database_user_locks` table holds the pool's locks on a PostgreSQL or MySQL central
 //!    database), and run `migrate`.
 //! 2. Set [`pending_pool_size`](crate::TenancyConfig::pending_pool_size) above `0`.
@@ -95,7 +95,7 @@ pub const TOP_UP_COMMAND: &str = "tenants:pending-create --fill";
 
 /// The central `tenant_pending_databases` table. Register it with
 /// `Application::configure().with_migrations(..)`, beside
-/// [`mysql_users::migrations`](crate::mysql_users::migrations), whose lock table the pool uses
+/// [`tenant_users::migrations`](crate::tenant_users::migrations), whose lock table the pool uses
 /// on a PostgreSQL or MySQL central database.
 #[must_use]
 pub fn migrations() -> laravel::db::Migrations {

@@ -2,7 +2,7 @@
 //! `tenant_database_user_locks` table, locked `FOR UPDATE` in a transaction on a connection of
 //! its own.
 //!
-//! The per-tenant database accounts ([`mysql_users`](crate::mysql_users),
+//! The per-tenant database accounts ([`tenant_users`](crate::tenant_users),
 //! [`postgres_roles`](crate::postgres_roles)) take `roles:{key}` around creating, rotating,
 //! discarding and dropping a tenant's account, and MySQL tenant migrations take
 //! `migrate:{database}` when tenants have their own users. Tenant accounts hold no privilege on
@@ -205,7 +205,7 @@ fn missing_table(error: &laravel::Error) -> laravel::Error {
     if is_missing_table(error) {
         laravel::Error::msg(format!(
             "the central table `{TABLE}` can't be used ({text}): 0.1.0-beta.7 adds it to \
-             `mysql_users::migrations()`; run `migrate`"
+             `tenant_users::migrations()`; run `migrate`"
         ))
     } else {
         laravel::Error::msg(text)
@@ -251,7 +251,7 @@ async fn require_table_on(postgres: bool) -> laravel::Result<()> {
 }
 
 /// Why `tenant_database_users` can't be used as this release reads it, if it can't: 0.2.0-beta.3
-/// reads its `server` column, which a migration in `mysql_users::migrations()` adds.
+/// reads its `server` column, which a migration in `tenant_users::migrations()` adds.
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 async fn missing_server_column() -> Option<String> {
     let checked = central()
@@ -268,13 +268,13 @@ async fn missing_server_column() -> Option<String> {
         // PostgreSQL's undefined_column, MySQL's ER_BAD_FIELD_ERROR.
         Some("42703" | "42S22") => format!(
             "the central table `tenant_database_users` has no `server` column ({error}): this \
-             release reads it, and a migration in `mysql_users::migrations()` adds it, so run \
+             release reads it, and a migration in `tenant_users::migrations()` adds it, so run \
              `migrate`. Until then, tenants are refused, and no tenant's database or account is \
              made or dropped"
         ),
         _ => format!(
             "the central table `tenant_database_users` couldn't be read ({error}). If `migrate` \
-             hasn't run since upgrading, run it: `mysql_users::migrations()` adds what this \
+             hasn't run since upgrading, run it: `tenant_users::migrations()` adds what this \
              release reads. Until then, tenants are refused, and no tenant's database or \
              account is made or dropped"
         ),

@@ -107,7 +107,7 @@ pub(crate) fn check_drivers(
     require_enabled(central, central_driver)?;
     let users = |reason: String| Err(TenancyError::MySqlTenantUsers { reason }.into_error());
     if config.mode != Mode::Database {
-        if config.mysql_tenant_users || config.tenant_database_users || !config.sql_backstop {
+        if config.accounts_switched_on() || !config.sql_backstop {
             return users(
                 "`tenant_database_users` (`mysql_tenant_users`) and `sql_backstop` apply to \
                  database-per-tenant mode only"
@@ -133,15 +133,17 @@ pub(crate) fn check_drivers(
     if tenant_driver == Driver::Sqlite {
         crate::database::sqlite::check_template(manager, config)?;
     }
-    if config.mysql_tenant_users && tenant_driver != Driver::MySql {
+    #[allow(deprecated)]
+    let mysql_only_switch = config.mysql_tenant_users;
+    if mysql_only_switch && tenant_driver != Driver::MySql {
         return users(format!(
             "`mysql_tenant_users` needs MySQL tenant connections; they use {tenant_driver}. \
              `tenant_database_users` covers PostgreSQL too"
         ));
     }
-    let accounts = config.mysql_tenant_users || config.tenant_database_users;
+    let accounts = config.accounts_switched_on();
     match tenant_driver {
-        Driver::MySql => crate::mysql_users::check_settings(config)?,
+        Driver::MySql => crate::tenant_users::check_settings(config)?,
         Driver::Postgres if accounts => crate::postgres_roles::check_settings(config)?,
         Driver::Sqlite if accounts => {
             return users(
@@ -227,8 +229,8 @@ mod mariadb_tests {
 /// warned about, since the admin account owns what tenant migrations create.
 ///
 /// The package refuses the statements these rights allow on a tenant connection, but as text: a
-/// `DO` block or a function runs them unseen. See the PostgreSQL database page, "What a tenant
-/// connection's role can do".
+/// `DO` block or a function runs them unseen. See the PostgreSQL database page, "Running without a
+/// role per tenant".
 #[cfg(feature = "postgres")]
 pub(crate) async fn postgres_role_warning(
     config: &TenancyConfig,
@@ -266,7 +268,7 @@ pub(crate) async fn postgres_role_warning(
                  migrations create: a `SECURITY DEFINER` routine or a view a migration makes \
                  runs with superuser rights, and it owns every built-in routine. Give the \
                  template connection a role with `CREATEDB` and `CREATEROLE` only. See \
-                 \"A PostgreSQL role per tenant\" on the PostgreSQL database page of the \
+                 \"Giving each tenant its own role\" on the PostgreSQL database page of the \
                  documentation."
                 )
             }));
@@ -292,12 +294,12 @@ pub(crate) async fn postgres_role_warning(
     Ok(Some(format!(
         "tenant connections on PostgreSQL log in as role `{role}`, which {}. The package refuses \
          these statements on tenant connections, but as text, not as a boundary: SQL run inside \
-         a `DO` block or a function isn't seen. This isn't a misconfiguration you can fix in the \
-         package's settings today: provisioning needs `CREATEDB`, and tenant connections use the \
-         template's role until the separate runtime role planned for the next feature release. \
-         The one thing to do now is have the central database owned by another role. See \
-         \"What a tenant connection's role can do\" on the PostgreSQL database page of the \
-         documentation.",
+         a `DO` block or a function isn't seen. To fix it, turn on `tenant_database_users` \
+         (PostgreSQL 16 or later): each tenant connection then logs in as a role of its own, \
+         granted its own database only, and the server refuses these statements itself. Until \
+         then, have the central database owned by another role. See \"Giving each tenant its \
+         own role\" and \"Running without a role per tenant\" on the PostgreSQL database page \
+         of the documentation.",
         risks.join("; it ")
     )))
 }

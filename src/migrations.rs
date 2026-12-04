@@ -9,9 +9,12 @@
 //!   central migrations;
 //! - run forward only, in name order, each in its own transaction together with its row in the
 //!   tenant database's `tenant_migrations` table;
-//! - run while holding a per-tenant lock, so concurrent runs against one tenant take turns: a
-//!   PostgreSQL advisory lock, a MySQL `GET_LOCK` named after the database, or on SQLite a
-//!   `BEGIN IMMEDIATE` transaction on a lock table in a lock file beside the tenant's file.
+//! - run while holding a per-tenant lock, so concurrent runs against one tenant take turns. On
+//!   PostgreSQL it's an advisory lock, or with a role per tenant
+//!   ([`tenant_database_users`](crate::TenancyConfig::tenant_database_users)) the
+//!   `tenant_migration_lock` table in the tenant's database. On MySQL it's a `GET_LOCK` named
+//!   after the database, and on SQLite a `BEGIN IMMEDIATE` transaction on a lock table in a lock
+//!   file beside the tenant's file.
 //!
 //! # MySQL can't roll back schema changes
 //!

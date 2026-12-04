@@ -13,7 +13,7 @@ Turn off the package's default features and enable `mysql`, with the framework's
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.2.0", default-features = false, features = ["database-mysql"] }
-laravel-rust-tenancy = { version = "0.2.0-beta.3", default-features = false, features = ["mysql"] }
+laravel-rust-tenancy = { version = "0.2.0-beta.4", default-features = false, features = ["mysql"] }
 ```
 
 CI tests MySQL 8.4. **MariaDB isn't supported**: it shares the driver but not all of MySQL's SQL, so a `mariadb://` connection refuses to boot, and a MariaDB server behind a `mysql://` URL is refused when the package first talks to it.
@@ -40,11 +40,11 @@ Each tenant's database is named `database_prefix` plus the tenant's key. Names a
 
 ```rust no_run
 use laravel::Application;
-use laravel_rust_tenancy::{TenancyConfig, mysql_users};
+use laravel_rust_tenancy::{TenancyConfig, tenant_users};
 
 let app = Application::configure()
     // The central table that holds each tenant's user and password, encrypted.
-    .with_migrations(mysql_users::migrations())
+    .with_migrations(tenant_users::migrations())
     .with_config(|config, _env| {
         let tenancy = config.section_mut::<TenancyConfig>();
         tenancy.tenant_database_users = true;
@@ -56,7 +56,7 @@ let app = Application::configure()
 
 With `tenant_database_users` on, each tenant database gets its own MySQL user, granted that database only, and the tenant's connections log in as it. So **the server itself refuses any other database**, the central one included, whatever the SQL: a qualified name, `USE`, a view, a stored routine, or `information_schema`, which lists only the databases a user can see.
 
-The older name, `mysql_tenant_users`, still works on MySQL. On PostgreSQL the same switch gives each tenant [a role](/database/postgresql#a-postgresql-role-per-tenant).
+On PostgreSQL the same switch gives each tenant [a role](/database/postgresql#a-postgresql-role-per-tenant).
 
 A tenant with no user is refused with `MySqlTenantUsers`, never connected as the template's user. Turning the switch off again makes every tenant connection the template's user, silently; the accounts stay until you drop them.
 
@@ -71,12 +71,12 @@ GRANT ALL PRIVILEGES ON `tenant\_%`.* TO 'app'@'%' WITH GRANT OPTION;
 
 `CREATE USER` is a server-wide privilege: it lets the central user create, alter and drop any account that doesn't hold `SYSTEM_USER` (MySQL 8.0.16 and later protect accounts that do, `root` among them). Keep administrative accounts on `SYSTEM_USER`, and keep the central user's credentials as safe as the root password.
 
-You also need the `tenant_database_users` table, from `mysql_users::migrations()`, and an `APP_KEY`: each tenant's password is stored encrypted with it.
+You also need the `tenant_database_users` table, from `tenant_users::migrations()`, and an `APP_KEY`: each tenant's password is stored encrypted with it.
 
 ### Turning it on {#turning-it-on}
 
 1. Grant the central user the privileges above.
-2. Register `mysql_users::migrations()` and set `tenant_database_users = true`, as above. Deploy, and run `cargo run -- migrate`. It creates `tenant_database_users` and `tenant_database_user_locks`, which holds a [lock per tenant](#locks-tenants-can-t-take). Until that table exists, tenants are refused with `MySqlTenantUsers`, and nothing is provisioned or deprovisioned.
+2. Register `tenant_users::migrations()` and set `tenant_database_users = true`, as above. Deploy, and run `cargo run -- migrate`. It creates `tenant_database_users` and `tenant_database_user_locks`, which holds a [lock per tenant](#locks-tenants-can-t-take). Until that table exists, tenants are refused with `MySqlTenantUsers`, and nothing is provisioned or deprovisioned.
 3. Give existing tenants their users. Read the dry run first:
 
    ```bash
@@ -204,7 +204,7 @@ The package refuses a tenant whose database is the central or template database 
 
 ### How accounts are made {#how-accounts-are-made}
 
-- **Provisioning** creates the user before anything connects as the tenant: `mysql_tenant_user_prefix` (`tnt_` by default) plus 12 random letters and digits, with a password the server generates (`IDENTIFIED BY RANDOM PASSWORD`, `generated_random_password_length` characters, 20 by default; a server set below 20 is refused), and `GRANT ALL PRIVILEGES ON` the tenant's database only (its `_` escaped, so the grant isn't a pattern). A run that's refused (an orphaned database, say) drops the user it made.
+- **Provisioning** creates the user before anything connects as the tenant: `tenant_user_prefix` (`tnt_` by default) plus 12 random letters and digits, with a password the server generates (`IDENTIFIED BY RANDOM PASSWORD`, `generated_random_password_length` characters, 20 by default; a server set below 20 is refused), and `GRANT ALL PRIVILEGES ON` the tenant's database only (its `_` escaped, so the grant isn't a pattern). A run that's refused (an orphaned database, say) drops the user it made.
 - **The password never appears in a statement.** The server generates it, on creation and on rotation, and returns it in a result row, so query listeners (`laravel::db::listen`), hooks and SQL logs never see it. It's stored encrypted with the application key, and hidden from `Debug`.
 - **Account statements are never prepared.** `CREATE USER`, `ALTER USER`, `DROP USER` and `GRANT` are sent as text, on a connection of their own outside the pool, so none is executed again from a cached prepared statement. MySQL 9.7.4 and 8.4.13 both mishandle one prepared `ALTER USER … IDENTIFIED BY RANDOM PASSWORD RETAIN CURRENT PASSWORD` executed a third and fourth time: it returns a password the account doesn't accept, then leaves the account accepting an **empty password**. A security review found it: see [Security reviews](/project/security-reviews).
 - **A new password is logged in with before it's stored.** After creating or rotating an account, the package opens a connection as it with the new password, and checks that an empty password is refused. If either check fails, the account is locked, the command fails and says so, and the stored password isn't changed. This needs the process to reach the server from a host `mysql_tenant_user_host` allows, as tenant connections do.
@@ -231,7 +231,7 @@ On MySQL the migrator records each migration as `running` before it starts, and 
 
 ### Locks tenants can't take {#locks-tenants-can-t-take}
 
-With per-tenant users on, a tenant's migration lock and its account lock are rows in the central `tenant_database_user_locks` table (from `mysql_users::migrations()`), locked with `SELECT … FOR UPDATE`. Tenant users hold no privilege on the central database, so no tenant can hold another's migrations or account changes back, as it could with `GET_LOCK`.
+With per-tenant users on, a tenant's migration lock and its account lock are rows in the central `tenant_database_user_locks` table (from `tenant_users::migrations()`), locked with `SELECT … FOR UPDATE`. Tenant users hold no privilege on the central database, so no tenant can hold another's migrations or account changes back, as it could with `GET_LOCK`.
 
 Creating, rotating, `--discard-old` and dropping a tenant's account take its lock, read the stored credential inside it, and finish by logging in with what's stored. Deprovisioning removes the tenant's rows.
 

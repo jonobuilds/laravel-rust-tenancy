@@ -4,6 +4,7 @@
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.2.0-beta.4 | `=0.2.0` |
 | 0.2.0-beta.3 | `=0.2.0` |
 | 0.2.0-beta.2 | `=0.2.0` |
 | 0.2.0-beta.1 | `=0.2.0` |
@@ -17,6 +18,26 @@
 | 0.1.0-beta.3 | `=0.1.4` |
 | 0.1.0-beta.2 | `=0.1.4` |
 | 0.1.0-beta.1 | `=0.1.4` |
+
+## Upgrading to 0.2.0-beta.4
+
+It still pins `laravel-rust` `=0.2.0`:
+
+```toml
+laravel-rust-tenancy = "0.2.0-beta.4"
+```
+
+Nothing needs changing: there's no migration and no breaking change. Three names are deprecated, so the compiler warns where you use them. Rename them when convenient:
+
+| Deprecated | Use |
+|---|---|
+| `laravel_rust_tenancy::mysql_users` (and `mysql_users::migrations()`) | `laravel_rust_tenancy::tenant_users` (`tenant_users::migrations()`, the same migrations) |
+| `TenancyConfig::mysql_tenant_user_prefix` | `TenancyConfig::tenant_user_prefix` |
+| `TenancyConfig::mysql_tenant_users` | `TenancyConfig::tenant_database_users` |
+
+If you set `mysql_tenant_user_prefix`, set `tenant_user_prefix` to the same value instead. Don't change the value itself: existing tenants' accounts were named with it. The old field is read only while `tenant_user_prefix` is at its default, `tnt_`.
+
+`mysql_tenant_users` still turns per-tenant accounts on, on MySQL only. `tenant_database_users` does the same on MySQL, and gives each tenant a role on PostgreSQL 16 or later.
 
 ## Upgrading to 0.2.0-beta.3
 

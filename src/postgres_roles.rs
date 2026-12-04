@@ -10,7 +10,7 @@
 //!   `CREATEROLE` (PostgreSQL 16 or later), and need not be a superuser. It owns every tenant
 //!   database, table and marker, and runs tenant migrations.
 //! - **Each tenant gets three roles**, named
-//!   [`mysql_tenant_user_prefix`](crate::TenancyConfig::mysql_tenant_user_prefix) plus 12
+//!   [`tenant_user_prefix`](crate::TenancyConfig::tenant_user_prefix) plus 12
 //!   random letters and digits:
 //!   - a group role (`NOLOGIN`), which holds the tenant's privileges: `CONNECT` on its own
 //!     database and nothing else on the server; `USAGE` on its schemas; `SELECT`, `INSERT`,
@@ -47,7 +47,7 @@
 //! log holds it; the statement is sent on a connection detached from the pool, so the package's
 //! listeners don't see it either. Every new password is checked by logging in before it's
 //! stored. Stored encrypted with the application key, in the central `tenant_database_users`
-//! table, as MySQL's are (see [`mysql_users`](crate::mysql_users)).
+//! table, as MySQL's are (see [`tenant_users`](crate::tenant_users)).
 //!
 //! # What it doesn't cover
 //!
@@ -75,8 +75,8 @@ use laravel::db::AnyConnection;
 use laravel::db::Driver;
 
 use crate::config::with_config;
-use crate::mysql_users::Credentials;
 use crate::tenant_lock::CentralLock;
+use crate::tenant_users::Credentials;
 use crate::{TenancyConfig, TenancyError, TenantKey};
 
 /// Characters of randomness after the role name prefix.
@@ -173,7 +173,7 @@ pub(crate) fn refuse_withdrawn(config: &TenancyConfig) -> laravel::Result<()> {
 /// Fail unless the prefix can make role names that fit the credentials table.
 pub(crate) fn check_settings(config: &TenancyConfig) -> laravel::Result<()> {
     refuse_withdrawn(config)?;
-    let prefix = &config.mysql_tenant_user_prefix;
+    let prefix = config.account_prefix();
     if prefix.is_empty()
         || prefix.len() > MAX_PREFIX
         || !prefix
@@ -181,7 +181,7 @@ pub(crate) fn check_settings(config: &TenancyConfig) -> laravel::Result<()> {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
     {
         return Err(refusal(format!(
-            "`mysql_tenant_user_prefix` must be 1 to {MAX_PREFIX} lowercase letters, digits or \
+            "`tenant_user_prefix` must be 1 to {MAX_PREFIX} lowercase letters, digits or \
              `_` on PostgreSQL"
         )));
     }
@@ -962,7 +962,7 @@ async fn create_locked(
     }
     let group = format!(
         "{}{}",
-        config.mysql_tenant_user_prefix,
+        config.account_prefix(),
         laravel::str::random(ROLE_SUFFIX).to_ascii_lowercase()
     );
     let (first, second) = (format!("{group}_1"), format!("{group}_2"));
@@ -2309,7 +2309,7 @@ pub(crate) async fn leftover_roles(stored: &[String]) -> laravel::Result<Vec<Str
         .collect();
     let shape = |role: &str| {
         let rest = role
-            .strip_prefix(config.mysql_tenant_user_prefix.as_str())
+            .strip_prefix(config.account_prefix())
             .unwrap_or_default();
         let base = rest
             .strip_suffix("_1")
@@ -2385,7 +2385,7 @@ fn prefix_pattern(config: &TenancyConfig) -> String {
     format!(
         "{}%",
         config
-            .mysql_tenant_user_prefix
+            .account_prefix()
             .replace('\\', "\\\\")
             .replace('_', "\\_")
     )

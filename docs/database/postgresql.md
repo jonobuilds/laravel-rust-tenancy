@@ -13,7 +13,7 @@ The `postgres` feature is on by default, so the package's dependency line needs 
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.2.0", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.2.0-beta.3"
+laravel-rust-tenancy = "0.2.0-beta.4"
 ```
 
 If you turn the package's default features off, add `features = ["postgres"]`.
@@ -30,12 +30,11 @@ Each tenant's database is named `database_prefix` plus the tenant's key, on the 
 
 ```rust no_run
 use laravel::Application;
-use laravel_rust_tenancy::{TenancyConfig, mysql_users};
+use laravel_rust_tenancy::{TenancyConfig, tenant_users};
 
 let app = Application::configure()
-    // The central table that holds each tenant's role and password, encrypted. The module is
-    // named for MySQL, where it started; PostgreSQL uses the same table.
-    .with_migrations(mysql_users::migrations())
+    // The central table that holds each tenant's role and password, encrypted.
+    .with_migrations(tenant_users::migrations())
     .with_config(|config, _env| {
         let tenancy = config.section_mut::<TenancyConfig>();
         tenancy.tenant_database_users = true;
@@ -47,13 +46,13 @@ With `tenant_database_users` on, each tenant's connections log in as the tenant'
 
 Without it, tenant connections share the template connection's role, and [server-wide statements have a limit](#what-a-tenant-connection-s-role-can-do).
 
-The same switch gives each tenant [a MySQL user](/database/mysql#a-mysql-user-per-tenant) on MySQL, where `mysql_tenant_users` turns it on too.
+The same switch gives each tenant [a MySQL user](/database/mysql#a-mysql-user-per-tenant) on MySQL.
 
 ### What it needs {#what-it-needs}
 
 - **PostgreSQL 16 or later.** On an older server the application refuses to boot with the switch on (`PostgresTenantRoles`).
 - **An admin account with `CREATEDB` and `CREATEROLE`, that isn't a superuser.** The admin account is the template connection's role, which creates tenant databases and roles and runs tenant migrations. Boot checks both privileges and warns about a superuser, as `tenants:doctor` does: see [Writing `SECURITY DEFINER` functions](#functions-that-run-as-the-admin-account) for why.
-- **The `tenant_database_users` table**, from `mysql_users::migrations()`, and an `APP_KEY`: each tenant's password is stored encrypted with it.
+- **The `tenant_database_users` table**, from `tenant_users::migrations()`, and an `APP_KEY`: each tenant's password is stored encrypted with it.
 
 ### Turning it on {#setting-it-up}
 
@@ -63,7 +62,7 @@ The same switch gives each tenant [a MySQL user](/database/mysql#a-mysql-user-pe
    ALTER ROLE app CREATEROLE;
    ```
 
-2. Register `mysql_users::migrations()` and set `tenant_database_users = true`, as above. Deploy, and run `cargo run -- migrate`. It creates `tenant_database_users` and `tenant_database_user_locks`, which holds a [lock per tenant](#ending-a-tenant-s-sessions).
+2. Register `tenant_users::migrations()` and set `tenant_database_users = true`, as above. Deploy, and run `cargo run -- migrate`. It creates `tenant_database_users` and `tenant_database_user_locks`, which holds a [lock per tenant](#ending-a-tenant-s-sessions).
 
 3. Give existing tenants their roles. Read the dry run first:
 
@@ -215,7 +214,7 @@ A new tenant connection is checked once, with `SELECT current_database()`. Then 
 
 The admin account creates and drops tenant databases and roles, and owns every tenant database, table and marker. Grants run after every tenant migration run that succeeds, and by `tenants:db-users`; when an object belongs to another role, the admin account can't grant on it, and the tenant's roles would silently lack it, so the grant fails instead ([below](#when-a-grant-fails)).
 
-Each tenant gets three roles, named `mysql_tenant_user_prefix` (1 to 18 characters here) plus 12 random letters and digits:
+Each tenant gets three roles, named `tenant_user_prefix` (1 to 18 characters here) plus 12 random letters and digits:
 
 | Role | Attributes | What it holds |
 |---|---|---|

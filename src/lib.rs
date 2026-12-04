@@ -70,7 +70,14 @@ pub mod middleware;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
 pub mod migrations;
 pub mod models;
-pub mod mysql_users;
+/// The earlier name of [`tenant_users`], from when per-tenant accounts were MySQL only.
+#[deprecated(
+    since = "0.2.0-beta.4",
+    note = "renamed to `tenant_users`, which covers MySQL users and PostgreSQL roles"
+)]
+pub mod mysql_users {
+    pub use crate::tenant_users::*;
+}
 #[cfg(any(feature = "postgres", feature = "sqlite", feature = "mysql"))]
 pub mod pending;
 pub mod postgres_roles;
@@ -92,6 +99,7 @@ mod tenant;
 pub mod tenant_commands;
 mod tenant_guard;
 mod tenant_lock;
+pub mod tenant_users;
 #[cfg(all(
     feature = "testing",
     any(feature = "postgres", feature = "mysql", feature = "sqlite")

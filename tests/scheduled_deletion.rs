@@ -415,11 +415,11 @@ async fn delete_due_needs_a_handler(app: Application) {
 
 fn accounts_app() -> Application {
     builder("acct", |config| {
-        config.mysql_tenant_users = driver() == TestDriver::MySql;
-        config.mysql_tenant_user_prefix = format!("{PREFIX}u");
+        config.tenant_database_users = driver() == TestDriver::MySql;
+        config.tenant_user_prefix = format!("{PREFIX}u");
         config.mysql_tenant_user_host = "%".into();
     })
-    .with_migrations(laravel_rust_tenancy::mysql_users::migrations())
+    .with_migrations(laravel_rust_tenancy::tenant_users::migrations())
     .create()
 }
 
@@ -446,10 +446,10 @@ fn roles_accounts_app() -> Application {
         "pgacct",
         move |config| {
             config.tenant_database_users = on;
-            config.mysql_tenant_user_prefix = format!("{PREFIX}u");
+            config.tenant_user_prefix = format!("{PREFIX}u");
         },
     )
-    .with_migrations(laravel_rust_tenancy::mysql_users::migrations())
+    .with_migrations(laravel_rust_tenancy::tenant_users::migrations())
     .create()
 }
 

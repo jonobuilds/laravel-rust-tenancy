@@ -39,7 +39,7 @@ pub fn configure() -> ApplicationBuilder {
         // The package's central tables: the lock table (with tenant database accounts' table),
         // the pending databases' table, for `TENANCY_PENDING_POOL_SIZE`, and the registry of
         // database servers a team may be placed on (`tenants:server-add`).
-        .with_migrations(laravel_rust_tenancy::mysql_users::migrations())
+        .with_migrations(laravel_rust_tenancy::tenant_users::migrations())
         .with_migrations(laravel_rust_tenancy::pending::migrations())
         .with_migrations(laravel_rust_tenancy::servers::migrations())
         .with_config(|config, env| {
@@ -139,6 +139,10 @@ pub fn configure() -> ApplicationBuilder {
                 .on_one_runner();
         })
         .with_routing(|routing, _config| {
+            // These routes aren't in the `web` group: the example keeps no session, so it doesn't
+            // need `BindSessionToTenant`. An application with routes in the `web` group adds it to
+            // every group there, after `InitializeTenancy` or `EnsureCentral`: see the Sessions
+            // page of the documentation.
             routing.routes(|route: &mut Router| {
                 // Central routes: only on `localhost`, with tenancy suspended.
                 route.middleware(EnsureCentral).group(|route| {

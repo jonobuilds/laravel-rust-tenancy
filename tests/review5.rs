@@ -1473,8 +1473,8 @@ fn users_app_on(label: &'static str) -> Application {
         &url,
         &with_database_name(&url, &central_name(label)),
         |config| {
-            config.mysql_tenant_users = driver() == TestDriver::MySql;
-            config.mysql_tenant_user_prefix = format!("{PREFIX}u");
+            config.tenant_database_users = driver() == TestDriver::MySql;
+            config.tenant_user_prefix = format!("{PREFIX}u");
             config.mysql_tenant_user_host = "%".into();
             // The server is on its own: no backstop.
             config.sql_backstop = driver() != TestDriver::MySql;
@@ -1484,7 +1484,7 @@ fn users_app_on(label: &'static str) -> Application {
         ("APP_ENV", "testing"),
         ("APP_KEY", APP_KEY),
     ]))
-    .with_migrations(laravel_rust_tenancy::mysql_users::migrations())
+    .with_migrations(laravel_rust_tenancy::tenant_users::migrations())
     .with_services(|app| {
         app.instance(Tenants::new(find_with(|key: TenantKey| async move {
             Ok(Some(Team(key.into())))
@@ -1895,15 +1895,15 @@ fn listener_app() -> Application {
         &url,
         &with_database_name(&url, &listener_central()),
         |config| {
-            config.mysql_tenant_users = driver() == TestDriver::MySql;
-            config.mysql_tenant_user_prefix = format!("{PREFIX}u");
+            config.tenant_database_users = driver() == TestDriver::MySql;
+            config.tenant_user_prefix = format!("{PREFIX}u");
         },
     )
     .replace_env(Env::from_iter([
         ("APP_ENV", "testing"),
         ("APP_KEY", APP_KEY),
     ]))
-    .with_migrations(laravel_rust_tenancy::mysql_users::migrations())
+    .with_migrations(laravel_rust_tenancy::tenant_users::migrations())
     .with_services(|app| {
         app.instance(Tenants::new(find_with(|key: TenantKey| async move {
             Ok(Some(Team(key.into())))

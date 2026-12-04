@@ -188,7 +188,7 @@ async fn install_takes_names_and_refuses_bad_ones(app: Application) {
     .await
     .assert_successful()
     .assert_output_missing("DB_CACHE_CONNECTION")
-    .assert_output_contains("tenant_key");
+    .assert_output_contains("tenant_id` column");
     let files = written(&base);
     assert!(
         files[0].ends_with("_create_store_fronts_table.rs"),

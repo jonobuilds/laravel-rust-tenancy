@@ -549,7 +549,7 @@ pub struct DeprovisionReport {
     /// The disks whose tenant directory this call deleted:
     /// [`TenancyConfig::delete_storage_on_deprovision`](crate::TenancyConfig::delete_storage_on_deprovision).
     pub deleted_storage: Vec<String>,
-    /// With [per-tenant MySQL users](crate::mysql_users) or
+    /// With [per-tenant MySQL users](crate::tenant_users) or
     /// [PostgreSQL roles](crate::postgres_roles): why the tenant's account (or roles) couldn't
     /// be dropped, when the database was. The account and its credentials row are left, and
     /// `tenants:doctor` lists them; deprovisioning again drops them. `None` when there was
@@ -1094,7 +1094,7 @@ async fn make_accounts(
     database: &str,
 ) -> laravel::Result<Made> {
     let user =
-        uses_mysql_users(config)? && Box::pin(crate::mysql_users::create(key, database)).await?;
+        uses_mysql_users(config)? && Box::pin(crate::tenant_users::create(key, database)).await?;
     let roles = crate::postgres_roles::enabled(config)
         && Box::pin(crate::postgres_roles::create(key, database)).await?;
     Ok(Made { user, roles })
@@ -1103,7 +1103,7 @@ async fn make_accounts(
 /// Drop the accounts a refused run made, for a database such as an orphan.
 async fn drop_accounts(key: &TenantKey, made: Made) {
     if made.user {
-        let _ = Box::pin(crate::mysql_users::drop(key)).await;
+        let _ = Box::pin(crate::tenant_users::drop(key)).await;
     }
     if made.roles {
         let _ = Box::pin(crate::postgres_roles::drop(key)).await;
@@ -1233,7 +1233,7 @@ fn forget_run(
 
 /// Whether tenants get their own MySQL user: the setting is on and tenants are on MySQL.
 pub(crate) fn uses_mysql_users(config: &crate::TenancyConfig) -> laravel::Result<bool> {
-    Ok(crate::mysql_users::enabled(config)
+    Ok(crate::tenant_users::enabled(config)
         && crate::driver::tenant_driver(config)? == Driver::MySql)
 }
 
@@ -1929,7 +1929,7 @@ async fn drop_guarded(
     // The account and its grants go whether or not its password still decrypts. A failure here
     // is reported, not returned: the database is gone, and the rest still has to happen.
     let mysql_user_left = if uses_mysql_users(config)? {
-        match Box::pin(crate::mysql_users::drop(key)).await {
+        match Box::pin(crate::tenant_users::drop(key)).await {
             Ok(_) => None,
             Err(error) => {
                 tracing::error!(

@@ -309,10 +309,10 @@ pub async fn up(tenant: &crate::TenantEntry) -> laravel::Result<bool> {
 /// As [`down`].
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
 pub async fn status(tenant: &crate::TenantEntry) -> laravel::Result<Option<Maintenance>> {
-    crate::provisioning::require_database_mode("tenants:down")?;
+    crate::provisioning::require_database_mode("maintenance::status")?;
     let found = std::sync::Arc::new(std::sync::Mutex::new(None));
     let noted = std::sync::Arc::clone(&found);
-    crate::provisioning::with_tenant_database(tenant, "tenants:down", move |connection| {
+    crate::provisioning::with_tenant_database(tenant, "maintenance::status", move |connection| {
         Box::pin(async move {
             let maintenance = read(&connection).await?;
             *noted

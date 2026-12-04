@@ -8,11 +8,11 @@ Pending databases work in database-per-tenant mode with **PostgreSQL and SQLite*
 
 ## Setting it up {#setting-it-up}
 
-1. Register the central tables and run `migrate`. The pool's table is `pending::migrations()`. On a PostgreSQL or MySQL central database its locks are rows of `tenant_database_user_locks`, from `mysql_users::migrations()`:
+1. Register the central tables and run `migrate`. The pool's table is `pending::migrations()`. On a PostgreSQL or MySQL central database its locks are rows of `tenant_database_user_locks`, from `tenant_users::migrations()`:
 
    ```rust
    Application::configure()
-       .with_migrations(laravel_rust_tenancy::mysql_users::migrations())
+       .with_migrations(laravel_rust_tenancy::tenant_users::migrations())
        .with_migrations(laravel_rust_tenancy::pending::migrations())
    ```
 

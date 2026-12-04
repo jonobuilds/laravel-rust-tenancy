@@ -208,7 +208,7 @@ fn app(label: &str, pool: bool) -> Application {
             config.database_prefix = TENANT_PREFIX.into();
             config.pending_database_prefix = PENDING_PREFIX.into();
             config.pending_pool_size = size;
-            config.mysql_tenant_user_prefix = "tenancy_test_u".into();
+            config.tenant_user_prefix = "tenancy_test_u".into();
             config.migration_lock_timeout = Duration::from_secs(10);
         },
     )
@@ -218,7 +218,7 @@ fn app(label: &str, pool: bool) -> Application {
         ("APP_URL", "http://saas.test"),
     ]))
     .with_migrations(laravel_rust_tenancy::impersonation::migrations())
-    .with_migrations(laravel_rust_tenancy::mysql_users::migrations())
+    .with_migrations(laravel_rust_tenancy::tenant_users::migrations())
     .with_migrations(laravel_rust_tenancy::servers::migrations())
     .with_migrations(laravel_rust_tenancy::pending::migrations())
     .with_auth(|auth, _config| {

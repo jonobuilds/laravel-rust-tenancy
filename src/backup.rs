@@ -508,10 +508,10 @@ async fn mysql_dumper(
     if !crate::provisioning::uses_mysql_users(config)? {
         return Ok(admin);
     }
-    let Some(credentials) = crate::mysql_users::credentials(key).await? else {
+    let Some(credentials) = crate::tenant_users::credentials(key).await? else {
         return Ok(admin);
     };
-    if !Box::pin(crate::mysql_users::definers::foreign(key, database))
+    if !Box::pin(crate::tenant_users::definers::foreign(key, database))
         .await?
         .is_empty()
     {
@@ -831,7 +831,7 @@ async fn mysql_loader(
 ) -> laravel::Result<Login> {
     let definers = dump_definers(file)?;
     let tenant = if crate::provisioning::uses_mysql_users(config)? {
-        crate::mysql_users::credentials(key).await?
+        crate::tenant_users::credentials(key).await?
     } else {
         None
     };
@@ -874,7 +874,7 @@ async fn mysql_loader(
     };
     // Its stored password logs in, checked while the live database is still there.
     if exists {
-        Box::pin(crate::mysql_users::prove(key, database)).await?;
+        Box::pin(crate::tenant_users::prove(key, database)).await?;
     }
     Ok(admin.as_account(credentials.username, credentials.password))
 }
@@ -900,7 +900,7 @@ fn dump_definers(file: &Path) -> laravel::Result<std::collections::BTreeSet<Stri
         while let Some(at) = rest.find("DEFINER=") {
             rest = &rest[at + "DEFINER=".len()..];
             let (definer, used) =
-                crate::mysql_users::definers::parse_definer(rest).ok_or_else(|| {
+                crate::tenant_users::definers::parse_definer(rest).ok_or_else(|| {
                     failure("the dump has a `DEFINER` clause this version can't read")
                 })?;
             found.insert(definer);
@@ -1054,7 +1054,7 @@ impl Held {
             ))
         } else if crate::provisioning::uses_mysql_users(config)? {
             Ok(Self::User(
-                Box::pin(crate::mysql_users::before_restore(key)).await?,
+                Box::pin(crate::tenant_users::before_restore(key)).await?,
             ))
         } else {
             Ok(Self::Nothing)
@@ -1072,7 +1072,7 @@ impl Held {
             Self::Nothing | Self::Roles(None) => Ok(()),
             Self::User(lock) => {
                 let granted = if loaded {
-                    Box::pin(crate::mysql_users::after_restore(key, database)).await
+                    Box::pin(crate::tenant_users::after_restore(key, database)).await
                 } else {
                     Ok(())
                 };

@@ -535,7 +535,7 @@ fn accounts_app() -> Application {
         &with_database_name(&url, &accounts_central()),
         move |config| {
             config.tenant_database_users = on;
-            config.mysql_tenant_user_prefix = format!("{PREFIX}u");
+            config.tenant_user_prefix = format!("{PREFIX}u");
             config.mysql_tenant_user_host = "%".into();
             // A listener held up by a lock fails quickly instead of passing late.
             config.migration_lock_timeout = std::time::Duration::from_secs(3);
@@ -548,7 +548,7 @@ fn accounts_app() -> Application {
             "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
         ),
     ]))
-    .with_migrations(laravel_rust_tenancy::mysql_users::migrations())
+    .with_migrations(laravel_rust_tenancy::tenant_users::migrations())
     .with_events(|events, _config| {
         events.listen(async |event: Event<TenantProvisioned>| {
             let account = Heard {
