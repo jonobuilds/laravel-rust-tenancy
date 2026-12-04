@@ -1921,7 +1921,6 @@ async fn r8_12_a_run_that_loses_removes_the_database_it_created(app: Application
 /// driver's "column does not exist", which names no migration; the servers and pending tables
 /// do say "register … and run `migrate`".
 #[laravel::test(app = accounts_app)]
-#[ignore = "R8-13: fails on PostgreSQL and MySQL: the error before `migrate` has run doesn't say to run it"]
 async fn r8_13_the_error_before_migrate_says_to_migrate(app: Application) {
     let test = "r8_13";
     if driver() == TestDriver::Sqlite {
@@ -1945,6 +1944,7 @@ async fn r8_13_the_error_before_migrate_says_to_migrate(app: Application) {
         let message = made
             .err()
             .map_or_else(String::new, |error| error.to_string());
+        let (_, doctor) = run(&app, "tenants:doctor").await;
         // Put the column back for the cleanup.
         let (manager, admin) = support::admin_manager(&url);
         let name = tenant_database(&key);
@@ -1963,6 +1963,10 @@ async fn r8_13_the_error_before_migrate_says_to_migrate(app: Application) {
         assert!(
             message.contains("migrate"),
             "provisioning before `migrate` fails without saying to run it: {message}"
+        );
+        assert!(
+            doctor.contains("run `migrate`") && !doctor.contains("can be reached"),
+            "doctor before `migrate` doesn't say to run it: {doctor}"
         );
     })
     .await;

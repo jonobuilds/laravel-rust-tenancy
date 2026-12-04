@@ -1491,6 +1491,16 @@ impl Doctor {
         }
 
         if with_config(|config| config.mode == Mode::Database)? {
+            // With per-tenant accounts, the central tables they need, as this release reads
+            // them: until `migrate` has run, say so rather than fail on what follows.
+            if let Err(error) = Box::pin(crate::tenant_lock::require_table(&with_config(
+                Clone::clone,
+            )?))
+            .await
+            {
+                console.error(error.to_string());
+                return Ok(1);
+            }
             failed |= Box::pin(report_servers(console, None)).await?;
             failed |= Box::pin(report_orphans(console, self.revoke_admin_memberships)).await?;
             Box::pin(report_pending(console)).await?;
