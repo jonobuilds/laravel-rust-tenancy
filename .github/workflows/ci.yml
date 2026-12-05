@@ -12,6 +12,65 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
+  # What a pull request changed, so the Rust jobs can skip one that only touches documentation.
+  # Pushes (to main) always run everything. Documentation is `docs/`, any `*.md` outside `src/`
+  # and `.github/assets/`; everything else is code, this workflow and `src/install/SKILL.md`
+  # (embedded by `src/install.rs`) included. Some documentation is code too: a page named in a
+  # string under `src/` is compiled into the doctests (`src/lib.rs`'s `doc_pages`), and one named
+  # under `tests/` is read by a test (`docs/database/postgresql.md`, in `tests/review7_verify.rs`),
+  # so changing it runs the Quality bar or the tests.
+  #
+  # The jobs skip with job-level `if:`, not workflow `paths:`: a skipped job counts as passing for
+  # a required check, but a workflow that never starts leaves it pending. They skip only on an
+  # output of `false`: if this job fails its outputs are empty, and everything runs.
+  changes:
+    name: What changed
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.classify.outputs.code }}
+      doctests: ${{ steps.classify.outputs.doctests }}
+      tests: ${{ steps.classify.outputs.tests }}
+    steps:
+      - uses: actions/checkout@v7
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+
+      - name: Classify the changed files
+        id: classify
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$EVENT" != pull_request ]; then
+            echo "A $EVENT, not a pull request: everything runs."
+            { echo code=true; echo doctests=true; echo tests=true; } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          code=false doctests=false tests=false
+          # HEAD is the merge of the pull request into its base, so this is what merging changes.
+          # --no-renames lists both sides of a rename: moving a file out of src/ is a code change.
+          # A failed diff fails the job (bash -e), and with it every job that needs it.
+          files=$(git diff --name-only --no-renames "$BASE" HEAD)
+          while IFS= read -r file; do
+            [ -n "$file" ] || continue
+            case "$file" in
+              src/*) kind=code ;;
+              docs/* | *.md | .github/assets/*) kind=docs ;;
+              *) kind=code ;;
+            esac
+            if [ "$kind" = docs ]; then
+              if git grep -qF -e "\"$file\"" -e "/$file\"" -- src; then kind="docs, in the doctests"; doctests=true; fi
+              if git grep -qF -e "\"$file\"" -e "/$file\"" -- tests; then kind="$kind, read by a test"; tests=true; fi
+            else
+              code=true
+            fi
+            echo "$kind: $file"
+          done <<< "$files"
+          if [ "$code" = true ]; then doctests=true tests=true; fi
+          echo "code=$code doctests=$doctests tests=$tests"
+          { echo "code=$code"; echo "doctests=$doctests"; echo "tests=$tests"; } >> "$GITHUB_OUTPUT"
+
   # The Docs workflow builds the site only on main, so a dead link used to fail there, after
   # merging (0.2.0-beta.1's CHANGELOG had one). This fails the pull request instead. It also
   # checks #anchors, which VitePress's dead-link check doesn't.
@@ -40,6 +99,8 @@ jobs:
 
   quality:
     name: Quality bar
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.doctests != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - name: Free disk space
@@ -73,8 +134,14 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
+  # Gated step by step, not with a job-level `if:`: a skipped matrix job reports one check named
+  # `Tests (${{ matrix.name }})`, so the required `Tests (postgres 16)` and the rest would wait
+  # forever. Each entry runs and passes in seconds instead, and its services (an empty image)
+  # don't start.
   tests:
     name: Tests (${{ matrix.name }})
+    needs: changes
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -125,7 +192,7 @@ jobs:
 
     services:
       postgres:
-        image: postgres:${{ matrix.postgres }}
+        image: ${{ needs.changes.outputs.tests != 'false' && format('postgres:{0}', matrix.postgres) || '' }}
         env:
           POSTGRES_USER: tenancy
           POSTGRES_PASSWORD: tenancy
@@ -142,7 +209,7 @@ jobs:
       # Its passwords are long and distinctive, unlike the first server's: the tests check that
       # they never appear in a command's output, which only means something for such a password.
       postgres_second:
-        image: postgres:${{ matrix.postgres }}
+        image: ${{ needs.changes.outputs.tests != 'false' && format('postgres:{0}', matrix.postgres) || '' }}
         env:
           POSTGRES_USER: tenancy
           POSTGRES_PASSWORD: second-superuser-c81f4e2a9b
@@ -155,7 +222,7 @@ jobs:
           --health-timeout 5s
           --health-retries 15
       mysql_second:
-        image: mysql:8.4
+        image: ${{ needs.changes.outputs.tests != 'false' && 'mysql:8.4' || '' }}
         env:
           MYSQL_ROOT_PASSWORD: second-root-5e0a77d1c3
         ports:
@@ -166,7 +233,7 @@ jobs:
           --health-timeout 5s
           --health-retries 30
       mysql:
-        image: mysql:8.4
+        image: ${{ needs.changes.outputs.tests != 'false' && 'mysql:8.4' || '' }}
         env:
           MYSQL_ROOT_PASSWORD: root
         ports:
@@ -177,7 +244,7 @@ jobs:
           --health-timeout 5s
           --health-retries 30
       redis:
-        image: redis:8
+        image: ${{ needs.changes.outputs.tests != 'false' && 'redis:8' || '' }}
         ports:
           - 6379:6379
         options: >-
@@ -203,7 +270,12 @@ jobs:
       TENANCY_TEST_SERVER_SUPERUSER_PASSWORD: ${{ matrix.server_superuser_password }}
 
     steps:
+      - name: Nothing here can change the tests
+        if: needs.changes.outputs.tests == 'false'
+        run: echo "Only documentation the tests don't read changed (see the What changed job); skipped."
+
       - name: Free disk space
+        if: needs.changes.outputs.tests != 'false'
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
 
       # Per-tenant MySQL users (`mysql_tenant_users`) need it to create accounts and pass on its
@@ -211,7 +283,7 @@ jobs:
       # has binary logging on, so without `log_bin_trust_function_creators` a user without SUPER
       # can't create the triggers some tests use to make a write fail.
       - name: A MySQL user that can only touch tenancy_test_ databases, on both servers
-        if: matrix.driver == 'mysql'
+        if: needs.changes.outputs.tests != 'false' && matrix.driver == 'mysql'
         run: |
           for port in 3306 3307; do
             if [ "$port" = 3306 ]; then root=root admin=tenancy; else root=second-root-5e0a77d1c3 admin=second-admin-4d9b20e6f1; fi
@@ -236,7 +308,7 @@ jobs:
       # The image's own user is a superuser; the tests use this one instead, on both servers,
       # and the step fails if it is one. The second server's superuser is used by one test only.
       - name: A PostgreSQL admin with CREATEDB and CREATEROLE, not a superuser, on both servers
-        if: matrix.driver == 'postgres'
+        if: needs.changes.outputs.tests != 'false' && matrix.driver == 'postgres'
         run: |
           for port in 5432 5433; do
             if [ "$port" = 5432 ]; then root=tenancy admin=tenancy; else root=second-superuser-c81f4e2a9b admin=second-admin-4d9b20e6f1; fi
@@ -253,7 +325,7 @@ jobs:
       # server newer than themselves: the runner's own client is older than PostgreSQL 18, so
       # the tests use the PGDG client matching the server. MySQL's tests use the runner's client.
       - name: PostgreSQL client tools matching the server
-        if: matrix.driver == 'postgres'
+        if: needs.changes.outputs.tests != 'false' && matrix.driver == 'postgres'
         run: |
           sudo install -d /usr/share/postgresql-common/pgdg
           sudo curl -fsSLo /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
@@ -265,21 +337,25 @@ jobs:
           "/usr/lib/postgresql/${{ matrix.postgres }}/bin/pg_dump" --version
 
       - uses: actions/checkout@v7
+        if: needs.changes.outputs.tests != 'false'
 
       - uses: dtolnay/rust-toolchain@stable
+        if: needs.changes.outputs.tests != 'false'
 
       - uses: Swatinem/rust-cache@v2
+        if: needs.changes.outputs.tests != 'false'
         with:
           key: ${{ matrix.name }}
 
       - name: Tests
+        if: needs.changes.outputs.tests != 'false'
         run: cargo test --all-features --tests
 
       # V5-2: whether this MySQL mishandles one prepared `ALTER USER … RETAIN CURRENT PASSWORD`
       # executed again. Client only; it reports and always succeeds. The package doesn't depend
       # on the answer: it never prepares account statements.
       - name: MySQL server behaviour (V5-2 reproduction)
-        if: always() && matrix.driver == 'mysql'
+        if: always() && needs.changes.outputs.tests != 'false' && matrix.driver == 'mysql'
         env:
           ADMIN_USER: tenancy
           ADMIN_PASSWORD: tenancy
@@ -288,6 +364,8 @@ jobs:
 
   example:
     name: Example app (fresh clone, documented steps)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
 
     services:
@@ -362,6 +440,8 @@ jobs:
 
   msrv:
     name: Minimum Rust version (1.99)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
