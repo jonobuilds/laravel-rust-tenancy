@@ -4,6 +4,30 @@ All notable changes to `laravel-rust-tenancy` are recorded here. The format foll
 
 ## [Unreleased]
 
+## [0.2.0-beta.5] - 2026-12-05
+
+Still pins `laravel-rust` `=0.2.0`. Laravel's Rust starter kits: `tenancy:install` recognises them, sets a persistent tenant cache store, can put users in each tenant's database (`--users`), and writes an agent skill. A guide takes a starter from a fresh clone to two tenants. Nothing you use stops working; see the upgrade guide to switch an installed application from the in-memory cache store.
+
+### Added
+
+- **`tenancy:install` recognises Laravel's Rust starter kits** (a library named `app` with `src/app.rs`) and tailors its steps: `pub mod tenancy;` in `src/lib.rs`, the `src/app.rs` change, the central routes as a `domain` group so a path such as `/` can be both central and a tenant's, moving the Inertia middleware from the `web` group into the route groups so `share()` runs as the tenant, and the choice for the starter's users table. It still writes only its own two files.
+- **`tenancy:install` reads `.env`** and says which central-driver lines to change where they are and which to add. The starters' `.env` has `SESSION_CONNECTION=` and three more already, empty; the first assignment counts, so adding the lines at the end, as the steps used to say, left the application refusing to boot. It reads `Cargo.toml` too, and prints the exact line for a MySQL or SQLite application still on the default `postgres` feature, and that a `laravel = { package = "laravel-rust", … }` line beside a starter's `laravel-rust` line is the same crate. It no longer asks for an `APP_KEY` that `.env` already has.
+- **A guide page, "Starting from a Laravel starter kit"**, run end to end on the Flux React starter: moving a 0.1 starter to framework 0.2, the one `Cargo.toml` line, the installer, users in each tenant's database, routes and Inertia. The version pairing page says which package line suits which starter.
+- **`scripts/install-check.sh postgres starter`**, run by CI: `tenancy:install` in Laravel's default Rust starter kit at a pinned commit, with the edits it prints, serving a central and a tenant route on `/`. A `users` mode runs the installer with `--users`, and the database modes check the cache store and its tables.
+- **The `tenancy-database` cache driver**: a `TenantStore` over the framework's `cache` and `cache_locks` tables, always on the central connection, so entries survive a restart, are shared by every server, and stay apart per tenant. `DatabaseStoreSettings` names another connection or tables; the store refuses a tenant's connection or the tenant template. Keys over 255 characters, the key columns' length, are refused before anything is written, on every driver, where MySQL would cut them to fit. On MySQL, keys compare by the table's collation, as with the framework's store, so within one tenant `Report` and `report` are one key; the cache page says how to make them exact. The default-cache boot check accepts it. See [Cache, locks and rate limits](https://jonobuilds.github.io/laravel-rust-tenancy/features/cache#using-the-database).
+- **`tenancy:install --users`** puts the `users` table in each tenant's database: a tenant migration in the starter kits' schema, registered in `tenant_migrations()`, and `users` declared a tenant table. In a starter kit it says to remove `users` from the central migration and keep `sessions`. Refused with `--single-database`. The starter kit guide uses it, and warns near the top that a central users table means one account signs in on every tenant.
+- **`tenancy:install` writes an agent skill**, `.agents/skills/laravel-rust-tenancy/SKILL.md`, when `.agents/skills` exists, as in Laravel's starter kits: the package's rules in brief, with links to the documentation. The text ships inside the crate, marked with its version. It's never overwritten; `--no-skill` skips it.
+
+### Changed
+
+- **`tenancy:install` sets a persistent default cache store.** It was the in-memory `tenancy-memory` store, which lost password reset tokens and rate limits on a restart and gave each server its own. It's now `tenancy-database`, or `tenancy-redis` when the application's default cache store is Redis, with the in-memory store under `APP_ENV=testing` only. It writes a central migration for the cache tables when the application has none. Applications already set up keep what they have; to switch, see [the default cache store](https://jonobuilds.github.io/laravel-rust-tenancy/guide/installation#the-default-cache-store).
+- **`TenantStore::new` is no longer a `const fn`**: the store now holds the segments of the locks it has taken.
+- **`tenancy:install` prints the `laravel-rust-tenancy` line's features from what the application needs** (its driver, and `redis` for a Redis cache store), not from the line's text.
+
+### Fixed
+
+- **A `Lock::get` cancelled inside a tenant left the lock held until its duration passed**, on every `TenantStore` (`tenancy-memory`, `tenancy-redis`, `tenancy-database`). The framework releases the lock of a caller that stops waiting, such as a request that times out, in a background task without the package's scope, so the release looked for the lock in the central segment and freed nothing. The store now remembers the segment each lock was taken under inside a tenant, and a release or refresh from a task without a scope frees exactly that tenant's lock; another tenant still can't release it. Every released version is affected, 0.1.0-beta.1 through 0.2.0-beta.4. See [Locks released outside the scope](https://jonobuilds.github.io/laravel-rust-tenancy/features/cache#locks-released-outside-the-scope).
+
 ## [0.2.0-beta.4] - 2026-12-04
 
 Still pins `laravel-rust` `=0.2.0`. A small release from the documentation rewrite: driver-neutral names for the per-tenant account setup, and messages that were wrong. Nothing you use stops working; the old names are deprecated, so the compiler warns where you use them (see the upgrade guide).

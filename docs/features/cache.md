@@ -26,6 +26,41 @@ This is the `tenancy-memory` driver: a `TenantStore` over Laravel's in-memory st
 
 Inside a tenant, `flush` is refused (`TenantFlush`), because it would remove every tenant's entries. Flush from central code.
 
+The in-memory store suits tests and a single development server. Its entries are lost on a restart, and each server has its own, so a password reset link emailed before a deploy, or opened on another server, fails. In production, use the database or Redis store below. `tenancy:install` sets one up, and keeps the in-memory store for `APP_ENV=testing`.
+
+## Using the database {#using-the-database}
+
+The `tenancy-database` driver is a `TenantStore` over the framework's `cache` and `cache_locks` tables, always on the central connection, even inside a tenant's scope where the default connection is the tenant's. Entries are rows, so they survive a restart and every server reading the central database shares them. It needs no extra feature:
+
+```rust
+// src/app.rs
+use laravel::config::cache::StoreConfig;
+use laravel_rust_tenancy::cache::DATABASE_DRIVER;
+
+// In Application::configure():
+.with_config(|config, _env| {
+    config.cache.add_store("tenant", StoreConfig::custom(DATABASE_DRIVER));
+    config.cache.default = "tenant".into();
+})
+```
+
+The tables are the framework's: a central migration containing `laravel::cache::tables!();` creates them, as Laravel's starter kits already do. `tenancy:install` writes one when your migrations have none. `DatabaseStoreSettings` names another connection or other tables: see [Configuration](/reference/configuration#databasestoresettings). The connection must be a central one, configured in `config.database.connections`: the store refuses a tenant's connection or the tenant template. Expired rows stay until they're read or pruned, as with the framework's database store.
+
+Keys are up to 255 characters, the length of the tables' `key` columns, counted with the tenant's segment and the cache prefix (`tenant:acme:laravel_cache_…`). A longer key or lock name is refused with an error before anything is written, on every driver. Without that, MySQL would cut it to fit, and two long keys sharing their first 255 characters would be one.
+
+### Keys on MySQL {#keys-on-mysql}
+
+On MySQL, keys compare by the `cache` table's collation, which ignores case and accents: within one tenant, `Report` and `report` are the same key, and so are `café` and `cafe`. On a `PAD SPACE` collation, such as `utf8mb4_unicode_ci`, trailing spaces are ignored too. The framework's own database store behaves the same, on the same tables. Tenants stay apart: the comparison never crosses a tenant's segment.
+
+The store can't compare bytes instead, because the table's primary key holds one row per key as the collation sees it: writing `report` updates the row for `Report`. To make keys exact, give the key columns a binary collation in a central migration of your own:
+
+```sql
+ALTER TABLE cache MODIFY `key` varchar(255) COLLATE utf8mb4_bin NOT NULL;
+ALTER TABLE cache_locks MODIFY `key` varchar(255) COLLATE utf8mb4_bin NOT NULL;
+```
+
+PostgreSQL and SQLite compare keys exactly.
+
 ## Using Redis {#using-redis}
 
 With the package's `redis` feature, the `tenancy-redis` driver is a `TenantStore` over the package's own Redis store, on the framework's Redis connections:
@@ -54,7 +89,7 @@ Every key starts with the store's prefix: the application's cache prefix, unless
 
 In database-per-tenant mode the default store must keep tenants apart, or the application refuses to boot with `SharedDefaultCacheStore`. These stores pass:
 
-- a `tenancy-memory` or `tenancy-redis` store;
+- a `tenancy-memory`, `tenancy-database` or `tenancy-redis` store;
 - `discard`;
 - a failover whose stores all pass;
 - a store whose driver you've listed in `tenant_cache_drivers`, for a driver of your own that returns a `TenantStore` (below).
@@ -86,7 +121,7 @@ use laravel_rust_tenancy::cache::TenantStore;
 })
 ```
 
-Laravel Rust doesn't let a package wrap its built-in `database` or `redis` store (see [`UPSTREAM_ISSUE.md`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPSTREAM_ISSUE.md), issue 3). That's why `tenancy-redis` is a store of its own. For the built-in stores, use `TenantCache`.
+Laravel Rust doesn't let a package wrap its built-in `database` or `redis` store (see [`UPSTREAM_ISSUE.md`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPSTREAM_ISSUE.md), issue 3). That's why `tenancy-database` and `tenancy-redis` are stores of their own. For the built-in stores, use `TenantCache`.
 
 ## Caching for the current tenant in any store {#tenantcache}
 
@@ -116,6 +151,12 @@ It prefixes keys, locks and rate-limit keys as `TenantStore` does, but **fails w
 
 Tenant keys can't contain `:`, so `tenant:{key}:` segments can't collide with each other or with `central:`. The segment is read from the package's own scope through `tenancy::checked_key()`, so a cache call where the scope and the active connection disagree fails instead of using the central segment; see [How isolation works](/guide/how-isolation-works#essentials).
 
+### Locks released outside the scope {#locks-released-outside-the-scope}
+
+`Lock::get` releases its lock even when its caller stops waiting, such as a request that times out. The framework does that release in a background task, which doesn't carry the package's scope. So `TenantStore` remembers the segment each lock owner took a lock under inside a tenant, until the lock is released or its duration passes. A release or refresh with that owner from a task with no scope uses it, and frees exactly that tenant's lock. A release from another tenant's scope uses that tenant's segment, so it can't free the lock even with the owner token. Before 0.2.0-beta.5, the background release used the central segment and the lock stayed held until its duration passed.
+
+The memory is per process. A lock restored with `restore_lock` in another process, such as a queued job, must be released inside the tenant's scope, as tenant jobs run.
+
 ### Tests {#tests}
 
-Tests cover each framework feature through a `TenantStore` default store: `f6_framework_cache_entries_are_not_visible_across_tenants` (password-reset entries), `f6_two_tenants_hold_the_same_named_framework_lock`, `f6_the_rate_limiter_counts_per_tenant`, `f6_http_throttle_counts_per_tenant` and `f6_a_tenant_cannot_flush_the_shared_store`, in `tests/review.rs`; and `sound_tenant_store_segments_cannot_collide_or_share_locks` in `tests/review2.rs`.
+Tests cover each framework feature through a `TenantStore` default store: `f6_framework_cache_entries_are_not_visible_across_tenants` (password-reset entries), `f6_two_tenants_hold_the_same_named_framework_lock`, `f6_the_rate_limiter_counts_per_tenant`, `f6_http_throttle_counts_per_tenant` and `f6_a_tenant_cannot_flush_the_shared_store`, in `tests/review.rs`; and `sound_tenant_store_segments_cannot_collide_or_share_locks` in `tests/review2.rs`. `tests/database_cache.rs` runs the same features through `tenancy-database` on each driver, and checks that a tenant's entry is a row in the central `cache` table. `a_cancelled_lock_get_frees_that_tenants_lock_on_every_store` cancels a `Lock::get` inside a tenant on the database, memory and Redis stores, and checks the tenant's lock is freed while another tenant's and central code's locks of the same name stay held. `keys_longer_than_the_column_are_refused` and `the_database_store_refuses_a_tenant_connection` cover the store's checks.

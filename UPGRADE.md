@@ -4,6 +4,7 @@
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.2.0-beta.5 | `=0.2.0` |
 | 0.2.0-beta.4 | `=0.2.0` |
 | 0.2.0-beta.3 | `=0.2.0` |
 | 0.2.0-beta.2 | `=0.2.0` |
@@ -18,6 +19,43 @@
 | 0.1.0-beta.3 | `=0.1.4` |
 | 0.1.0-beta.2 | `=0.1.4` |
 | 0.1.0-beta.1 | `=0.1.4` |
+
+## Upgrading to 0.2.0-beta.5
+
+It still pins `laravel-rust` `=0.2.0`:
+
+```toml
+laravel-rust-tenancy = "0.2.0-beta.5"
+```
+
+Nothing needs changing: there's no migration and no breaking change. What's new is mostly in `tenancy:install`, which only affects applications you set up with it from now on.
+
+**If `tenancy:install` set up your application, its default cache store is the in-memory one.** Password reset tokens and rate limits are then lost on a restart, and each server has its own. To keep them, switch to the new `tenancy-database` store:
+
+1. Make sure a central migration creates the framework's cache tables. Laravel's starter kits have one. Otherwise, add a file to `database/tenancy_migrations/`, such as `2026_12_06_000000_create_cache_table.rs`, containing:
+
+   ```rust
+   laravel::cache::tables!();
+   ```
+
+2. In `src/tenancy.rs`, replace the `tenant` store:
+
+   ```rust
+   use laravel::config::app::Environment;
+
+   let store = if config.app.env == Environment::Testing {
+       StoreConfig::custom(laravel_rust_tenancy::cache::MEMORY_DRIVER)
+   } else {
+       StoreConfig::custom(laravel_rust_tenancy::cache::DATABASE_DRIVER)
+   };
+   config.cache.add_store("tenant", store);
+   ```
+
+3. Run `migrate`.
+
+If your cache is Redis, use `tenancy-redis` instead: see [Cache, locks and rate limits](https://jonobuilds.github.io/laravel-rust-tenancy/features/cache#using-redis).
+
+**If your users table is central in database-per-tenant mode,** one account signs in on every tenant. To give each tenant its own users, see [Starting from a Laravel starter kit](https://jonobuilds.github.io/laravel-rust-tenancy/guide/starter-kits#giving-each-tenant-its-own-users).
 
 ## Upgrading to 0.2.0-beta.4
 

@@ -35,7 +35,11 @@ fn app_in(label: &'static str) -> Application {
 
 fn written(base: &Path) -> Vec<String> {
     let mut files = Vec::new();
-    for dir in ["src", "database/tenancy_migrations"] {
+    for dir in [
+        "src",
+        "database/tenancy_migrations",
+        "database/tenant_migrations",
+    ] {
         if let Ok(entries) = std::fs::read_dir(base.join(dir)) {
             for entry in entries {
                 files.push(format!(
@@ -74,11 +78,18 @@ async fn install_writes_the_module_and_the_migration_once(app: Application) {
         .assert_output_contains(&format!("DB_CACHE_CONNECTION={central}"))
         .assert_output_contains(&format!("SESSION_CONNECTION={central}"));
     let files = written(&base);
-    assert_eq!(files.len(), 2, "{files:?}");
-    assert_eq!(files[1], "src/tenancy.rs");
+    assert_eq!(files.len(), 3, "{files:?}");
+    assert_eq!(files[2], "src/tenancy.rs");
+    // The application has no migration for the cache tables, so it writes one.
     assert!(
         files[0].starts_with("database/tenancy_migrations/")
-            && files[0].ends_with("_create_teams_table.rs"),
+            && files[0].ends_with("_create_cache_table.rs"),
+        "{files:?}"
+    );
+    assert!(read(&base, &files[0]).contains("laravel::cache::tables!();"));
+    assert!(
+        files[1].starts_with("database/tenancy_migrations/")
+            && files[1].ends_with("_create_teams_table.rs"),
         "{files:?}"
     );
 
@@ -96,6 +107,10 @@ async fn install_writes_the_module_and_the_migration_once(app: Application) {
         ".unwrap_or_else(|| \"tenant_\".into());",
         ".unwrap_or_else(|| \"localhost\".into())",
         "config.cache.default = \"tenant\".into();",
+        // Persistent and per tenant; in-memory for tests only.
+        "laravel_rust_tenancy::cache::DATABASE_DRIVER",
+        "if config.app.env == Environment::Testing {",
+        "TenantMigrations::new()\n}",
         "app.instance(Tenants::new(Teams));",
     ] {
         assert!(
@@ -109,7 +124,7 @@ async fn install_writes_the_module_and_the_migration_once(app: Application) {
         driver() == TestDriver::Sqlite,
         "{module}"
     );
-    let migration = read(&base, &files[0]);
+    let migration = read(&base, &files[1]);
     for expected in [
         ".create(\"teams\", |table| {",
         "table.string(\"slug\").length(64).unique();",
@@ -121,14 +136,15 @@ async fn install_writes_the_module_and_the_migration_once(app: Application) {
         );
     }
 
-    // Again: nothing is overwritten, and no second migration is added.
+    // Again: nothing is overwritten, and no second migration is added. The cache migration now
+    // there is the application's own, so it isn't planned again.
     std::fs::write(base.join("src/tenancy.rs"), "// mine").unwrap();
     app.command("tenancy:install")
         .await
         .assert_exit_code(1)
         .assert_error_output_contains(&format!(
             "nothing was written: {} and src/tenancy.rs are there already",
-            files[0]
+            files[1]
         ));
     assert_eq!(read(&base, "src/tenancy.rs"), "// mine");
     assert_eq!(written(&base), files);
@@ -137,8 +153,8 @@ async fn install_writes_the_module_and_the_migration_once(app: Application) {
     app.command("tenancy:install")
         .await
         .assert_exit_code(1)
-        .assert_error_output_contains(&format!("nothing was written: {} is there", files[0]));
-    assert_eq!(written(&base), files[..1]);
+        .assert_error_output_contains(&format!("nothing was written: {} is there", files[1]));
+    assert_eq!(written(&base), files[..2]);
 }
 
 fn options_app() -> Application {
@@ -165,6 +181,7 @@ async fn install_takes_names_and_refuses_bad_ones(app: Application) {
         "--central-domain=a/b",
         "--central-domain=a,b",
         "--central-domain=",
+        "--users --single-database",
     ] {
         app.command(&format!("tenancy:install {refused}"))
             .await
@@ -217,4 +234,231 @@ async fn install_takes_names_and_refuses_bad_ones(app: Application) {
         assert!(!module.contains(unexpected), "{unexpected:?} in:\n{module}");
     }
     assert!(!read(&base, &files[0]).contains("database_identity"));
+}
+
+fn starter_app() -> Application {
+    app_in("starter")
+}
+
+/// In an application laid out like Laravel's starter kits, the steps name its files: `.env`
+/// lines to change in place (the first assignment counts) or to add, the Inertia middleware to
+/// move, the users table, and `Cargo.toml` edits. It reads those files and writes none of them.
+#[laravel::test(app = starter_app)]
+async fn install_reads_a_starter_kit_and_edits_none_of_it(app: Application) {
+    if database_url("install_reads_a_starter_kit_and_edits_none_of_it").is_none() {
+        return;
+    }
+    let base = laravel::config().app.base_path.clone();
+    let central = laravel::config().database.default.clone();
+    let renamed = "laravel = { package = \"laravel-rust\", version = \"=0.2.0\", default-features = false, features = [\"database-postgres\"] }";
+    let starter = [
+        (
+            "Cargo.toml",
+            format!(
+                "[package]\nname = \"laravel-rust-flux-react\"\n\n[lib]\nname = \"app\"\n\n[dependencies]\nlaravel-rust = {{ version = \"0.2\", features = [\"database-postgres\"] }}\n{renamed}\nlaravel-rust-tenancy = \"0.2.0-beta.4\"\n"
+            ),
+        ),
+        ("src/lib.rs", "mod app;\npub mod routes;\n".to_owned()),
+        (
+            "src/app.rs",
+            "pub fn configure() -> ApplicationBuilder {\n    // web.append(inertia::middleware(HandleInertiaRequests));\n}\n".to_owned(),
+        ),
+        (
+            "src/routes/web.rs",
+            "route.middleware(RedirectIfAuthenticated).group(|route| {});\n".to_owned(),
+        ),
+        (
+            ".env",
+            format!(
+                "APP_KEY=base64:x\nSESSION_CONNECTION=\nDB_CACHE_CONNECTION={central}\nDB_QUEUE_CONNECTION=other\n"
+            ),
+        ),
+    ];
+    for (path, contents) in &starter {
+        let path = base.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+    let output = app
+        .command("tenancy:install")
+        .await
+        .assert_successful()
+        .assert_output_contains("one of Laravel's starter kits (`laravel-rust-flux-react`)")
+        .assert_output_contains("In `src/lib.rs`, add `pub mod tenancy;`")
+        .assert_output_contains("crate::tenancy::configure(Application::configure())")
+        .assert_output_contains("Move it from the `web` group to each route group")
+        .assert_output_contains(&format!("#[model(connection = \"{central}\")]"))
+        .assert_output_contains("route.domain(\"localhost\")")
+        .assert_output_contains("guide/starter-kits")
+        .output()
+        .to_owned();
+    // `.env`: the empty and the wrong value change in place, the missing ones are added, and
+    // the one already right isn't mentioned.
+    let (change, add) = output
+        .split_once("Change these lines where they are.")
+        .and_then(|(_, rest)| rest.split_once("Add:"))
+        .expect("a change list and an add list");
+    assert!(
+        change.contains(&format!("SESSION_CONNECTION={central}")),
+        "{output}"
+    );
+    assert!(
+        change.contains(&format!("DB_QUEUE_CONNECTION={central}")),
+        "{output}"
+    );
+    assert!(
+        add.contains(&format!("DB_FEATURE_CONNECTION={central}")),
+        "{output}"
+    );
+    assert!(!output.contains("DB_CACHE_CONNECTION="), "{output}");
+    assert!(!output.contains("key:generate"), "{output}");
+    // `Cargo.toml`: the renamed framework line is the starter's own crate twice.
+    assert!(
+        output.contains(&format!("You can remove\n\n       {renamed}")),
+        "{output}"
+    );
+    // Nothing of the starter's was changed.
+    for (path, contents) in &starter {
+        assert_eq!(&read(&base, path), contents, "{path}");
+    }
+}
+
+fn users_app() -> Application {
+    app_in("users")
+}
+
+/// `--users` puts the `users` table in each tenant's database: a tenant migration registered
+/// in the module, `users` declared a tenant table, and a step that keeps `sessions` central. The
+/// application's own cache migration is used, not written again. The agent skill is written
+/// when `.agents/skills` exists, marked with this version, and never overwritten.
+#[laravel::test(app = users_app)]
+#[expect(clippy::too_many_lines, reason = "one walk-through")]
+async fn install_users_and_the_agent_skill(app: Application) {
+    if database_url("install_users_and_the_agent_skill").is_none() {
+        return;
+    }
+    let base = laravel::config().app.base_path.clone();
+    let starter = [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"laravel-rust-flux-react\"\n\n[lib]\nname = \"app\"\n".to_owned(),
+        ),
+        ("src/lib.rs", "mod app;\n".to_owned()),
+        (
+            "src/app.rs",
+            "pub fn configure() -> ApplicationBuilder {}\n".to_owned(),
+        ),
+        (
+            "src/routes/web.rs",
+            "route.middleware(RedirectIfAuthenticated).group(|route| {});\n".to_owned(),
+        ),
+        (
+            "database/migrations/0001_01_01_000000_create_users_table.rs",
+            "schema.create(\"users\", |table| {});\nschema.create(\"sessions\", |table| {});\n"
+                .to_owned(),
+        ),
+        (
+            "database/migrations/0001_01_01_000001_create_cache_table.rs",
+            "laravel::cache::tables!();\n".to_owned(),
+        ),
+    ];
+    for (path, contents) in &starter {
+        let path = base.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+
+    // Without `.agents/skills` there's no skill.
+    app.command("tenancy:install --users --dry-run")
+        .await
+        .assert_successful()
+        .assert_output_missing("SKILL.md")
+        .assert_error_output_missing("SKILL.md");
+    std::fs::create_dir_all(base.join(".agents/skills")).unwrap();
+
+    app.command("tenancy:install --users")
+        .await
+        .assert_successful()
+        .assert_output_contains("In `database/migrations/0001_01_01_000000_create_users_table.rs`, remove the `users` table and keep `sessions`")
+        .assert_output_contains("central `cache` tables your migrations already create")
+        .assert_error_output_contains("Wrote `.agents/skills/laravel-rust-tenancy/SKILL.md`")
+        .assert_output_missing("one account signs in on every tenant");
+    let ours = || {
+        written(&base)
+            .into_iter()
+            .filter(|file| file != "src/lib.rs" && file != "src/app.rs" && file != "src/routes")
+            .collect::<Vec<_>>()
+    };
+    // The application's own migration creates the cache tables, so none is written.
+    let files = ours();
+    assert_eq!(files.len(), 3, "{files:?}");
+    assert!(files[0].ends_with("_create_teams_table.rs"), "{files:?}");
+    assert!(
+        files[1].starts_with("database/tenant_migrations/")
+            && files[1].ends_with("_create_users_table.rs"),
+        "{files:?}"
+    );
+    let users = read(&base, &files[1]);
+    assert!(users.contains(".create(\"users\""), "{users}");
+    let stem = files[1]
+        .trim_start_matches("database/tenant_migrations/")
+        .trim_end_matches(".rs");
+    let module = read(&base, "src/tenancy.rs");
+    for expected in [
+        format!("{stem:?},"),
+        "tenant_migration!(create_users_table::migrate)".to_owned(),
+        format!("#[path = \"../database/tenant_migrations/{stem}.rs\"]"),
+        "tenancy.tenant_tables = vec![\"users\".into()];".to_owned(),
+    ] {
+        assert!(
+            module.contains(&expected),
+            "missing {expected:?} in:\n{module}"
+        );
+    }
+
+    let skill = read(&base, ".agents/skills/laravel-rust-tenancy/SKILL.md");
+    assert!(
+        skill.starts_with("---\nname: laravel-rust-tenancy\n"),
+        "{skill}"
+    );
+    assert!(
+        skill.contains(&format!(
+            "laravel-rust-tenancy {}",
+            env!("CARGO_PKG_VERSION")
+        )),
+        "{skill}"
+    );
+    assert!(!skill.contains("{version}"), "{skill}");
+
+    // An edited skill is left as it is, even when the rest is written again.
+    std::fs::write(
+        base.join(".agents/skills/laravel-rust-tenancy/SKILL.md"),
+        "mine",
+    )
+    .unwrap();
+    for file in &files {
+        std::fs::remove_file(base.join(file)).unwrap();
+    }
+    app.command("tenancy:install --users")
+        .await
+        .assert_successful()
+        .assert_error_output_contains(
+            "Left `.agents/skills/laravel-rust-tenancy/SKILL.md` as it is",
+        );
+    assert_eq!(
+        read(&base, ".agents/skills/laravel-rust-tenancy/SKILL.md"),
+        "mine"
+    );
+
+    // `--no-skill` writes none.
+    std::fs::remove_dir_all(base.join(".agents/skills/laravel-rust-tenancy")).unwrap();
+    for file in ours() {
+        std::fs::remove_file(base.join(file)).unwrap();
+    }
+    app.command("tenancy:install --users --no-skill")
+        .await
+        .assert_successful()
+        .assert_output_missing("SKILL.md")
+        .assert_error_output_missing("SKILL.md");
+    assert!(!base.join(".agents/skills/laravel-rust-tenancy").exists());
 }

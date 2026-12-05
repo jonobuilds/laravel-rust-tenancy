@@ -99,7 +99,7 @@ There is also a hidden `tenant_temporary_tables` field. It isn't available: the 
 
 | Field | Default | What it does |
 |---|---|---|
-| `tenant_cache_drivers` | empty | Cache drivers the application registered that keep tenants' keys apart, such as its own driver that returns a `TenantStore`. The package's own `tenancy-memory` and `tenancy-redis` drivers always count. Read by the default-cache boot check in database-per-tenant mode |
+| `tenant_cache_drivers` | empty | Cache drivers the application registered that keep tenants' keys apart, such as its own driver that returns a `TenantStore`. The package's own `tenancy-memory`, `tenancy-database` and `tenancy-redis` drivers always count. Read by the default-cache boot check in database-per-tenant mode |
 | `allow_shared_default_cache` | `false` | Lets a database-per-tenant application boot with a default cache store that doesn't keep tenants' keys apart. Off, the application refuses to boot with `SharedDefaultCacheStore`, because framework features that cache through the default store (password resets, rate limiting, `remember`) would share entries between tenants whose user IDs repeat. Set it only when nothing tenant-specific uses the default store. See [Cache, locks and rate limits](/features/cache) |
 
 ### Storage {#storage}
@@ -115,6 +115,26 @@ There is also a hidden `tenant_temporary_tables` field. It isn't available: the 
 |---|---|---|
 | `tenant_url_scheme` | `None` | The scheme of tenant URLs built outside a request by `urls`: `http` or `https`. `None` uses `APP_URL`'s. See [Tenant URLs](/features/tenant-urls) |
 | `tenant_url_domain` | `None` | The domain tenants are subdomains of in URLs built by `urls`, such as `example.com`, with a port if needed. `None` uses `APP_URL`'s host and port |
+
+## `DatabaseStoreSettings` {#databasestoresettings}
+
+The settings of a `tenancy-database` cache store. All are optional:
+
+| Field | Default | What it does |
+|---|---|---|
+| `connection` | empty | The connection holding both tables. Empty means the central connection: `central_connection`, or the default connection. It must be configured in `config.database.connections` and not be `template_connection`: the store refuses a tenant's connection |
+| `table` | `"cache"` | The values' table |
+| `lock_table` | `"cache_locks"` | The locks' table |
+
+Keys and lock names are up to `cache::MAX_KEY_LENGTH` (255) characters with the tenant's segment and the cache prefix; longer ones are refused before anything is written.
+
+```rust
+config.cache.add_store("tenant", StoreConfig::custom(cache::DATABASE_DRIVER).settings(DatabaseStoreSettings {
+    table: "tenant_cache".into(),
+    ..DatabaseStoreSettings::default()
+}));
+config.cache.default = "tenant".into();
+```
 
 ## `RedisStoreSettings`
 
