@@ -79,6 +79,7 @@ export default defineConfig({
           { text: 'Sessions', link: '/features/sessions' },
           { text: 'Cache, locks and rate limits', link: '/features/cache' },
           { text: 'Queues', link: '/features/queued-jobs' },
+          { text: 'Workflows', link: '/features/workflows' },
           { text: 'Storage', link: '/features/storage' },
           { text: 'Broadcasting', link: '/features/broadcasting' },
           { text: 'URLs', link: '/features/tenant-urls' },
