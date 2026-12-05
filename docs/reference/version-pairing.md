@@ -13,14 +13,14 @@ Put the two lines for your framework version in `Cargo.toml`:
 ```toml
 # laravel-rust 0.2
 laravel = { package = "laravel-rust", version = "=0.2.0", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.2.0-beta.4"
+laravel-rust-tenancy = "0.2.0-beta.5"
 
 # laravel-rust 0.1 (no further releases)
 laravel = { package = "laravel-rust", version = "=0.1.6", default-features = false, features = ["database-postgres"] }
 laravel-rust-tenancy = "0.1.0-beta.10"
 ```
 
-Cargo reads `"0.2.0-beta.4"` as `^0.2.0-beta.4`: later 0.2 releases, never 0.3. `"0.1.0-beta.10"` never resolves to a 0.2 release. Each package release still pins one exact framework version, so keep the two lines together.
+Cargo reads `"0.2.0-beta.5"` as `^0.2.0-beta.5`: later 0.2 releases, never 0.3. `"0.1.0-beta.10"` never resolves to a 0.2 release. Each package release still pins one exact framework version, so keep the two lines together.
 
 The package relies on a few hidden framework APIs, and on framework behaviour that can change in a patch release while Laravel Rust is in beta, so a framework version it hasn't been checked against isn't allowed to build.
 
@@ -30,7 +30,7 @@ Which package line suits each of Laravel's Rust starter kits today (5th December
 
 | Starter | Its framework | Use |
 |---|---|---|
-| `laravel/rust`, branch `0.x` (`laravel new --rust`) | 0.2 | **0.2** (`0.2.0-beta.4`): `cargo add laravel-rust-tenancy` |
+| `laravel/rust`, branch `0.x` (`laravel new --rust`) | 0.2 | **0.2** (`0.2.0-beta.5`): `cargo add laravel-rust-tenancy` |
 | `laravel/laravel-rust-flux-react` | 0.1 | **0.2**, after moving the starter to framework 0.2 (two edits) |
 | `laravel/cloud-starter-laravel-rust` | 0.1 (its `Cargo.lock` has 0.1.4) | **0.2**, after the same two edits |
 
@@ -42,6 +42,7 @@ On a 0.1 starter, `cargo add laravel-rust-tenancy` picks the 0.2 line, and the f
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.2.0-beta.5 | 0.2.0 |
 | 0.2.0-beta.4 | 0.2.0 |
 | 0.2.0-beta.3 | 0.2.0 |
 | 0.2.0-beta.2 | 0.2.0 |

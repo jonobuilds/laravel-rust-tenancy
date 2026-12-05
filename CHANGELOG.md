@@ -4,6 +4,10 @@ All notable changes to `laravel-rust-tenancy` are recorded here. The format foll
 
 ## [Unreleased]
 
+## [0.2.0-beta.5] - 2026-12-05
+
+Still pins `laravel-rust` `=0.2.0`. Laravel's Rust starter kits: `tenancy:install` recognises them, sets a persistent tenant cache store, can put users in each tenant's database (`--users`), and writes an agent skill. A guide takes a starter from a fresh clone to two tenants. Nothing you use stops working; see the upgrade guide to switch an installed application from the in-memory cache store.
+
 ### Added
 
 - **`tenancy:install` recognises Laravel's Rust starter kits** (a library named `app` with `src/app.rs`) and tailors its steps: `pub mod tenancy;` in `src/lib.rs`, the `src/app.rs` change, the central routes as a `domain` group so a path such as `/` can be both central and a tenant's, moving the Inertia middleware from the `web` group into the route groups so `share()` runs as the tenant, and the choice for the starter's users table. It still writes only its own two files.
