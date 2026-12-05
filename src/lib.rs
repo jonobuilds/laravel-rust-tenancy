@@ -1,5 +1,6 @@
 //! Multi-tenancy for [Laravel Rust](https://laravel.com/rust/docs). An unofficial package, not
 //! affiliated with Laravel.
+//! (Throwaway: CI code-change check.)
 //!
 //! `laravel-rust-tenancy` makes an application tenant-aware and **fails closed**: when no tenant is
 //! set, tenant-scoped helpers return [`TenancyError::NoTenant`] instead of running unscoped.
