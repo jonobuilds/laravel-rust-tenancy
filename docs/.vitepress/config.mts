@@ -44,6 +44,7 @@ export default defineConfig({
           { text: 'Introduction', link: '/guide/introduction' },
           { text: 'Installation', link: '/guide/installation' },
           { text: 'Quick start', link: '/guide/quick-start' },
+          { text: 'Starting from a starter kit', link: '/guide/starter-kits' },
           { text: 'Local development with Herd', link: '/guide/local-development-with-herd' },
         ],
       },

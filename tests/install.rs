@@ -218,3 +218,90 @@ async fn install_takes_names_and_refuses_bad_ones(app: Application) {
     }
     assert!(!read(&base, &files[0]).contains("database_identity"));
 }
+
+fn starter_app() -> Application {
+    app_in("starter")
+}
+
+/// In an application laid out like Laravel's starter kits, the steps name its files: `.env`
+/// lines to change in place (the first assignment counts) or to add, the Inertia middleware to
+/// move, the users table, and `Cargo.toml` edits. It reads those files and writes none of them.
+#[laravel::test(app = starter_app)]
+async fn install_reads_a_starter_kit_and_edits_none_of_it(app: Application) {
+    if database_url("install_reads_a_starter_kit_and_edits_none_of_it").is_none() {
+        return;
+    }
+    let base = laravel::config().app.base_path.clone();
+    let central = laravel::config().database.default.clone();
+    let renamed = "laravel = { package = \"laravel-rust\", version = \"=0.2.0\", default-features = false, features = [\"database-postgres\"] }";
+    let starter = [
+        (
+            "Cargo.toml",
+            format!(
+                "[package]\nname = \"laravel-rust-flux-react\"\n\n[lib]\nname = \"app\"\n\n[dependencies]\nlaravel-rust = {{ version = \"0.2\", features = [\"database-postgres\"] }}\n{renamed}\nlaravel-rust-tenancy = \"0.2.0-beta.4\"\n"
+            ),
+        ),
+        ("src/lib.rs", "mod app;\npub mod routes;\n".to_owned()),
+        (
+            "src/app.rs",
+            "pub fn configure() -> ApplicationBuilder {\n    // web.append(inertia::middleware(HandleInertiaRequests));\n}\n".to_owned(),
+        ),
+        (
+            "src/routes/web.rs",
+            "route.middleware(RedirectIfAuthenticated).group(|route| {});\n".to_owned(),
+        ),
+        (
+            ".env",
+            format!(
+                "APP_KEY=base64:x\nSESSION_CONNECTION=\nDB_CACHE_CONNECTION={central}\nDB_QUEUE_CONNECTION=other\n"
+            ),
+        ),
+    ];
+    for (path, contents) in &starter {
+        let path = base.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+    let output = app
+        .command("tenancy:install")
+        .await
+        .assert_successful()
+        .assert_output_contains("one of Laravel's starter kits (`laravel-rust-flux-react`)")
+        .assert_output_contains("In `src/lib.rs`, add `pub mod tenancy;`")
+        .assert_output_contains("crate::tenancy::configure(Application::configure())")
+        .assert_output_contains("Move it from the `web` group to each route group")
+        .assert_output_contains(&format!("#[model(connection = \"{central}\")]"))
+        .assert_output_contains("route.domain(\"localhost\")")
+        .assert_output_contains("guide/starter-kits")
+        .output()
+        .to_owned();
+    // `.env`: the empty and the wrong value change in place, the missing ones are added, and
+    // the one already right isn't mentioned.
+    let (change, add) = output
+        .split_once("Change these lines where they are.")
+        .and_then(|(_, rest)| rest.split_once("Add:"))
+        .expect("a change list and an add list");
+    assert!(
+        change.contains(&format!("SESSION_CONNECTION={central}")),
+        "{output}"
+    );
+    assert!(
+        change.contains(&format!("DB_QUEUE_CONNECTION={central}")),
+        "{output}"
+    );
+    assert!(
+        add.contains(&format!("DB_FEATURE_CONNECTION={central}")),
+        "{output}"
+    );
+    assert!(!output.contains("DB_CACHE_CONNECTION="), "{output}");
+    assert!(!output.contains("key:generate"), "{output}");
+    // `Cargo.toml`: the renamed framework line is the starter's own crate twice.
+    assert!(
+        output.contains(&format!("You can remove\n\n       {renamed}")),
+        "{output}"
+    );
+    // Nothing of the starter's was changed.
+    for (path, contents) in &starter {
+        assert_eq!(&read(&base, path), contents, "{path}");
+    }
+}

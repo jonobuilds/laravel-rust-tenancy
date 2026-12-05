@@ -6,6 +6,8 @@
 
 In a new application, the `tenancy:install` command can also write the tenant model, its finder, its migration and the configuration for you.
 
+Starting from one of Laravel's Rust starter kits? Follow [Starting from a Laravel starter kit](./starter-kits) instead: a starter already has the framework line, and two of the three need moving to framework 0.2 first.
+
 ## Requirements
 
 - Rust 1.99 or newer.
@@ -68,6 +70,8 @@ It writes two files:
 
 It never overwrites a file. If `src/tenancy.rs` exists, or a migration for the table is already in `database/tenancy_migrations`, it stops and writes neither.
 
+It reads `Cargo.toml`, `.env` and, in an application laid out like Laravel's starter kits, `src/app.rs`, `src/lib.rs` and `src/routes/web.rs`, to tailor what it prints. It never writes them.
+
 The `Team` model has a `slug` key and a `name`, and in database-per-tenant mode a `database_identity` (see [Database identity](/database/database-identity)). The finder is written by `tenant_finder!`.
 
 The configuration is the Quick start's, for your default connection's driver. The default connection becomes the central connection (the one that holds data belonging to no tenant), and the central domains come from `TENANCY_CENTRAL_DOMAINS`. In database-per-tenant mode it also makes a copy of the central connection the template connection, `tenant_template` (the connection every tenant connection copies), sets a default cache store that keeps tenants apart, reads the prefix from `TENANCY_DATABASE_PREFIX`, and on SQLite puts the tenants' files in `database/tenants`.
@@ -88,7 +92,7 @@ When it's done, the command prints the steps that are left:
 
 2. On SQLite in database-per-tenant mode, create the `database/tenants` directory.
 
-3. In database-per-tenant mode, add the lines it prints to `.env`. They pin the framework's database-backed drivers to your central connection, without which the application refuses to boot: see [Pinning central drivers](/database/pinning-central-drivers).
+3. In database-per-tenant mode, set the `.env` lines it prints. They pin the framework's database-backed drivers to your central connection, without which the application refuses to boot: see [Pinning central drivers](/database/pinning-central-drivers). It reads your `.env` and says which lines to add and which to change where they are: the first assignment of a name is the one that counts, so a line added at the end doesn't replace an empty one above it.
 
 4. Run the central migrations, add a team, and create its database:
 
@@ -157,6 +161,6 @@ Next: the [Quick start](./quick-start).
 
 ## Under the hood
 
-`tenancy:install` is tested on PostgreSQL, MySQL and SQLite, in both modes, by building a new application from what it writes, migrating it, and provisioning a tenant. The script is [`scripts/install-check.sh`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/scripts/install-check.sh), which CI runs on PostgreSQL and SQLite.
+`tenancy:install` is tested on PostgreSQL, MySQL and SQLite, in both modes, by building a new application from what it writes, migrating it, and provisioning a tenant. The script is [`scripts/install-check.sh`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/scripts/install-check.sh), which CI runs on PostgreSQL and SQLite. Its `starter` mode does the same from Laravel's default Rust starter kit, on PostgreSQL, and serves a central and a tenant route.
 
 The configuration it writes also pins job batches to the central connection (`config.queue.batches.connection`), the one driver with no environment variable. The cache store it sets as the default is the package's in-memory tenant store (`laravel_rust_tenancy::cache::MEMORY_DRIVER`), named `tenant`. If a write fails part-way, it removes the file it had already written, so a second run starts clean.

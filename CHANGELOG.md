@@ -4,6 +4,13 @@ All notable changes to `laravel-rust-tenancy` are recorded here. The format foll
 
 ## [Unreleased]
 
+### Added
+
+- **`tenancy:install` recognises Laravel's Rust starter kits** (a library named `app` with `src/app.rs`) and tailors its steps: `pub mod tenancy;` in `src/lib.rs`, the `src/app.rs` change, the central routes as a `domain` group so a path such as `/` can be both central and a tenant's, moving the Inertia middleware from the `web` group into the route groups so `share()` runs as the tenant, and the choice for the starter's users table. It still writes only its own two files.
+- **`tenancy:install` reads `.env`** and says which central-driver lines to change where they are and which to add. The starters' `.env` has `SESSION_CONNECTION=` and three more already, empty; the first assignment counts, so adding the lines at the end, as the steps used to say, left the application refusing to boot. It reads `Cargo.toml` too, and prints the exact line for a MySQL or SQLite application still on the default `postgres` feature, and that a `laravel = { package = "laravel-rust", … }` line beside a starter's `laravel-rust` line is the same crate. It no longer asks for an `APP_KEY` that `.env` already has.
+- **A guide page, "Starting from a Laravel starter kit"**, run end to end on the Flux React starter: moving a 0.1 starter to framework 0.2, the one `Cargo.toml` line, the installer, users in each tenant's database, routes and Inertia. The version pairing page says which package line suits which starter.
+- **`scripts/install-check.sh postgres starter`**, run by CI: `tenancy:install` in Laravel's default Rust starter kit at a pinned commit, with the edits it prints, serving a central and a tenant route on `/`.
+
 ## [0.2.0-beta.4] - 2026-12-04
 
 Still pins `laravel-rust` `=0.2.0`. A small release from the documentation rewrite: driver-neutral names for the per-tenant account setup, and messages that were wrong. Nothing you use stops working; the old names are deprecated, so the compiler warns where you use them (see the upgrade guide).

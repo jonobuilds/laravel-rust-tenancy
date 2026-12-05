@@ -24,6 +24,20 @@ Cargo reads `"0.2.0-beta.4"` as `^0.2.0-beta.4`: later 0.2 releases, never 0.3. 
 
 The package relies on a few hidden framework APIs, and on framework behaviour that can change in a patch release while Laravel Rust is in beta, so a framework version it hasn't been checked against isn't allowed to build.
 
+## Laravel's starter kits {#starter-kits}
+
+Which package line suits each of Laravel's Rust starter kits today (5th December 2026):
+
+| Starter | Its framework | Use |
+|---|---|---|
+| `laravel/rust`, branch `0.x` (`laravel new --rust`) | 0.2 | **0.2** (`0.2.0-beta.4`): `cargo add laravel-rust-tenancy` |
+| `laravel/laravel-rust-flux-react` | 0.1 | **0.2**, after moving the starter to framework 0.2 (two edits) |
+| `laravel/cloud-starter-laravel-rust` | 0.1 (its `Cargo.lock` has 0.1.4) | **0.2**, after the same two edits |
+
+On a 0.1 starter, `cargo add laravel-rust-tenancy` picks the 0.2 line, and the first build that uses it fails with "there are multiple different versions of crate `laravel`". The two edits are `version = "0.2"` on the starter's `laravel-rust` line and the module-level `laravel::db::migrations!(fn migrations = "database/migrations")`: see [Starting from a Laravel starter kit](/guide/starter-kits#moving-a-starter-to-framework-0-2).
+
+`0.1.0-beta.10` does build on the 0.1 starters (Cargo moves their framework to 0.1.6), but it has no `tenancy:install`, gets no further releases, and doesn't have the fix for [R8-1](/project/security-reviews#eighth-review), which affects MySQL tenants given their own accounts by `tenants:db-users`.
+
 ## Which versions pair {#which-versions-pair}
 
 | `laravel-rust-tenancy` | `laravel-rust` |
