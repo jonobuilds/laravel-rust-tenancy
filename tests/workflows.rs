@@ -88,49 +88,56 @@ fn wf_app_in(test: &'static str, mode: Mode) -> Application {
     let url = url_or_unreachable();
     let queue_url = support::with_database_name(&url, &queue_database(test));
 
-    database_builder_on(&url, &queue_url.clone(), move |config| config.mode = mode)
-        .replace_env(laravel::config::Env::from_iter([
-            ("APP_ENV", "testing"),
-            (
-                "APP_KEY",
-                "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
-            ),
-        ]))
-        .with_config(move |config, _env| {
-            let mut connection = ConnectionConfig::new(queue_url).acquire_timeout(5.seconds());
-            connection.max_connections = 4;
-            config.database.add_connection(QUEUE_DB, connection);
+    database_builder_on(&url, &queue_url.clone(), move |config| {
+        config.mode = mode;
+        if test == CENTRAL_LINKS {
+            // The host links built outside a request carry: the application's URL.
+            config.central_domains = vec!["localhost".into()];
+        }
+    })
+    .replace_env(laravel::config::Env::from_iter([
+        ("APP_ENV", "testing"),
+        (
+            "APP_KEY",
+            "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+        ),
+    ]))
+    .with_config(move |config, _env| {
+        let mut connection = ConnectionConfig::new(queue_url).acquire_timeout(5.seconds());
+        connection.max_connections = 4;
+        config.database.add_connection(QUEUE_DB, connection);
 
-            config.queue.default = "database".into();
-            for connection in config.queue.connections.values_mut() {
-                if let queue::ConnectionConfig::Database(connection) = connection {
-                    connection.connection = Some(QUEUE_DB.into());
-                }
+        config.queue.default = "database".into();
+        for connection in config.queue.connections.values_mut() {
+            if let queue::ConnectionConfig::Database(connection) = connection {
+                connection.connection = Some(QUEUE_DB.into());
             }
-            if let queue::FailedJobs::Database(failed) = &mut config.queue.failed {
-                failed.connection = Some(QUEUE_DB.into());
-            }
-            config.queue.batches.connection = Some(QUEUE_DB.into());
+        }
+        if let queue::FailedJobs::Database(failed) = &mut config.queue.failed {
+            failed.connection = Some(QUEUE_DB.into());
+        }
+        config.queue.batches.connection = Some(QUEUE_DB.into());
 
-            // The framework's `database` store, on the queue database. The provider has already made
-            // the default a `tenancy` store wrapping it: the application adds no workflow line.
-            if let Some(StoreConfig::Database(store)) = config.workflow.stores.get_mut("database") {
-                store.connection = Some(QUEUE_DB.into());
-            }
-        })
-        .with_migrations(deletion::migrations())
-        .with_services(|app| {
-            app.instance(Tenants::new(teams()));
-            app.instance(TenantDeletions::new(|_key: TenantKey| async { Ok(()) }));
-        })
-        .with_routing(|routing, _config| {
-            routing.routes(|route: &mut Router| {
-                route
-                    .middleware(InitializeTenancy::new(HeaderResolver::new(), teams()))
-                    .group(tenant_workflows::routes);
-            });
-        })
-        .create()
+        // The framework's `database` store, on the queue database. The provider has already made
+        // the default a `tenancy` store wrapping it: the application adds no workflow line.
+        if let Some(StoreConfig::Database(store)) = config.workflow.stores.get_mut("database") {
+            store.connection = Some(QUEUE_DB.into());
+        }
+    })
+    .with_migrations(deletion::migrations())
+    .with_services(|app| {
+        app.instance(Tenants::new(teams()));
+        app.instance(TenantDeletions::new(|_key: TenantKey| async { Ok(()) }));
+    })
+    .with_routing(|routing, _config| {
+        routing.routes(|route: &mut Router| {
+            route
+                .middleware(InitializeTenancy::new(HeaderResolver::new(), teams()))
+                .group(tenant_workflows::routes);
+            tenant_workflows::central_routes(route);
+        });
+    })
+    .create()
 }
 
 async fn prepare() {
@@ -276,7 +283,7 @@ async fn as_team<W>(team: &Team, future: impl Future<Output = laravel::Result<W>
 // The workflows.
 
 /// Records what it runs as before and after a sleep: one step wrapped in `as_tenant` each time,
-/// and one not. Tries to change its own segment attributes.
+/// and one not.
 #[derive(Queueable)]
 pub struct ScopeProbe {
     /// The tenant, from the scope that started the run.
@@ -298,8 +305,6 @@ impl ScopeProbe {
             ),
         )
         .await?;
-        run.set_attribute(tenant_workflows::SEGMENT_ATTRIBUTE, "central");
-        run.set_attribute(tenant_workflows::TENANT_ATTRIBUTE, "someone-else");
         run.sleep(1.seconds()).await?;
         run.step(
             "after sleep",
@@ -315,6 +320,26 @@ impl ScopeProbe {
             record(self.label.clone(), "3 unwrapped".into()),
         )
         .await?;
+        Ok(())
+    }
+}
+
+/// Sets the attribute `name` to `value` from the run, then sleeps.
+#[derive(Queueable)]
+pub struct Relabel {
+    /// The tenant, from the scope that started the run.
+    pub tenant: JobTenant,
+    /// The attribute's name.
+    pub name: String,
+    /// The attribute's value.
+    pub value: String,
+}
+
+#[workflow::workflow(name = "tenancy_tests.relabel")]
+impl Relabel {
+    async fn handle(self, run: &Run) -> laravel::Result<()> {
+        run.set_attribute(self.name.clone(), self.value.clone());
+        run.sleep(1.hours()).await?;
         Ok(())
     }
 }
@@ -418,7 +443,7 @@ async fn a_wrapped_step_runs_as_its_tenant_before_and_after_a_sleep(app: Applica
         assert_eq!(unwrapped.tenant, None);
         assert!(unwrapped.for_tenant.contains("no tenant"), "{unwrapped:?}");
 
-        // The run couldn't change its segment.
+        // The run carries its segment.
         let run = Box::pin(tenancy::central(workflow::find(id)))
             .await
             .unwrap()
@@ -846,6 +871,23 @@ async fn a_tenant_in_maintenance_has_its_runs_held(app: Application) {
         // Held, not run: no step ran, and the run isn't failed.
         assert_eq!(seen().await, []);
         assert_eq!(status(id).await, "Pending");
+        // The framework scheduled a fresh advance for later, rather than fail this one and let
+        // the queue retry it: its lookup of the held run, with no scope, was answered.
+        let jobs = |sql: &'static str| async move {
+            laravel::db::connection(QUEUE_DB)
+                .unwrap()
+                .query(support::q(sql))
+                .scalar::<i64>()
+                .await
+                .unwrap()
+                .unwrap_or(0)
+        };
+        assert_eq!(jobs("SELECT count(*) FROM jobs").await, 1);
+        assert_eq!(
+            jobs("SELECT count(*) FROM jobs WHERE attempts > 0").await,
+            0,
+            "the held advance failed and was released for a retry"
+        );
 
         app.command(&format!("tenants:up --tenant={}", acme.0))
             .await
@@ -955,6 +997,14 @@ async fn a_run_from_before_the_store_is_resumed_only_by_central_code(app: Applic
         connection
             .query(support::q(
                 "DELETE FROM workflow_attributes WHERE run_id = $1",
+            ))
+            .bind(id.to_string())
+            .statement()
+            .await
+            .unwrap();
+        connection
+            .query(support::q(
+                "UPDATE workflow_runs SET context = '{}' WHERE id = $1",
             ))
             .bind(id.to_string())
             .statement()
@@ -1196,4 +1246,329 @@ async fn configure_after_changing_the_default_wraps_the_new_default() {
         wrapped_store(&app),
         (tenant_workflows::STORE.to_owned(), "memory".to_owned())
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// 9. Attributes can't reach the run's tenant (review 9, R9-3).
+
+const ATTRIBUTES: &str = "attributes";
+
+fn attributes_app() -> Application {
+    wf_app(ATTRIBUTES)
+}
+
+async fn count_runs() -> i64 {
+    laravel::db::connection(QUEUE_DB)
+        .unwrap()
+        .query(support::q("SELECT count(*) FROM workflow_runs"))
+        .scalar()
+        .await
+        .unwrap()
+        .unwrap_or(0)
+}
+
+#[laravel::test(app = attributes_app)]
+async fn attributes_that_would_collide_or_overflow_are_refused(app: Application) {
+    let Some(url) = database_url("attributes_that_would_collide_or_overflow_are_refused") else {
+        return;
+    };
+    let keys = vec![queue_key(ATTRIBUTES), process_key("wf_attr_acme")];
+    with_queue(&url, keys, |teams| async move {
+        prepare().await;
+        let acme = &teams[1];
+
+        // At start: nothing is saved.
+        for (name, value) in [
+            ("Tenant", "acme".to_owned()),
+            ("TENANT", acme.0.clone()),
+            ("tenant", "someone-else".to_owned()),
+            ("tenancy.segment", "central".to_owned()),
+            ("Tenancy.Segment", format!("tenant:{}", acme.0)),
+            ("customer", "x".repeat(256)),
+            (&*"n".repeat(256), "x".to_owned()),
+        ] {
+            let error = Box::pin(tenancy::run(acme, async {
+                expense(acme, 1)?.start().attribute(name, value).await
+            }))
+            .await
+            .unwrap()
+            .unwrap_err();
+            assert!(
+                matches!(
+                    tenancy_error(&error),
+                    Some(
+                        TenancyError::ReservedWorkflowAttribute { .. }
+                            | TenancyError::WorkflowAttributeTooLong { .. }
+                    )
+                ),
+                "{name}: {error}"
+            );
+        }
+        assert_eq!(count_runs().await, 0, "a refused start saved a run");
+        // 255 characters fit.
+        as_team(acme, async {
+            expense(acme, 2)?
+                .start()
+                .attribute("customer", "x".repeat(255))
+                .await
+        })
+        .await;
+
+        // From the run: the advance fails and changes nothing.
+        let id = as_team(acme, async {
+            Relabel {
+                tenant: JobTenant::require()?,
+                name: "Tenant".into(),
+                value: "someone-else".into(),
+            }
+            .start()
+            .await
+        })
+        .await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), work(&app)).await;
+        let run = Box::pin(tenancy::central(workflow::find(id)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            run.attributes().get(tenant_workflows::TENANT_ATTRIBUTE),
+            Some(&acme.0)
+        );
+        assert_eq!(run.attributes().get("Tenant"), None);
+        assert_eq!(
+            run.attributes().get(tenant_workflows::SEGMENT_ATTRIBUTE),
+            Some(&format!("tenant:{}", acme.0))
+        );
+    })
+    .await;
+}
+
+const LOST_ATTRIBUTES: &str = "lost_attrs";
+
+fn lost_attributes_app() -> Application {
+    wf_app_in(LOST_ATTRIBUTES, Mode::SingleDatabase)
+}
+
+#[laravel::test(app = lost_attributes_app)]
+async fn a_run_keeps_its_tenant_when_its_attributes_are_lost(app: Application) {
+    let Some(url) = database_url("a_run_keeps_its_tenant_when_its_attributes_are_lost") else {
+        return;
+    };
+    let keys = vec![queue_key(LOST_ATTRIBUTES)];
+    with_queue(&url, keys, |_| async move {
+        prepare().await;
+        app.command("migrate").await.assert_successful();
+        // A key that another key starts with.
+        let acme = Team(process_key("wf_lost_acme"));
+        let acme_2 = Team(format!("{}-2", acme.0));
+        let id = start_expense(&acme, 7).await;
+        let other = start_expense(&acme_2, 7).await;
+        work(&app).await;
+        // What a failed attribute write in the framework leaves: no attributes at all.
+        laravel::db::connection(QUEUE_DB)
+            .unwrap()
+            .query(support::q("DELETE FROM workflow_attributes"))
+            .statement()
+            .await
+            .unwrap();
+
+        // Still acme's: acme sees it, another tenant doesn't.
+        assert!(as_team(&acme, workflow::find(id)).await.is_some());
+        assert!(as_team(&acme_2, workflow::find(id)).await.is_none());
+        assert!(as_team(&acme_2, workflow::find(other)).await.is_some());
+
+        // And deleted with acme, and only with acme.
+        let tenants = laravel::resolve::<Tenants>().await.unwrap();
+        deletion::schedule(&tenants, &acme.0, std::time::Duration::ZERO)
+            .await
+            .unwrap();
+        app.command("tenants:delete-due").await.assert_successful();
+        assert!(!exists(id).await, "acme's run outlived acme");
+        assert_eq!(status(other).await, "Waiting");
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// 10. A missing scope is never central (review 9, R9-1).
+
+const NO_SCOPE: &str = "no_scope";
+const NO_SCOPE_SINGLE: &str = "no_scope_single";
+
+fn no_scope_app() -> Application {
+    wf_app(NO_SCOPE)
+}
+
+fn no_scope_single_app() -> Application {
+    wf_app_in(NO_SCOPE_SINGLE, Mode::SingleDatabase)
+}
+
+fn without_scope(error: &laravel::Error) -> bool {
+    matches!(
+        tenancy_error(error),
+        Some(TenancyError::WorkflowWithoutScope)
+    )
+}
+
+async fn a_missing_scope_is_refused(app: &Application, acme: &Team) {
+    let central = Box::pin(tenancy::central(async {
+        Expense {
+            tenant: JobTenant::central(),
+            label: "central".into(),
+            expense_id: 3,
+        }
+        .start()
+        .await
+    }))
+    .await
+    .unwrap();
+    let acme_run = start_expense(acme, 3).await;
+    work(app).await;
+
+    // No scope at all: refused, whatever the call.
+    let started = Expense {
+        tenant: JobTenant::central(),
+        label: "none".into(),
+        expense_id: 4,
+    }
+    .start()
+    .await
+    .unwrap_err();
+    assert!(without_scope(&started), "{started}");
+    let resumed = workflow::resume("expenses.3.decision", "no scope".to_owned())
+        .await
+        .unwrap_err();
+    assert!(without_scope(&resumed), "{resumed}");
+    let found = workflow::find(central).await.unwrap_err();
+    assert!(without_scope(&found), "{found}");
+    let cancelled = workflow::cancel(central).into_future().await.unwrap_err();
+    assert!(without_scope(&cancelled), "{cancelled}");
+    let waiting = workflow::waiting_for("expenses.3.decision")
+        .await
+        .unwrap_err();
+    assert!(without_scope(&waiting), "{waiting}");
+    assert_eq!(status(central).await, "Waiting");
+    assert_eq!(status(acme_run).await, "Waiting");
+
+    // The framework's commands run as central code.
+    app.command(&format!("workflow:show {acme_run}"))
+        .await
+        .assert_successful();
+    app.command(&format!("workflow:list --attribute tenant={}", acme.0))
+        .await
+        .assert_successful();
+    app.command(&format!("workflow:cancel {central} --reason=operator"))
+        .await
+        .assert_successful();
+    assert_eq!(status(central).await, "Cancelled");
+    assert_eq!(status(acme_run).await, "Waiting");
+}
+
+#[laravel::test(app = no_scope_app)]
+async fn a_missing_scope_is_never_central(app: Application) {
+    let Some(url) = database_url("a_missing_scope_is_never_central") else {
+        return;
+    };
+    let keys = vec![queue_key(NO_SCOPE), process_key("wf_none_acme")];
+    with_queue(&url, keys, |teams| async move {
+        prepare().await;
+        a_missing_scope_is_refused(&app, &teams[1]).await;
+    })
+    .await;
+}
+
+#[laravel::test(app = no_scope_single_app)]
+async fn a_missing_scope_is_never_central_in_single_database_mode(app: Application) {
+    let Some(url) = database_url("a_missing_scope_is_never_central_in_single_database_mode") else {
+        return;
+    };
+    let keys = vec![queue_key(NO_SCOPE_SINGLE)];
+    with_queue(&url, keys, |_| async move {
+        prepare().await;
+        a_missing_scope_is_refused(&app, &Team(process_key("wf_none_s_acme"))).await;
+    })
+    .await;
+}
+
+const CENTRAL_LINKS: &str = "central_links";
+
+fn central_links_app() -> Application {
+    wf_app(CENTRAL_LINKS)
+}
+
+#[laravel::test(app = central_links_app)]
+async fn central_runs_are_resumed_through_the_central_route(app: Application) {
+    let Some(url) = database_url("central_runs_are_resumed_through_the_central_route") else {
+        return;
+    };
+    let keys = vec![queue_key(CENTRAL_LINKS), process_key("wf_clink_acme")];
+    with_queue(&url, keys, |teams| async move {
+        prepare().await;
+        let acme = &teams[1];
+        let central = Box::pin(tenancy::central(async {
+            Expense {
+                tenant: JobTenant::central(),
+                label: "central".into(),
+                expense_id: 6,
+            }
+            .start()
+            .await
+        }))
+        .await
+        .unwrap();
+        work(&app).await;
+
+        let (link, framework_link) = Box::pin(tenancy::central(async {
+            let link =
+                tenant_workflows::central_resume_url("expenses.6.decision", "paid".to_owned())?
+                    .to_string();
+            let framework =
+                workflow::resume_url("expenses.6.decision", "framework".to_owned())?.to_string();
+            Ok::<_, laravel::Error>((link, framework))
+        }))
+        .await
+        .unwrap();
+        assert!(
+            link.contains(tenant_workflows::CENTRAL_RESUME_PATH),
+            "{link}"
+        );
+        // A tenant can't build one.
+        let refused = Box::pin(tenancy::run(acme, async {
+            tenant_workflows::central_webhook_url("expenses.6.decision")
+        }))
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(
+            matches!(
+                tenancy_error(&refused),
+                Some(TenancyError::CentralWorkflowLinkInTenant)
+            ),
+            "{refused}"
+        );
+
+        // The framework's route resumes nothing; the central route does, on a central domain.
+        assert_eq!(
+            url::Url::parse(&link).unwrap().host_str(),
+            Some("localhost"),
+            "{link}"
+        );
+        app.get(path(&framework_link))
+            .header("host", "localhost")
+            .await
+            .assert_status(404);
+        app.get(path(&link))
+            .header("host", "elsewhere.test")
+            .await
+            .assert_status(404);
+        assert_eq!(status(central).await, "Waiting");
+        app.get(path(&link))
+            .header("host", "localhost")
+            .await
+            .assert_status(202);
+        work(&app).await;
+        assert_eq!(status(central).await, "Completed");
+        assert_eq!(decisions(&seen().await), [("central", "decided: paid")]);
+    })
+    .await;
 }

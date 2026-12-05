@@ -16,16 +16,22 @@
 //!   `central:` outside one. acme's `expenses.42.decision` and globex's are different tokens, and
 //!   a resume reaches only its own scope's runs. Tenant keys can't contain `:`, so no token of one
 //!   segment can name another's.
-//! - **Each run records its segment** in the reserved attribute [`SEGMENT_ATTRIBUTE`], and a
-//!   tenant's run also in `tenant` (so `workflow:list --attribute tenant=acme` works). The run
-//!   can't change either.
-//! - **`workflow::find`, `cancel`, `waiting_for` and `retry`, and listing**, inside a tenant scope,
-//!   see only that tenant's runs. Central code (including the `workflow:*` commands) sees every
-//!   run.
-//! - **A run whose tenant is in [maintenance](crate::maintenance)** isn't advanced: the store
-//!   answers that another worker holds it, and the framework tries again 10 seconds later. **A run
-//!   whose tenant no longer exists** is cancelled. Both need the application's [`Tenants`]
-//!   registered as a service, as `tenancy:install` does.
+//! - **Each run records its segment** in its own row, as a hidden context value written in the
+//!   same statement that creates the run, where no attribute can reach it. It's also written to
+//!   the reserved attribute [`SEGMENT_ATTRIBUTE`], and a tenant's run to `tenant` (so
+//!   `workflow:list --attribute tenant=acme` works). An attribute named either of those in any
+//!   letter case ([`TenancyError::ReservedWorkflowAttribute`]), or longer than the attributes
+//!   table's 255 characters ([`TenancyError::WorkflowAttributeTooLong`]), is refused before
+//!   anything is written.
+//! - **`workflow::find`, `cancel`, `waiting_for` and listing, and `workflow:retry`**, inside a
+//!   tenant scope, see only that tenant's runs. Central code sees every run. Neither is assumed:
+//!   see [below](self#central-code-says-so).
+//! - **A run whose tenant is in [maintenance](crate::maintenance)** isn't claimed: the store
+//!   answers that another worker holds it, and the framework tries again 10 seconds later. The
+//!   check is made when an advance claims the run, not before each step, so an advance already
+//!   running finishes its steps. **A run whose tenant the finder no longer knows** is cancelled
+//!   when a worker next claims it. Both need the application's [`Tenants`] registered as a
+//!   service, as `tenancy:install` does.
 //!
 //! [`TenancyServiceProvider`](crate::TenancyServiceProvider) sets it up: before the application's
 //! config runs, it adds a `tenancy` store named [`STORE`] wrapping the default that
@@ -101,37 +107,53 @@
 //! Code outside a step (`handle` itself, the `failed` method, `RunCompleted` and `RunFailed`
 //! listeners) still runs with no tenant scope.
 //!
-//! # A lost scope fails
+//! # Central code says so
 //!
-//! Starting or resuming a run where the tenant scope was lost but the request's `tenant` log label
-//! is still set fails with [`TenancyError::WorkflowScopeLost`] rather than file the run under the
-//! central segment. That happens inside `db::transaction` (the framework starts and resumes after
-//! the commit, in a task of its own), in a task spawned without [`tenancy::spawn`], and in a
-//! workflow step of a tenant's run that isn't wrapped in [`as_tenant`]. Start and resume outside
-//! the transaction, or wrap central work in [`tenancy::central`].
+//! The store never treats a missing scope as central. Starting, resuming, finding, listing,
+//! cancelling or retrying a run needs a tenant scope or [`tenancy::central`]; with neither, it
+//! fails with [`TenancyError::WorkflowWithoutScope`], or [`TenancyError::WorkflowScopeLost`] when
+//! the context's `tenant` log label says a tenant scope ended under the work. A central route
+//! behind [`EnsureCentral`](crate::middleware::EnsureCentral) is inside `tenancy::central`.
 //!
-//! # Resume and webhook URLs on the tenant's host
+//! So these are refused rather than filed under the central segment: a start or resume inside
+//! `db::transaction` (the framework does both after the commit, in a task of its own, whoever
+//! opened the transaction), one from a task spawned without [`tenancy::spawn`], and a start,
+//! resume, find or cancel from a step of a tenant's run that isn't wrapped in [`as_tenant`].
+//!
+//! Two framework paths are exempt, because they can't carry a scope: the framework's own
+//! `workflow:*` commands, which look runs up as central code (any console command's lookups are,
+//! since a command's context can't say which command it is; its starts and resumes aren't), and
+//! the advance's lookup of a run this store has just held.
+//!
+//! # Resume and webhook URLs
 //!
 //! The framework serves its own resume URLs at `/_workflow/resume` on every host, without the
-//! application's middleware: a resume there runs centrally, so it reaches only central runs. A
-//! tenant's run is resumed through [`routes`], mounted inside the application's tenant middleware,
-//! with links from [`resume_url`] and [`webhook_url`]. Each link carries its tenant's key as
-//! `_tenant`, signed, and [`ValidateTenantSignature`](crate::signed::ValidateTenantSignature)
-//! refuses it on any other tenant.
+//! application's middleware. A request there has no scope, so the store resumes nothing and the
+//! route answers `404`: no link built with `workflow::resume_url` or `webhook_url` resumes a run.
+//! A tenant's run is resumed through [`routes`], mounted inside the application's tenant
+//! middleware, with links from [`resume_url`] and [`webhook_url`]. Each link carries its tenant's
+//! key as `_tenant`, signed, and
+//! [`ValidateTenantSignature`](crate::signed::ValidateTenantSignature) refuses it on any other
+//! tenant. A central run is resumed through [`central_routes`], with links from
+//! [`central_resume_url`] and [`central_webhook_url`].
 //!
 //! # Deprovisioning and deletion
 //!
 //! [`Tenants::deprovision`] and `tenants:delete-due` cancel the tenant's unfinished runs (each
 //! dispatching `RunCancelled`) and delete all of its runs, with their steps, values and
-//! attributes, before anything else.
+//! attributes, before anything else. Single-database mode has no `deprovision`, so there only
+//! `tenants:delete-due` deletes them: an application that removes tenants another way leaves their
+//! runs, and a waiting run with no timeout is never claimed, so never cancelled.
 //!
 //! # Runs from before this store
 //!
 //! Runs started before the store was installed carry no segment, and their tokens and unique keys
-//! aren't segmented. Tenant code can't see, resume or cancel them; their sleeps and steps continue,
-//! but their waits can only be resumed with [`resume_unsegmented`], from central code.
+//! aren't segmented. Tenant code can't see or cancel them; their sleeps and steps continue, and
+//! their waits are resumed with [`resume_unsegmented`], from central code. A tenant's resume can
+//! still reach one whose token happens to read `tenant:{key}:…` for that tenant's key, since the
+//! segmented and unsegmented tokens share one column.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -144,6 +166,7 @@ use laravel::workflow::store::{
     Claim, Created, Delivery, Entry, Filter, Lease, NewRun, Outcome, RunRecord, Store, Waited,
 };
 use laravel::workflow::{Resume, ResumeUrl, Resumed, RunId, StoreDefinition, Token};
+use laravel_workflow::context::Internals as _;
 use laravel_workflow::workflow::ErasedStore;
 use serde::Serialize;
 
@@ -279,16 +302,91 @@ impl Segment {
         }
     }
 
-    fn of(attributes: &BTreeMap<String, String>) -> Self {
-        match attributes.get(SEGMENT_ATTRIBUTE).map(String::as_str) {
+    fn parse(value: Option<&str>) -> Self {
+        match value {
             None => Self::Unsegmented,
             Some("central") => Self::Central,
             Some(other) => other
                 .strip_prefix("tenant:")
                 .and_then(|key| TenantKey::parse(key).ok())
-                // An attribute the store didn't write: no one's.
+                // A value the store didn't write: no one's.
                 .map_or(Self::Unsegmented, Self::Tenant),
         }
+    }
+
+    /// The run's segment: the one the store wrote into the run's context when it created the
+    /// run, in the same row and statement, where attributes can't reach it. Falls back to the
+    /// run's attributes for a finished run whose context was purged.
+    fn of_run(run: &RunRecord) -> Self {
+        let in_context = serde_json::from_str::<serde_json::Value>(&run.context)
+            .ok()
+            .and_then(|context| {
+                context
+                    .get("hidden")?
+                    .get(SEGMENT_ATTRIBUTE)?
+                    .as_str()
+                    .map(str::to_owned)
+            });
+        match in_context {
+            Some(value) => Self::parse(Some(&value)),
+            None => Self::parse(run.attributes.get(SEGMENT_ATTRIBUTE).map(String::as_str)),
+        }
+    }
+
+    /// Write the segment into a new run's context, as a hidden context value.
+    fn stamp_context(&self, context: &mut String) -> laravel::Result<()> {
+        let Some(value) = self.attribute() else {
+            return Ok(());
+        };
+        let mut parsed: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(context).unwrap_or_default();
+        let hidden = parsed
+            .entry("hidden")
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        if !hidden.is_object() {
+            *hidden = serde_json::Value::Object(serde_json::Map::new());
+        }
+        if let serde_json::Value::Object(hidden) = hidden {
+            hidden.insert(
+                SEGMENT_ATTRIBUTE.to_owned(),
+                serde_json::Value::String(value),
+            );
+        }
+        *context = serde_json::to_string(&parsed)?;
+        Ok(())
+    }
+
+    /// Refuse attributes that would collide with the store's own, or that the attributes table
+    /// can't hold, so a write never fails halfway. `attributes` may hold the store's own
+    /// attributes only with the values the store writes for this segment.
+    fn check(&self, attributes: &BTreeMap<String, String>) -> laravel::Result<()> {
+        const LONGEST: usize = 255;
+        for (name, value) in attributes {
+            let reserved = [SEGMENT_ATTRIBUTE, TENANT_ATTRIBUTE]
+                .into_iter()
+                // A run from before the store keeps whatever it had.
+                .filter(|_| *self != Self::Unsegmented)
+                .find(|reserved| name.to_lowercase() == reserved.to_lowercase());
+            if let Some(reserved) = reserved {
+                let ours = match (reserved, self) {
+                    (SEGMENT_ATTRIBUTE, _) => self.attribute(),
+                    (_, Self::Tenant(key)) => Some(key.to_string()),
+                    _ => None,
+                };
+                if name != reserved || ours.as_deref() != Some(value.as_str()) {
+                    return Err(
+                        TenancyError::ReservedWorkflowAttribute { name: name.clone() }.into_error(),
+                    );
+                }
+            }
+            if name.chars().count() > LONGEST || value.chars().count() > LONGEST {
+                return Err(TenancyError::WorkflowAttributeTooLong {
+                    name: name.chars().take(64).collect(),
+                }
+                .into_error());
+            }
+        }
+        Ok(())
     }
 
     /// Write the segment's attributes over whatever `attributes` holds.
@@ -307,25 +405,72 @@ impl Segment {
     }
 }
 
-/// The segment of code that starts or resumes a run. Fails where the tenant scope was lost: see
-/// [the module](self#a-lost-scope-fails).
+/// The segment of code that starts or resumes a run. A missing scope is never central: see
+/// [the module](self#central-code-says-so).
 fn caller() -> laravel::Result<Segment> {
-    let segment = viewer()?;
+    let segment = decided()?.ok_or_else(without_scope)?;
     if segment == Segment::Central && UNSEGMENTED.try_with(|()| ()).is_ok() {
         return Ok(Segment::Unsegmented);
     }
-    match segment {
-        Segment::Central if scope_lost() => Err(TenancyError::WorkflowScopeLost.into_error()),
-        segment => Ok(segment),
-    }
+    Ok(segment)
 }
 
 /// The segment of code that looks runs up: a tenant sees its own runs, central code every run.
+/// As [`caller`], except that the framework's `workflow:*` commands, which run with no scope, are
+/// central.
 fn viewer() -> laravel::Result<Segment> {
+    match decided()? {
+        Some(segment) => Ok(segment),
+        None if in_command() => Ok(Segment::Central),
+        None => Err(without_scope()),
+    }
+}
+
+/// The scope's segment: `None` when neither a tenant scope nor [`tenancy::central`] is in
+/// effect.
+fn decided() -> laravel::Result<Option<Segment>> {
     Ok(match tenancy::checked_key()? {
-        Some(key) => Segment::Tenant(TenantKey::parse(key)?),
-        None => Segment::Central,
+        Some(key) => Some(Segment::Tenant(TenantKey::parse(key)?)),
+        None if tenancy::scope_decided() => Some(Segment::Central),
+        None => None,
     })
+}
+
+/// The error for work with no scope: [`TenancyError::WorkflowScopeLost`] when the context's
+/// `tenant` log label says a tenant scope ended under it, else
+/// [`TenancyError::WorkflowWithoutScope`].
+fn without_scope() -> laravel::Error {
+    if scope_lost() {
+        TenancyError::WorkflowScopeLost.into_error()
+    } else {
+        TenancyError::WorkflowWithoutScope.into_error()
+    }
+}
+
+/// Inside a console command: the framework sets the command's `Invoker` on its context. Queued
+/// jobs, including a workflow's advance, run in contexts of their own, without it.
+fn in_command() -> bool {
+    laravel::context::Context::current().is_some_and(|context| {
+        context
+            .local::<laravel_workflow::console::Invoker>()
+            .0
+            .get()
+            .is_some()
+    })
+}
+
+/// The framework's own resume route, `/_workflow/resume`, which the package can't remove. A
+/// request there has no scope, so the store answers that no run waits on the token.
+const FRAMEWORK_RESUME_PATH: &str = "/_workflow/resume";
+
+/// A request to [`FRAMEWORK_RESUME_PATH`], with no scope.
+fn framework_route_without_scope() -> bool {
+    !tenancy::scope_decided()
+        && laravel::context::Context::current().is_some_and(|context| {
+            context
+                .request()
+                .is_some_and(|request| request.path() == FRAMEWORK_RESUME_PATH)
+        })
 }
 
 /// No tenant scope, but the context's `tenant` log label is set: a scope ended under work that
@@ -337,7 +482,7 @@ fn scope_lost() -> bool {
 
 fn visible(viewer: &Segment, run: &RunRecord) -> bool {
     match viewer {
-        Segment::Tenant(_) => Segment::of(&run.attributes) == *viewer,
+        Segment::Tenant(_) => Segment::of_run(run) == *viewer,
         _ => true,
     }
 }
@@ -357,6 +502,9 @@ pub struct TenantWorkflowStore {
     inner: Arc<dyn ErasedStore>,
     /// Each run's segment, which never changes, once the store has seen it.
     segments: Mutex<HashMap<RunId, Segment>>,
+    /// Runs this store just answered [`Claim::Held`] for: the framework's advance looks each up
+    /// once, with no scope, to schedule the next try.
+    held: Mutex<HashSet<RunId>>,
     tenants: Option<Arc<Tenants>>,
 }
 
@@ -372,6 +520,14 @@ impl std::fmt::Debug for TenantWorkflowStore {
 static MEMORY_RUNS: Mutex<Vec<(String, RunId)>> = Mutex::new(Vec::new());
 
 impl TenantWorkflowStore {
+    /// Whether this store just held the run `id`, forgetting it.
+    fn take_held(&self, id: RunId) -> bool {
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id)
+    }
+
     fn remember(&self, id: RunId, segment: Segment) {
         self.segments
             .lock()
@@ -392,7 +548,7 @@ impl TenantWorkflowStore {
         let Some(run) = self.inner.find(id).await? else {
             return Ok(None);
         };
-        let segment = Segment::of(&run.attributes);
+        let segment = Segment::of_run(&run);
         self.remember(id, segment.clone());
         Ok(Some(segment))
     }
@@ -450,7 +606,9 @@ impl TenantWorkflowStore {
 impl Store for TenantWorkflowStore {
     async fn create(&self, mut run: NewRun) -> laravel::Result<Created> {
         let segment = caller()?;
+        segment.check(&run.attributes)?;
         segment.stamp(&mut run.attributes);
+        segment.stamp_context(&mut run.context)?;
         run.unique = run.unique.map(|unique| segment.apply(&unique));
         run.tokens = run
             .tokens
@@ -482,6 +640,12 @@ impl Store for TenantWorkflowStore {
         if let Some(Segment::Tenant(key)) = self.segment_of(id).await?
             && let Some(answer) = self.hold(id, &key).await?
         {
+            if answer == Claim::Held {
+                self.held
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(id);
+            }
             return Ok(answer);
         }
         self.inner.claim(id, lease).await
@@ -520,9 +684,15 @@ impl Store for TenantWorkflowStore {
         token: &str,
         value: String,
     ) -> impl Future<Output = laravel::Result<Delivery>> + Send {
-        let segment = caller();
+        // Fails closed on the framework's own route: see [`FRAMEWORK_RESUME_PATH`].
+        let segment = (!framework_route_without_scope()).then(caller);
         let token = token.to_owned();
-        async move { self.inner.resume(&segment?.apply(&token), value).await }
+        async move {
+            let Some(segment) = segment else {
+                return Ok(Delivery::NotFound);
+            };
+            self.inner.resume(&segment?.apply(&token), value).await
+        }
     }
 
     fn waiting(&self, token: &str) -> impl Future<Output = laravel::Result<Option<RunId>>> + Send {
@@ -540,6 +710,7 @@ impl Store for TenantWorkflowStore {
         let Some(segment) = self.segment_of(id).await? else {
             return Ok(false);
         };
+        segment.check(&attributes)?;
         segment.stamp(&mut attributes);
         self.inner.set_attributes(id, lease, attributes).await
     }
@@ -559,7 +730,11 @@ impl Store for TenantWorkflowStore {
     }
 
     fn find(&self, id: RunId) -> impl Future<Output = laravel::Result<Option<RunRecord>>> + Send {
-        let viewer = viewer();
+        let viewer = match viewer() {
+            // The framework's advance, after this store held the run: see `held`.
+            Err(_) if self.take_held(id) => Ok(Segment::Central),
+            viewer => viewer,
+        };
         async move {
             let viewer = viewer?;
             Ok(self
@@ -592,7 +767,9 @@ impl Store for TenantWorkflowStore {
                     .attributes
                     .insert(SEGMENT_ATTRIBUTE.to_owned(), attribute);
             }
-            self.inner.list(filter).await
+            let mut runs = self.inner.list(filter).await?;
+            runs.retain(|run| visible(&viewer, run));
+            Ok(runs)
         }
     }
 
@@ -697,6 +874,7 @@ pub(crate) async fn build(
     Ok(TenantWorkflowStore {
         inner,
         segments: Mutex::default(),
+        held: Mutex::default(),
         tenants,
     })
 }
@@ -851,6 +1029,77 @@ fn tenant_link(link: ResumeUrl) -> laravel::Result<ResumeUrl> {
     Ok(link)
 }
 
+/// The path [`central_routes`] serves central runs' resume and webhook URLs at.
+pub const CENTRAL_RESUME_PATH: &str = "/_tenancy/workflows/central/resume";
+
+/// Serve central runs' resume and webhook URLs at [`CENTRAL_RESUME_PATH`], behind
+/// [`EnsureCentral`](crate::middleware::EnsureCentral): only on a central domain, and inside
+/// [`tenancy::central`]. Mount it with the application's central routes:
+///
+/// ```no_run
+/// use laravel::routing::Router;
+/// use laravel_rust_tenancy::workflows;
+///
+/// # fn routes(route: &mut Router) {
+/// workflows::central_routes(route);
+/// # }
+/// ```
+///
+/// A request answers `202` when a central run took the value, `404` when none owns the token or
+/// the host isn't a central domain, and `403` for a signature that's invalid or has expired.
+pub fn central_routes(route: &mut laravel::routing::Router) {
+    route
+        .middleware(crate::middleware::EnsureCentral)
+        .group(|route| {
+            route.on(
+                &[laravel::http::Method::GET, laravel::http::Method::POST],
+                CENTRAL_RESUME_PATH,
+                central_accept,
+            );
+        });
+}
+
+/// The handler [`central_routes`] mounts.
+async fn central_accept(resume: Resume<serde_json::Value>) -> laravel::http::StatusCode {
+    match resume.outcome {
+        Resumed::NotFound => laravel::http::StatusCode::NOT_FOUND,
+        _ => laravel::http::StatusCode::ACCEPTED,
+    }
+}
+
+/// A signed link that resumes the central run waiting on `token` with `value`, served by
+/// [`central_routes`]. Chain `expires(..)`, then `to_string()`. The framework's own
+/// `workflow::resume_url` points at `/_workflow/resume`, where the tenant-aware store resumes
+/// nothing.
+///
+/// # Errors
+///
+/// [`TenancyError::CentralWorkflowLinkInTenant`] inside a tenant scope, and the framework's
+/// errors building the link (such as no `APP_KEY`, or [`central_routes`] not mounted).
+pub fn central_resume_url<T: Serialize>(
+    token: impl Into<Token<T>>,
+    value: T,
+) -> laravel::Result<ResumeUrl> {
+    central_link(laravel::workflow::resume_url(token, value)?)
+}
+
+/// A signed callback URL that an outside service POSTs JSON to, to resume the central run
+/// waiting on `token`, served by [`central_routes`]. See [`central_resume_url`].
+///
+/// # Errors
+///
+/// As [`central_resume_url`].
+pub fn central_webhook_url(token: impl Into<String>) -> laravel::Result<ResumeUrl> {
+    central_link(laravel::workflow::webhook_url(token)?)
+}
+
+fn central_link(link: ResumeUrl) -> laravel::Result<ResumeUrl> {
+    if tenancy::checked_key()?.is_some() {
+        return Err(TenancyError::CentralWorkflowLinkInTenant.into_error());
+    }
+    link.respond(central_accept, ())
+}
+
 /// Resume a run from before the tenant-aware store, whose tokens aren't segmented. Central code
 /// only; use it to finish such runs after upgrading. See
 /// [the module](self#runs-from-before-this-store).
@@ -930,14 +1179,27 @@ async fn purge(
     {
         return Ok(());
     }
+    // The segment the store wrote into each run's context, which a failed attribute write
+    // can't take away. The closing quote keeps `acme` from matching `acme-2`.
+    let in_context = serde_json::to_string(&serde_json::json!({ SEGMENT_ATTRIBUTE: segment }))?;
+    let in_context = in_context.trim_start_matches('{').trim_end_matches('}');
     loop {
-        let ids: Vec<String> = connection
+        let mut ids: Vec<String> = connection
             .table(store.attributes_table.as_str())
             .filter(col("name").eq(SEGMENT_ATTRIBUTE) & col("value").eq(segment))
             .limit(CHUNK)
             .use_write_connection()
             .pluck("run_id")
             .await?;
+        if ids.is_empty() {
+            ids = connection
+                .table(store.runs_table.as_str())
+                .filter(col("context").contains(in_context))
+                .limit(CHUNK)
+                .use_write_connection()
+                .pluck("id")
+                .await?;
+        }
         if ids.is_empty() {
             return Ok(());
         }

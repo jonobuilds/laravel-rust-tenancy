@@ -41,7 +41,7 @@ The scope doesn't follow work that leaves the handler:
 - Streamed bodies (`Streamed`, `JsonStream`, `EventStream`, `Download::stream`): wrap in `tenancy::stream(..)`.
 - Spawned tasks: `tenancy::spawn(..)`, never `tokio::spawn` or `laravel::task::spawn`.
 - Jobs: give tenant jobs a `JobTenant` field and the `TenantAware` job middleware, and carry `TenantRef<M>`, not model fields.
-- Workflows: give tenant workflows a `JobTenant` field, wrap each step's work in `workflows::as_tenant(&self.tenant, &Teams, async { .. })`, start and resume outside `db::transaction`, and build links with `workflows::resume_url` / `workflows::webhook_url`. See https://jonobuilds.github.io/laravel-rust-tenancy/features/workflows
+- Workflows: give tenant workflows a `JobTenant` field, wrap each step's work in `workflows::as_tenant(&self.tenant, &Teams, async { .. })`, start and resume outside `db::transaction`, and build links with `workflows::resume_url` / `workflows::webhook_url`. Central workflow code runs inside `tenancy::central` (its links: `workflows::central_resume_url`); with no scope at all the store refuses. Don't name an attribute `tenant` or `tenancy.segment`. See https://jonobuilds.github.io/laravel-rust-tenancy/features/workflows
 - Read the tenant with `tenancy::current_key()` or `tenancy::current::<Team>()`, never from the `tenant` context value.
 
 ```rust

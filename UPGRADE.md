@@ -37,15 +37,17 @@ laravel_rust_tenancy::workflows::configure(config);
 
 **If you use workflows**, every release before this one let tenants' runs collide and resume each other (see the CHANGELOG's Security section). Before you deploy:
 
-1. **Drain or cancel in-flight runs**, with the old version still running. Runs started before the upgrade belong to no tenant: tenants can't see or resume them, links already sent for them answer `404`, and only `workflows::resume_unsegmented`, from central code, reaches their waits. Each `workflow:cancel` selects at most `--limit` runs (50 by default), so repeat it until `workflow:list` shows none, for each of `pending`, `running` and `waiting`:
+1. **Drain or cancel in-flight runs**, with the old version still running. Runs started before the upgrade belong to no tenant: tenants can't see or cancel them, links already sent for them answer `404`, and `workflows::resume_unsegmented`, from central code, resumes their waits (a tenant's resume reaches one only if its token itself reads `tenant:{key}:…`). Each `workflow:cancel` selects at most `--limit` runs (50 by default), so repeat it until `workflow:list` shows none, for each of `pending`, `running` and `waiting`:
 
    ```bash
    cargo run -- workflow:cancel --status waiting --limit 500 --force
    ```
 
 2. **Keep the tenant in each tenant workflow's input** as a `JobTenant`, and wrap each step's work in `workflows::as_tenant`. Without it, steps still run on the central database.
-3. **Build resume and webhook links with `workflows::resume_url` and `workflows::webhook_url`**, and mount `workflows::routes` inside the tenant route group. Links from the framework's helpers resolve as central code and answer `404` for a tenant's run.
-4. **Start and resume outside `db::transaction`.** Inside one, the framework does both after the commit without the tenant scope, and the store refuses them.
+3. **Build resume and webhook links with `workflows::resume_url` and `workflows::webhook_url`**, and mount `workflows::routes` inside the tenant route group. The framework's route, `/_workflow/resume`, now resumes nothing: every link built with the framework's helpers, including those already sent, answers `404`.
+4. **Start and resume outside `db::transaction`.** Inside one, the framework does both after the commit without a scope, and the store refuses them, whoever opened the transaction.
+5. **If you run central workflows, say they're central.** The store never treats a missing scope as central: a start, resume, `find`, `cancel`, `waiting_for` or listing with no scope at all fails with `WorkflowWithoutScope`. Wrap that code in `tenancy::central`, including your own commands, scheduled closures, central routes not behind `EnsureCentral`, and central workflows' steps that start, resume, find or cancel runs. The framework's `workflow:*` commands need nothing. Send central runs' links with `workflows::central_resume_url` and `workflows::central_webhook_url`, and mount `workflows::central_routes` with your central routes.
+6. **Rename any workflow attribute called `tenant` or `tenancy.segment`**, in any letter case, and keep attribute names and values within 255 characters. The store refuses both.
 
 If you followed the earlier workaround and put the tenant key in tokens and unique keys, they keep working. See [Workflows](https://jonobuilds.github.io/laravel-rust-tenancy/features/workflows) for the full page.
 

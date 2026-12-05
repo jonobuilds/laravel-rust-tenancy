@@ -212,7 +212,7 @@ Each one needs a test.
 5. Tenant keys are validated against `[a-z0-9_-]{1,64}` (lowercase only; uppercase is rejected, not folded) before they're used in a connection name, database name or cache key. Database names are never built from unvalidated input.
 6. Raw `tokio::spawn` loses the scope. Document this prominently, and provide `tenancy::spawn`, which carries it.
 7. In database-per-tenant mode, the application doesn't boot while a database-backed session, cache, queue, feature or workflow driver has no explicit connection.
-8. A workflow run, wait token or unique key of one tenant is never reached by another tenant's start, resume, find, cancel or list, and the application doesn't boot while the default workflow store isn't tenant-aware (`tests/workflows.rs`, 0.2.0-beta.6).
+8. A workflow run, wait token or unique key of one tenant is never reached by another tenant's start, resume, find, cancel or list; a workflow call with no scope is refused rather than treated as central; a run's tenant survives the loss of its attributes; and the application doesn't boot while the default workflow store isn't tenant-aware (`tests/workflows.rs`, `tests/review9.rs`, 0.2.0-beta.6).
 
 ## Known framework gaps
 

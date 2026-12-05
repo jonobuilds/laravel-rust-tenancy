@@ -197,6 +197,48 @@ pub enum TenancyError {
     )]
     WorkflowScopeLost,
 
+    /// A workflow was started, resumed, looked up or cancelled with no tenancy scope at all. The
+    /// tenant-aware store never treats a missing scope as central: central code runs inside
+    /// `tenancy::central` (a central route behind `EnsureCentral` does), and tenant code inside its
+    /// tenant's scope. The framework's own `workflow:*` commands are the only exception.
+    #[error(
+        "a workflow was started, resumed, looked up or cancelled with no tenancy scope: wrap \
+         central code in `tenancy::central` (or put its route behind `EnsureCentral`), keep tenant \
+         code in its tenant's scope (`tenancy::spawn` for spawned tasks, `workflows::as_tenant` \
+         for steps), and start or resume after `db::transaction`, not inside it"
+    )]
+    WorkflowWithoutScope,
+
+    /// A workflow attribute would collide with one the tenant-aware store keeps for itself
+    /// (`tenancy.segment` or `tenant`, in any letter case, which MySQL's collation treats as the
+    /// same name).
+    #[error(
+        "the workflow attribute `{name}` is reserved by the tenant-aware workflow store \
+         (`tenancy.segment` and `tenant`, in any letter case): use another name"
+    )]
+    ReservedWorkflowAttribute {
+        /// The attribute's name, as the workflow set it.
+        name: String,
+    },
+
+    /// A workflow attribute's name or value is longer than the 255 characters the framework's
+    /// `workflow_attributes` table holds.
+    #[error(
+        "the workflow attribute `{name}` is longer than 255 characters (its name or its value); \
+         the workflow attributes table can't hold it"
+    )]
+    WorkflowAttributeTooLong {
+        /// The attribute's name, cut to 64 characters.
+        name: String,
+    },
+
+    /// `workflows::central_resume_url` or `central_webhook_url` was called inside a tenant scope.
+    #[error(
+        "a central workflow link was built inside a tenant scope; build tenants' links with \
+         `workflows::resume_url` and `webhook_url`, and central links in central code"
+    )]
+    CentralWorkflowLinkInTenant,
+
     /// `workflows::resume_unsegmented` was called inside a tenant scope. Runs from before the
     /// tenant-aware workflow store belong to no tenant, so only central code may resume them.
     #[error(
@@ -973,6 +1015,10 @@ impl TenancyError {
             | Self::TenantUrlNotSignable { .. }
             | Self::WorkflowStoreNotTenantAware { .. }
             | Self::WorkflowScopeLost
+            | Self::WorkflowWithoutScope
+            | Self::ReservedWorkflowAttribute { .. }
+            | Self::WorkflowAttributeTooLong { .. }
+            | Self::CentralWorkflowLinkInTenant
             | Self::TenantStorageMismatch { .. }
             | Self::ProtectedDatabase { .. } => StatusCode::INTERNAL_SERVER_ERROR,
         }

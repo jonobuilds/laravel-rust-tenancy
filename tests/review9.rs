@@ -1,7 +1,10 @@
 //! Review 9: tenant-aware workflows (PR #24, d951d0b). See REVIEW-9.md.
 //!
-//! One `#[ignore]`d test per finding, named `r9_<n>_…`. Each asserts the behaviour the docs and
-//! CHANGELOG promise, so each **fails** at d951d0b and passes once its finding is fixed:
+//! One test per finding, named `r9_<n>_…`. Each asserts the behaviour the docs and CHANGELOG
+//! promise, so each **fails** at d951d0b and passes once its finding is fixed. After the fix round,
+//! R9-1 to R9-4 pass and run with the suite (R9-2 is closed by R9-1's fix: the framework's route
+//! has no scope, so it resumes nothing). R9-5 to R9-7 are documented known limits and stay
+//! `#[ignore]`d:
 //!
 //! ```bash
 //! cargo test --all-features --test review9 -- --ignored --test-threads=1
@@ -486,7 +489,6 @@ fn r9_1_app() -> Application {
 }
 
 #[laravel::test(app = r9_1_app)]
-#[ignore = "R9-1: fails until a lost scope is refused without relying on the log label"]
 async fn r9_1_a_tenant_scope_inside_a_central_transaction_is_filed_as_central_and_crosses_tenants(
     app: Application,
 ) {
@@ -525,7 +527,6 @@ fn r9_1b_app() -> Application {
 }
 
 #[laravel::test(app = r9_1b_app)]
-#[ignore = "R9-1 (second way in): fails until a lost scope is refused without the log label"]
 async fn r9_1_b_a_start_inside_a_transaction_is_filed_as_central_when_another_scope_ended_first(
     _app: Application,
 ) {
@@ -558,7 +559,6 @@ fn r9_1c_app() -> Application {
 }
 
 #[laravel::test(app = r9_1c_app)]
-#[ignore = "R9-1 (third way in): fails until a lost scope is refused without the log label"]
 async fn r9_1_c_a_spawned_task_that_outlives_its_scope_starts_a_central_run(_app: Application) {
     let Some(url) = database_url("r9_1c") else {
         return;
@@ -595,7 +595,6 @@ fn r9_2_app() -> Application {
 }
 
 #[laravel::test(app = r9_2_app)]
-#[ignore = "R9-2: fails until a tenant's framework link can't resume a central run"]
 async fn r9_2_a_tenants_framework_link_resumes_a_central_run(app: Application) {
     let Some(url) = database_url("r9_2") else {
         return;
@@ -649,7 +648,6 @@ fn r9_3_app() -> Application {
 }
 
 #[laravel::test(app = r9_3_app)]
-#[ignore = "R9-3: fails until a run can't lose (or never get) its segment"]
 async fn r9_3_a_failed_attribute_write_leaves_a_tenants_run_with_no_segment(app: Application) {
     let Some(url) = database_url("r9_3") else {
         return;
@@ -730,7 +728,6 @@ fn r9_3b_app() -> Application {
 }
 
 #[laravel::test(app = r9_3b_app)]
-#[ignore = "R9-3 (second way in): fails until a run can't lose its segment"]
 async fn r9_3_b_a_failed_set_attribute_strips_a_running_runs_segment(app: Application) {
     let Some(url) = database_url("r9_3b") else {
         return;
@@ -779,7 +776,6 @@ fn r9_4_app() -> Application {
 }
 
 #[laravel::test(app = r9_4_app)]
-#[ignore = "R9-4: fails until find/cancel/retry are refused where the scope was lost"]
 async fn r9_4_an_unwrapped_step_finds_and_cancels_another_tenants_run(app: Application) {
     let Some(url) = database_url("r9_4") else {
         return;
@@ -831,7 +827,7 @@ fn r9_5_app() -> Application {
 }
 
 #[laravel::test(app = r9_5_app)]
-#[ignore = "R9-5: fails until unsegmented tokens can't be named from a tenant's segment"]
+#[ignore = "R9-5: a known limit (docs: Known limits, Workflows); fails by design"]
 async fn r9_5_a_tenant_resumes_a_run_from_before_the_store_whose_token_looks_segmented(
     app: Application,
 ) {
@@ -855,6 +851,15 @@ async fn r9_5_a_tenant_resumes_a_run_from_before_the_store_whose_token_looks_seg
         connection
             .query(support::q(
                 "DELETE FROM workflow_attributes WHERE run_id = $1",
+            ))
+            .bind(old.to_string())
+            .statement()
+            .await
+            .unwrap();
+        // Since the fix round, a run also carries its segment in its context.
+        connection
+            .query(support::q(
+                "UPDATE workflow_runs SET context = '{}' WHERE id = $1",
             ))
             .bind(old.to_string())
             .statement()
@@ -901,7 +906,7 @@ fn r9_6_app() -> Application {
 }
 
 #[laravel::test(app = r9_6_app)]
-#[ignore = "R9-6: fails until a step doesn't start while its tenant is down"]
+#[ignore = "R9-6: a known limit (docs: Known limits, Workflows); fails by design"]
 async fn r9_6_an_advance_in_flight_keeps_running_steps_after_tenants_down(app: Application) {
     let Some(url) = database_url("r9_6") else {
         return;
@@ -945,7 +950,7 @@ fn r9_7_app() -> Application {
 }
 
 #[laravel::test(app = r9_7_app)]
-#[ignore = "R9-7: fails until a tenant's runs can be forgotten in single-database mode"]
+#[ignore = "R9-7: a known limit (docs: Known limits, Workflows); fails by design"]
 async fn r9_7_a_new_tenant_with_a_reused_key_inherits_the_old_tenants_runs(app: Application) {
     let Some(url) = database_url("r9_7") else {
         return;
