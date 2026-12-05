@@ -20,7 +20,30 @@ It's an unofficial package, in beta, and not affiliated with or endorsed by Lara
 
 **Documentation: [jonobuilds.github.io/laravel-rust-tenancy](https://jonobuilds.github.io/laravel-rust-tenancy/)**
 
-## Installation
+## What it covers
+
+- A database per tenant, or one shared database ([experimental](https://jonobuilds.github.io/laravel-rust-tenancy/single-database))
+- Identifying tenants by subdomain, domain, path or header
+- Queued jobs, cache, storage, broadcasting and sessions kept per tenant
+- Workflows that are tenant-aware
+- Impersonation, maintenance mode, backups, scheduled deletion and per-tenant settings
+
+On PostgreSQL and MySQL each tenant can log in as its own database role, so the database server itself refuses another tenant's data. See [PostgreSQL](https://jonobuilds.github.io/laravel-rust-tenancy/database/postgresql#a-postgresql-role-per-tenant) and [MySQL](https://jonobuilds.github.io/laravel-rust-tenancy/database/mysql#a-mysql-user-per-tenant).
+
+Its security reviews are published, with every finding and what was done about it: see [Security reviews](https://jonobuilds.github.io/laravel-rust-tenancy/project/security-reviews).
+
+## Getting started
+
+From an app made with `laravel new --rust`, Laravel's Rust starter kit, add the package and run the installer:
+
+```bash
+cargo add laravel-rust-tenancy
+cargo run -- tenancy:install --users
+```
+
+`--users` gives each tenant its own users table. [Starting from a starter kit](https://jonobuilds.github.io/laravel-rust-tenancy/guide/starter-kits) walks through it, including the provider to register first and the `.env` lines to set.
+
+For any other application, add both crates:
 
 ```toml
 [dependencies]
@@ -28,21 +51,16 @@ laravel = { package = "laravel-rust", version = "=0.2.0", default-features = fal
 laravel-rust-tenancy = "0.2.0-beta.6"
 ```
 
-Then follow the [Quick start](https://jonobuilds.github.io/laravel-rust-tenancy/guide/quick-start). For MySQL or SQLite, see [Installation](https://jonobuilds.github.io/laravel-rust-tenancy/guide/installation). The [example app](examples/saas) is a complete, runnable application.
+Skip the `laravel` line when your app already depends on `laravel-rust`. Then follow the [Quick start](https://jonobuilds.github.io/laravel-rust-tenancy/guide/quick-start). For MySQL or SQLite, see [Installation](https://jonobuilds.github.io/laravel-rust-tenancy/guide/installation). The [example app](examples/saas) is a complete, runnable application.
 
 Each release supports exactly one `laravel-rust` version, so upgrade the two together:
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
-| 0.2.0-beta.6 | 0.2.0 |
-| 0.2.0-beta.5 | 0.2.0 |
-| 0.2.0-beta.4 | 0.2.0 |
-| 0.2.0-beta.3 | 0.2.0 |
-| 0.2.0-beta.2 | 0.2.0 |
-| 0.2.0-beta.1 | 0.2.0 |
+| 0.2.0-beta.x | 0.2.0 |
 | 0.1.0-beta.10 | 0.1.6 (last release for 0.1) |
 
-Earlier releases are listed in [Version pairing](https://jonobuilds.github.io/laravel-rust-tenancy/reference/version-pairing).
+Every release is listed in [Version pairing](https://jonobuilds.github.io/laravel-rust-tenancy/reference/version-pairing).
 
 ## Links
 
