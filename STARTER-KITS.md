@@ -119,3 +119,12 @@ That's a medium feature (a migration, a provider wrapper, middleware change, tes
 - **3.2, `tenancy:install --users`: built**, as designed. The guide uses it and warns near the top about a central users table. The membership feature for one central table is not built.
 - **3.3:** an advisory draft for R8-1 is in `.claude-review/`, unpublished. The backport decision is still open.
 
+
+## 5. Round 3: the cache store check
+
+The check found no way across tenants, and three findings inside one tenant, fixed here:
+
+- **Cancelled `Lock::get` (medium, every `TenantStore`).** The framework releases a cancelled `get`'s lock in a background task without the package's scope, so the release used the central segment and the lock stayed held until its TTL. `TenantStore` now remembers the segment each owner took a lock under inside a tenant and uses it for a release or refresh from a task without a scope. Another tenant's release still uses its own segment. Every released version is affected. Test: `a_cancelled_lock_get_frees_that_tenants_lock_on_every_store`, on the database, memory and Redis stores; it fails on all three without the fix.
+- **MySQL collation (low): documented, not changed.** A byte compare keeps the primary-key lookup for reads (`type const` in `EXPLAIN` for `` `key` = ? AND CAST(`key` AS BINARY) = CAST(? AS BINARY) ``), but the case-insensitive primary key still holds one row for `Case` and `case`: an upsert of `case` overwrote `Case`'s row and `INSERT IGNORE` of `CASE` inserted nothing. Exact reads would then miss values just written. The cache page documents it, notes the framework's store behaves the same, and gives the `utf8mb4_bin` migration.
+- **Keys over 255 characters (low).** Refused before any query, on every driver (`MAX_KEY_LENGTH`).
+- **Connection check.** `DatabaseStoreSettings.connection` must be a configured connection other than the tenant template.

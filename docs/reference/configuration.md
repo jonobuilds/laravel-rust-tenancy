@@ -122,9 +122,11 @@ The settings of a `tenancy-database` cache store. All are optional:
 
 | Field | Default | What it does |
 |---|---|---|
-| `connection` | empty | The connection holding both tables. Empty means the central connection: `central_connection`, or the default connection. Never name a tenant connection |
+| `connection` | empty | The connection holding both tables. Empty means the central connection: `central_connection`, or the default connection. It must be configured in `config.database.connections` and not be `template_connection`: the store refuses a tenant's connection |
 | `table` | `"cache"` | The values' table |
 | `lock_table` | `"cache_locks"` | The locks' table |
+
+Keys and lock names are up to `cache::MAX_KEY_LENGTH` (255) characters with the tenant's segment and the cache prefix; longer ones are refused before anything is written.
 
 ```rust
 config.cache.add_store("tenant", StoreConfig::custom(cache::DATABASE_DRIVER).settings(DatabaseStoreSettings {

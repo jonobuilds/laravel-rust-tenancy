@@ -44,7 +44,22 @@ use laravel_rust_tenancy::cache::DATABASE_DRIVER;
 })
 ```
 
-The tables are the framework's: a central migration containing `laravel::cache::tables!();` creates them, as Laravel's starter kits already do. `tenancy:install` writes one when your migrations have none. `DatabaseStoreSettings` names another connection or other tables: see [Configuration](/reference/configuration#databasestoresettings). Expired rows stay until they're read or pruned, as with the framework's database store.
+The tables are the framework's: a central migration containing `laravel::cache::tables!();` creates them, as Laravel's starter kits already do. `tenancy:install` writes one when your migrations have none. `DatabaseStoreSettings` names another connection or other tables: see [Configuration](/reference/configuration#databasestoresettings). The connection must be a central one, configured in `config.database.connections`: the store refuses a tenant's connection or the tenant template. Expired rows stay until they're read or pruned, as with the framework's database store.
+
+Keys are up to 255 characters, the length of the tables' `key` columns, counted with the tenant's segment and the cache prefix (`tenant:acme:laravel_cache_…`). A longer key or lock name is refused with an error before anything is written, on every driver. Without that, MySQL would cut it to fit, and two long keys sharing their first 255 characters would be one.
+
+### Keys on MySQL {#keys-on-mysql}
+
+On MySQL, keys compare by the `cache` table's collation, which ignores case and accents: within one tenant, `Report` and `report` are the same key, and so are `café` and `cafe`. On a `PAD SPACE` collation, such as `utf8mb4_unicode_ci`, trailing spaces are ignored too. The framework's own database store behaves the same, on the same tables. Tenants stay apart: the comparison never crosses a tenant's segment.
+
+The store can't compare bytes instead, because the table's primary key holds one row per key as the collation sees it: writing `report` updates the row for `Report`. To make keys exact, give the key columns a binary collation in a central migration of your own:
+
+```sql
+ALTER TABLE cache MODIFY `key` varchar(255) COLLATE utf8mb4_bin NOT NULL;
+ALTER TABLE cache_locks MODIFY `key` varchar(255) COLLATE utf8mb4_bin NOT NULL;
+```
+
+PostgreSQL and SQLite compare keys exactly.
 
 ## Using Redis {#using-redis}
 
@@ -136,6 +151,12 @@ It prefixes keys, locks and rate-limit keys as `TenantStore` does, but **fails w
 
 Tenant keys can't contain `:`, so `tenant:{key}:` segments can't collide with each other or with `central:`. The segment is read from the package's own scope through `tenancy::checked_key()`, so a cache call where the scope and the active connection disagree fails instead of using the central segment; see [How isolation works](/guide/how-isolation-works#essentials).
 
+### Locks released outside the scope {#locks-released-outside-the-scope}
+
+`Lock::get` releases its lock even when its caller stops waiting, such as a request that times out. The framework does that release in a background task, which doesn't carry the package's scope. So `TenantStore` remembers the segment each lock owner took a lock under inside a tenant, until the lock is released or its duration passes. A release or refresh with that owner from a task with no scope uses it, and frees exactly that tenant's lock. A release from another tenant's scope uses that tenant's segment, so it can't free the lock even with the owner token. Before 0.2.0-beta.5, the background release used the central segment and the lock stayed held until its duration passed.
+
+The memory is per process. A lock restored with `restore_lock` in another process, such as a queued job, must be released inside the tenant's scope, as tenant jobs run.
+
 ### Tests {#tests}
 
-Tests cover each framework feature through a `TenantStore` default store: `f6_framework_cache_entries_are_not_visible_across_tenants` (password-reset entries), `f6_two_tenants_hold_the_same_named_framework_lock`, `f6_the_rate_limiter_counts_per_tenant`, `f6_http_throttle_counts_per_tenant` and `f6_a_tenant_cannot_flush_the_shared_store`, in `tests/review.rs`; and `sound_tenant_store_segments_cannot_collide_or_share_locks` in `tests/review2.rs`. `tests/database_cache.rs` runs the same features through `tenancy-database` on each driver, and checks that a tenant's entry is a row in the central `cache` table.
+Tests cover each framework feature through a `TenantStore` default store: `f6_framework_cache_entries_are_not_visible_across_tenants` (password-reset entries), `f6_two_tenants_hold_the_same_named_framework_lock`, `f6_the_rate_limiter_counts_per_tenant`, `f6_http_throttle_counts_per_tenant` and `f6_a_tenant_cannot_flush_the_shared_store`, in `tests/review.rs`; and `sound_tenant_store_segments_cannot_collide_or_share_locks` in `tests/review2.rs`. `tests/database_cache.rs` runs the same features through `tenancy-database` on each driver, and checks that a tenant's entry is a row in the central `cache` table. `a_cancelled_lock_get_frees_that_tenants_lock_on_every_store` cancels a `Lock::get` inside a tenant on the database, memory and Redis stores, and checks the tenant's lock is freed while another tenant's and central code's locks of the same name stay held. `keys_longer_than_the_column_are_refused` and `the_database_store_refuses_a_tenant_connection` cover the store's checks.

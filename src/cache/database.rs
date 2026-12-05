@@ -34,8 +34,9 @@ use laravel::time::Timestamp;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DatabaseStoreSettings {
     /// The connection holding both tables. Empty, the default, means the central connection
-    /// (`TenancyConfig::central_connection`, or the configured default connection). It must not
-    /// be a tenant connection.
+    /// (`TenancyConfig::central_connection`, or the configured default connection). It must be
+    /// configured in `config.database.connections` and not be `TenancyConfig::template_connection`:
+    /// the store refuses to start on a tenant's connection.
     pub connection: String,
     /// The values' table. The default is `cache`.
     pub table: String,
@@ -83,6 +84,24 @@ fn is_table_name(name: &str) -> bool {
     let first = parts.next().is_some_and(valid);
     let second = parts.next().is_none_or(valid);
     first && second && parts.next().is_none()
+}
+
+/// The longest key the framework's `cache` and `cache_locks` tables hold: `string("key")`, 255
+/// characters. Keys are counted with the tenant's segment and the cache prefix.
+pub const MAX_KEY_LENGTH: usize = 255;
+
+/// `key`, unless it's longer than the key columns hold. MySQL without strict mode would cut it to
+/// fit, so two long keys that share their first 255 characters would be one; PostgreSQL would
+/// refuse the write with a database error. Refused before any query, on every driver.
+fn checked(key: &str) -> laravel::Result<&str> {
+    let length = key.chars().count();
+    if length > MAX_KEY_LENGTH {
+        return Err(laravel::Error::msg(format!(
+            "the cache key `{}…` is {length} characters with its tenant segment and prefix; the tenancy-database store holds keys of up to {MAX_KEY_LENGTH}",
+            key.chars().take(48).collect::<String>()
+        )));
+    }
+    Ok(key)
 }
 
 impl DatabaseStore {
@@ -156,6 +175,7 @@ impl DatabaseStore {
 
 impl Store for DatabaseStore {
     async fn get(&self, key: &str) -> laravel::Result<Option<String>> {
+        let key = checked(key)?;
         let values = self.values()?.filter(col("key").eq(key));
         let row = values
             .clone()
@@ -180,6 +200,7 @@ impl Store for DatabaseStore {
     }
 
     async fn add(&self, key: &str, value: String, ttl: Duration) -> laravel::Result<bool> {
+        let key = checked(key)?;
         let values = self.values()?;
         values
             .clone()
@@ -195,6 +216,7 @@ impl Store for DatabaseStore {
     }
 
     async fn increment(&self, key: &str, by: i64) -> laravel::Result<Option<i64>> {
+        let key = checked(key)?;
         let values = self.values()?.filter(col("key").eq(key));
         loop {
             let row = values
@@ -226,6 +248,7 @@ impl Store for DatabaseStore {
     }
 
     async fn forget(&self, key: &str) -> laravel::Result<bool> {
+        let key = checked(key)?;
         let values = self.values()?.filter(col("key").eq(key));
         let now = now();
         let removed = values
@@ -252,6 +275,7 @@ impl Store for DatabaseStore {
         new: String,
         ttl: Duration,
     ) -> laravel::Result<bool> {
+        let key = checked(key)?;
         let Some(current) = current else {
             return self.add(key, new, ttl).await;
         };
@@ -264,6 +288,7 @@ impl Store for DatabaseStore {
     }
 
     async fn touch(&self, key: &str, ttl: Duration) -> laravel::Result<bool> {
+        let key = checked(key)?;
         let touched = self
             .values()?
             .filter(col("key").eq(key) & col("expiration").gt(now()))
@@ -275,6 +300,9 @@ impl Store for DatabaseStore {
     async fn many(&self, keys: &[String]) -> laravel::Result<Vec<Option<String>>> {
         if keys.is_empty() {
             return Ok(Vec::new());
+        }
+        for key in keys {
+            checked(key)?;
         }
         let rows = self
             .values()?
@@ -298,6 +326,7 @@ impl Store for DatabaseStore {
         let mut unique: Vec<(String, String)> = Vec::with_capacity(values.len());
         let mut positions = HashMap::new();
         for (key, value) in values {
+            checked(&key)?;
             if let Some(&position) = positions.get(&key) {
                 unique[position] = (key, value);
             } else {
@@ -325,6 +354,7 @@ impl Store for DatabaseStore {
     }
 
     async fn acquire_lock(&self, name: &str, owner: &str, ttl: Duration) -> laravel::Result<bool> {
+        let name = checked(name)?;
         let locks = self.locks()?;
         let expiration = self.lock_expiration(ttl)?;
         let inserted = locks
@@ -339,6 +369,7 @@ impl Store for DatabaseStore {
     }
 
     async fn release_lock(&self, name: &str, owner: &str) -> laravel::Result<bool> {
+        let name = checked(name)?;
         let released = self
             .locks()?
             .filter(col("key").eq(name) & col("owner").eq(owner) & col("expiration").gt(now()))
@@ -348,11 +379,13 @@ impl Store for DatabaseStore {
     }
 
     async fn force_release_lock(&self, name: &str) -> laravel::Result<()> {
+        let name = checked(name)?;
         self.locks()?.filter(col("key").eq(name)).delete().await?;
         Ok(())
     }
 
     async fn refresh_lock(&self, name: &str, owner: &str, ttl: Duration) -> laravel::Result<bool> {
+        let name = checked(name)?;
         let refreshed = self
             .locks()?
             .filter(col("key").eq(name) & col("owner").eq(owner) & col("expiration").gt(now()))
@@ -362,6 +395,7 @@ impl Store for DatabaseStore {
     }
 
     async fn lock_owner(&self, name: &str) -> laravel::Result<Option<String>> {
+        let name = checked(name)?;
         self.locks()?
             .filter(col("key").eq(name) & col("expiration").gt(now()))
             .use_write_connection()

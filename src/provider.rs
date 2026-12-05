@@ -53,16 +53,27 @@ impl ServiceProvider for TenancyServiceProvider {
                     .cloned()
                     .unwrap_or_default();
                 // Always a named connection: inside a tenant scope the default is the tenant's.
+                let config = app.config();
+                let tenancy = config.section::<TenancyConfig>();
                 let connection = if settings.connection.is_empty() {
-                    let config = app.config();
-                    config
-                        .section::<TenancyConfig>()
+                    tenancy
                         .central_connection
                         .clone()
                         .unwrap_or_else(|| config.database.default.clone())
                 } else {
                     settings.connection.clone()
                 };
+                // Tenant connections are registered at runtime and never take a configured
+                // connection's name, so a configured connection other than the template is
+                // central.
+                if !config.database.connections.contains_key(&connection)
+                    || connection == tenancy.template_connection
+                {
+                    return Err(laravel::Error::msg(format!(
+                        "the tenancy-database cache store `{}` can't use the connection `{connection}`: it must be a central connection configured in `config.database.connections`, not the tenant template or a tenant's connection. Leave `DatabaseStoreSettings::connection` empty for the central connection",
+                        definition.name()
+                    )));
+                }
                 let database = app.resolve::<laravel::db::DatabaseManager>().await?;
                 Ok(TenantStore::new(DatabaseStore::new(
                     database,
