@@ -1625,7 +1625,9 @@ pub(crate) async fn deprovision(
     operation: &'static str,
     tenants: Option<&Tenants>,
 ) -> laravel::Result<DeprovisionReport> {
-    // The tenant's workflow runs go first, so a failure stops before anything is dropped, and
+    // Refused outside database-per-tenant mode before anything is touched.
+    require_database_mode(operation)?;
+    // The tenant's workflow runs go next, so a failure stops before anything is dropped, and
     // running it again finishes the job.
     Box::pin(crate::workflows::forget_tenant(
         key,
