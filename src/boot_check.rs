@@ -97,6 +97,7 @@ fn store_is_tenant_scoped(
         cache::StoreConfig::Custom(custom) => {
             let driver = custom.driver.to_ascii_lowercase();
             driver == crate::cache::MEMORY_DRIVER
+                || driver == crate::cache::DATABASE_DRIVER
                 || driver == crate::cache::REDIS_DRIVER
                 || tenant_drivers
                     .iter()

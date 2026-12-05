@@ -21,13 +21,20 @@ use laravel::time::ZonedDateTimeArithmetic;
 
 use crate::{TenancyError, tenancy};
 
+mod database;
 #[cfg(feature = "redis")]
 mod redis;
+pub use self::database::{DatabaseStore, DatabaseStoreSettings};
 #[cfg(feature = "redis")]
 pub use self::redis::{RedisStore, RedisStoreSettings};
 
 /// The driver name the package registers for `TenantStore<MemoryStore>`.
 pub const MEMORY_DRIVER: &str = "tenancy-memory";
+
+/// The driver name the package registers for `TenantStore<DatabaseStore>`: the framework's
+/// `cache` and `cache_locks` tables on the central connection, kept per tenant. Persistent and
+/// shared by every server, so password reset tokens and rate limits survive a restart.
+pub const DATABASE_DRIVER: &str = "tenancy-database";
 
 /// The driver name the package registers, with the `redis` feature, for
 /// `TenantStore<RedisStore>`.

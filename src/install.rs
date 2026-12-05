@@ -47,6 +47,7 @@ impl ServiceProvider for Installer {
 /// Write `src/tenancy.rs` and the tenants' central migration (`tenancy:install`).
 #[derive(Debug, clap::Parser)]
 #[command(name = "tenancy:install")]
+#[expect(clippy::struct_excessive_bools, reason = "command-line flags")]
 pub struct Install {
     /// The tenant model's name.
     #[arg(long, default_value = "Team", value_name = "NAME")]
@@ -71,6 +72,14 @@ pub struct Install {
     /// overrides them at run time.
     #[arg(long = "central-domain", value_name = "HOST", default_values_t = ["localhost".to_owned()])]
     central_domains: Vec<String>,
+    /// Users in each tenant's database: a tenant migration for the `users` table, registered in
+    /// `src/tenancy.rs`, and `users` declared a tenant table. Database-per-tenant mode only.
+    #[arg(long)]
+    users: bool,
+    /// Don't write the agent skill, `.agents/skills/laravel-rust-tenancy/SKILL.md`, which is
+    /// otherwise written when `.agents/skills` exists.
+    #[arg(long)]
+    no_skill: bool,
     /// Print what it would write, and write nothing.
     #[arg(long)]
     dry_run: bool,
@@ -88,6 +97,24 @@ struct Plan {
     central_domains: Vec<String>,
     central: String,
     driver: Driver,
+    /// When the files are written, as `%Y_%m_%d_%H%M%S`, for the migrations' names.
+    stamp: String,
+    /// The default cache store, in database-per-tenant mode.
+    cache: CacheStore,
+    /// Write the central migration for the framework's `cache` and `cache_locks` tables: the
+    /// `tenancy-database` store needs them, and the application has no migration for them.
+    cache_tables: bool,
+    /// Users in each tenant's database (`--users`).
+    users: bool,
+}
+
+/// The persistent, tenant-scoped default cache store the installer configures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CacheStore {
+    /// `tenancy-database`: the central `cache` table, per tenant.
+    Database,
+    /// `tenancy-redis`, when the application's default cache store is already Redis.
+    Redis,
 }
 
 fn refuse(what: &str, value: &str, rule: &str) -> laravel::Error {
@@ -194,8 +221,27 @@ impl Install {
                 ));
             }
         }
-        let central = laravel::config().database.default.clone();
+        if self.users && self.single_database {
+            return Err(laravel::Error::msg(
+                "--users puts a users table in each tenant's database, which single-database mode doesn't have; in single-database mode see https://jonobuilds.github.io/laravel-rust-tenancy/single-database#keep-users-inside-their-tenant",
+            ));
+        }
+        let config = laravel::config();
+        let central = config.database.default.clone();
         let driver = laravel::db::manager().connection(&central)?.driver();
+        // Redis only when the application's cache already runs on it: a starter configures
+        // Redis but caches in the database, and may have no Redis server running.
+        let cache = if matches!(
+            config.cache.stores.get(&config.cache.default),
+            Some(laravel::config::cache::StoreConfig::Redis(_))
+        ) {
+            CacheStore::Redis
+        } else {
+            CacheStore::Database
+        };
+        let cache_tables = database
+            && cache == CacheStore::Database
+            && !has_cache_table_migration(&config.app.base_path);
         if driver == Driver::MariaDb {
             return Err(laravel::Error::msg(
                 "the default connection is MariaDB, which the package doesn't support",
@@ -211,6 +257,10 @@ impl Install {
             central_domains: self.central_domains,
             central,
             driver,
+            stamp: laravel::now().strftime("%Y_%m_%d_%H%M%S").to_string(),
+            cache,
+            cache_tables,
+            users: self.users,
         })
     }
 }
@@ -224,30 +274,48 @@ impl Install {
     )]
     async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
         let dry_run = self.dry_run;
+        let self_no_skill = self.no_skill;
         let plan = self.plan()?;
         let base = laravel::config().app.base_path.clone();
-        let migration = format!(
-            "database/tenancy_migrations/{}_create_{}_table.rs",
-            laravel::now().strftime("%Y_%m_%d_%H%M%S"),
-            plan.table
-        );
-        let files = [
+        let stamp = &plan.stamp;
+        let mut files = vec![
             ("src/tenancy.rs".to_owned(), tenancy_module(&plan)),
-            (migration, table_migration(&plan)),
+            (
+                format!(
+                    "database/tenancy_migrations/{stamp}_create_{}_table.rs",
+                    plan.table
+                ),
+                table_migration(&plan),
+            ),
         ];
+        if plan.cache_tables {
+            files.push((
+                format!("database/tenancy_migrations/{stamp}_create_cache_table.rs"),
+                CACHE_TABLES_MIGRATION.to_owned(),
+            ));
+        }
+        if plan.users {
+            files.push((
+                format!("database/tenant_migrations/{stamp}_create_users_table.rs"),
+                USERS_MIGRATION.to_owned(),
+            ));
+        }
 
-        // Nothing is overwritten: if the module is there, or a migration for the table under
-        // any date, nothing is written.
+        // Nothing is overwritten: if the module is there, or a migration it would write is
+        // there under any date, nothing is written.
         let mut existing = Vec::new();
         if base.join("src/tenancy.rs").exists() {
             existing.push("src/tenancy.rs".to_owned());
         }
-        let suffix = format!("_create_{}_table.rs", plan.table);
-        if let Ok(entries) = std::fs::read_dir(base.join("database/tenancy_migrations")) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.ends_with(&suffix) {
-                    existing.push(format!("database/tenancy_migrations/{name}"));
+        for (path, _) in &files[1..] {
+            let (dir, name) = path.rsplit_once('/').expect("a migration has a directory");
+            let suffix = &name[stamp.len()..];
+            if let Ok(entries) = std::fs::read_dir(base.join(dir)) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.ends_with(suffix) {
+                        existing.push(format!("{dir}/{name}"));
+                    }
                 }
             }
         }
@@ -279,9 +347,59 @@ impl Install {
             console.success(format!("Wrote `{path}`."));
             written.push(path.as_str());
         }
+        if !self_no_skill && base.join(".agents/skills").is_dir() {
+            match write_new(&base, SKILL_PATH, &skill()) {
+                Ok(()) => console.success(format!("Wrote `{SKILL_PATH}`, the agent skill.")),
+                Err(_) if base.join(SKILL_PATH).exists() => {
+                    console.info(format!("Left `{SKILL_PATH}` as it is: it's there already."));
+                }
+                Err(error) => return Err(error),
+            }
+        }
         console.line(next_steps(&plan, &Project::read(&base)));
         Ok(0)
     }
+}
+
+/// Where the agent skill goes, in the layout of Laravel's starter kits.
+const SKILL_PATH: &str = ".agents/skills/laravel-rust-tenancy/SKILL.md";
+
+/// The agent skill, as this version of the package ships it, marked with the version.
+fn skill() -> String {
+    include_str!("install/SKILL.md").replace("{version}", env!("CARGO_PKG_VERSION"))
+}
+
+/// The framework's `cache` and `cache_locks` tables, which the `tenancy-database` store uses.
+const CACHE_TABLES_MIGRATION: &str = "// The framework's `cache` and `cache_locks` tables, on the central connection: the\n// `tenancy-database` cache store keeps each tenant's entries there.\nlaravel::cache::tables!();\n";
+
+/// Each tenant's `users` table, as Laravel's starter kits define it.
+const USERS_MIGRATION: &str = r#"use laravel::db::AnyTransaction;
+
+/// Each tenant's users, in the tenant's own database.
+pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+    tx.schema()
+        .create("users", |table| {
+            table.id();
+            table.string("name");
+            table.string("email").unique();
+            table.timestamp("email_verified_at").nullable();
+            table.string("password");
+            table.remember_token();
+            table.timestamps();
+        })
+        .await
+}
+"#;
+
+/// Whether `database/migrations` or `database/tenancy_migrations` already creates the
+/// framework's cache tables, as Laravel's starter kits' migrations do.
+fn has_cache_table_migration(base: &Path) -> bool {
+    ["database/migrations", "database/tenancy_migrations"]
+        .iter()
+        .filter_map(|dir| std::fs::read_dir(base.join(dir)).ok())
+        .flat_map(Iterator::flatten)
+        .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+        .any(|text| text.contains("cache::tables!") || text.contains(".create(\"cache\""))
 }
 
 /// Create `base/path`, failing if it exists.
@@ -323,6 +441,9 @@ fn tenancy_module(plan: &Plan) -> String {
 "
     );
     if *database {
+        if plan.cache == CacheStore::Database {
+            out.push_str("use laravel::config::app::Environment;\n");
+        }
         out.push_str("use laravel::config::cache::StoreConfig;\n");
     }
     out.push_str(
@@ -381,6 +502,19 @@ impl Tenant for {model} {{
             "tenant_finder!(\n    /// Finds tenants by `{key}`, and walks them in `{key}` order for the `tenants:*` commands.\n    pub {finder}, {model}, {key}\n);\n"
         );
     }
+    let (users_migration, users_module) = if plan.users {
+        let stem = format!("{}_create_users_table", plan.stamp);
+        (
+            format!(
+                ".add(\n        {stem:?},\n        laravel_rust_tenancy::tenant_migration!(create_users_table::migrate),\n    )"
+            ),
+            format!(
+                "\n/// Each tenant's users, in its own database (`tenancy:install --users`).\n#[path = \"../database/tenant_migrations/{stem}.rs\"]\nmod create_users_table;\n"
+            ),
+        )
+    } else {
+        (String::new(), String::new())
+    };
     let _ = write!(
         out,
         r#"
@@ -398,9 +532,9 @@ impl Tenant for {model} {{
 /// ```
 #[must_use]
 pub fn tenant_migrations() -> TenantMigrations {{
-    TenantMigrations::new()
+    TenantMigrations::new(){users_migration}
 }}
-
+{users_module}
 /// Add tenancy to the application: the package's provider, the central migrations, the
 /// configuration, and the finder.
 pub fn configure(app: ApplicationBuilder) -> ApplicationBuilder {{
@@ -421,15 +555,32 @@ pub fn configure(app: ApplicationBuilder) -> ApplicationBuilder {{
         }
         // Framework drivers stay on the central connection (the rest are in the environment).
         config.queue.batches.connection = Some(central.clone());
-        // The default cache store must keep tenants apart.
+"#,
+        );
+        out.push_str(match plan.cache {
+            CacheStore::Database => r#"        // The default cache store keeps each tenant's entries apart, and keeps them: password
+        // reset tokens, rate limits and locks are rows in the central `cache` tables, so they
+        // survive a restart and every server shares them. Tests use the in-memory store.
+        let store = if config.app.env == Environment::Testing {
+            StoreConfig::custom(laravel_rust_tenancy::cache::MEMORY_DRIVER)
+        } else {
+            StoreConfig::custom(laravel_rust_tenancy::cache::DATABASE_DRIVER)
+        };
+        config.cache.add_store("tenant", store);
+        config.cache.default = "tenant".into();
+
+"#,
+            CacheStore::Redis => r#"        // The default cache store keeps each tenant's entries apart, in Redis, which the
+        // application's cache already uses: password reset tokens, rate limits and locks
+        // survive a restart and every server shares them.
         config.cache.add_store(
             "tenant",
-            StoreConfig::custom(laravel_rust_tenancy::cache::MEMORY_DRIVER),
+            StoreConfig::custom(laravel_rust_tenancy::cache::REDIS_DRIVER),
         );
         config.cache.default = "tenant".into();
 
 "#,
-        );
+        });
     }
     // `sqlite_directory` must be absolute: the application's base path, read before the
     // tenancy section is borrowed.
@@ -459,6 +610,11 @@ pub fn configure(app: ApplicationBuilder) -> ApplicationBuilder {{
             .collect();
 "#
     );
+    if plan.users {
+        out.push_str(
+            "        // Each tenant's users live in its own database: refuse `users` on the central\n        // connection while a tenant is in scope.\n        tenancy.tenant_tables = vec![\"users\".into()];\n",
+        );
+    }
     if *database {
         let _ = write!(
             out,
@@ -518,6 +674,8 @@ struct Project {
     starter: Option<Starter>,
     cargo: Option<String>,
     env: Option<String>,
+    /// The central migration that creates a `users` table, such as the starters' first one.
+    users_migration: Option<String>,
 }
 
 /// An application laid out like Laravel's Rust starter kits: a library named `app`, with
@@ -552,10 +710,21 @@ impl Project {
             }
             _ => None,
         };
+        let users_migration = std::fs::read_dir(base.join("database/migrations"))
+            .into_iter()
+            .flat_map(Iterator::flatten)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| {
+                text(&format!("database/migrations/{name}"))
+                    .is_some_and(|text| text.contains(".create(\"users\""))
+            })
+            .min()
+            .map(|name| format!("database/migrations/{name}"));
         Self {
             starter,
             cargo,
             env: text(".env"),
+            users_migration,
         }
     }
 
@@ -576,26 +745,46 @@ impl Project {
             return Vec::new();
         };
         let mut changes = Vec::new();
-        let feature = match plan.driver {
+        // The features this application needs, against those the package was built with.
+        let driver = match plan.driver {
             Driver::MySql => "mysql",
             Driver::Sqlite => "sqlite",
             _ => "postgres",
         };
+        let built = |feature: &str| {
+            matches!(feature, "postgres" if cfg!(feature = "postgres"))
+                || matches!(feature, "mysql" if cfg!(feature = "mysql"))
+                || matches!(feature, "sqlite" if cfg!(feature = "sqlite"))
+                || matches!(feature, "redis" if cfg!(feature = "redis"))
+        };
+        let mut needed = vec![driver];
+        if plan.database && plan.cache == CacheStore::Redis {
+            needed.push("redis");
+        }
         let tenancy = cargo
             .lines()
             .map(str::trim)
             .find(|line| line.starts_with("laravel-rust-tenancy") && line.contains('='));
         if let Some(line) = tenancy
-            && feature != "postgres"
-            && !line.contains(&format!("\"{feature}\""))
+            && needed.iter().any(|feature| !built(feature))
         {
             let version = line
                 .split('"')
                 .nth(1)
                 .filter(|version| version.starts_with(|c: char| c.is_ascii_digit() || c == '='))
                 .unwrap_or(env!("CARGO_PKG_VERSION"));
+            let features = needed
+                .iter()
+                .map(|feature| format!("\"{feature}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let why = if needed.contains(&"redis") {
+                "for the default cache store, which uses Redis as your cache does"
+            } else {
+                "for your driver, instead of the default postgres"
+            };
             changes.push(format!(
-                "Replace\n\n       {line}\n\n   with the {feature} driver, instead of the default postgres:\n\n       laravel-rust-tenancy = {{ version = \"{version}\", default-features = false, features = [\"{feature}\"] }}"
+                "Replace\n\n       {line}\n\n   with the features it needs, {why}:\n\n       laravel-rust-tenancy = {{ version = \"{version}\", default-features = false, features = [{features}] }}"
             ));
         }
         let renamed = cargo.lines().map(str::trim).find(|line| {
@@ -737,9 +926,17 @@ fn next_steps(plan: &Plan, project: &Project) -> String {
         if starter.inertia {
             steps.push("`src/app.rs` adds `inertia::middleware(HandleInertiaRequests)` to the whole `web` group, which runs before `InitializeTenancy`: its `share()` then runs outside the tenant, and `request.user()` there reads the central database. Move it from the `web` group to each route group, after `InitializeTenancy` (or `EnsureCentral`) and `BindSessionToTenant`.\n".to_owned());
         }
-        if starter.auth {
+        if starter.auth && plan.users {
+            let migration = project
+                .users_migration
+                .as_deref()
+                .unwrap_or("database/migrations/0001_01_01_000000_create_users_table.rs");
             steps.push(format!(
-                "The starter's `User` uses the default connection, which is the tenant's on a tenant route. Either move its `users` table into each tenant's database (from `database/migrations` into a tenant migration; `sessions` stays central), or keep the central table with `#[model(connection = \"{central}\")]`, knowing that an account then signs in on every tenant.\n",
+                "Users now live in each tenant's database: `tenants:create-database --migrate` gives each tenant a `users` table, and the starter's `User`, registration, login and password reset use it unchanged. In `{migration}`, remove the `users` table and keep `sessions`, which stay central.\n"
+            ));
+        } else if starter.auth {
+            steps.push(format!(
+                "The starter's `User` uses the default connection, which is the tenant's on a tenant route, and the central `users` table isn't there. To give each tenant its own users, as the guide recommends, delete the files above and run `tenancy:install --users`. A central users table instead (`#[model(connection = \"{central}\")]`) means one account signs in on every tenant.\n",
                 central = plan.central
             ));
         }
@@ -751,6 +948,13 @@ fn next_steps(plan: &Plan, project: &Project) -> String {
         ));
     } else {
         steps.push("Run the central migrations:\n\n       cargo run -- migrate\n\n   In single-database mode, every tenant table needs a `tenant_id` column (`TenancyConfig::tenant_column`): see https://jonobuilds.github.io/laravel-rust-tenancy/single-database\n".to_owned());
+    }
+    if plan.database {
+        out.push_str(match (plan.cache, plan.cache_tables) {
+            (CacheStore::Database, true) => "\nThe default cache store is `tenancy-database`: each tenant's entries in the central `cache` tables, which the new migration creates. Password reset tokens and rate limits survive a restart and are shared by every server.\n",
+            (CacheStore::Database, false) => "\nThe default cache store is `tenancy-database`: each tenant's entries in the central `cache` tables your migrations already create. Password reset tokens and rate limits survive a restart and are shared by every server.\n",
+            (CacheStore::Redis, _) => "\nThe default cache store is `tenancy-redis`, as your cache uses Redis: each tenant's entries apart, surviving a restart and shared by every server.\n",
+        });
     }
     out.push_str("\nNext:\n");
     for (number, step) in steps.iter().enumerate() {

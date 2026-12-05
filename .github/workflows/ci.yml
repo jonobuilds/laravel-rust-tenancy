@@ -336,12 +336,13 @@ jobs:
         run: cargo test
 
       # A new application, set up by `tenancy:install`: it builds, migrates and provisions a
-      # tenant, in both modes. MySQL is checked locally (the job has no MySQL server).
-      - name: tenancy:install in a new application (PostgreSQL and SQLite, both modes)
+      # tenant, in both modes, and with `--users`. MySQL is checked locally (the job has no MySQL
+      # server).
+      - name: tenancy:install in a new application (PostgreSQL and SQLite, both modes, --users)
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target/install-check
         run: |
-          for mode in database single; do
+          for mode in database single users; do
             PGPASSWORD=tenancy createdb -h 127.0.0.1 -p 54329 -U tenancy "install_check_$mode"
             DATABASE_URL="postgres://tenancy:tenancy@127.0.0.1:54329/install_check_$mode" \
               scripts/install-check.sh postgres "$mode"

@@ -63,20 +63,35 @@ cargo run -- tenancy:install
 
 ### What it writes
 
-It writes two files:
+It writes:
 
-- **`src/tenancy.rs`**: the `Team` model, its `Teams` finder, an empty `tenant_migrations()` for your tenant migrations, and a `configure(builder)` function that adds `TenancyServiceProvider`, the central migrations, the configuration and the finder.
+- **`src/tenancy.rs`**: the `Team` model, its `Teams` finder, `tenant_migrations()` for your tenant migrations, and a `configure(builder)` function that adds `TenancyServiceProvider`, the central migrations, the configuration and the finder.
 - **`database/tenancy_migrations/{date}_create_teams_table.rs`**: the central migration for the tenants' table.
+- **`database/tenancy_migrations/{date}_create_cache_table.rs`**, in database-per-tenant mode when none of your migrations creates the cache tables: the framework's `cache` and `cache_locks` tables, for the default cache store.
+- With `--users`, **`database/tenant_migrations/{date}_create_users_table.rs`**: each tenant's `users` table, registered in `tenant_migrations()`.
+- **`.agents/skills/laravel-rust-tenancy/SKILL.md`**, when `.agents/skills` exists: the [agent skill](#the-agent-skill).
 
-It never overwrites a file. If `src/tenancy.rs` exists, or a migration for the table is already in `database/tenancy_migrations`, it stops and writes neither.
+It never overwrites a file. If `src/tenancy.rs` exists, or a migration it would write is already there under any date, it stops and writes none of them. An existing skill is left as it is, and the rest is written.
 
 It reads `Cargo.toml`, `.env` and, in an application laid out like Laravel's starter kits, `src/app.rs`, `src/lib.rs` and `src/routes/web.rs`, to tailor what it prints. It never writes them.
 
 The `Team` model has a `slug` key and a `name`, and in database-per-tenant mode a `database_identity` (see [Database identity](/database/database-identity)). The finder is written by `tenant_finder!`.
 
-The configuration is the Quick start's, for your default connection's driver. The default connection becomes the central connection (the one that holds data belonging to no tenant), and the central domains come from `TENANCY_CENTRAL_DOMAINS`. In database-per-tenant mode it also makes a copy of the central connection the template connection, `tenant_template` (the connection every tenant connection copies), sets a default cache store that keeps tenants apart, reads the prefix from `TENANCY_DATABASE_PREFIX`, and on SQLite puts the tenants' files in `database/tenants`.
+The configuration is the Quick start's, for your default connection's driver. The default connection becomes the central connection (the one that holds data belonging to no tenant), and the central domains come from `TENANCY_CENTRAL_DOMAINS`. In database-per-tenant mode it also makes a copy of the central connection the template connection, `tenant_template` (the connection every tenant connection copies), sets a [default cache store](#the-default-cache-store) that keeps tenants apart, reads the prefix from `TENANCY_DATABASE_PREFIX`, and on SQLite puts the tenants' files in `database/tenants`.
 
 The central migrations are registered with the framework's `laravel::db::migrations!(fn central_migrations = "database/tenancy_migrations")`, so they stay apart from your own `database/migrations`.
+
+### The default cache store {#the-default-cache-store}
+
+Laravel's password reset keeps its tokens in the default cache store, and its rate limits count there. So the store the installer sets must keep each tenant's entries apart, keep them across a restart, and be shared by every server: a reset link emailed before a deploy, or opened on another server, must still work. It sets [`tenancy-database`](/features/cache#using-the-database), rows in the central `cache` table, or [`tenancy-redis`](/features/cache#using-redis) when your default cache store is already Redis. Under `APP_ENV=testing` it uses the in-memory store, so tests need no tables.
+
+### Users in each tenant's database {#users}
+
+With `--users`, each tenant's database gets its own `users` table, and `users` is declared a [tenant table](/database/tenant-tables). The same email can sign up on two tenants, and each account signs in on its own tenant only. It's what the [starter kits guide](./starter-kits#giving-each-tenant-its-own-users) recommends: a central `users` table means one account signs in on every tenant, because the package doesn't check membership in database-per-tenant mode. If a central migration of yours creates `users`, it says to remove the table there.
+
+### The agent skill {#the-agent-skill}
+
+Laravel's starter kits keep instructions for coding agents in `.agents/skills`. When that directory exists, the installer adds `laravel-rust-tenancy/SKILL.md`: the package's rules in brief (tenant and central routes, tenant models, work that leaves the request, users, the cache, commands), with links to this site. Its text ships inside the crate, so it matches the version you installed; it's marked with that version. It's yours to edit, and the installer never overwrites it. `--no-skill` skips it.
 
 ### What to do next
 
@@ -122,6 +137,8 @@ Then route tenant requests through `InitializeTenancy`, as the [Quick start](./q
 | `--single-database` | off | [Single-database mode](/single-database): no template, prefix or database identity |
 | `--prefix=PREFIX` | `tenant_` | The tenant databases' prefix, which `TENANCY_DATABASE_PREFIX` overrides |
 | `--central-domain=HOST` | `localhost` | A central host; repeat for more. `TENANCY_CENTRAL_DOMAINS` overrides them |
+| `--users` | off | [Users in each tenant's database](#users). Database-per-tenant mode only |
+| `--no-skill` | off | Don't write the [agent skill](#the-agent-skill) |
 | `--dry-run` | off | Print the files and write nothing |
 
 For example, a tenant model called `Organization`, keyed by `handle`, served centrally at `example.com`:
@@ -135,7 +152,8 @@ The names are checked before anything is written:
 - the model and finder are Rust type names: an upper-case letter, then letters and digits. The finder's name must differ from the model's;
 - the table and key are `snake_case`. The key can't be `id`, `name` or `database_identity`, which the model already has;
 - the prefix is letters, digits and `_`, and can't be empty in database-per-tenant mode;
-- each central domain is a host name: letters, digits, `.`, `-` and an optional `:port`.
+- each central domain is a host name: letters, digits, `.`, `-` and an optional `:port`;
+- `--users` and `--single-database` don't go together: see [Single-database mode](/single-database#keep-users-inside-their-tenant).
 
 It also refuses when the default connection is MariaDB.
 
@@ -161,6 +179,6 @@ Next: the [Quick start](./quick-start).
 
 ## Under the hood
 
-`tenancy:install` is tested on PostgreSQL, MySQL and SQLite, in both modes, by building a new application from what it writes, migrating it, and provisioning a tenant. The script is [`scripts/install-check.sh`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/scripts/install-check.sh), which CI runs on PostgreSQL and SQLite. Its `starter` mode does the same from Laravel's default Rust starter kit, on PostgreSQL, and serves a central and a tenant route.
+`tenancy:install` is tested on PostgreSQL, MySQL and SQLite, in both modes and with `--users`, by building a new application from what it writes, migrating it, and provisioning a tenant. The script is [`scripts/install-check.sh`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/scripts/install-check.sh), which CI runs on PostgreSQL and SQLite. Its `starter` mode does the same from Laravel's default Rust starter kit, on PostgreSQL, and serves a central and a tenant route.
 
-The configuration it writes also pins job batches to the central connection (`config.queue.batches.connection`), the one driver with no environment variable. The cache store it sets as the default is the package's in-memory tenant store (`laravel_rust_tenancy::cache::MEMORY_DRIVER`), named `tenant`. If a write fails part-way, it removes the file it had already written, so a second run starts clean.
+The configuration it writes also pins job batches to the central connection (`config.queue.batches.connection`), the one driver with no environment variable. The cache store it sets as the default is named `tenant`. If a write fails part-way, it removes the file it had already written, so a second run starts clean.

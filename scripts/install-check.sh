@@ -3,8 +3,12 @@
 # `tenancy:install`, make the edits it prints, build, migrate, add a tenant, and list it (in
 # database-per-tenant mode, after creating its database). Fails if any step does.
 #
-# usage: scripts/install-check.sh postgres|mysql|sqlite [single]
+# usage: scripts/install-check.sh postgres|mysql|sqlite [single|users]
 #        scripts/install-check.sh postgres starter
+#
+# In database-per-tenant mode it also checks the default cache store is the persistent
+# `tenancy-database` one, with the central migration for its tables. `users` is database mode
+# with `--users`: each tenant's database gets the `users` table.
 #
 # `starter` starts instead from Laravel's default Rust starter kit (github.com/laravel/rust,
 # branch 0.x, at STARTER_REF, a pinned commit by default): it adds the package beside the
@@ -18,7 +22,7 @@
 # works in a temporary directory. CI runs it; set CARGO_TARGET_DIR to share a build.
 set -euo pipefail
 
-driver=${1:?usage: install-check.sh postgres|mysql|sqlite [single|starter]}
+driver=${1:?usage: install-check.sh postgres|mysql|sqlite [single|users|starter]}
 mode=${2:-database}
 repo=$(cd "$(dirname "$0")/.." && pwd)
 app=$(mktemp -d)
@@ -65,6 +69,9 @@ PY
         grep -qF "$expected" install.out || fail "tenancy:install didn't print: $expected"
     done
     if grep -qF key:generate install.out; then fail "it asked for an APP_KEY the starter has"; fi
+    # The agent skill, beside the starter's own skills.
+    grep -qF 'name: laravel-rust-tenancy' .agents/skills/laravel-rust-tenancy/SKILL.md ||
+        fail "no agent skill beside the starter's"
     # The edits it prints.
     python3 - <<'PY'
 import pathlib, re
@@ -177,16 +184,32 @@ cd "$app"
 
 flags=""
 if [ "$mode" = single ]; then flags=--single-database; fi
+if [ "$mode" = users ]; then flags=--users; fi
 # shellcheck disable=SC2086 # empty or one flag
 run tenancy:install $flags >install.out || fail "tenancy:install failed"
 [ -f src/tenancy.rs ] || fail "no src/tenancy.rs"
 grep -qF 'laravel::db::migrations!(fn central_migrations = "database/tenancy_migrations");' src/tenancy.rs ||
     fail "src/tenancy.rs doesn't register its migrations with migrations!"
 # What it writes is already formatted.
-rustfmt --edition 2024 --check src/tenancy.rs database/tenancy_migrations/*.rs ||
+# shellcheck disable=SC2046 # the tenant migrations, if any
+rustfmt --edition 2024 --check src/tenancy.rs database/tenancy_migrations/*.rs \
+    $(ls database/tenant_migrations/*.rs 2>/dev/null) ||
     fail "the files it wrote aren't formatted"
 # shellcheck disable=SC2086
 if run tenancy:install $flags >/dev/null 2>&1; then fail "a second run succeeded"; fi
+if [ "$mode" != single ]; then
+    # Persistent and per tenant, with the migration for its tables; in-memory only for tests.
+    grep -qF 'laravel_rust_tenancy::cache::DATABASE_DRIVER' src/tenancy.rs ||
+        fail "the default cache store isn't tenancy-database"
+    ls database/tenancy_migrations/*_create_cache_table.rs >/dev/null 2>&1 ||
+        fail "no migration for the cache tables"
+fi
+if [ "$mode" = users ]; then
+    ls database/tenant_migrations/*_create_users_table.rs >/dev/null 2>&1 ||
+        fail "--users wrote no tenant migration for users"
+    grep -qF 'tenancy.tenant_tables = vec!["users".into()];' src/tenancy.rs ||
+        fail "--users didn't declare users a tenant table"
+fi
 
 # The edits it prints: `mod tenancy;`, `tenancy::configure(..)` for the Installer, and the
 # environment.
@@ -201,7 +224,7 @@ fn main() -> ExitCode {
 RS
 # Single-database mode prints none.
 { grep -E '^ +(DB_|SESSION_)[A-Z_]+=' install.out || true; } | sed 's/^ *//' >>.env
-if [ "$driver" = sqlite ] && [ "$mode" = database ]; then mkdir -p database/tenants; fi
+if [ "$driver" = sqlite ] && [ "$mode" != single ]; then mkdir -p database/tenants; fi
 
 # A tenant, added by one more central migration.
 cat >database/tenancy_migrations/9999_12_31_000000_add_acme.rs <<'RS'
@@ -217,11 +240,22 @@ RS
 
 cargo build -q
 run migrate >/dev/null
-if [ "$mode" = database ]; then
+if [ "$mode" != single ]; then
     run tenants:create-database --migrate >/dev/null 2>&1 || fail "acme wasn't provisioned"
     listed=$(run tenants:list --json 2>/dev/null)
     grep -qF '"key":"acme"' <<<"$listed" || fail "acme isn't listed: $listed"
     grep -qF '"database_exists":true' <<<"$listed" || fail "acme has no database: $listed"
+    if [ "$driver" = sqlite ]; then
+        # The cache tables are central; with --users, `users` is in acme's database.
+        python3 - "$mode" <<'PY' || fail "a table is missing"
+import glob, sqlite3, sys
+tables = lambda path: {r[0] for r in sqlite3.connect(path).execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+assert {"cache", "cache_locks"} <= tables("central.sqlite"), "no central cache tables"
+if sys.argv[1] == "users":
+    tenant = glob.glob("database/tenants/*acme.sqlite")
+    assert tenant and "users" in tables(tenant[0]), f"no users table in {tenant}"
+PY
+    fi
     run tenants:drop-database --tenant=acme --force >/dev/null 2>&1
 else
     listed=$(run tenants:list --json 2>/dev/null)

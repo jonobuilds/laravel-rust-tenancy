@@ -8,6 +8,10 @@ It walks through the Flux React starter, because it has the most to change: its 
 
 You don't need the Laravel CLI: every `laravel` command in a starter's README has a `cargo run --` equivalent, used below.
 
+::: danger A central users table signs one account in on every tenant
+The starters keep users in one `users` table. Left central, an account that signs up on Acme can sign in on Globex: the package doesn't check membership against a central users table in database-per-tenant mode. Run the installer with `--users`, as below, to give each tenant its own users table, so each account signs in on its own tenant only.
+:::
+
 ## Which package line suits which starter {#which-package-line}
 
 | Starter | Framework today | Package line |
@@ -66,15 +70,26 @@ Application::configure()
     .with_migrations(migrations())
 ```
 
-Then create the `.env` file, point `DATABASE_URL` at an empty central database (the one that holds the teams and everything else that belongs to no tenant), generate a key, and run the installer:
+Then create the `.env` file, point `DATABASE_URL` at an empty central database (the one that holds the teams and everything else that belongs to no tenant), generate a key, and run the installer with `--users`:
 
 ```bash
 cp .env.example .env
 cargo run -- key:generate
-cargo run -- tenancy:install
+cargo run -- tenancy:install --users
 ```
 
-It writes `src/tenancy.rs` (the `Team` model, its `Teams` finder and the configuration) and the central migration for the `teams` table, and edits nothing of the starter's. It recognises the starter and prints each change below for your files, with the `.env` lines worked out from your `.env`.
+It writes, and edits nothing of the starter's:
+
+- `src/tenancy.rs`: the `Team` model, its `Teams` finder and the configuration;
+- the central migration for the `teams` table;
+- with `--users`, the tenant migration for each tenant's `users` table, registered in `src/tenancy.rs`;
+- `.agents/skills/laravel-rust-tenancy/SKILL.md`, the [agent skill](./installation#the-agent-skill), beside the starter's own skills.
+
+It recognises the starter and prints each change below for your files, with the `.env` lines worked out from your `.env`.
+
+### Why the cache store is persistent {#why-the-cache-store-is-persistent}
+
+The starter's password reset keeps its tokens in the default cache store, and its login rate limits count there too. The installer makes that store `tenancy-database`: each tenant's entries are rows in the central `cache` table that the starter's own migration creates, kept apart per tenant. A reset link emailed before a restart or a deploy still works after it, and works on whichever server takes the click. An in-memory store would lose every token on a restart and give each server its own. If the application's default cache store is Redis, the installer picks [`tenancy-redis`](/features/cache#using-redis) instead. Tests, under `APP_ENV=testing`, use the in-memory store.
 
 ## Wiring it in {#wiring-it-in}
 
@@ -115,9 +130,13 @@ See [Pinning central drivers](/database/pinning-central-drivers) for what each l
 
 ## Giving each tenant its own users {#giving-each-tenant-its-own-users}
 
-The starter keeps its users in a `users` table that its first migration creates. Inside a tenant's routes the default connection is the tenant's, so the starter's `User` model, its validation and its password broker all read the tenant's database. Give each tenant a `users` table, and nothing in the starter's handlers changes.
+Inside a tenant's routes the default connection is the tenant's, so the starter's `User` model, its validation and its password broker all read the tenant's database. With a `users` table in each tenant's database, nothing in the starter's handlers changes. `tenancy:install --users` has done most of it:
 
-Split the starter's first migration. `database/migrations/0001_01_01_000000_create_users_table.rs` keeps only `sessions`, which stay central:
+- `database/tenant_migrations/{date}_create_users_table.rs` creates the starter's `users` table in each tenant's database;
+- `tenant_migrations()` in `src/tenancy.rs` registers it;
+- the configuration declares `users` a tenant table, so the [central-connection rule](/database/tenant-tables#the-central-connection-rule) refuses a query on it that lost its tenant.
+
+One edit is left, which the installer prints: the starter's first migration still creates a central `users` table. `database/migrations/0001_01_01_000000_create_users_table.rs` keeps only `sessions`, which stay central:
 
 ```rust
 use laravel::db::AnyTransaction;
@@ -136,48 +155,18 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 }
 ```
 
-The `users` table moves to a tenant migration, `database/tenant_migrations/2026_12_01_000001_create_users_table.rs`:
-
-```rust
-use laravel::db::AnyTransaction;
-
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
-    tx.schema()
-        .create("users", |table| {
-            table.id();
-            table.string("name");
-            table.string("email").unique();
-            table.timestamp("email_verified_at").nullable();
-            table.string("password");
-            table.remember_token();
-            table.timestamps();
-        })
-        .await
-}
-```
-
-Register it in `src/tenancy.rs`, replacing the empty `tenant_migrations()` the installer wrote:
+What the installer registered looks like this, with the date it ran:
 
 ```rust
 pub fn tenant_migrations() -> TenantMigrations {
     TenantMigrations::new().add(
-        "2026_12_01_000001_create_users_table",
+        "2026_12_05_101500_create_users_table",
         laravel_rust_tenancy::tenant_migration!(create_users_table::migrate),
     )
 }
-
-#[path = "../database/tenant_migrations/2026_12_01_000001_create_users_table.rs"]
-mod create_users_table;
 ```
 
-And in the same file's configuration, declare `users` a tenant table, so the [central-connection rule](/database/tenant-tables#the-central-connection-rule) refuses a query on it that lost its tenant:
-
-```rust
-let tenancy = config.section_mut::<TenancyConfig>();
-tenancy.tenant_tables = vec!["users".into()];
-```
-
-The same email can now sign up on both tenants, and each account signs in on its own tenant only. [Users per tenant](#keeping-one-central-users-table) below covers the other choice.
+The same email can now sign up on both tenants, and each account signs in on its own tenant only. [Keeping one central users table](#keeping-one-central-users-table) below covers the other choice, and why it is riskier.
 
 ## Routing central and tenant requests {#routing-central-and-tenant-requests}
 
@@ -282,8 +271,8 @@ cargo run -- tenants:create-database --migrate
 ```
 
 ```text
-acme: created database tenant_acme; migrated 2026_12_01_000001_create_users_table
-globex: created database tenant_globex; migrated 2026_12_01_000001_create_users_table
+acme: created database tenant_acme; migrated 2026_12_05_101500_create_users_table
+globex: created database tenant_globex; migrated 2026_12_05_101500_create_users_table
 Prepared 2 tenants, 0 failed.
 ```
 
@@ -305,7 +294,7 @@ The built assets are served from `/build` on every host, so tenants need nothing
 
 ## Keeping one central users table instead {#keeping-one-central-users-table}
 
-If an account should exist once, for every tenant, keep the starter's `users` migration as it is and pin the model to the central connection:
+If an account should exist once, for every tenant, run the installer without `--users`, keep the starter's `users` migration as it is, and pin the model to the central connection:
 
 ```rust
 // src/models/user.rs
@@ -340,5 +329,5 @@ This page was run end to end on the Flux React starter (commit `83ece10`) agains
 ### What the session and password reset do {#session-and-password-reset}
 
 - A session cookie from Acme sent to Globex or to the central host gets `403`, and `BindSessionToTenant` invalidates that session, so it is signed out on Acme too.
-- The password broker keeps reset tokens in the default cache store. The installer makes that the package's in-memory tenant store, so a token made on Acme doesn't work on Globex, but tokens and the login rate limits are lost on a restart and aren't shared between servers. In production, use the [`tenancy-redis` store](/features/cache).
+- The password broker keeps reset tokens in the default cache store, which the installer makes `tenancy-database` ([why](#why-the-cache-store-is-persistent)). A token made on Acme doesn't work on Globex, and a reset requested before a server restart completes after it: that was run on the Flux React starter, restarting the server between the email and the reset.
 - A reset link is built from the request's host, so it points at the tenant's subdomain. The email's header link uses `APP_URL`, the central host. A successful reset deletes the user's stored sessions, as the framework documents.

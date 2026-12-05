@@ -44,6 +44,33 @@ impl ServiceProvider for TenancyServiceProvider {
             .extend(crate::cache::MEMORY_DRIVER, |_app, _definition| async {
                 Ok(TenantStore::new(MemoryStore::default()))
             });
+        app.cache().extend(
+            crate::cache::DATABASE_DRIVER,
+            |app, definition| async move {
+                use crate::cache::{DatabaseStore, DatabaseStoreSettings};
+                let settings = definition
+                    .settings::<DatabaseStoreSettings>()
+                    .cloned()
+                    .unwrap_or_default();
+                // Always a named connection: inside a tenant scope the default is the tenant's.
+                let connection = if settings.connection.is_empty() {
+                    let config = app.config();
+                    config
+                        .section::<TenancyConfig>()
+                        .central_connection
+                        .clone()
+                        .unwrap_or_else(|| config.database.default.clone())
+                } else {
+                    settings.connection.clone()
+                };
+                let database = app.resolve::<laravel::db::DatabaseManager>().await?;
+                Ok(TenantStore::new(DatabaseStore::new(
+                    database,
+                    &connection,
+                    &settings,
+                )?))
+            },
+        );
         #[cfg(feature = "redis")]
         app.cache()
             .extend(crate::cache::REDIS_DRIVER, |app, definition| async move {

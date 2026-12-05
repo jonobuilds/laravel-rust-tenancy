@@ -40,7 +40,7 @@ With the starter's own pages and handlers, and its central `users` table:
 - **But a central users table is global:** Ann, registered on acme, signs in on globex with the same password. The package has nothing for this in database-per-tenant mode (`EnsureUserBelongsToTenant` and `TenantUsers` are single-database only). See design 3.2.
 - **Users in each tenant's database instead** (the starter's users migration split: `users` becomes a tenant migration, `sessions` stays central): no change to any handler. The same email registers on both tenants, each signs in only on its own, Ann's acme password fails on globex, and two users with ID 1 in two tenants are kept apart by the binding (403). This is what the new guide page recommends.
 - **Password reset:** the link is built from the request host, so it points at `acme.localhost`. The queued mail job ran with `tenant="acme"`; the email's header link uses `APP_URL` (central). A token made on acme is refused on globex. A reset deletes the user's sessions (framework behaviour).
-- **Reset tokens and login rate limits live in the default cache store**, which `tenancy:install` sets to the package's in-memory tenant store: tenant-scoped, but lost on restart and not shared between servers. The guide says to use `tenancy-redis` in production; the installer could say so too (not changed).
+- **Reset tokens and login rate limits live in the default cache store**, which `tenancy:install` set to the package's in-memory tenant store: tenant-scoped, but lost on restart and not shared between servers. Fixed in round 2 (section 4).
 - **Mail is queued** (`QUEUE_CONNECTION=database`): nothing is sent until `queue:work` runs (`npm run dev` runs it).
 
 ### Inertia
@@ -111,3 +111,11 @@ That's a medium feature (a migration, a provider wrapper, middleware change, tes
 **Recommendation: backport, narrowly.** Ship 0.1.0-beta.11 with only R8-1 (the `tenants:db-users` re-definer and `tenants:doctor` listing), its ported tests, a CHANGELOG entry, and a GitHub security advisory covering 0.1.0-beta.4 to beta.10 and 0.2.0-beta.1 to beta.2. Reasons: two of three official starters are on 0.1 today, the version-pairing page says 0.1.0-beta.10 "stays available", and Cargo will keep resolving `"0.1.0-beta.10"` for anyone who pinned it; a fix there costs little. Keep the docs steering starter users to 0.2 regardless. The alternative, an advisory only ("upgrade to 0.2.0-beta.3+, or run without adoption"), is acceptable if you'd rather not maintain a 0.1 branch at all; then say so on the version-pairing page.
 
 **Decisions needed:** backport or advisory only; the skill's docs location (3.1 item 7); whether to build `--users` (3.2).
+
+## 4. Round 2: built on this branch
+
+- **Persistent cache store.** New `tenancy-database` driver (`src/cache/database.rs`): a `TenantStore` over the framework's `cache`/`cache_locks` tables, always on the central connection. `tenancy:install` makes it the default (or `tenancy-redis` when the app's default cache store is Redis), with `tenancy-memory` under `APP_ENV=testing` only, and writes a central cache-tables migration when the app has none (the starters have one). Tests: `tests/database_cache.rs` on each driver; install-check's database modes check the store and the tables. The Flux reset flow was re-run across a server restart.
+- **3.1, the agent skill: built.** Text in `src/install/SKILL.md`, compiled into the crate with its version substituted, so it matches the installed version; it links the site (item 7: site links, no `docs/` in the crate). Never overwritten; `--no-skill`. Tests: `install_users_and_the_agent_skill`; install-check's starter mode checks it's written beside the starter's skills.
+- **3.2, `tenancy:install --users`: built**, as designed. The guide uses it and warns near the top about a central users table. The membership feature for one central table is not built.
+- **3.3:** an advisory draft for R8-1 is in `.claude-review/`, unpublished. The backport decision is still open.
+
