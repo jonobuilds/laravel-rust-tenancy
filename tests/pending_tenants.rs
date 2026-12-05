@@ -206,6 +206,8 @@ enum Set {
 }
 
 fn pool_app(label: &str, roles: bool, set: Set) -> Application {
+    // Without the roles server the test skips; boot without roles, which would connect to it.
+    let roles = roles && std::env::var(ROLES_VAR).is_ok_and(|url| !url.is_empty());
     let url = match (driver(), roles) {
         (TestDriver::Postgres, true) => std::env::var(ROLES_VAR)
             .ok()

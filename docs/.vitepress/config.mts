@@ -28,7 +28,7 @@ export default defineConfig({
       { text: 'Reference', link: '/reference/configuration', activeMatch: '/reference/' },
       { text: 'Changelog', link: '/project/changelog' },
       {
-        text: '0.2.0-beta.4',
+        text: '0.2.0-beta.5',
         items: [
           { text: 'Upgrade guide', link: '/project/upgrade-guide' },
           { text: 'crates.io', link: 'https://crates.io/crates/laravel-rust-tenancy' },
@@ -44,6 +44,7 @@ export default defineConfig({
           { text: 'Introduction', link: '/guide/introduction' },
           { text: 'Installation', link: '/guide/installation' },
           { text: 'Quick start', link: '/guide/quick-start' },
+          { text: 'Starting from a starter kit', link: '/guide/starter-kits' },
           { text: 'Local development with Herd', link: '/guide/local-development-with-herd' },
         ],
       },
