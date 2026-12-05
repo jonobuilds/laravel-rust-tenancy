@@ -18,7 +18,9 @@ use crate::{Mode, TenancyConfig, TenancyError};
 /// that driver would follow the tenant connection inside tenant scopes. The error lists every
 /// missing setting. It also fails with [`TenancyError::SharedDefaultCacheStore`] while the
 /// default cache store doesn't keep tenants' keys apart, unless
-/// [`allow_shared_default_cache`](TenancyConfig::allow_shared_default_cache) is set.
+/// [`allow_shared_default_cache`](TenancyConfig::allow_shared_default_cache) is set. In either
+/// mode it fails with [`TenancyError::WorkflowStoreNotTenantAware`] while the default workflow
+/// store isn't a [`tenancy`](crate::workflows) store.
 ///
 /// ```no_run
 /// use laravel::Application;
@@ -36,6 +38,8 @@ pub struct TenancyServiceProvider;
 impl ServiceProvider for TenancyServiceProvider {
     fn config(&self, config: &mut Config, _env: &Env) {
         config.set(TenancyConfig::default());
+        // Workflows: wrap the store `WORKFLOW_STORE` chose, before the application's config runs.
+        crate::workflows::wrap_default(config);
     }
 
     fn register(&self, app: &mut Registrar) {
@@ -101,6 +105,9 @@ impl ServiceProvider for TenancyServiceProvider {
                 )?))
             });
 
+        app.workflow()
+            .extend(crate::workflows::DRIVER, crate::workflows::build);
+
         app.commands()
             .add::<crate::tenant_commands::RunForTenants>()
             .add::<crate::syncing::SyncTenants>()
@@ -137,6 +144,11 @@ impl ServiceProvider for TenancyServiceProvider {
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
         check_central_connections(app)?;
+        if app.config().get::<TenancyConfig>().is_some()
+            && let Some(store) = crate::workflows::untenanted_default_store(app.config())
+        {
+            return Err(TenancyError::WorkflowStoreNotTenantAware { store }.into_error());
+        }
 
         let Some(tenancy) = app.config().get::<TenancyConfig>().cloned() else {
             return Ok(());

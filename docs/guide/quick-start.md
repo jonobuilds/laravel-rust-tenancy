@@ -27,7 +27,7 @@ Add the package beside `laravel-rust` in `Cargo.toml`:
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.2.0", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.2.0-beta.5"
+laravel-rust-tenancy = "0.2.0-beta.6"
 ```
 
 This page uses PostgreSQL. For MySQL or SQLite, swap the features as the [MySQL](/database/mysql) and [SQLite](/database/sqlite) pages show. SQLite also needs `sqlite_directory`.

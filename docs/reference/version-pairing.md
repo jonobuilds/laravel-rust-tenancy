@@ -13,14 +13,14 @@ Put the two lines for your framework version in `Cargo.toml`:
 ```toml
 # laravel-rust 0.2
 laravel = { package = "laravel-rust", version = "=0.2.0", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.2.0-beta.5"
+laravel-rust-tenancy = "0.2.0-beta.6"
 
 # laravel-rust 0.1 (no further releases)
 laravel = { package = "laravel-rust", version = "=0.1.6", default-features = false, features = ["database-postgres"] }
 laravel-rust-tenancy = "0.1.0-beta.10"
 ```
 
-Cargo reads `"0.2.0-beta.5"` as `^0.2.0-beta.5`: later 0.2 releases, never 0.3. `"0.1.0-beta.10"` never resolves to a 0.2 release. Each package release still pins one exact framework version, so keep the two lines together.
+Cargo reads `"0.2.0-beta.6"` as `^0.2.0-beta.6`: later 0.2 releases, never 0.3. `"0.1.0-beta.10"` never resolves to a 0.2 release. Each package release still pins one exact framework version, so keep the two lines together.
 
 The package relies on a few hidden framework APIs, and on framework behaviour that can change in a patch release while Laravel Rust is in beta, so a framework version it hasn't been checked against isn't allowed to build.
 
@@ -30,7 +30,7 @@ Which package line suits each of Laravel's Rust starter kits today (5th December
 
 | Starter | Its framework | Use |
 |---|---|---|
-| `laravel/rust`, branch `0.x` (`laravel new --rust`) | 0.2 | **0.2** (`0.2.0-beta.5`): `cargo add laravel-rust-tenancy` |
+| `laravel/rust`, branch `0.x` (`laravel new --rust`) | 0.2 | **0.2** (`0.2.0-beta.6`): `cargo add laravel-rust-tenancy` |
 | `laravel/laravel-rust-flux-react` | 0.1 | **0.2**, after moving the starter to framework 0.2 (two edits) |
 | `laravel/cloud-starter-laravel-rust` | 0.1 (its `Cargo.lock` has 0.1.4) | **0.2**, after the same two edits |
 
@@ -42,6 +42,7 @@ On a 0.1 starter, `cargo add laravel-rust-tenancy` picks the 0.2 line, and the f
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.2.0-beta.6 | 0.2.0 |
 | 0.2.0-beta.5 | 0.2.0 |
 | 0.2.0-beta.4 | 0.2.0 |
 | 0.2.0-beta.3 | 0.2.0 |
@@ -76,6 +77,7 @@ Checked against `laravel-rust` 0.1.2 on 1st December 2026, and again against 0.1
 | `UserProvider::__id_column()` | `#[doc(hidden)]` trait method with a default | `laravel-rust-http-0.2.0/src/auth/mod.rs:430-431` | `src/auth.rs:195` (`TenantUsers<P>` forwards it) | `model::Users` overrides it to return the model's key column. Without forwarding, `TenantUsers<model::Users>` would report `id` |
 | `UserProvider::__resolve(Container)` | `#[doc(hidden)]` trait method with a default | `laravel-rust-http-0.2.0/src/auth/mod.rs:437-438` | `src/auth.rs:201` (`TenantUsers<P>` forwards it) | `model::Users` builds itself rather than coming from the container. Without forwarding, resolving `TenantUsers<model::Users>` fails |
 | `laravel::axum` (re-export of the `axum` crate) | Public, but the re-export has no documentation | `laravel-rust-0.2.0/src/lib.rs:140` | `src/models.rs:54-55` (`TenantBound<M>` implements `FromRequestParts`), `src/auth.rs:31` (the `Auth` extractor, to log a mismatched user out), `src/impersonation.rs:58` (the `Auth` extractor, to sign the impersonated user in) | The framework's route-model binding and `Auth` extractor are `axum` extractors; there's no framework-level trait to implement instead |
+| `laravel_workflow::workflow::{now, Factories}` and the crate itself | `now` and `Factories` are `#[doc(hidden)]`; `ErasedStore`, `Manager` and `Drivers::register` are public in `laravel-rust-workflow` but not re-exported by `laravel` | `laravel-rust-workflow-0.2.0/src/workflow.rs:35-39` (`now`, `Factories`, `Drivers`, `ErasedStore`), `:406` and `:450` (`Manager`, `Manager::store`) | `src/workflows.rs:146`, `:381`, `:660-666` (the `tenancy` store builds the framework's `database` or `memory` store through `Manager` and wraps the `Arc<dyn ErasedStore>`; `now()` timestamps a cancellation) | The framework's `DatabaseStore` and `MemoryStore` can't be constructed through `laravel`, and the wrapper must call the store it wraps. The package depends on `laravel-rust-workflow` directly, pinned to the same version as `laravel-rust`; the re-pin scripts move both pins together |
 
 **Tripwire:** `tests/tripwire.rs` reads `UserProvider` from the framework source this crate builds against (found with `cargo metadata`) and compares its items with a reviewed snapshot. It fails, with instructions to review `TenantUsers`, when the framework adds, removes or renames an item, which catches a new defaulted method that `TenantUsers` would otherwise silently not forward.
 
@@ -88,6 +90,7 @@ Where this package departs from Laravel Rust's package development guide (`docs/
 | Guide says | This package | Why |
 |---|---|---|
 | Depend on `laravel-rust = { version = "0.1", default-features = false, … }` | `laravel = { package = "laravel-rust", version = "=0.2.0", default-features = false, features = ["database"] }` | An exact pin: the package relies on `#[doc(hidden)]` items and on framework behaviour (see above), which can change in a patch release. The dependency is renamed to `laravel` to match the crate's library name, as every example writes `laravel::` |
+| Depend on `laravel-rust` only | Also `laravel_workflow = { package = "laravel-rust-workflow", version = "=0.2.0", default-features = false }` | The tenant-aware workflow store wraps the framework's own store, whose types (`ErasedStore`, `Manager`) `laravel` doesn't re-export. Pinned to the same version as `laravel-rust`, and moved with it |
 | Derive `Section` with `#[env(..)]` fields and call `config.discover(env!("CARGO_CRATE_NAME"), env)` | `config.set(TenancyConfig::default())` in `ServiceProvider::config`; no environment variables | The guide allows `config.set` for sections built in Rust. Tenancy settings (mode, central connection, prefix, rules) are deployment structure, set in `src/app.rs`, not per-environment secrets. Env support could be added without breaking anything |
 | Ship migrations with `laravel::db::migrations!(fn name = "dir");` and `app.migrations().add(name())`; `migrate` runs them | Tenant migrations are a `TenantMigrations` service, run per tenant by `tenants:migrate` with the package's own migrator | Tenant tables live in every tenant database, not the application's. The framework's migrator isn't public and runs only against the default connection (upstream issue 1) |
 | Give domain errors a status with `#[derive(Status)]` | `TenancyError` derives `thiserror::Error` and maps statuses itself (`TenancyError::status`), returned as `laravel::Error` through `into_error()` | Written before the guide was available. `#[derive(Status)]` fits a struct per error with a fixed status; `TenancyError` is one enum with per-variant statuses. Worth revisiting so applications can use `?` on `TenancyError` directly |

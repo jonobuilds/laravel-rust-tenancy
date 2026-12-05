@@ -36,6 +36,8 @@ import sys
 
 ROOT = pathlib.Path.cwd()
 PIN = re.compile(r'version = "=(\d+\.\d+\.\d+)", package = "laravel-rust"')
+# `laravel-rust-workflow`, a direct dependency for the workflow store's types, moves with the pin.
+WORKFLOW_PIN = re.compile(r'version = "=(\d+\.\d+\.\d+)", package = "laravel-rust-workflow"')
 PIN_SNIPPET = re.compile(r'(package = "laravel-rust", version = ")=(\d+\.\d+\.\d+)(")')
 PACKAGE_VERSION = re.compile(r'^version = "([^"]+)"$', re.M)
 SEMVER = re.compile(r"^\d+\.\d+\.\d+$")
@@ -133,6 +135,7 @@ def main() -> int:
     # Every pin in Cargo.toml: the dependency, and the dev-dependency that writes `package` first.
     cargo = PIN.sub(f'version = "={new}", package = "laravel-rust"', cargo)
     cargo = PIN_SNIPPET.sub(lambda m: bump_pin(m, old, new), cargo)
+    cargo = WORKFLOW_PIN.sub(f'version = "={new}", package = "laravel-rust-workflow"', cargo)
     if f'"={old}"' in cargo:
         raise Refused(f"Cargo.toml: a laravel-rust pin `={old}` is written in a form this script doesn't know")
     files["Cargo.toml"] = cargo

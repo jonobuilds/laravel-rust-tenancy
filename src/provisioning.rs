@@ -1625,6 +1625,15 @@ pub(crate) async fn deprovision(
     operation: &'static str,
     tenants: Option<&Tenants>,
 ) -> laravel::Result<DeprovisionReport> {
+    // Refused outside database-per-tenant mode before anything is touched.
+    require_database_mode(operation)?;
+    // The tenant's workflow runs go next, so a failure stops before anything is dropped, and
+    // running it again finishes the job.
+    Box::pin(crate::workflows::forget_tenant(
+        key,
+        &format!("the tenant `{key}` was deprovisioned"),
+    ))
+    .await?;
     let report = drop_database(key, server, connection, operation, tenants, true).await?;
     // After everything (the tenant's lock released, its server scope left), and never failing
     // the run: see `lifecycle`.

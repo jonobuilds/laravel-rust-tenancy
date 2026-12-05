@@ -656,7 +656,9 @@ where
                 created.push(name);
             }
             Err(error) => {
-                failure = Some(format!("creating {name}: {error}"));
+                let message = format!("creating {name}: {error}");
+                let _ = writeln!(std::io::stderr(), "{message}");
+                failure = Some(message);
                 break;
             }
         }

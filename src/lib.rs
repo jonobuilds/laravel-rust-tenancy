@@ -106,6 +106,7 @@ pub mod tenant_users;
 ))]
 pub mod testing;
 pub mod urls;
+pub mod workflows;
 
 pub use config::{CentralTableRule, HostSource, Mode, TenancyConfig, Unresolved};
 pub use directory::{TenantEntry, TenantResults, TenantWalk, Tenants};

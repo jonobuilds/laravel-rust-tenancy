@@ -1,6 +1,6 @@
 [package]
 name = "laravel-rust-tenancy"
-version = "0.2.0-beta.5"
+version = "0.2.0-beta.6"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -51,6 +51,10 @@ testing = []
 
 [dependencies]
 laravel = { version = "=0.2.0", package = "laravel-rust", default-features = false, features = ["database"] }
+# The framework's internal workflow crate, already in the graph through `laravel`, at the same
+# pinned version: `laravel` doesn't re-export what a wrapping workflow store needs (the erased
+# store, the store manager, the clock it keeps runs by). See `workflows`.
+laravel_workflow = { version = "=0.2.0", package = "laravel-rust-workflow", default-features = false }
 url = "2"
 inventory = "0.3"
 serde = { version = "1", features = ["derive"] }
