@@ -4,6 +4,8 @@
 0.2.0 (`laravel-rust-workflow` 0.2.0, `docs/workflows.md`). Nothing was built; this is the
 evidence and a design to approve.
 
+**Since 0.2.0-beta.6** the reproductions are regression tests in [`tests/workflows.rs`](tests/workflows.rs), each asserting that its finding is fixed; the file below is the original, as it ran against 0.2.0-beta.5 (`git show 65aa73e:tests/workflows_investigation.rs`).
+
 Reproductions: [`tests/workflows_investigation.rs`](tests/workflows_investigation.rs), seven tests.
 They run real runs through the framework's `database` workflow store and `database` queue, worked
 by `queue:work`, in a database-per-tenant app whose workflow store is pinned to a central

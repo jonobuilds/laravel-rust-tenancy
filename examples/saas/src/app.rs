@@ -57,6 +57,8 @@ pub fn configure() -> ApplicationBuilder {
                 StoreConfig::custom(laravel_rust_tenancy::cache::MEMORY_DRIVER),
             );
             config.cache.default = "tenant".into();
+            // Workflows keep each team's runs, wait tokens and unique keys apart.
+            laravel_rust_tenancy::workflows::configure(config);
 
             let tenancy = config.section_mut::<TenancyConfig>();
             tenancy.mode = Mode::Database;

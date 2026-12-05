@@ -227,6 +227,7 @@ Checked against `laravel-rust` 0.1.2 on 1st December 2026, and again against 0.1
 | `UserProvider::__id_column()` | `#[doc(hidden)]` trait method with a default | `laravel-rust-http-0.2.0/src/auth/mod.rs:430-431` | `src/auth.rs:195` (`TenantUsers<P>` forwards it) | `model::Users` overrides it to return the model's key column. Without forwarding, `TenantUsers<model::Users>` would report `id` |
 | `UserProvider::__resolve(Container)` | `#[doc(hidden)]` trait method with a default | `laravel-rust-http-0.2.0/src/auth/mod.rs:437-438` | `src/auth.rs:201` (`TenantUsers<P>` forwards it) | `model::Users` builds itself rather than coming from the container. Without forwarding, resolving `TenantUsers<model::Users>` fails |
 | `laravel::axum` (re-export of the `axum` crate) | Public, but the re-export has no documentation | `laravel-rust-0.2.0/src/lib.rs:140` | `src/models.rs:54-55` (`TenantBound<M>` implements `FromRequestParts`), `src/auth.rs:31` (the `Auth` extractor, to log a mismatched user out), `src/impersonation.rs:58` (the `Auth` extractor, to sign the impersonated user in) | The framework's route-model binding and `Auth` extractor are `axum` extractors; there's no framework-level trait to implement instead |
+| `laravel_workflow::workflow::{now, Factories}` and the crate itself | `now` and `Factories` are `#[doc(hidden)]`; `ErasedStore`, `Manager` and `Drivers::register` are public in `laravel-rust-workflow` but not re-exported by `laravel` | `laravel-rust-workflow-0.2.0/src/workflow.rs:35-39` (`now`, `Factories`, `Drivers`, `ErasedStore`), `:406` and `:450` (`Manager`, `Manager::store`) | `src/workflows.rs:146`, `:381`, `:660-666` (the `tenancy` store builds the framework's `database` or `memory` store through `Manager` and wraps the `Arc<dyn ErasedStore>`; `now()` timestamps a cancellation) | The framework's `DatabaseStore` and `MemoryStore` can't be constructed through `laravel`, and the wrapper must call the store it wraps. The package depends on `laravel-rust-workflow` directly, pinned to the same version as `laravel-rust`; the re-pin scripts move both pins together |
 
 Checked and found **public and documented**, so not listed: `DatabaseManager::{before_executing, connection_names, add_connection, remove_connection, disconnect, configuration, connect, default_connection_name, using_connection}`, `QueryInfo`, `laravel::db::sqlx` (documented at `laravel-rust-database-0.1.2/src/db.rs:377-379`; hidden only in `laravel-rust-core`, which the package doesn't use directly), `Context::{current, scope}`, `task::spawn`, `Drivers::extend`, `StoreDefinition::{name, settings}`, `RedisManager::connection`, `laravel::redis::client`, `Request::{host, has_valid_signature, into_http}`, `Model::META`, `RouteHandler`, `RouteParam::to_route_param`, and `url::{signed_route, temporary_signed_route}`.
 
@@ -237,6 +238,18 @@ Not used, deliberately: `Request::validate_signature` (hidden; `ValidateTenantSi
 Test-only: the tests use the documented `laravel::queue::tables!` (`laravel-rust-0.1.4/src/queue.rs:117`) and nothing hidden.
 
 Undocumented framework *behaviour* the package relies on (rather than APIs) is listed under "Framework details relied on" above, and in the second-review notes.
+
+## Workflows (0.2.0-beta.6)
+
+The tenant-aware workflow store (`src/workflows.rs`) relies on these framework details, all in `laravel-rust-workflow` 0.2.0 unless named. Recheck each on every re-pin; `tests/workflows.rs` fails if most of them change.
+
+- **The `Store` trait's methods** (create, claim, record, wait, stop_waiting, resume, waiting, set_attributes, renew, release, find, entries, list, cancel, retry, overdue, prune). The store forwards every one; a new method with a default would bypass the segments. Compare the trait on each re-pin.
+- **`Claim::Held`** makes `Advance` release the job and try again 10 seconds later (`advance.rs`). The maintenance hold answers it.
+- **`Advance` restores only context values**, has no hook around a run's advance, and is the framework's own job, so the package can't add job middleware to it. Hence `as_tenant`. UPSTREAM_ISSUE.md asks for a hook.
+- **Root `db::transaction` commits run after-commit callbacks in a `tokio::spawn` task** (`laravel-rust-database` `transaction.rs:399-430`), so a start or resume inside a transaction loses the task-local scope. The store refuses it (`WorkflowScopeLost`), decided from the context's `tenant` label.
+- **`/_workflow/resume` is mounted on every host with no middleware** (`laravel-rust` `foundation/mod.rs:1190`), and nothing turns it off. It resolves as central code. UPSTREAM_ISSUE.md asks for a setting.
+- **`Drivers::extend` replaces a driver registered under the same name**, and the testing environment sets `WORKFLOW_STORE=memory` (`laravel-rust` `foundation/mod.rs:442`), which is why `workflows::configure` picks the wrapped store from `APP_ENV`.
+- **`Filter` can't be built outside the crate** (it's `non_exhaustive`), so `list` changes the filter it's given rather than building one.
 
 ## When `WithoutOverlapping` lands (laravel/rust-framework#388)
 

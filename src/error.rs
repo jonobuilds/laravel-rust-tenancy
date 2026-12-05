@@ -170,6 +170,39 @@ pub enum TenancyError {
         store: String,
     },
 
+    /// The default workflow store isn't a `tenancy` store, so every tenant would share one set of
+    /// wait tokens and unique keys, and could find, resume and cancel each other's runs.
+    #[error(
+        "the default workflow store `{store}` isn't tenant-aware, so tenants would share wait \
+         tokens and unique keys and could resume or cancel each other's runs: make the default a \
+         store with the `tenancy` driver wrapping your `database` store (and `memory` in tests), \
+         as `tenancy:install` writes; see laravel_rust_tenancy::workflows"
+    )]
+    WorkflowStoreNotTenantAware {
+        /// The default store's name.
+        store: String,
+    },
+
+    /// A workflow was started or resumed where the tenant scope had been lost: inside
+    /// `db::transaction` (the framework starts and resumes after the commit, in a task of its
+    /// own), in a task spawned without `tenancy::spawn`, or in a workflow step of a tenant's run
+    /// that isn't wrapped in `workflows::as_tenant`.
+    #[error(
+        "a workflow was started or resumed outside the tenant scope it belongs to (inside \
+         `db::transaction`, a spawned task, or a workflow step not wrapped in \
+         `workflows::as_tenant`): start and resume outside the transaction, use `tenancy::spawn`, \
+         wrap the step in `as_tenant`, or wrap central work in `tenancy::central`"
+    )]
+    WorkflowScopeLost,
+
+    /// `workflows::resume_unsegmented` was called inside a tenant scope. Runs from before the
+    /// tenant-aware workflow store belong to no tenant, so only central code may resume them.
+    #[error(
+        "a tenant can't resume a run from before the tenant-aware workflow store; call \
+         `workflows::resume_unsegmented` from central code"
+    )]
+    UnsegmentedResumeFromTenant,
+
     /// A `tenancy-redis` cache store was configured without a key prefix, so `flush` couldn't
     /// tell its keys from others in the same Redis database.
     #[error("the `tenancy-redis` cache store `{store}` needs a non-empty key prefix")]
@@ -911,6 +944,7 @@ impl TenancyError {
             | Self::TenantConnectionWithoutTenant { .. }
             | Self::UncheckedTenantWrite { .. }
             | Self::TenantFlush
+            | Self::UnsegmentedResumeFromTenant
             | Self::ConnectionNameConflict { .. }
             | Self::EmptyDatabasePrefix
             | Self::TenantIsCentral { .. }
@@ -935,6 +969,8 @@ impl TenancyError {
             | Self::PostgresTenantRoles { .. }
             | Self::TenantUrlUnavailable { .. }
             | Self::TenantUrlNotSignable { .. }
+            | Self::WorkflowStoreNotTenantAware { .. }
+            | Self::WorkflowScopeLost
             | Self::TenantStorageMismatch { .. }
             | Self::ProtectedDatabase { .. } => StatusCode::INTERNAL_SERVER_ERROR,
         }

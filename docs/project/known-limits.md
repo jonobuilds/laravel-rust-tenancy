@@ -1,7 +1,7 @@
 # Known limits
 
-::: danger Workflows are not tenant-aware in any release yet.
-Wait tokens and unique keys are shared by every tenant, so `expenses.42` in acme collides with `expenses.42` in globex; resume and webhook URLs can resume another tenant's run; and workflow steps run on the central database. Put the tenant key in every token and unique key, and wrap each step's work in `tenancy::run` with a tenant key stored in the workflow's input, as [Workflows](/features/workflows#writing-a-workflow-for-a-tenant-today) shows. A fix is coming.
+::: danger Before 0.2.0-beta.6, workflows are not tenant-aware.
+In 0.1.0-beta.1 through 0.2.0-beta.5, wait tokens and unique keys are shared by every tenant, so `expenses.42` in acme collides with `expenses.42` in globex; resume and webhook URLs can resume another tenant's run; and workflow steps run on the central database. Upgrade and follow [the upgrade steps](/features/workflows#upgrading-from-0-2-0-beta-5-or-earlier).
 :::
 
 ## Introduction
@@ -12,7 +12,9 @@ The limits are grouped by mode: those that apply [whichever mode you choose](#bo
 
 ## Both modes
 
-- **Workflows aren't tenant-aware.** Tokens, unique keys, resume URLs and run IDs are shared by every tenant, and steps run without the tenant scope, on the central connection. See [Workflows](/features/workflows).
+- **Workflow steps don't enter the tenant on their own.** The framework advances a run without the tenant scope and has no hook the package could use, so a step not wrapped in `workflows::as_tenant` runs on the central connection. So do `handle` outside steps, `failed` and run listeners. See [Writing a tenant workflow](/features/workflows#writing-a-tenant-workflow).
+- **The framework's `/_workflow/resume` route stays mounted on every host.** The package can't remove it. Requests there run as central code, so they reach only central runs, and a tenant's link built with the framework's `workflow::resume_url` answers `404`. Use `workflows::resume_url` and `workflows::routes`. See [Resume and webhook URLs](/features/workflows#resume-and-webhook-urls).
+- **Workflow runs from before 0.2.0-beta.6 belong to no tenant.** Tenants can't see or resume them, and only `workflows::resume_unsegmented` from central code reaches their waits. See [Runs started before the upgrade](/features/workflows#runs-started-before-the-upgrade).
 - **Queued mail and notifications can't be made tenant-aware** in this framework version. Send them from a `TenantAware` job. See [Sending mail and notifications from a job](/features/queued-jobs#sending-mail-and-notifications).
 - **Job model fields** are reloaded by the framework on the central connection before job middleware runs. Use `TenantRef<M>`. See [Model fields: use `TenantRef<M>`](/features/queued-jobs#model-fields-use-tenantref-m).
 - **Debounced jobs** dispatched inside a tenant scope aren't debounced. Nothing crosses tenants. See [Debounced jobs](/features/queued-jobs#debounced-jobs).

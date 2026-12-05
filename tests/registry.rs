@@ -37,6 +37,7 @@ fn unpinned_app(mode: Mode) -> Application {
             providers.add(TenancyServiceProvider);
         })
         .with_config(move |config, _env| {
+            laravel_rust_tenancy::workflows::configure(config);
             config.section_mut::<TenancyConfig>().mode = mode;
         })
         .create()

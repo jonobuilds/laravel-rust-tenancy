@@ -357,3 +357,57 @@ It should be carried the way the default connection is: into tasks spawned with 
 - Document which settings are read once at boot (and so ignore an override), such as pool sizes and the cache store, and which are read on each use, such as `mail.from` and `app.name`.
 
 Happy to send a PR.
+
+---
+
+# Draft upstream issue 10: not posted
+
+Target: https://github.com/laravel/rust-framework
+
+---
+
+**Title:** Workflows: a hook around each advance, and a setting to not mount `/_workflow/resume`
+
+**Version:** `laravel-rust` 0.2.0 (`laravel-rust-workflow` 0.2.0)
+
+### What I'm trying to do
+
+Some state that work depends on lives outside `Context`: a task-local that a middleware sets for the request and that must not be copied around freely. A multi-tenancy package keeps the current tenant this way, so that the tenant's database connection, cache segment and scope checks follow the work and can't leak into a task that wasn't given them. An auth or audit package might do the same with an acting user.
+
+Jobs handle this today: a package adds job middleware that reads what it needs from the job's payload and re-enters the state around `handle`. Workflows have no equivalent. A workflow step that queries a model runs with whatever state the worker has, not the state of the code that started the run.
+
+A second, related need: an application that serves its routes behind middleware (tenant identification, auth, an allow-list of hosts) wants resume links served behind the same middleware. Today the resume route is always mounted, on every host, without any of it.
+
+### What stops it today
+
+- **Nothing runs around an advance.** `workflow::advance` (`laravel-rust-workflow/src/workflow/advance.rs:68`) restores the run's context values and then drives the run. `Advance` is the framework's own job, so a package can't attach job middleware to it.
+- **The workflow can't wrap itself.** `handle` can't await anything outside a step: the drive loop fails the run. So the only place left to restore state is inside each step, by hand, in every workflow (`run.step("charge", restore_state(&self.state, charge()))`). It's easy to forget, and code outside steps (the `failed` hook, `RunCompleted` and `RunFailed` listeners) still runs without the state.
+- **`/_workflow/resume` is always mounted.** `laravel-rust/src/foundation/mod.rs:1190` adds `workflow::routes` to every application, outside the application's middleware groups, and no setting turns it off. `workflow::routes` is public, so an application could mount it inside its own group, but it can't remove the global copy.
+- **The docs suggest it already works.** `docs/workflows.md:268` and `:945` say context values "like the active tenant" are restored on every advance. That's true of values in `Context`, but not of state a package keeps elsewhere, and a reader would assume their tenancy package is covered.
+
+### Proposal
+
+1. **Advance middleware**, registered by a service provider, in the shape job middleware already has:
+
+   ```rust
+   app.workflow().middleware(|advance: &AdvanceInfo, next: NextAdvance| async move {
+       // Read what you need from the run, re-enter it, then advance inside it.
+       let tenant = advance.attributes().get("tenant").cloned();
+       enter(tenant, next.run()).await
+   });
+   ```
+
+   `AdvanceInfo` gives the run's ID, workflow name and attributes. The middleware runs inside the restored context, around the whole advance: replay, steps, the `failed` hook and the run events. Awaits in the middleware are outside the drive loop, so they're allowed. It can return an error to fail the attempt, or a "not now" answer (as `Claim::Held` does for stores) to put the advance off, for example while the state's owner is in maintenance.
+
+2. **A setting to not mount the global resume route**, such as `workflow.routes = false` (default `true`). An application that turns it off mounts `workflow::routes` itself, inside whatever middleware its other routes use.
+
+3. **A sentence in the docs** where they mention restoring context values: state kept outside `Context` isn't restored, and an application running workflows for several tenants or accounts should keep their wait tokens and unique keys apart, since both are global to the store.
+
+Both additions are backwards compatible: with no middleware registered and the setting left at its default, behaviour is unchanged.
+
+### Why not something else
+
+- **A store wrapper** can namespace tokens and scope lookups (a tenancy package can do that today with `Drivers::extend`), but it sees store calls, not the advance, so it can't enter state around the steps.
+- **Putting the state in `Context`** would restore it, but `Context` values are copied into every job, log line and spawned context. For a tenant that's the wrong default: work that should be refused for having no tenant would silently carry one.
+
+Happy to send a PR for either part.

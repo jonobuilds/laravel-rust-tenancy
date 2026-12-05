@@ -4,6 +4,34 @@ All notable changes to `laravel-rust-tenancy` are recorded here. The format foll
 
 ## [Unreleased]
 
+## [0.2.0-beta.6] - 2026-12-05
+
+Still pins `laravel-rust` `=0.2.0`. Makes Laravel Rust workflows tenant-aware: until now every tenant shared one set of wait tokens and unique keys, and one tenant could resume, read or cancel another's runs. **The application refuses to boot until its default workflow store is the package's**, whether or not it uses workflows: add one line (see Breaking and the upgrade guide). If you use workflows, **drain or cancel in-flight runs before you deploy**.
+
+### Security
+
+- **Workflows weren't tenant-aware: tenants' runs collided, and one tenant could resume, read or cancel another's.** **Affected:** every release, 0.1.0-beta.1 through 0.2.0-beta.5, in both modes, for any application that runs [workflows](https://laravel.com/rust/docs/workflows) for tenants. Confirmed by tests on PostgreSQL, MySQL and SQLite against 0.2.0-beta.5 (WORKFLOWS-INVESTIGATION.md); the earlier releases by reading, since the package never touched workflows and the framework's workflow crate is unchanged since 0.1.4 apart from its version number.
+  - **The everyday case needs no attacker.** Each tenant has its own IDs, so acme and globex both have an expense 42. When both start a workflow that waits on `expenses.42.decision`, the second run fails, because the first owns the token. A `workflow::resume("expenses.42.decision", ..)` from either tenant decides whichever run owns it, so acme's manager can approve globex's expense. `.unique("expenses.42")` in globex returns acme's run as already started, and globex's never starts.
+  - **Links and IDs crossed tenants.** The framework's resume and webhook URLs carry only the token and are served at `/_workflow/resume` on every host with no tenancy middleware, so a link built for acme resumed whichever run owned its token. Given a run ID, `workflow::find` read any tenant's run, its attributes and output included, and `workflow::cancel` cancelled it.
+  - **Steps ran on the central database.** A worker advanced a run without entering its tenant, so inside a step a plain model query read and wrote the central database while the log label named the tenant. Runs kept running while their tenant was in maintenance, and after it was deprovisioned or deleted.
+  - **The fix:** a tenant-aware workflow store, the `tenancy` driver, wrapping the framework's `database` store (`memory` in tests). Tokens and unique keys are kept per tenant, with central runs in their own segment, as the tenant cache store does. Inside a tenant scope, `find`, `cancel`, `retry`, `waiting_for` and listing see only the tenant's runs. A run is held while its tenant is down, and cancelled when its tenant no longer exists; `Tenants::deprovision` and `tenants:delete-due` cancel and delete the tenant's runs. `workflows::routes`, `resume_url` and `webhook_url` serve signed links on the tenant's own host, refused on any other tenant's. The framework has no hook to enter the tenant around a step, so `workflows::as_tenant` wraps each step's work. A start or resume that lost its tenant scope (inside `db::transaction`, where the framework does both after the commit in a task of its own) is refused rather than filed as central. Each finding has a regression test in `tests/workflows.rs` that fails with the fix removed.
+  - **What remains:** the framework's `/_workflow/resume` route stays mounted on every host, and the package can't remove it. Requests there run as central code, so they reach only central runs, and a tenant's link built with the framework's helper answers `404`. A step not wrapped in `as_tenant` still runs without its tenant. Both are in Known limits, and UPSTREAM_ISSUE.md asks the framework for an advance hook and a setting to not mount the route.
+  - **Existing applications:** add `workflows::configure(config)`, wrap tenant workflows' steps in `as_tenant`, and switch links to the package's helpers. **Runs already in flight keep their old, unsegmented tokens and unique keys.** Their sleeps and steps continue, but tenants can't see, resume or cancel them, links already sent for them answer `404` on both routes, and a new run with the same unique key starts beside them. Only `workflows::resume_unsegmented`, from central code, reaches their waits. So drain or cancel them with the old version still running, before you deploy. See the [upgrade steps](https://jonobuilds.github.io/laravel-rust-tenancy/features/workflows#upgrading-from-0-2-0-beta-5-or-earlier).
+
+### Breaking
+
+- **The application refuses to boot while its default workflow store isn't tenant-aware**, in both modes, with the new `TenancyError::WorkflowStoreNotTenantAware` (`500`). Add `laravel_rust_tenancy::workflows::configure(config);` to the tenancy configuration. An application without workflows needs nothing else: the store isn't built until a run needs it.
+
+### Added
+
+- **`workflows`**: `TenantWorkflowStore` (driver `tenancy`, `WorkflowStoreSettings` names the framework store it wraps), `configure`, `as_tenant`, `routes`, `resume_url`, `webhook_url` and `resume_unsegmented`. See [Workflows](https://jonobuilds.github.io/laravel-rust-tenancy/features/workflows).
+- **`TenancyError::WorkflowScopeLost`** and **`TenancyError::UnsegmentedResumeFromTenant`** (both `500`).
+- **`tenancy:install` writes `workflows::configure(config)`**, and its agent skill says how to write a tenant workflow.
+
+### Changed
+
+- **The package depends on `laravel-rust-workflow` directly**, pinned to the same version as `laravel-rust`, for the framework store types `laravel` doesn't re-export. The re-pin scripts move both pins together.
+
 ## [0.2.0-beta.5] - 2026-12-05
 
 Still pins `laravel-rust` `=0.2.0`. Laravel's Rust starter kits: `tenancy:install` recognises them, sets a persistent tenant cache store, can put users in each tenant's database (`--users`), and writes an agent skill. A guide takes a starter from a fresh clone to two tenants. Nothing you use stops working; see the upgrade guide to switch an installed application from the in-memory cache store.

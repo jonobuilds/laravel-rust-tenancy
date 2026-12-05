@@ -1,6 +1,6 @@
 ---
 name: laravel-rust-tenancy
-description: Writes multi-tenant code with laravel-rust-tenancy, a database per tenant. Use when adding tenant or central routes, tenant models and migrations, jobs, streamed responses or spawned tasks that touch tenant data, users and sessions on tenant domains, the cache, or `tenants:*` commands.
+description: Writes multi-tenant code with laravel-rust-tenancy, a database per tenant. Use when adding tenant or central routes, tenant models and migrations, jobs, workflows, streamed responses or spawned tasks that touch tenant data, users and sessions on tenant domains, the cache, or `tenants:*` commands.
 ---
 
 <!-- Written by `tenancy:install` from laravel-rust-tenancy {version}. Edit freely; it's never overwritten. -->
@@ -41,6 +41,7 @@ The scope doesn't follow work that leaves the handler:
 - Streamed bodies (`Streamed`, `JsonStream`, `EventStream`, `Download::stream`): wrap in `tenancy::stream(..)`.
 - Spawned tasks: `tenancy::spawn(..)`, never `tokio::spawn` or `laravel::task::spawn`.
 - Jobs: give tenant jobs a `JobTenant` field and the `TenantAware` job middleware, and carry `TenantRef<M>`, not model fields.
+- Workflows: give tenant workflows a `JobTenant` field, wrap each step's work in `workflows::as_tenant(&self.tenant, &Teams, async { .. })`, start and resume outside `db::transaction`, and build links with `workflows::resume_url` / `workflows::webhook_url`. See https://jonobuilds.github.io/laravel-rust-tenancy/features/workflows
 - Read the tenant with `tenancy::current_key()` or `tenancy::current::<Team>()`, never from the `tenant` context value.
 
 ```rust

@@ -94,6 +94,7 @@ Most of these stop the application booting, so you see them before any request.
 | `UnsupportedTemplate` | 500 | The template connection can't be copied for a tenant. The error says why. |
 | `SqliteDirectory` | 500 | SQLite tenants need `TenancyConfig::sqlite_directory`, and it isn't set, isn't absolute, or isn't a directory. |
 | `CentralDatabaseUnknown` | 500 | On MySQL, the central connection names no database, so the package won't create, migrate or drop a tenant database. Name the database in the central connection's URL. |
+| `WorkflowStoreNotTenantAware` | 500 | The default workflow store isn't a `tenancy` store wrapping the framework's `database` or `memory` store, so every tenant would share one set of wait tokens and unique keys. Refused in both modes. Call `workflows::configure`, as `tenancy:install` writes. See [Workflows](/features/workflows#setting-up-the-store). |
 
 ## Tenant databases and connections {#tenant-databases}
 
@@ -155,6 +156,8 @@ Most of these stop the application booting, so you see them before any request.
 | `OutsideTenantStorage` | 500 | A tenant storage path would leave the tenant's directory: empty, absolute, with an empty, `.` or `..` segment, a backslash or a control character. See [Tenant storage](/features/storage#what-s-refused). |
 | `TenantStorageMismatch` | 500 | A `TenantDisk` was used in another tenant's scope, or outside the scope it was made in. |
 | `TenantFlush` | 500 | A tenant tried to flush a `TenantStore`, which would remove every tenant's entries. Flush from central code. |
+| `WorkflowScopeLost` | 500 | A workflow was started or resumed where the tenant scope was lost but the request's `tenant` log label was still set: inside `db::transaction`, in a task spawned without `tenancy::spawn`, or in a step of a tenant's run not wrapped in `as_tenant`. Refused rather than filed under the central segment. See [Workflows](/features/workflows#starting-and-resuming-inside-a-transaction). |
+| `UnsegmentedResumeFromTenant` | 500 | `workflows::resume_unsegmented` was called inside a tenant scope. Runs from before the tenant-aware store belong to no tenant, so only central code resumes them. See [Workflows](/features/workflows#runs-started-before-the-upgrade). |
 | `ImpersonationRefused` | 403 | An impersonation token was refused: unknown, tampered with, expired, already used, for another tenant, guard or database, consumed on a central domain, or its user isn't the tenant's. The reason is logged, not shown. See [Impersonation](/features/impersonation#what-consume-refuses). |
 | `ImpersonationInTenantScope` | 500 | `Impersonation::create` was called inside a tenant scope. Tokens are created by central code only. It catches mistakes: code that calls `tenancy::central` first isn't refused. See [Impersonation](/features/impersonation#the-tenant-scope-refusal-catches-mistakes-not-deliberate-code). |
 | `InvalidSetting` | 422 | A [tenant setting](/features/settings)'s name or value was refused: an empty or overlong name, a control character, a value longer than 60,000 bytes as JSON, a stored value read as the wrong type, or an application name or mail sender that isn't safe for a header. |

@@ -4,6 +4,7 @@
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.2.0-beta.6 | `=0.2.0` |
 | 0.2.0-beta.5 | `=0.2.0` |
 | 0.2.0-beta.4 | `=0.2.0` |
 | 0.2.0-beta.3 | `=0.2.0` |
@@ -19,6 +20,36 @@
 | 0.1.0-beta.3 | `=0.1.4` |
 | 0.1.0-beta.2 | `=0.1.4` |
 | 0.1.0-beta.1 | `=0.1.4` |
+
+## Upgrading to 0.2.0-beta.6
+
+It still pins `laravel-rust` `=0.2.0`:
+
+```toml
+laravel-rust-tenancy = "0.2.0-beta.6"
+```
+
+**The application refuses to boot until its default workflow store is tenant-aware**, in both modes, whether or not you use workflows (`WorkflowStoreNotTenantAware`). In `src/tenancy.rs`, inside `.with_config(|config, env| { … })`, before the tenancy section is borrowed, add:
+
+```rust
+laravel_rust_tenancy::workflows::configure(config);
+```
+
+That's the whole change for an application without workflows: the store isn't built until a run needs it.
+
+**If you use workflows**, every release before this one let tenants' runs collide and resume each other (see the CHANGELOG's Security section). Before you deploy:
+
+1. **Drain or cancel in-flight runs**, with the old version still running. Runs started before the upgrade belong to no tenant: tenants can't see or resume them, links already sent for them answer `404`, and only `workflows::resume_unsegmented`, from central code, reaches their waits. Each `workflow:cancel` selects at most `--limit` runs (50 by default), so repeat it until `workflow:list` shows none, for each of `pending`, `running` and `waiting`:
+
+   ```bash
+   cargo run -- workflow:cancel --status waiting --limit 500 --force
+   ```
+
+2. **Keep the tenant in each tenant workflow's input** as a `JobTenant`, and wrap each step's work in `workflows::as_tenant`. Without it, steps still run on the central database.
+3. **Build resume and webhook links with `workflows::resume_url` and `workflows::webhook_url`**, and mount `workflows::routes` inside the tenant route group. Links from the framework's helpers resolve as central code and answer `404` for a tenant's run.
+4. **Start and resume outside `db::transaction`.** Inside one, the framework does both after the commit without the tenant scope, and the store refuses them.
+
+If you followed the earlier workaround and put the tenant key in tokens and unique keys, they keep working. See [Workflows](https://jonobuilds.github.io/laravel-rust-tenancy/features/workflows) for the full page.
 
 ## Upgrading to 0.2.0-beta.5
 
@@ -407,6 +438,7 @@ Do this for every new `laravel-rust` version, before releasing a `laravel-rust-t
    - Inline jobs (`dispatch_sync`, the `sync` queue) still run in a fresh context, and job model fields are still reloaded before job middleware.
    - Trusted proxies run before the request's host is read, and `Request::host` keeps its precedence (`X-Forwarded-Host`, then `Host`).
    - Every database-backed framework driver still appears in the boot check (`src/boot_check.rs`): compare it with every config field that names a connection (session, cache stores and locks, queue connections, failed jobs, batches, features, workflow, and anything new). Do the same for every place the framework picks a cache store.
+   - The workflow `Store` trait still has exactly the methods `TenantWorkflowStore` forwards, and the other details in NOTES.md's "Workflows (0.2.0-beta.6)" still hold. `laravel-rust-workflow` is pinned beside `laravel-rust`; the re-pin scripts move both.
    - Anything the framework now accepts that the package allowlists or refuses (0.1.5's new SQLite URL options against `check_template_source`, say).
 4. **Check the hidden APIs** in NOTES.md's table (`Raw::__verbatim`, used by `for_tenant()` and by the finder macro `tenant_finder!` through `resolvers::__byte_ordered`; `UserProvider::__id_column` and `__resolve`; the `laravel::axum` re-export). Update the line numbers on both sides, and copy the table to `docs/reference/version-pairing.md`, which must match it. `the_generated_finder_walks_a_linguistic_column_in_byte_order` in `tests/review4_fixes.rs` and `holds_the_generated_finder_walks_awkward_keys_in_byte_order` in `tests/review4_verify.rs` fail if the finder's byte ordering breaks. `tests/tripwire.rs` fails if the `UserProvider` trait's items change: review `TenantUsers` in `src/auth.rs` before updating its snapshot.
 5. **Re-read the upstream drafts** in UPSTREAM_ISSUE.md, and update each draft's **Version** line. Where the framework now offers what an issue asked for (an exported migrator, a hook for queued mail, wrappable cache stores, middleware around `failed`), plan to adopt it. Check too whether the framework pull requests NOTES.md waits on (`WithoutOverlapping`, laravel/rust-framework#388) have shipped.

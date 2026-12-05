@@ -461,6 +461,13 @@ async fn delete_one(
     }
     #[cfg(not(any(feature = "postgres", feature = "mysql", feature = "sqlite")))]
     let _ = (mode, tenants);
+    // In database-per-tenant mode the deprovision above already did this; in single-database
+    // mode it's the only place.
+    Box::pin(crate::workflows::forget_tenant(
+        key,
+        &format!("the tenant `{key}` was deleted"),
+    ))
+    .await?;
     (deletions.handler)(key.clone()).await?;
     Box::pin(tenancy::central(async move {
         TenantDeletion::query()

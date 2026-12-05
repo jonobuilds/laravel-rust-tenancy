@@ -682,6 +682,7 @@ fn session_app(routes: fn(&mut Router)) -> Application {
             providers.add(TenancyServiceProvider);
         })
         .with_config(|config, _env| {
+            laravel_rust_tenancy::workflows::configure(config);
             let tenancy = config.section_mut::<TenancyConfig>();
             tenancy.mode = Mode::SingleDatabase;
             tenancy.central_domains = vec!["example.test".into()];

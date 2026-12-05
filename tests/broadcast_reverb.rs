@@ -148,6 +148,7 @@ fn app() -> Application {
             providers.add(TenancyServiceProvider);
         })
         .with_config(move |config, _env| {
+            laravel_rust_tenancy::workflows::configure(config);
             let mut reverb = Reverb::new(APP_ID, KEY, SECRET);
             reverb.endpoint = endpoint;
             config.broadcasting.default = "reverb".into();

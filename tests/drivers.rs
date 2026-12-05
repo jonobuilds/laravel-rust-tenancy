@@ -341,6 +341,7 @@ fn sqlite_app_with_template(directory: &Path, options: &str) -> Application {
             providers.add(TenancyServiceProvider);
         })
         .with_config(move |config, _env| {
+            laravel_rust_tenancy::workflows::configure(config);
             config.database.default = support::CENTRAL.into();
             config
                 .database
@@ -414,6 +415,7 @@ fn in_memory_template_app() -> Application {
             providers.add(TenancyServiceProvider);
         })
         .with_config(move |config, _env| {
+            laravel_rust_tenancy::workflows::configure(config);
             config.database.default = support::CENTRAL.into();
             config
                 .database
@@ -456,6 +458,7 @@ fn relative_directory_app() -> Application {
             providers.add(TenancyServiceProvider);
         })
         .with_config(move |config, _env| {
+            laravel_rust_tenancy::workflows::configure(config);
             config.database.default = support::CENTRAL.into();
             config
                 .database
@@ -498,6 +501,7 @@ fn mixed_app() -> Application {
             providers.add(TenancyServiceProvider);
         })
         .with_config(move |config, _env| {
+            laravel_rust_tenancy::workflows::configure(config);
             config.database.default = support::CENTRAL.into();
             config
                 .database

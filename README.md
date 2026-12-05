@@ -25,7 +25,7 @@ It's an unofficial package, in beta, and not affiliated with or endorsed by Lara
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.2.0", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.2.0-beta.5"
+laravel-rust-tenancy = "0.2.0-beta.6"
 ```
 
 Then follow the [Quick start](https://jonobuilds.github.io/laravel-rust-tenancy/guide/quick-start). For MySQL or SQLite, see [Installation](https://jonobuilds.github.io/laravel-rust-tenancy/guide/installation). The [example app](examples/saas) is a complete, runnable application.
@@ -34,6 +34,7 @@ Each release supports exactly one `laravel-rust` version, so upgrade the two tog
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.2.0-beta.6 | 0.2.0 |
 | 0.2.0-beta.5 | 0.2.0 |
 | 0.2.0-beta.4 | 0.2.0 |
 | 0.2.0-beta.3 | 0.2.0 |

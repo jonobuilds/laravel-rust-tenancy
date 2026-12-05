@@ -463,6 +463,7 @@ fn signed_app() -> Application {
             providers.add(TenancyServiceProvider);
         })
         .with_config(|config, _env| {
+            laravel_rust_tenancy::workflows::configure(config);
             config
                 .section_mut::<laravel_rust_tenancy::TenancyConfig>()
                 .mode = Mode::SingleDatabase;
