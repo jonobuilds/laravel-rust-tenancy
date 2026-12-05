@@ -171,12 +171,14 @@ pub enum TenancyError {
     },
 
     /// The default workflow store isn't a `tenancy` store, so every tenant would share one set of
-    /// wait tokens and unique keys, and could find, resume and cancel each other's runs.
+    /// wait tokens and unique keys, and could find, resume and cancel each other's runs. The
+    /// provider wraps the default itself; this means the application's config chose another
+    /// default after it.
     #[error(
         "the default workflow store `{store}` isn't tenant-aware, so tenants would share wait \
-         tokens and unique keys and could resume or cancel each other's runs: make the default a \
-         store with the `tenancy` driver wrapping your `database` store (and `memory` in tests), \
-         as `tenancy:install` writes; see laravel_rust_tenancy::workflows"
+         tokens and unique keys and could resume or cancel each other's runs. Your config set \
+         `config.workflow.default` after the tenancy provider wrapped it: add \
+         `laravel_rust_tenancy::workflows::configure(config);` after that line"
     )]
     WorkflowStoreNotTenantAware {
         /// The default store's name.

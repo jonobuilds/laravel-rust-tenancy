@@ -281,7 +281,6 @@ pub fn database_builder_on(
                 .database
                 .add_connection("tenant_template", connection(url));
             pin_central(config, CENTRAL);
-            laravel_rust_tenancy::workflows::configure(config);
             // The boot check refuses a default cache store that doesn't keep tenants apart.
             config.cache.add_store(
                 "tenant",

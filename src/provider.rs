@@ -38,6 +38,8 @@ pub struct TenancyServiceProvider;
 impl ServiceProvider for TenancyServiceProvider {
     fn config(&self, config: &mut Config, _env: &Env) {
         config.set(TenancyConfig::default());
+        // Workflows: wrap the store `WORKFLOW_STORE` chose, before the application's config runs.
+        crate::workflows::wrap_default(config);
     }
 
     fn register(&self, app: &mut Registrar) {

@@ -6,7 +6,7 @@ All notable changes to `laravel-rust-tenancy` are recorded here. The format foll
 
 ## [0.2.0-beta.6] - 2026-12-05
 
-Still pins `laravel-rust` `=0.2.0`. Makes Laravel Rust workflows tenant-aware: until now every tenant shared one set of wait tokens and unique keys, and one tenant could resume, read or cancel another's runs. **The application refuses to boot until its default workflow store is the package's**, whether or not it uses workflows: add one line (see Breaking and the upgrade guide). If you use workflows, **drain or cancel in-flight runs before you deploy**.
+Still pins `laravel-rust` `=0.2.0`. Makes Laravel Rust workflows tenant-aware: until now every tenant shared one set of wait tokens and unique keys, and one tenant could resume, read or cancel another's runs. The package's provider sets the tenant-aware store up itself, so most applications change nothing. If you use workflows, **drain or cancel in-flight runs before you deploy**, and wrap tenant workflows' steps in `as_tenant` (see the upgrade guide).
 
 ### Security
 
@@ -16,17 +16,14 @@ Still pins `laravel-rust` `=0.2.0`. Makes Laravel Rust workflows tenant-aware: u
   - **Steps ran on the central database.** A worker advanced a run without entering its tenant, so inside a step a plain model query read and wrote the central database while the log label named the tenant. Runs kept running while their tenant was in maintenance, and after it was deprovisioned or deleted.
   - **The fix:** a tenant-aware workflow store, the `tenancy` driver, wrapping the framework's `database` store (`memory` in tests). Tokens and unique keys are kept per tenant, with central runs in their own segment, as the tenant cache store does. Inside a tenant scope, `find`, `cancel`, `retry`, `waiting_for` and listing see only the tenant's runs. A run is held while its tenant is down, and cancelled when its tenant no longer exists; `Tenants::deprovision` and `tenants:delete-due` cancel and delete the tenant's runs. `workflows::routes`, `resume_url` and `webhook_url` serve signed links on the tenant's own host, refused on any other tenant's. The framework has no hook to enter the tenant around a step, so `workflows::as_tenant` wraps each step's work. A start or resume that lost its tenant scope (inside `db::transaction`, where the framework does both after the commit in a task of its own) is refused rather than filed as central. Each finding has a regression test in `tests/workflows.rs` that fails with the fix removed.
   - **What remains:** the framework's `/_workflow/resume` route stays mounted on every host, and the package can't remove it. Requests there run as central code, so they reach only central runs, and a tenant's link built with the framework's helper answers `404`. A step not wrapped in `as_tenant` still runs without its tenant. Both are in Known limits, and UPSTREAM_ISSUE.md asks the framework for an advance hook and a setting to not mount the route.
-  - **Existing applications:** add `workflows::configure(config)`, wrap tenant workflows' steps in `as_tenant`, and switch links to the package's helpers. **Runs already in flight keep their old, unsegmented tokens and unique keys.** Their sleeps and steps continue, but tenants can't see, resume or cancel them, links already sent for them answer `404` on both routes, and a new run with the same unique key starts beside them. Only `workflows::resume_unsegmented`, from central code, reaches their waits. So drain or cancel them with the old version still running, before you deploy. See the [upgrade steps](https://jonobuilds.github.io/laravel-rust-tenancy/features/workflows#upgrading-from-0-2-0-beta-5-or-earlier).
-
-### Breaking
-
-- **The application refuses to boot while its default workflow store isn't tenant-aware**, in both modes, with the new `TenancyError::WorkflowStoreNotTenantAware` (`500`). Add `laravel_rust_tenancy::workflows::configure(config);` to the tenancy configuration. An application without workflows needs nothing else: the store isn't built until a run needs it.
+  - **Existing applications:** the provider installs the store; wrap tenant workflows' steps in `as_tenant`, and switch links to the package's helpers. **Runs already in flight keep their old, unsegmented tokens and unique keys.** Their sleeps and steps continue, but tenants can't see, resume or cancel them, links already sent for them answer `404` on both routes, and a new run with the same unique key starts beside them. Only `workflows::resume_unsegmented`, from central code, reaches their waits. So drain or cancel them with the old version still running, before you deploy. See the [upgrade steps](https://jonobuilds.github.io/laravel-rust-tenancy/features/workflows#upgrading-from-0-2-0-beta-5-or-earlier).
 
 ### Added
 
-- **`workflows`**: `TenantWorkflowStore` (driver `tenancy`, `WorkflowStoreSettings` names the framework store it wraps), `configure`, `as_tenant`, `routes`, `resume_url`, `webhook_url` and `resume_unsegmented`. See [Workflows](https://jonobuilds.github.io/laravel-rust-tenancy/features/workflows).
+- **`TenancyServiceProvider` makes the default workflow store tenant-aware**: before the application's config runs, it wraps the store `WORKFLOW_STORE` chose (`database`, `memory` in tests) in a `tenancy` store named `tenancy`. The application refuses to boot if its own config later sets another default, with the new `TenancyError::WorkflowStoreNotTenantAware` (`500`), whose message gives the line to add: `workflows::configure(config)`.
+- **`workflows`**: `TenantWorkflowStore` (driver `tenancy`, `WorkflowStoreSettings` names the framework store it wraps), `STORE`, `configure`, `as_tenant`, `routes`, `resume_url`, `webhook_url` and `resume_unsegmented`. See [Workflows](https://jonobuilds.github.io/laravel-rust-tenancy/features/workflows).
 - **`TenancyError::WorkflowScopeLost`** and **`TenancyError::UnsegmentedResumeFromTenant`** (both `500`).
-- **`tenancy:install` writes `workflows::configure(config)`**, and its agent skill says how to write a tenant workflow.
+- **`tenancy:install`'s agent skill** says how to write a tenant workflow.
 
 ### Changed
 

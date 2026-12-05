@@ -94,7 +94,6 @@ fn single_app() -> Application {
             providers.add(TenancyServiceProvider);
         })
         .with_config(|config, _env| {
-            laravel_rust_tenancy::workflows::configure(config);
             reverb(config);
             let tenancy = config.section_mut::<TenancyConfig>();
             tenancy.mode = Mode::SingleDatabase;

@@ -14,26 +14,27 @@ One thing the store can't do: the framework advances a run on a queue worker wit
 
 ## Setting up the store
 
-`tenancy:install` writes this into `src/tenancy.rs`. In an application installed earlier, add it to the tenancy configuration:
+There's nothing to add. `TenancyServiceProvider` makes the default workflow store tenant-aware before your own config runs: it adds a store named `tenancy`, using the package's `tenancy` driver, wrapping the store `WORKFLOW_STORE` chose, and makes it the default. That's the framework's `database` store, or its `memory` store under `APP_ENV=testing`. The `database` store still needs its tables (the framework's `workflow::tables!()` migration) and, in database-per-tenant mode, its central connection (`DB_WORKFLOW_CONNECTION`, see [Pinning central drivers](/database/pinning-central-drivers)).
+
+If your own config sets `config.workflow.default`, call `configure` after that line, so the new default is wrapped too:
 
 ```rust
-// src/tenancy.rs, inside .with_config(|config, env| { … })
+// src/tenancy.rs or src/config.rs, inside .with_config(|config, env| { … })
+config.workflow.default = "database".into();
 laravel_rust_tenancy::workflows::configure(config);
 ```
 
-It adds a workflow store named `tenant`, using the package's `tenancy` driver, and makes it the default. The store wraps the framework's `database` store, or its `memory` store when `APP_ENV=testing`. The `database` store still needs its tables (the framework's `workflow::tables!()` migration) and, in database-per-tenant mode, its central connection (`DB_WORKFLOW_CONNECTION`, see [Pinning central drivers](/database/pinning-central-drivers)).
-
-The application refuses to boot with any other default workflow store, in both modes, with `WorkflowStoreNotTenantAware`. To wrap another framework store, configure the `tenancy` store yourself:
+The application refuses to boot with any other default workflow store, in both modes, with `WorkflowStoreNotTenantAware`, whose message names that line. To wrap a framework store of your choosing, configure the `tenancy` store yourself:
 
 ```rust
 use laravel::config::workflow::StoreConfig;
 use laravel_rust_tenancy::workflows::{self, WorkflowStoreSettings};
 
 config.workflow.add_store(
-    "tenant",
+    "tenancy",
     StoreConfig::custom(workflows::DRIVER).settings(WorkflowStoreSettings::wrapping("database")),
 );
-config.workflow.default = "tenant".into();
+config.workflow.default = "tenancy".into();
 ```
 
 It wraps only a `database` store whose connection isn't the tenant template, or a `memory` store.
@@ -161,7 +162,7 @@ The same refusal catches a start or resume from a task spawned without `tenancy:
 
 ## Upgrading from 0.2.0-beta.5 or earlier
 
-Add `workflows::configure(config)` as [above](#setting-up-the-store); the application won't boot without it. Then rewrite each tenant workflow as [this page shows](#writing-a-tenant-workflow), and mount `workflows::routes` in the tenant group if you send resume or webhook links.
+The store is set up for you; add `workflows::configure(config)` only if your config sets `config.workflow.default` (see [above](#setting-up-the-store)). Rewrite each tenant workflow as [this page shows](#writing-a-tenant-workflow), and mount `workflows::routes` in the tenant group if you send resume or webhook links.
 
 If you followed the workaround from earlier releases, putting the tenant key in tokens and unique keys still works, since the store adds its own segment in front. You can drop the key from them.
 

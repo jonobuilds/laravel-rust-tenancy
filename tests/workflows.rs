@@ -32,9 +32,7 @@ use laravel_rust_tenancy::middleware::InitializeTenancy;
 use laravel_rust_tenancy::models::TenantModel;
 use laravel_rust_tenancy::resolvers::{FindWith, HeaderResolver, find_with};
 use laravel_rust_tenancy::workflows::{self as tenant_workflows, WorkflowStoreSettings, as_tenant};
-use laravel_rust_tenancy::{
-    Mode, TenancyConfig, TenancyError, TenantKey, Tenants, tenancy, tenant_model,
-};
+use laravel_rust_tenancy::{Mode, TenancyError, TenantKey, Tenants, tenancy, tenant_model};
 use support::{
     PREFIX, Team, database_builder_on, database_url, process_key, url_or_unreachable, with_keys,
 };
@@ -114,16 +112,11 @@ fn wf_app_in(test: &'static str, mode: Mode) -> Application {
             }
             config.queue.batches.connection = Some(QUEUE_DB.into());
 
-            // The tenancy store, wrapping the framework's `database` store on the queue database.
+            // The framework's `database` store, on the queue database. The provider has already made
+            // the default a `tenancy` store wrapping it: the application adds no workflow line.
             if let Some(StoreConfig::Database(store)) = config.workflow.stores.get_mut("database") {
                 store.connection = Some(QUEUE_DB.into());
             }
-            config.workflow.add_store(
-                "tenant",
-                StoreConfig::custom(tenant_workflows::DRIVER)
-                    .settings(WorkflowStoreSettings::wrapping("database")),
-            );
-            config.workflow.default = "tenant".into();
         })
         .with_migrations(deletion::migrations())
         .with_services(|app| {
@@ -1112,6 +1105,13 @@ async fn the_application_refuses_to_boot_with_a_store_that_isnt_tenant_aware() {
         ),
         "{error}"
     );
+    // The error names the one line to add.
+    assert!(
+        error
+            .to_string()
+            .contains("add `laravel_rust_tenancy::workflows::configure(config);` after that line"),
+        "{error}"
+    );
 }
 
 fn single_untenanted_app() -> Application {
@@ -1136,10 +1136,64 @@ async fn single_database_mode_refuses_a_store_that_isnt_tenant_aware_too() {
     );
 }
 
-#[test]
-fn the_installer_default_is_tenant_aware() {
-    let mut config = laravel::config::Config::default();
-    config.set(TenancyConfig::default());
-    tenant_workflows::configure(&mut config);
-    assert_eq!(config.workflow.default, "tenant");
+/// An application with no workflow config of its own: the provider wraps the store
+/// `WORKFLOW_STORE` chose.
+fn plain_app(store: &'static str, mode: Mode) -> Application {
+    support::database_builder(&support::unreachable_url(), move |config| {
+        config.mode = mode;
+    })
+    .with_env("WORKFLOW_STORE", store)
+    .create()
+}
+
+fn wrapped_store(app: &Application) -> (String, String) {
+    let config = app.config();
+    let default = config.workflow.default.clone();
+    let Some(StoreConfig::Custom(custom)) = config.workflow.stores.get(&default) else {
+        panic!("the default `{default}` isn't a custom store");
+    };
+    let wraps = laravel::config::DriverSettings::downcast::<WorkflowStoreSettings>(
+        custom.settings.as_ref(),
+        format_args!("workflow store `{default}`"),
+    )
+    .unwrap()
+    .wraps
+    .clone();
+    (default, wraps)
+}
+
+#[laravel::test]
+async fn the_provider_makes_the_default_store_tenant_aware_with_no_line_in_the_app() {
+    for (store, mode) in [
+        ("database", Mode::Database),
+        ("memory", Mode::Database),
+        ("database", Mode::SingleDatabase),
+    ] {
+        let app = plain_app(store, mode);
+        app.boot().await.unwrap();
+        assert_eq!(
+            wrapped_store(&app),
+            (tenant_workflows::STORE.to_owned(), store.to_owned()),
+            "{store} in {mode:?}"
+        );
+    }
+}
+
+fn reconfigured_app() -> Application {
+    support::database_builder(&support::unreachable_url(), |_| {})
+        .with_config(|config, _env| {
+            config.workflow.default = "memory".into();
+            tenant_workflows::configure(config);
+        })
+        .create()
+}
+
+#[laravel::test]
+async fn configure_after_changing_the_default_wraps_the_new_default() {
+    let app = reconfigured_app();
+    app.boot().await.unwrap();
+    assert_eq!(
+        wrapped_store(&app),
+        (tenant_workflows::STORE.to_owned(), "memory".to_owned())
+    );
 }

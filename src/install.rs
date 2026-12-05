@@ -596,10 +596,7 @@ pub fn configure(app: ApplicationBuilder) -> ApplicationBuilder {{
     };
     let _ = write!(
         out,
-        r#"        // Workflows keep each tenant's runs, wait tokens and unique keys apart, wrapping the
-        // framework's `database` store (`memory` in tests).
-        laravel_rust_tenancy::workflows::configure(config);
-        {base_path}let tenancy = config.section_mut::<TenancyConfig>();
+        r#"        {base_path}let tenancy = config.section_mut::<TenancyConfig>();
         tenancy.mode = {mode};
         tenancy.central_connection = Some(central);
         // Hosts that serve the central application, comma-separated.

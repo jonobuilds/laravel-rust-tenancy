@@ -94,7 +94,7 @@ Most of these stop the application booting, so you see them before any request.
 | `UnsupportedTemplate` | 500 | The template connection can't be copied for a tenant. The error says why. |
 | `SqliteDirectory` | 500 | SQLite tenants need `TenancyConfig::sqlite_directory`, and it isn't set, isn't absolute, or isn't a directory. |
 | `CentralDatabaseUnknown` | 500 | On MySQL, the central connection names no database, so the package won't create, migrate or drop a tenant database. Name the database in the central connection's URL. |
-| `WorkflowStoreNotTenantAware` | 500 | The default workflow store isn't a `tenancy` store wrapping the framework's `database` or `memory` store, so every tenant would share one set of wait tokens and unique keys. Refused in both modes. Call `workflows::configure`, as `tenancy:install` writes. See [Workflows](/features/workflows#setting-up-the-store). |
+| `WorkflowStoreNotTenantAware` | 500 | The default workflow store isn't a `tenancy` store wrapping the framework's `database` or `memory` store, so every tenant would share one set of wait tokens and unique keys. Refused in both modes. The provider wraps the default itself, so this means the application's config set `config.workflow.default` afterwards: add `laravel_rust_tenancy::workflows::configure(config);` after that line, as the message says. See [Workflows](/features/workflows#setting-up-the-store). |
 
 ## Tenant databases and connections {#tenant-databases}
 

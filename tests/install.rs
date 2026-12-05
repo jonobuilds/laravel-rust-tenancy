@@ -107,7 +107,6 @@ async fn install_writes_the_module_and_the_migration_once(app: Application) {
         ".unwrap_or_else(|| \"tenant_\".into());",
         ".unwrap_or_else(|| \"localhost\".into())",
         "config.cache.default = \"tenant\".into();",
-        "laravel_rust_tenancy::workflows::configure(config);",
         // Persistent and per tenant; in-memory for tests only.
         "laravel_rust_tenancy::cache::DATABASE_DRIVER",
         "if config.app.env == Environment::Testing {",
@@ -220,7 +219,6 @@ async fn install_takes_names_and_refuses_bad_ones(app: Application) {
         "pub StoreFronts, StoreFront, handle\n",
         "tenancy.mode = Mode::SingleDatabase;",
         ".unwrap_or_else(|| \"shop.test,admin.shop.test\".into())",
-        "laravel_rust_tenancy::workflows::configure(config);",
     ] {
         assert!(
             module.contains(expected),

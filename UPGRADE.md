@@ -29,13 +29,11 @@ It still pins `laravel-rust` `=0.2.0`:
 laravel-rust-tenancy = "0.2.0-beta.6"
 ```
 
-**The application refuses to boot until its default workflow store is tenant-aware**, in both modes, whether or not you use workflows (`WorkflowStoreNotTenantAware`). In `src/tenancy.rs`, inside `.with_config(|config, env| { … })`, before the tenancy section is borrowed, add:
+**Nothing to add for the workflow store.** `TenancyServiceProvider` now makes the default workflow store tenant-aware before your config runs. If your own config sets `config.workflow.default`, the application refuses to boot (`WorkflowStoreNotTenantAware`) until you add this after that line, as the error says:
 
 ```rust
 laravel_rust_tenancy::workflows::configure(config);
 ```
-
-That's the whole change for an application without workflows: the store isn't built until a run needs it.
 
 **If you use workflows**, every release before this one let tenants' runs collide and resume each other (see the CHANGELOG's Security section). Before you deploy:
 

@@ -248,7 +248,8 @@ The tenant-aware workflow store (`src/workflows.rs`) relies on these framework d
 - **`Advance` restores only context values**, has no hook around a run's advance, and is the framework's own job, so the package can't add job middleware to it. Hence `as_tenant`. UPSTREAM_ISSUE.md asks for a hook.
 - **Root `db::transaction` commits run after-commit callbacks in a `tokio::spawn` task** (`laravel-rust-database` `transaction.rs:399-430`), so a start or resume inside a transaction loses the task-local scope. The store refuses it (`WorkflowScopeLost`), decided from the context's `tenant` label.
 - **`/_workflow/resume` is mounted on every host with no middleware** (`laravel-rust` `foundation/mod.rs:1190`), and nothing turns it off. It resolves as central code. UPSTREAM_ISSUE.md asks for a setting.
-- **`Drivers::extend` replaces a driver registered under the same name**, and the testing environment sets `WORKFLOW_STORE=memory` (`laravel-rust` `foundation/mod.rs:442`), which is why `workflows::configure` picks the wrapped store from `APP_ENV`.
+- **Providers' `config` hooks run after `Config::from_env` and before the application's `with_config` closures** (`laravel-rust` `foundation/mod.rs:1012-1024`, `read_config`). `TenancyServiceProvider::config` wraps the default workflow store there, so it wraps what `WORKFLOW_STORE` chose (`memory` under `for_testing`, `foundation/mod.rs:442`) and the application needs no line; an application whose config later changes the default gets `WorkflowStoreNotTenantAware` naming `workflows::configure`. The workflow `Manager` is built from the final config, after every closure (`foundation/mod.rs:1259`).
+- **`Drivers::extend` replaces a driver registered under the same name.**
 - **`Filter` can't be built outside the crate** (it's `non_exhaustive`), so `list` changes the filter it's given rather than building one.
 
 ## When `WithoutOverlapping` lands (laravel/rust-framework#388)

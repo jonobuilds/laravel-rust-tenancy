@@ -27,26 +27,27 @@
 //!   whose tenant no longer exists** is cancelled. Both need the application's [`Tenants`]
 //!   registered as a service, as `tenancy:install` does.
 //!
-//! Configure it as the default store, wrapping `database` and `memory` in tests (`tenancy:install`
-//! writes this):
+//! [`TenancyServiceProvider`](crate::TenancyServiceProvider) sets it up: before the application's
+//! config runs, it adds a `tenancy` store named [`STORE`] wrapping the default that
+//! `WORKFLOW_STORE` chose (`database`, or `memory` under `APP_ENV=testing`), and makes it the
+//! default. An application that sets `config.workflow.default` in its own config calls
+//! [`configure`] after that line. To wrap a store of your choosing, add the store yourself:
 //!
 //! ```no_run
-//! use laravel::config::app::Environment;
 //! use laravel::config::workflow::StoreConfig;
 //! use laravel_rust_tenancy::workflows::{self, WorkflowStoreSettings};
 //!
 //! # fn configure(config: &mut laravel::config::Config) {
-//! let wraps = if config.app.env == Environment::Testing { "memory" } else { "database" };
 //! config.workflow.add_store(
-//!     "tenant",
-//!     StoreConfig::custom(workflows::DRIVER).settings(WorkflowStoreSettings::wrapping(wraps)),
+//!     "tenancy",
+//!     StoreConfig::custom(workflows::DRIVER).settings(WorkflowStoreSettings::wrapping("database")),
 //! );
-//! config.workflow.default = "tenant".into();
+//! config.workflow.default = "tenancy".into();
 //! # }
 //! ```
 //!
 //! The application doesn't boot with any other default workflow store
-//! ([`TenancyError::WorkflowStoreNotTenantAware`]).
+//! ([`TenancyError::WorkflowStoreNotTenantAware`]); the error names the line to add.
 //!
 //! # Steps run as the tenant: [`as_tenant`]
 //!
@@ -186,26 +187,59 @@ impl WorkflowStoreSettings {
     }
 }
 
-/// Make the default workflow store a `tenancy` store named `tenant`, wrapping the framework's
-/// `memory` store in tests and its `database` store otherwise, as `tenancy:install` configures
-/// it. Call it from the application's config, after the framework's own workflow settings:
+/// The name of the workflow store that [`TenancyServiceProvider`](crate::TenancyServiceProvider)
+/// and [`configure`] add.
+pub const STORE: &str = "tenancy";
+
+/// Make the default workflow store tenant-aware: a `tenancy` store named [`STORE`] wrapping the
+/// default the application chose (the framework's `database` store, or `memory` under
+/// `APP_ENV=testing`).
+///
+/// [`TenancyServiceProvider`](crate::TenancyServiceProvider) already does this, before the
+/// application's own config runs, so most applications never call it. Call it at the end of your
+/// config if the config changes `config.workflow.default` itself:
 ///
 /// ```no_run
 /// # fn configure(config: &mut laravel::config::Config) {
+/// config.workflow.default = "database".into();
 /// laravel_rust_tenancy::workflows::configure(config);
 /// # }
 /// ```
+///
+/// A default that is already a `tenancy` store is left alone. Any other default that isn't a
+/// framework `database` or `memory` store is replaced by one wrapping `database` (`memory` in
+/// tests).
 pub fn configure(config: &mut laravel::config::Config) {
+    if untenanted_default_store(config).is_none() || wrap_default(config) {
+        return;
+    }
     let wraps = if config.app.env == laravel::config::app::Environment::Testing {
         "memory"
     } else {
         "database"
     };
+    add_store(config, wraps);
+}
+
+/// Wrap the default workflow store when it's a framework `database` or `memory` store, as the
+/// provider does before the application's config runs. `false` when it's anything else.
+pub(crate) fn wrap_default(config: &mut laravel::config::Config) -> bool {
+    let name = config.workflow.default.clone();
+    match config.workflow.stores.get(&name) {
+        Some(StoreConfig::Database(_) | StoreConfig::Memory) => {
+            add_store(config, &name);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn add_store(config: &mut laravel::config::Config, wraps: &str) {
     config.workflow.add_store(
-        "tenant",
+        STORE,
         StoreConfig::custom(DRIVER).settings(WorkflowStoreSettings::wrapping(wraps)),
     );
-    config.workflow.default = "tenant".into();
+    config.workflow.default = STORE.into();
 }
 
 // ---------------------------------------------------------------------------------------------
