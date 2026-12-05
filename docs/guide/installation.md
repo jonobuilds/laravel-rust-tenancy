@@ -182,3 +182,5 @@ Next: the [Quick start](./quick-start).
 `tenancy:install` is tested on PostgreSQL, MySQL and SQLite, in both modes and with `--users`, by building a new application from what it writes, migrating it, and provisioning a tenant. The script is [`scripts/install-check.sh`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/scripts/install-check.sh), which CI runs on PostgreSQL and SQLite. Its `starter` mode does the same from Laravel's default Rust starter kit, on PostgreSQL, and serves a central and a tenant route.
 
 The configuration it writes also pins job batches to the central connection (`config.queue.batches.connection`), the one driver with no environment variable. The cache store it sets as the default is named `tenant`. If a write fails part-way, it removes the file it had already written, so a second run starts clean.
+
+<!-- Throwaway: CI docs-only check. -->
