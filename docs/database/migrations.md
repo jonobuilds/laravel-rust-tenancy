@@ -79,6 +79,8 @@ When you add a tenant migration, deploy it and run `tenants:migrate`. It runs pe
 
 Two runs against one tenant take turns on a per-tenant lock, so a deploy and a stray second run can't migrate one database at once.
 
+With many tenants, run the migrations as a rollout instead: `tenants:migrate --rolling` migrates a canary tenant first, then the rest in batches on your queue workers, and you can pause, resume, cancel and retry it. See [Rolling migrations](/database/rolling-migrations).
+
 ::: warning MySQL can't roll back schema changes.
 A tenant migration that fails part-way on MySQL is reported as partially applied, and must be repaired by hand before a run can pass it. See [MySQL](/database/mysql#migrations-mysql-can-t-roll-back-schema-changes).
 :::

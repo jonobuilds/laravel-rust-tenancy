@@ -1162,6 +1162,66 @@ pub(crate) async fn forget_tenant(key: &TenantKey, reason: &str) -> laravel::Res
     .await
 }
 
+/// The newest central runs of the workflow named `workflow`, newest first, at most `limit`, as
+/// [`RunRecord`]s read through the default store. The framework has no public way to list runs,
+/// so the IDs come from the wrapped store's runs table, or from the runs this process started in
+/// a `memory` store. Runs of any other segment are left out. Call it as central code.
+pub(crate) async fn latest_central_runs(
+    workflow: &str,
+    limit: usize,
+) -> laravel::Result<Vec<RunRecord>> {
+    let config = laravel::config();
+    let name = config.workflow.default.clone();
+    if let Some(name) = untenanted_default_store(&config) {
+        return Err(TenancyError::WorkflowStoreNotTenantAware { store: name }.into_error());
+    }
+    let settings = StoreDefinitionSettings::of(&config, &name).unwrap_or_default();
+    let kept = wrapped(&config, &name, &settings.wraps)?;
+    let context = laravel::context::Context::current()
+        .ok_or_else(|| laravel::Error::msg("listing workflow runs needs an application context"))?;
+    let store = laravel_workflow::workflow::Manager::of(context.services()).store()?;
+    // A few more than asked, for runs of other segments under the same name.
+    let wanted = limit.saturating_mul(4).max(8);
+    let ids: Vec<RunId> = match kept {
+        Kept::Memory => MEMORY_RUNS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .rev()
+            .filter(|(owner, _)| owner == "central")
+            .map(|(_, id)| *id)
+            .collect(),
+        Kept::Database(kept) => {
+            let connection = match &kept.connection {
+                Some(name) => laravel::db::connection(name)?,
+                None => laravel::db::default_connection()?,
+            };
+            let ids: Vec<String> = connection
+                .table(kept.runs_table.as_str())
+                .filter(col("workflow").eq(workflow))
+                .order_by(col("id").desc())
+                .limit(wanted as u64)
+                .use_write_connection()
+                .pluck("id")
+                .await?;
+            ids.iter().filter_map(|id| id.parse().ok()).collect()
+        }
+    };
+    let mut runs = Vec::new();
+    for id in ids {
+        if runs.len() == limit {
+            break;
+        }
+        if let Some(run) = store.find(id).await?
+            && run.workflow == workflow
+            && Segment::of_run(&run) == Segment::Central
+        {
+            runs.push(run);
+        }
+    }
+    Ok(runs)
+}
+
 async fn purge(
     store: &laravel::config::workflow::DatabaseStore,
     segment: &str,

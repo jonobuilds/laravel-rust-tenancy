@@ -86,6 +86,7 @@ mod provider;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
 pub mod provisioning;
 pub mod resolvers;
+pub mod rolling;
 pub mod seeders;
 pub mod servers;
 pub mod settings;

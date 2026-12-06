@@ -56,6 +56,7 @@ export default defineConfig({
           { text: 'Running code as a tenant', link: '/features/running-commands' },
           { text: 'Tenant tables', link: '/database/tenant-tables' },
           { text: 'Migrations', link: '/database/migrations' },
+          { text: 'Rolling migrations', link: '/database/rolling-migrations' },
           { text: 'Seeding', link: '/database/seeding-and-fresh' },
           { text: 'Testing', link: '/features/testing' },
         ],

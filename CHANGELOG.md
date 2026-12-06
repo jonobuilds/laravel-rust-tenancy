@@ -4,6 +4,10 @@ All notable changes to `laravel-rust-tenancy` are recorded here. The format foll
 
 ## [Unreleased]
 
+### Added
+
+- **Rolling tenant migrations: `tenants:migrate --rolling`.** Runs tenant migrations as one durable workflow run, worked by the queue workers: a canary batch first (one tenant by default, `--canary=COUNT`, or `--canary-tenant=KEY` repeated), stopping before anyone else if any canary fails, then the rest in batches (`--batch=COUNT`, default 10, with `--batch-pause=SECONDS` between them). Each tenant migrates exactly as plain `tenants:migrate` migrates it, as its own recorded step: a failed tenant is recorded with its error and skipped, and a crashed or redeployed worker leaves the run to carry on from the first tenant that hadn't finished. `--pause`, `--resume` and `--cancel` take effect before the next batch; `--status` (and `--status --json`) shows done, failed and remaining tenants and each failure's error; `--retry-failed` reruns only the latest rollout's failed tenants. Only one rollout runs at a time. It's central code, through the tenant-aware workflow store, and needs the workflow and queue tables and a queue worker. Plain `tenants:migrate` is unchanged. Tests on PostgreSQL, MySQL and SQLite in `tests/rolling_migrate.rs`. See [Rolling migrations](https://jonobuilds.github.io/laravel-rust-tenancy/database/rolling-migrations).
+
 ## [0.2.0-beta.6] - 2026-12-05
 
 Still pins `laravel-rust` `=0.2.0`. Makes Laravel Rust workflows tenant-aware: until now every tenant shared one set of wait tokens and unique keys, and one tenant could resume, read or cancel another's runs. The package's provider sets the tenant-aware store up itself. If you use workflows, **drain or cancel in-flight runs before you deploy**, wrap tenant workflows' steps in `as_tenant`, and wrap central workflow code in `tenancy::central` (see the upgrade guide). Reviewed independently before release (the ninth security review); its fixes are in this release.

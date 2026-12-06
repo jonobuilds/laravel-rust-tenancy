@@ -10,6 +10,8 @@
 //! | `tenants:list [--json]` | Each tenant's key, connection, database and whether the database exists |
 //! | `tenants:usage [--disk=NAME]... [--json]` | Each tenant's database size and its files on the disks named |
 //! | `tenants:migrate [--tenant=KEY]` | Run the [`TenantMigrations`] service's pending migrations |
+//! | `tenants:migrate --rolling [--canary=COUNT \| --canary-tenant=KEY...] [--batch=COUNT] [--batch-pause=SECONDS]` | Start a [rolling migration](crate::rolling): a canary batch, then the rest in batches, as a durable workflow run |
+//! | `tenants:migrate --status [--json] \| --pause \| --resume \| --cancel \| --retry-failed` | Follow, pause, resume or cancel the rolling migration, or retry its failed tenants |
 //! | `tenants:migrate:status [--tenant=KEY]` | Each tenant migration's batch, or `Pending` |
 //! | `tenants:mark-ready [--tenant=KEY]` | Mark fully migrated databases ready (for upgrades from beta.1 and beta.2) |
 //! | `tenants:record-identity --tenant=KEY \| --all [--dry-run]` | Store existing databases' identities on tenant rows (for upgrades to beta.4); `--dry-run` prints what it would do |
@@ -125,7 +127,7 @@ impl Summary {
 
 /// Run `tenant`'s pending migrations through the provisioning code path, which marks it ready
 /// when they finish, and describe what ran.
-async fn migrate(tenant: &TenantEntry, tenants: &Tenants) -> laravel::Result<String> {
+pub(crate) async fn migrate(tenant: &TenantEntry, tenants: &Tenants) -> laravel::Result<String> {
     let report = crate::provisioning::provision(
         tenant,
         crate::provisioning::Steps {
@@ -157,7 +159,7 @@ fn database_name(key: &TenantKey) -> laravel::Result<String> {
     with_config(|config| crate::driver::database_name(config, key))?
 }
 
-async fn tenant_migrations() -> laravel::Result<Arc<TenantMigrations>> {
+pub(crate) async fn tenant_migrations() -> laravel::Result<Arc<TenantMigrations>> {
     Ok(laravel::resolve::<TenantMigrations>().await?.into())
 }
 
@@ -441,11 +443,22 @@ fn human_bytes(bytes: u64) -> String {
 pub struct MigrateTenants {
     #[command(flatten)]
     selection: Selection,
+    #[command(flatten)]
+    rolling: crate::rolling::RollingOptions,
 }
 
 #[command]
 impl MigrateTenants {
     async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
+        if self.rolling.any() {
+            return Box::pin(self.rolling.handle(
+                self.selection.tenant.as_deref(),
+                self.selection.chunk,
+                &tenants,
+                console,
+            ))
+            .await;
+        }
         require_database_mode("tenants:migrate")?;
         // Fail early, before touching any tenant, when there's nothing to run.
         tenant_migrations().await?;
