@@ -23,9 +23,12 @@ use laravel::config::workflow::StoreConfig;
 use laravel::db::AnyTransaction;
 use laravel::testing::MakesConsoleRequests;
 use laravel::time::ToSpan as _;
+use laravel::workflow::RunId;
+use laravel::workflow::store::NewRun;
 use laravel_rust_tenancy::migrations::TenantMigrations;
 use laravel_rust_tenancy::resolvers::find_with;
-use laravel_rust_tenancy::{TenantKey, Tenants, tenancy, tenant_migration};
+use laravel_rust_tenancy::{TenancyError, TenantKey, Tenants, tenancy, tenant_migration};
+use laravel_workflow::context::Internals as _;
 use serde_json::Value;
 use support::{
     PREFIX, Team, database_builder_on, database_url, process_key, url_or_unreachable, with_keys,
@@ -769,6 +772,300 @@ async fn a_retry_skips_a_tenant_whose_migration_is_partially_applied(app: Applic
         for team in &teams {
             assert_eq!(recorded(team).await.len(), 1, "{}", team.0);
         }
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Finding the rollout among other runs (check of 0.2.0-beta.7, findings 1 and 2).
+
+const WORKFLOW: &str = "tenancy.migrate.rolling";
+
+/// The application's (tenant-aware) workflow store.
+fn store() -> Arc<dyn laravel_workflow::workflow::ErasedStore> {
+    let context = laravel::context::Context::current().expect("a context");
+    laravel_workflow::workflow::Manager::of(context.services())
+        .store()
+        .unwrap()
+}
+
+/// A new run of `workflow`, with `context` and `attributes`, created through the store as is.
+fn new_run(workflow: &str, context: &str, attributes: &[(&str, &str)]) -> NewRun {
+    let mut run = NewRun::__starting(
+        RunId::generate(),
+        workflow.to_owned(),
+        "{}".to_owned(),
+        context.to_owned(),
+        ("database".to_owned(), "default".to_owned()),
+        laravel_workflow::workflow::now(),
+    );
+    for (name, value) in attributes {
+        run.attributes
+            .insert((*name).to_owned(), (*value).to_owned());
+    }
+    run
+}
+
+/// Attributes that make a run look like a finished rollout.
+const LOOKALIKE: &[(&str, &str)] = &[
+    ("rollout.kind", "rollout"),
+    ("rollout.tenants", "99"),
+    ("rollout.state", "completed"),
+];
+
+/// A context that says `central` wherever a reader might look, and in the text a query might
+/// search for.
+const CENTRAL_CONTEXT: &str =
+    r#"{"hidden":{"tenancy.segment":"central"},"logged":{"tenancy.segment":"central"}}"#;
+
+fn quoted(column: &str) -> String {
+    match support::driver() {
+        support::TestDriver::MySql => format!("`{column}`"),
+        _ => format!("\"{column}\""),
+    }
+}
+
+async fn on_queue_db(sql: &str) {
+    laravel::db::connection(QUEUE_DB)
+        .unwrap()
+        .query(support::q(sql))
+        .statement()
+        .await
+        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+}
+
+/// A run as releases before 0.2.0-beta.6 left it, or as one whose context was purged: written
+/// straight to the runs table as a copy of `copy_of`'s row, newer, with `context`, `status`,
+/// `attributes` and a failed step for `failed`.
+async fn old_row(
+    copy_of: &str,
+    context: &str,
+    status: &str,
+    attributes: &[(&str, &str)],
+    failed: &str,
+) -> String {
+    let id = RunId::generate().to_string();
+    let (connection, queue) = (quoted("connection"), quoted("queue"));
+    on_queue_db(&format!(
+        "INSERT INTO workflow_runs (id, workflow, input, context, {connection}, {queue}, status, \
+         created_at, finished_at, wake_at, purge_data) \
+         SELECT '{id}', workflow, input, '{context}', {connection}, {queue}, '{status}', \
+         created_at, finished_at, NULL, purge_data FROM workflow_runs WHERE id = '{copy_of}'"
+    ))
+    .await;
+    for (name, value) in attributes {
+        on_queue_db(&format!(
+            "INSERT INTO workflow_attributes (run_id, name, value) VALUES ('{id}', '{name}', '{value}')"
+        ))
+        .await;
+    }
+    on_queue_db(&format!(
+        "INSERT INTO workflow_steps (run_id, kind, name, status, tries, error, started_at, finished_at) \
+         SELECT '{id}', 'step', 'migrate {failed}', 'failed', 1, 'an old failure', started_at, \
+         finished_at FROM workflow_steps WHERE run_id = '{copy_of}' AND kind = 'step' LIMIT 1"
+    ))
+    .await;
+    id
+}
+
+/// Start a rollout of `teams` in which the second fails, and work it to the end: its run ID.
+async fn rollout_with_a_failure(app: &Application, teams: &[Team]) -> String {
+    set(&FAILING, &teams[1].0, true);
+    app.command("tenants:migrate --rolling --canary=0 --batch=2")
+        .await
+        .assert_successful();
+    let progress = work_until_finished(app).await;
+    assert_eq!(count(&progress, "failed"), 1, "{progress}");
+    set(&FAILING, &teams[1].0, false);
+    repair_on_mysql(&teams[1]).await;
+    progress["run"].as_str().unwrap().to_owned()
+}
+
+const HIDDEN: &str = "hidden";
+const HIDDEN_TENANTS: &[&str] = &["a", "b"];
+
+fn hidden_app() -> Application {
+    rolling_app(HIDDEN, HIDDEN_TENANTS)
+}
+
+/// More newer runs than any lookup window: a tenant's runs of the same name that say `central`
+/// everywhere they can (the store overwrites their hidden segment), and central runs of
+/// workflows whose names differ only in case or a trailing space, which MySQL's `=` matches.
+#[laravel::test(app = hidden_app)]
+async fn no_number_of_other_runs_hides_the_rollout(app: Application) {
+    let Some(url) = database_url("no_number_of_other_runs_hides_the_rollout") else {
+        return;
+    };
+    with_rollout(&url, HIDDEN, HIDDEN_TENANTS, |teams| async move {
+        let rollout = rollout_with_a_failure(&app, &teams).await;
+        // Past a page of 100 that the query matches and the store's reading rejects.
+        for _ in 0..105 {
+            let run = new_run(WORKFLOW, CENTRAL_CONTEXT, LOOKALIKE);
+            tenancy::run(&teams[0], async { store().create(run).await })
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        for name in [
+            "TENANCY.MIGRATE.ROLLING",
+            "Tenancy.Migrate.Rolling",
+            "tenancy.migrate.rolling ",
+        ] {
+            for _ in 0..4 {
+                let run = new_run(name, "{}", LOOKALIKE);
+                tenancy::central(async { store().create(run).await })
+                    .await
+                    .unwrap();
+            }
+        }
+        let shown = status(&app).await;
+        assert_eq!(shown["run"], rollout.as_str(), "{shown}");
+        assert_eq!(shown["tenants"], 2, "{shown}");
+        app.command("tenants:migrate --retry-failed")
+            .await
+            .assert_successful()
+            .assert_error_output_contains("Started retrying 1 failed tenants");
+        let retry = work_until_finished(&app).await;
+        assert_eq!(retry["retry_of"], rollout.as_str(), "{retry}");
+        assert_eq!(count(&retry, "done"), 1, "{retry}");
+    })
+    .await;
+}
+
+const OLD: &str = "old";
+const OLD_TENANTS: &[&str] = &["a", "b"];
+
+fn old_app() -> Application {
+    rolling_app(OLD, OLD_TENANTS)
+}
+
+/// A run without the segment the store stamps into its row is never central, whatever its
+/// attributes say: not a run from before 0.2.0-beta.6, and not one whose context was purged.
+#[laravel::test(app = old_app)]
+async fn an_old_run_is_never_taken_for_the_rollout(app: Application) {
+    let Some(url) = database_url("an_old_run_is_never_taken_for_the_rollout") else {
+        return;
+    };
+    with_rollout(&url, OLD, OLD_TENANTS, |teams| async move {
+        let rollout = rollout_with_a_failure(&app, &teams).await;
+        let central = [("tenancy.segment", "central")];
+        // A finished one, and an unfinished one a pause would reach, each failing tenant a.
+        old_row(&rollout, "{}", "failed", &central, &teams[0].0).await;
+        old_row(&rollout, "{}", "waiting", &central, &teams[0].0).await;
+
+        let shown = status(&app).await;
+        assert_eq!(shown["run"], rollout.as_str(), "{shown}");
+        app.command("tenants:migrate --pause")
+            .await
+            .assert_exit_code(1)
+            .assert_error_output_contains("No rolling migration is running");
+        app.command("tenants:migrate --retry-failed")
+            .await
+            .assert_successful()
+            .assert_error_output_contains("Started retrying 1 failed tenants");
+        let retry = work_until_finished(&app).await;
+        assert_eq!(retry["retry_of"], rollout.as_str(), "{retry}");
+        // Only b, the rollout's own failure, ran again.
+        assert_eq!(started(&teams[0].0), 1);
+        assert_eq!(started(&teams[1].0), 2);
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The `tenant` log label after a batch's overlapping scopes (check of 0.2.0-beta.7, finding 3).
+
+const LABEL: &str = "label";
+const LABEL_TENANTS: &[&str] = &["a", "b"];
+
+fn label_app() -> Application {
+    rolling_app(LABEL, LABEL_TENANTS)
+}
+
+fn label() -> Option<String> {
+    laravel::context::get::<String>("tenant")
+}
+
+/// Two scopes overlap and end out of order, as a batch's tenants can: A starts, B starts, A
+/// ends, B ends. The label names a tenant only while one runs alone, and is gone afterwards, so a
+/// workflow call with no scope is refused as having none, not as having lost a tenant's.
+#[laravel::test(app = label_app)]
+async fn overlapping_scopes_leave_no_label_behind(app: Application) {
+    let Some(url) = database_url("overlapping_scopes_leave_no_label_behind") else {
+        return;
+    };
+    let _ = &app;
+    with_rollout(&url, LABEL, LABEL_TENANTS, |teams| async move {
+        let (a, b) = (&teams[0], &teams[1]);
+        assert_eq!(label(), None);
+
+        // Nested scopes: the innermost names the label, and each restores the one around it.
+        tenancy::run(a, async {
+            assert_eq!(label().as_deref(), Some(a.0.as_str()));
+            tenancy::central(async { assert_eq!(label(), None) }).await;
+            tenancy::run(b, async {
+                assert_eq!(label().as_deref(), Some(b.0.as_str()));
+            })
+            .await
+            .unwrap();
+            assert_eq!(label().as_deref(), Some(a.0.as_str()));
+        })
+        .await
+        .unwrap();
+        assert_eq!(label(), None);
+
+        let (a_in, b_in, a_out) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let first = {
+            let (a_in, b_in, seen) = (Arc::clone(&a_in), Arc::clone(&b_in), Arc::clone(&seen));
+            tenancy::run(a, async move {
+                a_in.notify_one();
+                b_in.notified().await;
+                seen.lock().unwrap().push(("both", label()));
+            })
+        };
+        let second = {
+            let (a_in, b_in, a_out, seen) = (
+                Arc::clone(&a_in),
+                Arc::clone(&b_in),
+                Arc::clone(&a_out),
+                Arc::clone(&seen),
+            );
+            tenancy::run(b, async move {
+                a_in.notified().await;
+                b_in.notify_one();
+                a_out.notified().await;
+                seen.lock().unwrap().push(("b alone", label()));
+            })
+        };
+        let first = async {
+            let ended = first.await;
+            a_out.notify_one();
+            ended
+        };
+        let (first, second) = futures_util::join!(first, second);
+        first.unwrap();
+        second.unwrap();
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [("both", None), ("b alone", Some(b.0.clone()))]
+        );
+        assert_eq!(label(), None, "a finished scope's key was left behind");
+        let refused = laravel::workflow::resume("tenancy_test.label", serde_json::json!(null))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                refused.downcast_ref::<TenancyError>(),
+                Some(TenancyError::WorkflowWithoutScope)
+            ),
+            "{refused}"
+        );
     })
     .await;
 }
