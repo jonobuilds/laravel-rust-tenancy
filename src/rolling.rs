@@ -132,12 +132,16 @@ pub(crate) struct RollingMigration {
     pub(crate) batch_pause: u64,
     /// How many control tokens the run claimed when it started.
     pub(crate) control_tokens: usize,
+    /// In a retry: failed tenants left out because a migration is partially applied, each with
+    /// the migration's name. The run records each as failed, needing repair, without touching it.
+    pub(crate) repair: Vec<(String, String)>,
 }
 
 #[workflow(name = "tenancy.migrate.rolling")]
 impl RollingMigration {
     async fn handle(self, run: &Run) -> laravel::Result<Ending> {
         let mut control = Control::new(run);
+        record_needing_repair(run, &self.repair).await;
         let size = self.batch_size.max(1);
         let batches = self.rest.chunks(size).count();
         let mut first = true;
@@ -170,6 +174,22 @@ impl RollingMigration {
         run.set_attribute(ATTR_STATE, "completed");
         Ok(Ending::Completed)
     }
+}
+
+/// Record each tenant that needs repair as a failed step, so `--status` lists it and the next
+/// `--retry-failed` checks it again. Nothing reaches the tenant.
+async fn record_needing_repair(run: &Run, repair: &[(String, String)]) {
+    let steps = repair.iter().map(|(key, migration)| {
+        let error = format!(
+            "needs repair, not retried: tenant migration `{migration}` is partially applied; see {REPAIR_STEPS}"
+        );
+        run.step(format!("{STEP_PREFIX}{key}"), async move {
+            Err::<String, _>(laravel::workflow::fatal(laravel::Error::msg(error)))
+        })
+        .tries(1)
+        .into_future()
+    });
+    futures_util::future::join_all(steps).await;
 }
 
 /// Migrate a batch's tenants at the same time, one step each, and count those that failed.
@@ -394,32 +414,31 @@ impl RollingOptions {
         }
         // Fail early, before planning anything, when there's nothing to run.
         crate::commands::tenant_migrations().await?;
+        let mut needs_repair = false;
         let plan = if self.retry_failed {
-            match Box::pin(tenancy::central(failed_of_latest())).await? {
-                Retry::Nothing(why) => {
-                    console.info(why);
-                    return Ok(0);
+            match Box::pin(retry_plan(tenants, console)).await? {
+                Ok((plan, skipped)) => {
+                    needs_repair = skipped;
+                    plan
                 }
-                Retry::Busy(why) => {
-                    console.error(why);
-                    return Ok(1);
-                }
-                Retry::Plan { keys, of } => Plan {
-                    canary: Vec::new(),
-                    rest: keys,
-                    retry_of: Some(of),
-                },
+                Err(code) => return Ok(code),
             }
         } else {
             self.plan(tenants, chunk).await?
         };
-        Box::pin(tenancy::central(start(
+        let started = Box::pin(tenancy::central(start(
             console,
             plan,
             self.batch.map_or(10, NonZeroUsize::get),
             self.batch_pause.unwrap_or(0),
         )))
-        .await
+        .await?;
+        // The retry started, but tenants were left out: say so in the exit code.
+        Ok(if needs_repair {
+            started.max(1)
+        } else {
+            started
+        })
     }
 
     /// Every tenant, in the finder's order, with the canary first.
@@ -457,8 +476,106 @@ impl RollingOptions {
             canary,
             rest,
             retry_of: None,
+            repair: Vec::new(),
         })
     }
+}
+
+/// The latest rollout's failed tenants to retry, and whether any were left out because they need
+/// repair; or the exit code when nothing is retried.
+async fn retry_plan(
+    tenants: &Tenants,
+    console: &mut Console,
+) -> laravel::Result<Result<(Plan, bool), u8>> {
+    let (keys, of) = match Box::pin(tenancy::central(failed_of_latest())).await? {
+        Retry::Nothing(why) => {
+            console.info(why);
+            return Ok(Err(0));
+        }
+        Retry::Busy(why) => {
+            console.error(why);
+            return Ok(Err(1));
+        }
+        Retry::Plan { keys, of } => (keys, of),
+    };
+    let (keys, repair) = Box::pin(needing_repair(tenants, keys)).await?;
+    for (key, migration) in &repair {
+        console.error(format!(
+            "{key}: skipped, needs repair: tenant migration `{migration}` is partially applied. \
+             Repair it by hand, then delete its row from the tenant's `tenant_migrations`: \
+             {REPAIR_STEPS}"
+        ));
+    }
+    if keys.is_empty() {
+        console.error(format!(
+            "Nothing retried: every failed tenant of {of} needs repair first."
+        ));
+        return Ok(Err(1));
+    }
+    let skipped = !repair.is_empty();
+    let plan = Plan {
+        canary: Vec::new(),
+        rest: keys,
+        retry_of: Some(of),
+        repair,
+    };
+    Ok(Ok((plan, skipped)))
+}
+
+/// Where the docs say how to repair a partially applied migration.
+const REPAIR_STEPS: &str = "https://jonobuilds.github.io/laravel-rust-tenancy/database/mysql#migrations-mysql-can-t-roll-back-schema-changes";
+
+/// Split failed tenants into those to retry and those with a partially applied migration, which a
+/// retry would only fail on again, each with the migration's name. Only MySQL leaves migrations
+/// partially applied, so elsewhere every tenant is retried. A tenant that can't be checked is
+/// retried: the migrator refuses a partially applied migration anyway.
+async fn needing_repair(
+    tenants: &Tenants,
+    keys: Vec<String>,
+) -> laravel::Result<(Vec<String>, Vec<(String, String)>)> {
+    let mysql = crate::config::with_config(|config| {
+        crate::driver::tenant_driver(config).map(|driver| driver == laravel::db::Driver::MySql)
+    })??;
+    if !mysql {
+        return Ok((keys, Vec::new()));
+    }
+    let migrations = crate::commands::tenant_migrations().await?;
+    let (mut retry, mut repair) = (Vec::new(), Vec::new());
+    for key in keys {
+        let Some(tenant) = tenants.find(&TenantKey::parse(&key)?).await? else {
+            retry.push(key);
+            continue;
+        };
+        let found = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (noted, migrations) = (
+            std::sync::Arc::clone(&found),
+            std::sync::Arc::clone(&migrations),
+        );
+        let checked = Box::pin(crate::servers::scoped(
+            tenant.database_server(),
+            tenant.run_provisioning(async move {
+                let statuses = migrations
+                    .status(&laravel::db::default_connection()?)
+                    .await?;
+                *noted
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = statuses
+                    .into_iter()
+                    .find(|status| status.partially_applied)
+                    .map(|status| status.name);
+                Ok(())
+            }),
+        ))
+        .await;
+        let partial = *found
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match (checked, partial) {
+            (Ok(Ok(())), Some(migration)) => repair.push((key, migration.to_owned())),
+            _ => retry.push(key),
+        }
+    }
+    Ok((retry, repair))
 }
 
 /// The tenants a rollout migrates.
@@ -466,6 +583,8 @@ struct Plan {
     canary: Vec<String>,
     rest: Vec<String>,
     retry_of: Option<RunId>,
+    /// Failed tenants a retry leaves out, needing repair: see [`RollingMigration::repair`].
+    repair: Vec<(String, String)>,
 }
 
 async fn start(
@@ -474,7 +593,8 @@ async fn start(
     batch_size: usize,
     batch_pause: u64,
 ) -> laravel::Result<u8> {
-    let total = plan.canary.len() + plan.rest.len();
+    let total = plan.canary.len() + plan.rest.len() + plan.repair.len();
+    let retried = plan.rest.len();
     if total == 0 {
         console.info("No tenants to migrate.");
         return Ok(0);
@@ -494,6 +614,7 @@ async fn start(
         batch_size,
         batch_pause,
         control_tokens,
+        repair: plan.repair,
     }
     .start()
     .attribute(ATTR_KIND, kind)
@@ -512,7 +633,7 @@ async fn start(
     match start.unique(UNIQUE).await? {
         Started::New(id) => {
             let what = if kind == "retry" {
-                format!("Started retrying {total} failed tenants")
+                format!("Started retrying {retried} failed tenants")
             } else if canary > 0 {
                 format!(
                     "Started a rolling migration of {total} tenants: {canary} canary, then {batches} batches of up to {batch_size}"

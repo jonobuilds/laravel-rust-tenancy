@@ -691,3 +691,84 @@ async fn a_second_rollout_is_refused_while_one_is_unfinished(app: Application) {
     })
     .await;
 }
+
+// ---------------------------------------------------------------------------------------------
+// On MySQL, a retry leaves out a tenant whose migration is partially applied.
+
+const REPAIR: &str = "repair";
+const REPAIR_TENANTS: &[&str] = &["a", "b", "c"];
+
+fn repair_app() -> Application {
+    rolling_app(REPAIR, REPAIR_TENANTS)
+}
+
+#[laravel::test(app = repair_app)]
+async fn a_retry_skips_a_tenant_whose_migration_is_partially_applied(app: Application) {
+    let Some(url) = database_url("a_retry_skips_a_tenant_whose_migration_is_partially_applied")
+    else {
+        return;
+    };
+    with_rollout(&url, REPAIR, REPAIR_TENANTS, |teams| async move {
+        let (b, c) = (&teams[1].0, &teams[2].0);
+        set(&FAILING, b, true);
+        set(&FAILING, c, true);
+        app.command("tenants:migrate --rolling --canary=0")
+            .await
+            .assert_successful();
+        let first = work_until_finished(&app).await;
+        assert_eq!(count(&first, "failed"), 2, "{first}");
+        set(&FAILING, b, false);
+        set(&FAILING, c, false);
+        // c is repaired; b isn't.
+        repair_on_mysql(&teams[2]).await;
+
+        let result = app.command("tenants:migrate --retry-failed").await;
+        if support::driver() != support::TestDriver::MySql {
+            // Only MySQL leaves migrations partially applied: both are retried.
+            result
+                .assert_successful()
+                .assert_error_output_contains("Started retrying 2 failed tenants");
+            let retry = work_until_finished(&app).await;
+            assert_eq!(count(&retry, "done"), 2, "{retry}");
+            return;
+        }
+        result
+            .assert_exit_code(1)
+            .assert_error_output_contains(&format!("{b}: skipped, needs repair"))
+            .assert_error_output_contains(
+                "`2026_12_06_000001_create_projects` is partially applied",
+            )
+            .assert_error_output_contains(
+                "/database/mysql#migrations-mysql-can-t-roll-back-schema-changes",
+            )
+            .assert_error_output_contains("Started retrying 1 failed tenants");
+        let retry = work_until_finished(&app).await;
+        assert_eq!(count(&retry, "tenants"), 2, "{retry}");
+        assert_eq!(count(&retry, "done"), 1);
+        assert_eq!(count(&retry, "failed"), 1);
+        assert_eq!(retry["failures"][0]["tenant"], b.as_str());
+        assert!(
+            retry["failures"][0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("needs repair"),
+            "{retry}"
+        );
+        // b was left alone: its migration didn't run again.
+        assert_eq!((started(b), started(c)), (1, 2));
+
+        // Once repaired, the next retry picks it up.
+        repair_on_mysql(&teams[1]).await;
+        app.command("tenants:migrate --retry-failed")
+            .await
+            .assert_successful()
+            .assert_error_output_contains("Started retrying 1 failed tenants");
+        let again = work_until_finished(&app).await;
+        assert_eq!(count(&again, "done"), 1, "{again}");
+        assert_eq!(started(b), 2);
+        for team in &teams {
+            assert_eq!(recorded(team).await.len(), 1, "{}", team.0);
+        }
+    })
+    .await;
+}

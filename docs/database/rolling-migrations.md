@@ -140,7 +140,14 @@ Started retrying 1 failed tenants (run 01a24b07-d4b8-7634-bdb5-eb7019d64e71).
 
 A retry is a rollout of its own, with no canary, so `--batch`, `--batch-pause`, `--status`, `--pause` and `--cancel` all work on it, and its status names the rollout it retries. Running `--retry-failed` again retries the retry's failures, if any.
 
-On MySQL, a migration that fails partway is left [partially applied](/database/mysql#migrations-mysql-can-t-roll-back-schema-changes), because MySQL can't roll schema changes back. A retry fails again until you repair the schema and delete the migration's row from that tenant's `tenant_migrations`, exactly as with plain `tenants:migrate`.
+On MySQL, a migration that fails partway is left [partially applied](/database/mysql#migrations-mysql-can-t-roll-back-schema-changes), because MySQL can't roll schema changes back, and running it again would only fail again. So before a retry reruns a tenant, it checks for a partially applied migration. A tenant that has one is **skipped**, reported with the migration's name and a link to the repair steps, and the rest are retried:
+
+```text
+initech: skipped, needs repair: tenant migration `2026_12_08_000001_add_status_to_projects` is partially applied. Repair it by hand, then delete its row from the tenant's `tenant_migrations`: https://jonobuilds.github.io/laravel-rust-tenancy/database/mysql#migrations-mysql-can-t-roll-back-schema-changes
+Started retrying 1 failed tenants (run 01a24b0c-…).
+```
+
+The command then exits with 1. The retry's `--status` lists the skipped tenant as failed, needing repair, so once you've [repaired it](/database/mysql#migrations-mysql-can-t-roll-back-schema-changes), the next `--retry-failed` picks it up. When every failed tenant needs repair, nothing is started.
 
 ## Crashes and deploys
 
@@ -163,4 +170,5 @@ Every option is listed on [Console commands](/reference/console-commands#creatin
 - **One at a time.** The run is started with a unique key. A `--rolling` or `--retry-failed` while it's unfinished gets the framework's "existing run" back, and is refused.
 - **Pause, resume and cancel** are messages to inboxes the run claims when it starts. Before each batch the run reads its inbox, waiting up to `--batch-pause` seconds, applies what arrived, and while paused waits on the inbox with no timeout, so it's suspended and holds no worker. The framework lets a run read one inbox 1,000 times, so the run moves to a new inbox every 400 batches. Each message goes to every inbox the run may still read, with an ID, so it's applied once. A rollout takes a few hundred pause, resume and cancel commands before that runs out.
 - **Finding the latest rollout.** The framework has no public way to list runs, so `--status` reads the IDs of the newest `tenancy.migrate.rolling` runs from the workflow store's runs table, then loads each through the store and keeps only central runs.
-- **Tests:** `tests/rolling_migrate.rs`, on PostgreSQL, MySQL and SQLite: a failed canary stopping the rollout, a worker dropped in the middle of a tenant's migration and the run carrying on, pause and resume, cancel, retrying failed tenants, and a second rollout refused while one is unfinished.
+- **Skipping tenants that need repair.** On MySQL only, `--retry-failed` reads each failed tenant's `tenant_migrations` before it starts the retry, entering the tenant as provisioning does (a partially applied tenant isn't ready, so a request couldn't enter it). A tenant with a partially applied migration goes into the retry's input as needing repair, and the run records it as a failed step without touching it. A tenant that can't be checked is retried: the migrator refuses a partially applied migration in any case.
+- **Tests:** `tests/rolling_migrate.rs`, on PostgreSQL, MySQL and SQLite: a failed canary stopping the rollout, a worker dropped in the middle of a tenant's migration and the run carrying on, pause and resume, cancel, retrying failed tenants, a retry skipping a tenant whose migration is partially applied (MySQL), and a second rollout refused while one is unfinished.
