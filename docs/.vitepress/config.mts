@@ -28,7 +28,7 @@ export default defineConfig({
       { text: 'Reference', link: '/reference/configuration', activeMatch: '/reference/' },
       { text: 'Changelog', link: '/project/changelog' },
       {
-        text: '0.2.0-beta.6',
+        text: '0.2.0-beta.7',
         items: [
           { text: 'Upgrade guide', link: '/project/upgrade-guide' },
           { text: 'crates.io', link: 'https://crates.io/crates/laravel-rust-tenancy' },
@@ -56,6 +56,7 @@ export default defineConfig({
           { text: 'Running code as a tenant', link: '/features/running-commands' },
           { text: 'Tenant tables', link: '/database/tenant-tables' },
           { text: 'Migrations', link: '/database/migrations' },
+          { text: 'Rolling migrations', link: '/database/rolling-migrations' },
           { text: 'Seeding', link: '/database/seeding-and-fresh' },
           { text: 'Testing', link: '/features/testing' },
         ],

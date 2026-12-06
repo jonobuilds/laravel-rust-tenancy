@@ -315,8 +315,12 @@ impl Segment {
     }
 
     /// The run's segment: the one the store wrote into the run's context when it created the
-    /// run, in the same row and statement, where attributes can't reach it. Falls back to the
-    /// run's attributes for a finished run whose context was purged.
+    /// run, as a hidden value in the same row and statement, where attributes can't reach it.
+    ///
+    /// A run is central only on that evidence. Runs from before 0.2.0-beta.6 have no such value,
+    /// and their attributes were anyone's to set, so the attribute never makes a run central. It
+    /// still names a tenant's run whose context was purged after it finished; a run with neither
+    /// is no one's.
     fn of_run(run: &RunRecord) -> Self {
         let in_context = serde_json::from_str::<serde_json::Value>(&run.context)
             .ok()
@@ -329,7 +333,10 @@ impl Segment {
             });
         match in_context {
             Some(value) => Self::parse(Some(&value)),
-            None => Self::parse(run.attributes.get(SEGMENT_ATTRIBUTE).map(String::as_str)),
+            None => match Self::parse(run.attributes.get(SEGMENT_ATTRIBUTE).map(String::as_str)) {
+                Self::Central => Self::Unsegmented,
+                other => other,
+            },
         }
     }
 
@@ -1160,6 +1167,111 @@ pub(crate) async fn forget_tenant(key: &TenantKey, reason: &str) -> laravel::Res
         }
     }))
     .await
+}
+
+/// The newest central runs of the workflow named exactly `workflow`, newest first, at most
+/// `limit`, as [`RunRecord`]s read through the default store. The framework has no public way to
+/// list runs, so the IDs come from the wrapped store's runs table, a page at a time until `limit`
+/// are found, or from the runs this process started in a `memory` store. A run counts as central
+/// only when the store stamped it so in its own row ([`Segment::of_run`]). Call it as central
+/// code.
+pub(crate) async fn latest_central_runs(
+    workflow: &str,
+    limit: usize,
+) -> laravel::Result<Vec<RunRecord>> {
+    const PAGE: u64 = 100;
+    let config = laravel::config();
+    let name = config.workflow.default.clone();
+    if let Some(name) = untenanted_default_store(&config) {
+        return Err(TenancyError::WorkflowStoreNotTenantAware { store: name }.into_error());
+    }
+    let settings = StoreDefinitionSettings::of(&config, &name).unwrap_or_default();
+    let kept = wrapped(&config, &name, &settings.wraps)?;
+    let context = laravel::context::Context::current()
+        .ok_or_else(|| laravel::Error::msg("listing workflow runs needs an application context"))?;
+    let store = laravel_workflow::workflow::Manager::of(context.services()).store()?;
+    let mut runs = Vec::new();
+    // Keeps `run` when it's a central run of exactly this workflow: `true` once `limit` are kept.
+    let keep = async |id: RunId, runs: &mut Vec<RunRecord>| -> laravel::Result<bool> {
+        if let Some(run) = store.find(id).await?
+            && run.workflow == workflow
+            && Segment::of_run(&run) == Segment::Central
+        {
+            runs.push(run);
+        }
+        Ok(runs.len() >= limit)
+    };
+    if limit == 0 {
+        return Ok(runs);
+    }
+    match kept {
+        Kept::Memory => {
+            let ids: Vec<RunId> = MEMORY_RUNS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .rev()
+                .filter(|(owner, _)| owner == "central")
+                .map(|(_, id)| *id)
+                .collect();
+            for id in ids {
+                if keep(id, &mut runs).await? {
+                    break;
+                }
+            }
+        }
+        Kept::Database(kept) => {
+            // The name goes into a `like` pattern, where it must match only itself.
+            if workflow.contains(['%', '_', '\\', '*', '?', '[']) {
+                return Err(laravel::Error::msg(format!(
+                    "can't look up runs of the workflow `{workflow}` by name"
+                )));
+            }
+            let connection = match &kept.connection {
+                Some(name) => laravel::db::connection(name)?,
+                None => laravel::db::default_connection()?,
+            };
+            // Central runs of exactly this workflow, newest first, a page at a time until enough
+            // are found, so no number of other runs can hide one. `like_case_sensitive` compares
+            // byte for byte on MySQL too, where `=` ignores case. The segment the store stamped
+            // into the row's context narrows the rows; `keep` reads it properly.
+            let stamp =
+                serde_json::to_string(&serde_json::json!({ SEGMENT_ATTRIBUTE: "central" }))?;
+            let stamp = stamp
+                .trim_start_matches('{')
+                .trim_end_matches('}')
+                .to_owned();
+            let mut before: Option<String> = None;
+            'pages: loop {
+                let mut query = connection
+                    .table(kept.runs_table.as_str())
+                    .filter(col("workflow").eq(workflow))
+                    .filter(col("workflow").like_case_sensitive(workflow))
+                    .filter(col("context").contains(stamp.as_str()));
+                if let Some(before) = &before {
+                    query = query.filter(col("id").lt(before.as_str()));
+                }
+                let ids: Vec<String> = query
+                    .order_by(col("id").desc())
+                    .limit(PAGE)
+                    .use_write_connection()
+                    .pluck("id")
+                    .await?;
+                let Some(last) = ids.last() else {
+                    break;
+                };
+                before = Some(last.clone());
+                for id in &ids {
+                    if let Ok(id) = id.parse()
+                        && keep(id, &mut runs).await?
+                    {
+                        break 'pages;
+                    }
+                }
+            }
+        }
+    }
+    Ok(runs)
 }
 
 async fn purge(

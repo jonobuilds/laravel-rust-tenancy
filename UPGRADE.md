@@ -4,6 +4,7 @@
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.2.0-beta.7 | `=0.2.0` |
 | 0.2.0-beta.6 | `=0.2.0` |
 | 0.2.0-beta.5 | `=0.2.0` |
 | 0.2.0-beta.4 | `=0.2.0` |
@@ -20,6 +21,18 @@
 | 0.1.0-beta.3 | `=0.1.4` |
 | 0.1.0-beta.2 | `=0.1.4` |
 | 0.1.0-beta.1 | `=0.1.4` |
+
+## Upgrading to 0.2.0-beta.7
+
+It still pins `laravel-rust` `=0.2.0`:
+
+```toml
+laravel-rust-tenancy = "0.2.0-beta.7"
+```
+
+**Nothing to change.** It adds [rolling migrations](https://jonobuilds.github.io/laravel-rust-tenancy/database/rolling-migrations), `tenants:migrate --rolling`, which need the workflow and queue tables and a queue worker only if you use them. Plain `tenants:migrate` is unchanged.
+
+One behaviour changes: the `tenant` log context value, while tenant scopes overlap in one request or job (`run_each_concurrent`, or `join_all` over `tenancy::run`), now names none of them, and goes back to its earlier value once they've all ended. It used to show whichever scope wrote it last, and could keep a finished scope's key afterwards. If a log search relies on that label during concurrent work, use the `tenant` span's field instead, which names the right tenant throughout.
 
 ## Upgrading to 0.2.0-beta.6
 

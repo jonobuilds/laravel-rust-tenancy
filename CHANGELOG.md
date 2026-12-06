@@ -4,6 +4,19 @@ All notable changes to `laravel-rust-tenancy` are recorded here. The format foll
 
 ## [Unreleased]
 
+## [0.2.0-beta.7] - 2026-12-06
+
+Still pins `laravel-rust` `=0.2.0`. Adds rolling tenant migrations. Checked before release by a narrow review of the rolling migrations (no isolation break, three low findings, all fixed here, each with a test that fails without its fix). Nothing to change when you upgrade.
+
+### Added
+
+- **Rolling tenant migrations: `tenants:migrate --rolling`.** Runs tenant migrations as one durable workflow run, worked by the queue workers: a canary batch first (one tenant by default, `--canary=COUNT`, or `--canary-tenant=KEY` repeated), stopping before anyone else if any canary fails, then the rest in batches (`--batch=COUNT`, default 10, with `--batch-pause=SECONDS` between them). Each tenant migrates exactly as plain `tenants:migrate` migrates it, as its own recorded step: a failed tenant is recorded with its error and skipped, and a crashed or redeployed worker leaves the run to carry on from the first tenant that hadn't finished. `--pause`, `--resume` and `--cancel` take effect before the next batch; `--status` (and `--status --json`) shows done, failed and remaining tenants and each failure's error; `--retry-failed` reruns only the latest rollout's failed tenants; on MySQL it first skips any whose migration is partially applied, naming the migration and linking the repair steps, and exits with 1. Only one rollout runs at a time. It's central code, through the tenant-aware workflow store, and needs the workflow and queue tables and a queue worker. Plain `tenants:migrate` is unchanged. Tests on PostgreSQL, MySQL and SQLite in `tests/rolling_migrate.rs`. See [Rolling migrations](https://jonobuilds.github.io/laravel-rust-tenancy/database/rolling-migrations).
+
+### Changed
+
+- **The `tenant` log context value no longer outlives overlapping scopes.** Laravel shares one context between a request's or job's tasks, and each scope used to put back the value it found when it ended, so scopes that overlapped and ended out of order (a rolling migration's batch, `run_each_concurrent`, `join_all` over `tenancy::run`) could leave a finished tenant's key behind. A workflow call with no scope afterwards was then refused as `WorkflowScopeLost` rather than `WorkflowWithoutScope`. Now the context keeps track of its running scopes: the value is the innermost one's key while they're nested in one chain, and the value from before the first started while two or more run side by side and once they've all ended. It never names a scope that has ended, or one tenant while another runs beside it. It remains a log label only; the `tenant` span names the right tenant throughout. Test: `overlapping_scopes_leave_no_label_behind`.
+- **A workflow run is central only when the store stamped it so in its own row.** The tenant-aware store read a run's segment from the hidden context value it writes into the run's row, falling back to the run's `tenancy.segment` attribute. The fallback no longer makes a run central: a run from before 0.2.0-beta.6, whose attributes anyone could set, or one whose context was purged after it finished, is never central. It still names a tenant's purged run. Test: `an_old_run_is_never_taken_for_the_rollout`.
+
 ## [0.2.0-beta.6] - 2026-12-05
 
 Still pins `laravel-rust` `=0.2.0`. Makes Laravel Rust workflows tenant-aware: until now every tenant shared one set of wait tokens and unique keys, and one tenant could resume, read or cancel another's runs. The package's provider sets the tenant-aware store up itself. If you use workflows, **drain or cancel in-flight runs before you deploy**, wrap tenant workflows' steps in `as_tenant`, and wrap central workflow code in `tenancy::central` (see the upgrade guide). Reviewed independently before release (the ninth security review); its fixes are in this release.
