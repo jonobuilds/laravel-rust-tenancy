@@ -8,8 +8,12 @@
 //!
 //! Inside a Laravel application, the scope also copies the tenant key into the context value
 //! `tenant`, so log lines are labelled with it. **That value is a log label and nothing else.**
-//! Laravel shares one context between every task of a request, so when a request runs scopes for
-//! several tenants concurrently, the value shows whichever scope wrote last. Never read the tenant
+//! Laravel shares one context between every task of a request, so it can't name every tenant
+//! while scopes for several run at once. While the running scopes are nested in one chain, it's
+//! the innermost one's key, or absent inside [`central`]. While two or more overlap, as a batch
+//! run with `join_all` does, and once they've all ended, it's the value from before the first
+//! started: it never names a scope that has ended, or one tenant while another runs beside it.
+//! The [`tenant` span](self#the-tenant-span) names the right tenant throughout. Never read the tenant
 //! from `laravel::context::get("tenant")`, and never use it to decide what data to touch. Use
 //! [`current_key`], [`require_key`] or [`current`]. Queued jobs carry their tenant in their own
 //! data, not in this value.
@@ -36,6 +40,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use laravel::context::{self, Context};
+use laravel_workflow::context::Internals as _;
 use tokio::task::JoinHandle;
 
 use crate::config::with_config;
@@ -54,7 +59,10 @@ tokio::task_local! {
 #[derive(Clone)]
 enum Scope {
     Tenant(Arc<Current>),
-    Central,
+    /// Central work, with the entry it holds in the context's [`Labels`], if any.
+    Central {
+        label: Option<u64>,
+    },
 }
 
 /// The tenant a [`Scope::Tenant`] runs as: one value for the key, the connection its queries
@@ -78,6 +86,9 @@ struct Current {
     /// authorises only the next statement its task runs, and only if that statement is the
     /// token's kind of write to the token's table. See [`authorise_write`].
     writes: std::sync::Mutex<Vec<WriteToken>>,
+    /// The entry this scope holds in the context's [`Labels`], or `None` outside a Laravel
+    /// application.
+    label: Option<u64>,
 }
 
 /// The current tenant's key, or `None` when no tenant is set.
@@ -259,7 +270,7 @@ async fn run_in_server<T: Tenant, F: Future>(
         Some(_) => tenant_connection(tenant, &key, purpose).await?,
         None => None,
     };
-    let _mirror = Mirror::set(Some(key.as_str()));
+    let mirror = Mirror::set(Some(key.as_str()));
     let mode = Context::current().and_then(|_| with_config(|config| config.mode).ok());
     let (name, lease) = connection.unzip();
     let scope = Scope::Tenant(Arc::new(Current {
@@ -270,6 +281,7 @@ async fn run_in_server<T: Tenant, F: Future>(
         mode,
         lease,
         writes: std::sync::Mutex::default(),
+        label: mirror.as_ref().map(|mirror| mirror.entry),
     }));
     let scoped = tracing::Instrument::instrument(SCOPE.scope(scope, future), span);
 
@@ -353,8 +365,13 @@ fn central_connection() -> Option<String> {
 /// # }).unwrap();
 /// ```
 pub async fn central<F: Future>(future: F) -> F::Output {
-    let _mirror = Mirror::set(None);
-    let scoped = SCOPE.scope(Scope::Central, future);
+    let mirror = Mirror::set(None);
+    let scoped = SCOPE.scope(
+        Scope::Central {
+            label: mirror.as_ref().map(|mirror| mirror.entry),
+        },
+        future,
+    );
 
     match central_connection() {
         Some(name) => laravel::db::using_connection(name, scoped).await,
@@ -640,34 +657,128 @@ fn current_scope() -> Option<Arc<Current>> {
     SCOPE
         .try_with(|scope| match scope {
             Scope::Tenant(current) => Some(Arc::clone(current)),
-            Scope::Central => None,
+            Scope::Central { .. } => None,
         })
         .ok()
         .flatten()
 }
 
-/// Mirrors a scope's tenant into the Laravel context, and restores the previous value when
-/// dropped. Outside a Laravel application it does nothing.
-struct Mirror {
-    previous: Option<String>,
+/// The entry the current scope holds in the context's [`Labels`], if any.
+fn current_label_entry() -> Option<u64> {
+    SCOPE
+        .try_with(|scope| match scope {
+            Scope::Tenant(current) => current.label,
+            Scope::Central { label } => *label,
+        })
+        .ok()
+        .flatten()
 }
+
+/// The scopes running in one Laravel context, which decide its `tenant` log label.
+///
+/// Every task of a request or job shares one context, and so one label, while scopes entered
+/// with [`run`] and [`central`] can overlap: a batch's tenants run at once with `join_all`, and
+/// they end in any order. A scope that saved the label it found and put it back when it ended
+/// would leave a finished tenant's key behind. So each scope holds an entry here, which records
+/// the scope it was entered in, and the label is worked out again whenever one starts or ends:
+///
+/// - while the running scopes are nested in one chain, it's the innermost one's key (none for
+///   central work);
+/// - while two or more scopes overlap, and when none is left, it's the value from before the
+///   first of them started.
+///
+/// So the label never names a scope that has ended, and never names one tenant while another
+/// runs beside it.
+#[derive(Default)]
+struct Labels {
+    /// The label before the first running scope started.
+    base: Option<String>,
+    /// Each running scope's entry: its ID, the entry of the scope it was entered in, and its key.
+    /// IDs come from one counter for the whole process, so a parent inherited from another
+    /// context's scope, such as a job run inline in a tenant's scope, never names one of these.
+    entries: Vec<(u64, Option<u64>, Option<String>)>,
+}
+
+/// Numbers every scope's entry, across contexts.
+static NEXT_ENTRY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+impl Labels {
+    /// The label the running scopes call for.
+    fn label(&self) -> Option<String> {
+        let active = |id: u64| self.entries.iter().find(|(entry, _, _)| *entry == id);
+        // The innermost of one chain: the entry with every other running entry among its
+        // ancestors.
+        let innermost = self.entries.iter().find(|(_, parent, _)| {
+            let mut depth = 1;
+            let mut next = *parent;
+            // Bounded, so even a cycle among the entries can't spin.
+            while let Some((_, parent, _)) = next.and_then(active) {
+                if depth > self.entries.len() {
+                    return false;
+                }
+                depth += 1;
+                next = *parent;
+            }
+            depth == self.entries.len()
+        });
+        match innermost {
+            Some((_, _, key)) => key.clone(),
+            None => self.base.clone(),
+        }
+    }
+}
+
+/// Holds a scope's entry in the context's [`Labels`], and writes the label the running scopes
+/// call for when the scope starts and when it ends. Outside a Laravel application it does
+/// nothing.
+struct Mirror {
+    labels: Arc<RunningScopes>,
+    entry: u64,
+}
+
+/// The context's [`Labels`], kept with the context, and shared by its clones, as one of its
+/// locals.
+#[derive(Default)]
+struct RunningScopes(std::sync::Mutex<Labels>);
 
 impl Mirror {
     fn set(key: Option<&str>) -> Option<Self> {
-        Context::current()?;
-        let previous = context::get::<String>(CONTEXT_KEY);
-        write_context(key);
+        // Synchronous, unlike `laravel::once`, so a scope's future doesn't grow: nested scopes
+        // run deep in a task's stack.
+        let labels = Context::current()?.local::<RunningScopes>();
+        let parent = current_label_entry();
+        let entry = {
+            let mut running = labels
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if running.entries.is_empty() {
+                running.base = context::get::<String>(CONTEXT_KEY);
+            }
+            let entry = NEXT_ENTRY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            running
+                .entries
+                .push((entry, parent, key.map(str::to_owned)));
+            write_context(running.label().as_deref());
+            entry
+        };
 
-        Some(Self { previous })
+        Some(Self { labels, entry })
     }
 }
 
 impl Drop for Mirror {
     fn drop(&mut self) {
+        let mut running = self
+            .labels
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        running.entries.retain(|(entry, _, _)| *entry != self.entry);
         // A future dropped outside its context, such as when its runtime shuts down, has no
-        // context left to restore.
+        // context left to write to.
         if Context::current().is_some() {
-            write_context(self.previous.as_deref());
+            write_context(running.label().as_deref());
         }
     }
 }

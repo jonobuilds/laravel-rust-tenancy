@@ -21,7 +21,7 @@ Add the package beside `laravel-rust` in `Cargo.toml`:
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.2.0", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.2.0-beta.6"
+laravel-rust-tenancy = "0.2.0-beta.7"
 ```
 
 That's PostgreSQL, the default. For MySQL or SQLite, swap both features as the driver pages show: [PostgreSQL](/database/postgresql), [MySQL](/database/mysql), [SQLite](/database/sqlite). The central and template connections must use the same driver, or the application refuses to boot.
@@ -172,7 +172,7 @@ Turn `testing` on in dev-dependencies only, with your driver's feature:
 
 ```toml
 [dev-dependencies]
-laravel-rust-tenancy = { version = "0.2.0-beta.6", features = ["testing"] }
+laravel-rust-tenancy = { version = "0.2.0-beta.7", features = ["testing"] }
 ```
 
 Next: the [Quick start](./quick-start).

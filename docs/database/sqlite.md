@@ -13,7 +13,7 @@ Turn off the package's default features and enable `sqlite`, with the framework'
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.2.0", default-features = false, features = ["database-sqlite"] }
-laravel-rust-tenancy = { version = "0.2.0-beta.6", default-features = false, features = ["sqlite"] }
+laravel-rust-tenancy = { version = "0.2.0-beta.7", default-features = false, features = ["sqlite"] }
 ```
 
 ## Choosing where tenant files live {#tenant-databases-are-files}

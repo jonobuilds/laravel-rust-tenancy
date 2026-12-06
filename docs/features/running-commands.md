@@ -271,7 +271,7 @@ The key without its connection is the dangerous half-state: the scope says `acme
 
 ### Running tenants at once
 
-While several tenants run at once in `run_each_concurrent`, the `tenant` log context value shows whichever scope wrote it last: it's a log label only. The `tenant` [span](/features/logs-and-errors) is each tenant's own, so log lines and reported errors carry the right key.
+While several tenants run at once in `run_each_concurrent`, the `tenant` log context value names none of them, and goes back to what it was once they've all finished: it's a log label only. The `tenant` [span](/features/logs-and-errors) is each tenant's own, so log lines and reported errors carry the right key.
 
 `run_each`, `run_each_concurrent` and scheduled tasks are tested on PostgreSQL, MySQL and SQLite, in database-per-tenant and single-database mode; scheduled tasks with `schedule:run`.
 

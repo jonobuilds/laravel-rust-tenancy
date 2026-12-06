@@ -42,7 +42,7 @@ A reporter registered with `report_all` runs in the task that reports, inside th
 
 `run_each_concurrent` and `tokio::join!` run several tenants' work in one task. The span belongs to each tenant's future, so **each line carries its own tenant**.
 
-The `tenant` [context value](/guide/how-isolation-works) is different: Laravel shares one context between every task of a request or command, so it shows whichever scope wrote it last. Use the span for anything that must be right, and never use the context value to decide what data to touch.
+The `tenant` [context value](/guide/how-isolation-works) is different: Laravel shares one context between every task of a request or command, so it can't name every tenant at once. While the running scopes are nested in one chain, it's the innermost one's key; while two or more run side by side, and once they've all ended, it's the value from before the first started, so it never names a scope that has ended, or one tenant while another runs beside it. Use the span for anything that must be right, and never use the context value to decide what data to touch.
 
 ## Work with no tenant {#what-has-no-tenant}
 
