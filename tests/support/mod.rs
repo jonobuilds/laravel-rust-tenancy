@@ -25,7 +25,7 @@ use futures_util::FutureExt as _;
 use laravel::Application;
 use laravel::config::database::ConnectionConfig;
 use laravel::config::{Config, Env, cache, queue, workflow};
-use laravel::db::sqlx::AssertSqlSafe;
+use laravel::db::AssertSqlSafe;
 use laravel::foundation::ApplicationBuilder;
 use laravel::time::ToSpan as _;
 use laravel_rust_tenancy::database::{
@@ -357,7 +357,7 @@ pub fn connection_target(connection: &str) -> String {
     {
         laravel::config::database::Source::Url(url) => url,
         laravel::config::database::Source::Sqlite(options) => {
-            options.get_filename().display().to_string()
+            options.filename.display().to_string()
         }
         _ => panic!("expected a URL or SQLite source"),
     }
@@ -365,7 +365,7 @@ pub fn connection_target(connection: &str) -> String {
 
 /// A manager for the selected driver, through an admin connection on `url` (SQLite: in this
 /// process's directory), restricted to [`PREFIX`].
-pub fn admin_manager(url: &str) -> (AnyDatabaseManager, Option<laravel::db::AnyConnection>) {
+pub fn admin_manager(url: &str) -> (AnyDatabaseManager, Option<laravel::db::Connection>) {
     if driver() == TestDriver::Sqlite {
         let manager = SqliteDatabaseManager::new(sqlite_dir())
             .and_then(|manager| manager.restrict_to_prefix(PREFIX))
@@ -506,7 +506,7 @@ pub async fn sweep(url: &str) {
 /// The MySQL accounts named like the per-tenant users the tests make (`tenancy_test_u…`), as
 /// `information_schema.USER_ATTRIBUTES` lists them to a user with `CREATE USER`. Empty when the
 /// test user can't see other accounts (no `CREATE USER`), where the tests can't make any either.
-pub async fn leftover_mysql_users(admin: &laravel::db::AnyConnection) -> Vec<(String, String)> {
+pub async fn leftover_mysql_users(admin: &laravel::db::Connection) -> Vec<(String, String)> {
     let listed = admin
         .query(
             "SELECT USER AS name, HOST AS host FROM information_schema.USER_ATTRIBUTES \
@@ -531,7 +531,7 @@ pub async fn leftover_mysql_users(admin: &laravel::db::AnyConnection) -> Vec<(St
 }
 
 /// Drop every account [`leftover_mysql_users`] lists, and say which.
-async fn drop_leftover_mysql_users(admin: &laravel::db::AnyConnection) {
+async fn drop_leftover_mysql_users(admin: &laravel::db::Connection) {
     let leftovers = leftover_mysql_users(admin).await;
     for (user, host) in &leftovers {
         let _ = admin
@@ -556,7 +556,7 @@ async fn drop_leftover_mysql_users(admin: &laravel::db::AnyConnection) {
 }
 
 /// Drop the MySQL users listed in `database`'s `tenant_database_users` table, if it has one.
-async fn drop_listed_users(admin: &laravel::db::AnyConnection, database: &str) {
+async fn drop_listed_users(admin: &laravel::db::Connection, database: &str) {
     let listed = admin
         .query(AssertSqlSafe(format!(
             "SELECT username AS name FROM `{database}`.tenant_database_users"
@@ -584,7 +584,7 @@ async fn drop_listed_users(admin: &laravel::db::AnyConnection, database: &str) {
 }
 
 /// Drop the `tenancy_test_u…` roles a run left on a PostgreSQL server, logins first.
-async fn drop_leftover_postgres_roles(admin: &laravel::db::AnyConnection) {
+async fn drop_leftover_postgres_roles(admin: &laravel::db::Connection) {
     let roles = names(
         admin,
         "SELECT rolname::text AS name FROM pg_roles WHERE rolname LIKE 'tenancy\\_test\\_u%' \
@@ -606,7 +606,7 @@ async fn drop_leftover_postgres_roles(admin: &laravel::db::AnyConnection) {
     }
 }
 
-async fn names(admin: &laravel::db::AnyConnection, sql: &'static str) -> Vec<String> {
+async fn names(admin: &laravel::db::Connection, sql: &'static str) -> Vec<String> {
     admin
         .query(sql)
         .select()
@@ -681,7 +681,7 @@ where
 
 /// A connection to the tenant database `name` that bypasses tenancy, for inspecting a tenant
 /// that isn't ready. Close it when done.
-pub fn direct_connection(url: &str, name: &str) -> laravel::db::AnyConnection {
+pub fn direct_connection(url: &str, name: &str) -> laravel::db::Connection {
     laravel::db::manager()
         .connect(ConnectionConfig::new(with_database_name(url, name)))
         .expect("a connection to the tenant database")
@@ -838,7 +838,7 @@ pub async fn applied_migrations() -> Vec<(String, i64)> {
 }
 
 /// [`applied_migrations`] on `connection`.
-pub async fn applied_migrations_on(connection: &laravel::db::AnyConnection) -> Vec<(String, i64)> {
+pub async fn applied_migrations_on(connection: &laravel::db::Connection) -> Vec<(String, i64)> {
     let sql = if driver() == TestDriver::MySql {
         "SELECT migration, CAST(batch AS SIGNED) AS batch FROM tenant_migrations \
          WHERE status = 'applied' ORDER BY migration"
@@ -866,7 +866,7 @@ pub async fn partially_applied() -> Vec<String> {
 }
 
 /// [`partially_applied`] on `connection`.
-pub async fn partially_applied_on(connection: &laravel::db::AnyConnection) -> Vec<String> {
+pub async fn partially_applied_on(connection: &laravel::db::Connection) -> Vec<String> {
     if driver() != TestDriver::MySql {
         return Vec::new();
     }
@@ -960,7 +960,7 @@ pub fn q(sql: &str) -> AssertSqlSafe<String> {
 }
 
 /// Start `sql` (written for PostgreSQL, see [`sql`]) on the current default connection.
-pub fn query(sql: &str) -> laravel::db::AnyQuery<'static> {
+pub fn query(sql: &str) -> laravel::db::Query<'static> {
     laravel::db::default_connection()
         .expect("a default connection")
         .query(AssertSqlSafe(self::sql(sql)))
@@ -1025,4 +1025,131 @@ where
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic);
     }
+}
+
+/// A database session of the test's own, outside the application's pools: what the tests
+/// used `SQLx`'s native connections for (a tenant role logging in, a session holding a lock or a
+/// transaction, a setup step as another account).
+///
+/// It is one connection from a private Laravel Rust database manager, with no query listeners
+/// and no statement cache, so every statement runs on the same server session, in order. When
+/// the server ends that session, the next statement fails, as a native connection's would; the
+/// one after it would open a new session, so tests stop there.
+pub struct Raw(laravel::db::Connection);
+
+impl std::fmt::Debug for Raw {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Raw")
+    }
+}
+
+impl Raw {
+    /// Connect to `url` and log in.
+    pub async fn connect(url: &str) -> Result<Self, String> {
+        Self::from_config(ConnectionConfig::new(without_cache(url))).await
+    }
+
+    /// Connect with `config`, as one session of its own, and log in.
+    pub async fn from_config(mut config: ConnectionConfig) -> Result<Self, String> {
+        if let laravel::config::database::Source::Url(url) = &config.source {
+            config.source = laravel::config::database::Source::Url(without_cache(url));
+        }
+        config.read = None;
+        config.write = None;
+        config.max_connections = 1;
+        config.idle_timeout = None;
+        config.max_lifetime = None;
+        let connection = laravel::db::DatabaseManager::new(
+            &laravel::config::database::Database::default(),
+            std::env::temp_dir(),
+        )
+        .connect(config)
+        .map_err(|error| error.to_string())?;
+        let raw = Self(connection);
+        raw.text("SELECT 1").await?;
+        Ok(raw)
+    }
+
+    /// Run `sql`, one statement or several, as text.
+    pub async fn run(&self, sql: impl Into<String>) -> Result<(), String> {
+        self.0
+            .query(AssertSqlSafe(sql.into()))
+            .unprepared()
+            .await
+            .map(|_| ())
+            .map_err(|error| server_message(&error))
+    }
+
+    /// The first column of the first row `sql` returns, as text (`None` for no row or NULL).
+    pub async fn text(&self, sql: impl Into<String>) -> Result<Option<String>, String> {
+        let row = self
+            .0
+            .query(AssertSqlSafe(sql.into()))
+            .select_one()
+            .await
+            .map_err(|error| server_message(&error))?;
+        Ok(row.and_then(|row| {
+            row.try_get::<Option<String>>(0).ok().flatten().or_else(|| {
+                row.try_get::<Option<i64>>(0)
+                    .ok()
+                    .flatten()
+                    .map(|n| n.to_string())
+            })
+        }))
+    }
+
+    /// Every row `sql` returns.
+    pub async fn rows(&self, sql: impl Into<String>) -> Result<Vec<laravel::db::Row>, String> {
+        self.0
+            .query(AssertSqlSafe(sql.into()))
+            .select()
+            .await
+            .map(|rows| rows.into_iter().collect())
+            .map_err(|error| server_message(&error))
+    }
+
+    /// The connection, for bound queries.
+    pub fn connection(&self) -> &laravel::db::Connection {
+        &self.0
+    }
+
+    /// Whether the session still answers.
+    pub async fn alive(&self) -> bool {
+        self.run("SELECT 1").await.is_ok()
+    }
+
+    /// End the session.
+    pub async fn close(self) {
+        self.0.close().await;
+    }
+}
+
+/// The server's message for `error`, or the error's own text.
+pub fn server_message(error: &laravel::Error) -> String {
+    error
+        .downcast_ref::<laravel::db::DatabaseError>()
+        .map_or_else(
+            || error.to_string(),
+            |database| match database.as_server_error() {
+                Some(server) => server.message.clone(),
+                None => database.to_string(),
+            },
+        )
+}
+
+/// The server's code (PostgreSQL's SQLSTATE) for `error`, if the server answered.
+pub fn server_code(error: &laravel::Error) -> Option<String> {
+    error
+        .downcast_ref::<laravel::db::DatabaseError>()
+        .and_then(laravel::db::DatabaseError::as_server_error)
+        .and_then(|server| server.code.clone())
+}
+
+/// `url` with Laravel Rust's statement cache off, for a [`Raw`] session.
+fn without_cache(url: &str) -> String {
+    if url.starts_with("sqlite:") {
+        return url.to_owned();
+    }
+    let separator = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{separator}statement_cache_capacity=0")
 }

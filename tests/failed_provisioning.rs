@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use laravel::Application;
-use laravel::db::sqlx::AssertSqlSafe;
+use laravel::db::AssertSqlSafe;
 use laravel::testing::MakesConsoleRequests as _;
 use laravel_rust_tenancy::database::{AnyDatabaseManager, TenantDatabaseManager as _};
 use laravel_rust_tenancy::migrations::TenantMigrations;
@@ -114,10 +114,9 @@ const FAIL_HELD: u8 = 2;
 const DEFINER: u8 = 3;
 
 /// The superuser's session [`FAIL_HELD`] leaves on the new database.
-static HELD: tokio::sync::Mutex<Option<laravel::db::sqlx::PgConnection>> =
-    tokio::sync::Mutex::const_new(None);
+static HELD: tokio::sync::Mutex<Option<support::Raw>> = tokio::sync::Mutex::const_new(None);
 
-async fn create_notes(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+async fn create_notes(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     tx.query(support::q(
         "CREATE TABLE notes (id BIGINT PRIMARY KEY, body TEXT NOT NULL)",
     ))
@@ -126,21 +125,19 @@ async fn create_notes(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Resu
     Ok(())
 }
 
-async fn last(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+async fn last(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     match MIGRATION.load(Ordering::SeqCst) {
         FAIL => Err(laravel::Error::msg("injected: the last migration fails")),
         FAIL_HELD => {
-            use laravel::db::sqlx::Connection as _;
             let database = tx
                 .query(support::q("SELECT current_database()::text"))
                 .scalar::<String>()
                 .await?
                 .unwrap_or_default();
             let superuser = std::env::var(SUPERUSER_VAR).unwrap_or_default();
-            let session = laravel::db::sqlx::PgConnection::connect(&with_database_name(
-                &superuser, &database,
-            ))
-            .await?;
+            let session = support::Raw::connect(&with_database_name(&superuser, &database))
+                .await
+                .map_err(laravel::Error::msg)?;
             *HELD.lock().await = Some(session);
             Err(laravel::Error::msg("injected: the last migration fails"))
         }
@@ -339,16 +336,12 @@ async fn accounts() -> (String, String) {
 }
 
 /// A superuser connection on `url`'s server, for changing the admin role.
-async fn superuser(url: &str) -> laravel::db::sqlx::PgConnection {
-    use laravel::db::sqlx::Connection as _;
-    laravel::db::sqlx::PgConnection::connect(url).await.unwrap()
+async fn superuser(url: &str) -> support::Raw {
+    support::Raw::connect(url).await.unwrap()
 }
 
-async fn as_superuser(connection: &mut laravel::db::sqlx::PgConnection, sql: String) {
-    laravel::db::sqlx::raw_sql(AssertSqlSafe(sql))
-        .execute(connection)
-        .await
-        .unwrap();
+async fn as_superuser(connection: &mut support::Raw, sql: String) {
+    connection.run(sql).await.unwrap();
 }
 
 /// Run `body` with `key` in the tenants' table and its database cleaned up after.
@@ -559,18 +552,16 @@ async fn when_the_cleanup_fails_the_error_lists_what_remains(app: Application) {
             assert!(!public_on(&database).await, "left open to PUBLIC");
             assert_eq!(rows()[&key], None);
             assert_eq!(credentials_rows(&key).await, "0");
-            if let Some(mut session) = HELD.lock().await.take() {
+            if let Some(session) = HELD.lock().await.take() {
                 // Marked `dropping` under the migration lock before the run let go of it, so no
                 // other run continues it (as one would, for an untracked tenant, before the
                 // cleanup dropped it).
-                let status: String = laravel::db::sqlx::query_scalar(
-                    "SELECT status FROM public.tenant_provisioning",
-                )
-                .fetch_one(&mut session)
-                .await
-                .unwrap();
-                assert_eq!(status, "dropping");
-                let _ = laravel::db::sqlx::Connection::close(session).await;
+                let status = session
+                    .text("SELECT status FROM public.tenant_provisioning")
+                    .await
+                    .unwrap();
+                assert_eq!(status.as_deref(), Some("dropping"));
+                session.close().await;
             }
         })
         .await;

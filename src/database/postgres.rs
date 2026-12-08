@@ -1,7 +1,7 @@
 //! Tenant databases on a PostgreSQL server.
 
-use laravel::db::sqlx::AssertSqlSafe;
-use laravel::db::{AnyConnection, Driver};
+use laravel::db::AssertSqlSafe;
+use laravel::db::{Connection, Driver};
 
 use super::{TenantDatabaseManager, check_database_name, check_prefix};
 use crate::config::{check_database_prefix, with_config};
@@ -32,7 +32,7 @@ use crate::{TenancyConfig, TenancyError};
 /// ```
 #[derive(Debug, Clone)]
 pub struct PostgresDatabaseManager {
-    admin: AnyConnection,
+    admin: Connection,
     prefix: Option<String>,
     /// The pending pool's prefix, allowed as a second prefix only on the manager the pool uses.
     pending_prefix: Option<String>,
@@ -48,7 +48,7 @@ impl PostgresDatabaseManager {
     /// # Errors
     ///
     /// Returns [`TenancyError::NotPostgres`] when `admin` isn't a PostgreSQL connection.
-    pub fn new(admin: AnyConnection) -> laravel::Result<Self> {
+    pub fn new(admin: Connection) -> laravel::Result<Self> {
         if admin.driver() != Driver::Postgres {
             return Err(TenancyError::NotPostgres {
                 connection: admin.name().to_owned(),
@@ -90,9 +90,10 @@ impl PostgresDatabaseManager {
         };
         // `restrict_to_prefix` refuses an empty prefix, so this never runs unrestricted.
         let mut manager = Self::new(admin)?.restrict_to_prefix(prefix)?;
-        manager.connect_role = crate::connections::postgres_login_options("postgres", None)
+        manager.connect_role = crate::connections::postgres_login_config("postgres", None)
             .ok()
-            .map(|options| options.get_username().to_owned())
+            .and_then(|config| crate::connections::postgres_options(&config.source))
+            .map(|options| options.username)
             .filter(|role| !role.is_empty());
         Ok(manager)
     }
@@ -128,7 +129,7 @@ impl PostgresDatabaseManager {
         check_database_name(database, Driver::Postgres)?;
         let size = self
             .admin
-            .query("SELECT pg_database_size(datname)::bigint FROM pg_database WHERE datname = $1")
+            .query("SELECT pg_database_size(datname)::bigint FROM pg_database WHERE datname = $1::text")
             .bind(database)
             .scalar::<i64>()
             .await?;
@@ -143,7 +144,7 @@ impl PostgresDatabaseManager {
             .admin
             .query(
                 "SELECT datname::text AS name FROM pg_database \
-                 WHERE left(datname, length($1)) = $1 ORDER BY datname",
+                 WHERE left(datname, length($1::text)) = $1::text ORDER BY datname",
             )
             .bind(prefix.clone())
             .select()
@@ -187,7 +188,7 @@ impl PostgresDatabaseManager {
             .admin
             .query(
                 "SELECT datname::text AS name FROM pg_database \
-                 WHERE left(datname, length($1)) = $1 ORDER BY datname",
+                 WHERE left(datname, length($1::text)) = $1::text ORDER BY datname",
             )
             .bind(pending.clone())
             .select()
@@ -293,10 +294,7 @@ pub(crate) fn grant_if_role_exists(privileges: &str, database: &str, role: &str)
 
 /// The SQLSTATE of a database error.
 fn sqlstate(error: &laravel::Error) -> Option<String> {
-    error
-        .downcast_ref::<laravel::db::sqlx::Error>()
-        .and_then(laravel::db::sqlx::Error::as_database_error)
-        .and_then(|database| database.code().map(std::borrow::Cow::into_owned))
+    crate::session::code(error).map(str::to_owned)
 }
 
 /// A new database that couldn't be closed to `PUBLIC` nor dropped again: callers report it as
@@ -366,7 +364,7 @@ impl TenantDatabaseManager for PostgresDatabaseManager {
         check_database_name(database, Driver::Postgres)?;
         let found = self
             .admin
-            .query("SELECT 1 FROM pg_database WHERE datname = $1")
+            .query("SELECT 1 FROM pg_database WHERE datname = $1::text")
             .bind(database)
             .scalar::<i32>()
             .await?;
@@ -391,6 +389,19 @@ const DROP_BACKOFF: [std::time::Duration; 4] = [
 /// last attempt's, is returned as it is.
 pub(crate) async fn retry_while_in_use<F, Fut>(
     backoff: impl IntoIterator<Item = std::time::Duration>,
+    attempt: F,
+) -> laravel::Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = laravel::Result<()>>,
+{
+    retry_while(backoff, is_in_use, attempt).await
+}
+
+/// [`retry_while_in_use`]'s loop, retrying while `retry` says an error should be.
+async fn retry_while<F, Fut>(
+    backoff: impl IntoIterator<Item = std::time::Duration>,
+    retry: impl Fn(&laravel::Error) -> bool,
     mut attempt: F,
 ) -> laravel::Result<()>
 where
@@ -400,7 +411,7 @@ where
     let mut waits = backoff.into_iter();
     loop {
         match attempt().await {
-            Err(error) if is_in_use(&error) => match waits.next() {
+            Err(error) if retry(&error) => match waits.next() {
                 Some(wait) => tokio::time::sleep(wait).await,
                 None => return Err(error),
             },
@@ -413,15 +424,15 @@ where
 /// SQLSTATE `55006` (object in use), or `42501` (insufficient privilege) raised for terminating
 /// another role's session.
 fn is_in_use(error: &laravel::Error) -> bool {
-    let Some(database) = error
-        .downcast_ref::<laravel::db::sqlx::Error>()
-        .and_then(laravel::db::sqlx::Error::as_database_error)
-    else {
-        return false;
-    };
-    match database.code().as_deref() {
+    crate::session::server_error(error)
+        .is_some_and(|server| in_use(server.code.as_deref(), &server.message))
+}
+
+/// [`is_in_use`]'s verdict on a server error's SQLSTATE and message.
+fn in_use(code: Option<&str>, message: &str) -> bool {
+    match code {
         Some("55006") => true,
-        Some("42501") => database.message().contains("terminate"),
+        Some("42501") => message.contains("terminate"),
         _ => false,
     }
 }
@@ -442,42 +453,45 @@ mod tests {
         assert_eq!(sql.matches("$tenancy_grant$").count(), 2, "{sql}");
     }
 
-    use super::retry_while_in_use;
+    use super::{in_use as refused_in_use, retry_while};
 
-    #[derive(Debug)]
-    struct InUse;
-
-    impl std::fmt::Display for InUse {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("in use")
-        }
-    }
-
-    impl std::error::Error for InUse {}
-
-    impl laravel::db::sqlx::error::DatabaseError for InUse {
-        fn message(&self) -> &'static str {
-            "permission denied to terminate process"
-        }
-        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
-            Some("42501".into())
-        }
-        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
-            self
-        }
-        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
-            self
-        }
-        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
-            self
-        }
-        fn kind(&self) -> laravel::db::sqlx::error::ErrorKind {
-            laravel::db::sqlx::error::ErrorKind::Other
-        }
-    }
-
+    /// What the server says when the drop can't end another role's session, as a stand-in: the
+    /// loop is tested with its own predicate, and the server's codes by `in_use` below.
     fn in_use() -> laravel::Error {
-        laravel::Error::from(laravel::db::sqlx::Error::Database(Box::new(InUse)))
+        laravel::Error::msg("permission denied to terminate process")
+    }
+
+    fn retry_while_in_use<F, Fut>(
+        backoff: impl IntoIterator<Item = Duration>,
+        attempt: F,
+    ) -> impl std::future::Future<Output = laravel::Result<()>>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = laravel::Result<()>>,
+    {
+        retry_while(
+            backoff,
+            |error: &laravel::Error| refused_in_use(Some("42501"), &error.to_string()),
+            attempt,
+        )
+    }
+
+    #[test]
+    fn in_use_is_read_from_the_code_and_message() {
+        assert!(refused_in_use(
+            Some("55006"),
+            "database is being accessed by other users"
+        ));
+        assert!(refused_in_use(
+            Some("42501"),
+            "permission denied to terminate process"
+        ));
+        assert!(!refused_in_use(
+            Some("42501"),
+            "permission denied for table x"
+        ));
+        assert!(!refused_in_use(Some("42P01"), "terminate"));
+        assert!(!refused_in_use(None, "terminate"));
     }
 
     #[tokio::test]

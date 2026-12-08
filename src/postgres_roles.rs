@@ -46,10 +46,18 @@
 //! (`PASSWORD 'SCRAM-SHA-256$4096:…'`), never the password, so no statement or server log holds
 //! it. With [`TenantUserPasswords::Plaintext`] (for servers that refuse verifiers, such as Neon)
 //! the server is sent the password itself, only over TLS with full verification or on loopback.
-//! Either way the statement is sent on a connection of its own, outside every pool and with
-//! the driver's statement logging off, so no listener, log or trace event of the package or
-//! the application sees it, and an error from such a statement has every password and verifier
-//! it held removed before it's returned. Every new password is checked by logging in before
+//! Either way the statement is sent on a session of the package's own: from a
+//! database manager the application never sees, so no query listener or hook of the package or
+//! the application is given it, and with its statement cache off. Each such statement is sent
+//! alone as an unnamed statement in one round trip, never as text and never prepared under a
+//! name: `tokio-postgres` logs the text of every simple query and every statement it prepares
+//! through `log` at `DEBUG`, which Laravel Rust forwards to `tracing`, and logs nothing for an
+//! unnamed one. It's never cached or sent twice. Laravel Rust's `db_query` trace span carries
+//! the statement with every literal replaced by `?`, so no log or trace event holds the password
+//! or verifier.
+//! An error from such a statement, `COMMIT` included, has every password and verifier it held
+//! removed before it's returned, and the framework's error, which quotes the statement, is
+//! dropped. Every new password is checked by logging in before
 //! it's stored. Stored encrypted with the application key, in the central `tenant_database_users`
 //! table, as MySQL's are (see [`tenant_users`](crate::tenant_users)).
 //!
@@ -75,7 +83,7 @@ use std::fmt::Write as _;
 #[cfg(not(feature = "postgres"))]
 use std::future::{Ready, ready};
 
-use laravel::db::AnyConnection;
+use laravel::db::Connection;
 use laravel::db::Driver;
 
 use crate::config::with_config;
@@ -120,7 +128,7 @@ macro_rules! package_objects {
 /// The schemas the sweep grants in: those the admin account (`$1`) owns, and `public`.
 macro_rules! granted_schema {
     () => {
-        "(n.nspowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1) \
+        "(n.nspowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1::text) \
          OR n.nspname = 'public') \
          AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema'"
     };
@@ -195,7 +203,7 @@ pub(crate) fn check_settings(config: &TenancyConfig) -> laravel::Result<()> {
 /// At boot, with the switch on: refuse a server older than PostgreSQL 16, or a template role
 /// without `CREATEROLE`. Runs one query on `template`.
 #[cfg(feature = "postgres")]
-pub(crate) async fn check_server(template: &AnyConnection) -> laravel::Result<()> {
+pub(crate) async fn check_server(template: &Connection) -> laravel::Result<()> {
     let found = template
         .query(
             "SELECT current_setting('server_version_num')::int::text || '|' || \
@@ -215,25 +223,42 @@ pub(crate) async fn check_server(template: &AnyConnection) -> laravel::Result<()
 /// override: a password sent in the clear, or to a server whose certificate isn't checked,
 /// could be read on the way.
 #[cfg(feature = "postgres")]
-pub(crate) async fn check_transport(template: &AnyConnection) -> laravel::Result<()> {
-    let options = template
-        .typed::<laravel::db::sqlx::Postgres>()?
-        .native_pool()
-        .await?
-        .connect_options();
-    judge_transport(template.name(), &options)
+#[allow(clippy::unused_async, reason = "kept async for the boot check's call")]
+pub(crate) async fn check_transport(template: &Connection) -> laravel::Result<()> {
+    judge_connection(template.name(), template.configuration())
+}
+
+/// [`judge_transport`] on what `config` connects with, as Laravel Rust reads it.
+#[cfg(feature = "postgres")]
+fn judge_connection(
+    name: &str,
+    config: &laravel::config::database::ConnectionConfig,
+) -> laravel::Result<()> {
+    let options = crate::connections::postgres_options(&config.source).ok_or_else(|| {
+        refusal(format!(
+            "the connection `{name}`, which sets tenant role passwords, can't be read as a \
+             PostgreSQL connection, so its transport can't be checked"
+        ))
+    })?;
+    if config.write.is_some() || config.read.is_some() {
+        return Err(refusal(format!(
+            "the connection `{name}`, which sets tenant role passwords, has read or write \
+             endpoints, whose transport isn't checked: give it one URL"
+        )));
+    }
+    judge_transport(name, &options)
 }
 
 /// [`check_transport`]'s verdict on the connection `name`'s options.
 #[cfg(feature = "postgres")]
 pub(crate) fn judge_transport(
     name: &str,
-    options: &laravel::db::sqlx::postgres::PgConnectOptions,
+    options: &laravel::config::database::PostgresOptions,
 ) -> laravel::Result<()> {
-    use laravel::db::sqlx::postgres::PgSslMode;
-    if options.get_socket().is_some()
-        || crate::servers::is_loopback(options.get_host())
-        || matches!(options.get_ssl_mode(), PgSslMode::VerifyFull)
+    use laravel::config::database::SslMode;
+    if options.socket.is_some()
+        || crate::servers::is_loopback(&options.host)
+        || options.ssl_mode == SslMode::VerifyFull
     {
         return Ok(());
     }
@@ -241,8 +266,8 @@ pub(crate) fn judge_transport(
         "`tenant_user_passwords = TenantUserPasswords::Plaintext` sends each tenant role's \
          password to the server as written, so the connection `{name}`, which sets them, must \
          verify the server's certificate and host name: add `sslmode=verify-full` to its URL \
-         (with `sslrootcert` when the server's CA isn't in the system's store), or use a server \
-         on loopback. There is no override"
+         (with `sslrootcert` naming the only CA file to trust, when the bundled and system \
+         roots shouldn't be), or use a server on loopback. There is no override"
     )))
 }
 
@@ -271,7 +296,7 @@ fn judge_server(found: &str) -> laravel::Result<()> {
 }
 
 /// The central connection, for the credentials table.
-fn central() -> laravel::Result<AnyConnection> {
+fn central() -> laravel::Result<Connection> {
     let name = with_config(crate::driver::central_connection_name)?;
     Ok(laravel::db::connection(&name)?.outside_transaction())
 }
@@ -308,7 +333,7 @@ async fn row(key: &TenantKey) -> laravel::Result<Option<(String, String)>> {
     let row = central()?
         .query(
             "SELECT tenant_key, username, password, server FROM tenant_database_users \
-             WHERE tenant_key = $1",
+             WHERE tenant_key = $1::text",
         )
         .bind(key.as_str())
         .select_one()
@@ -424,26 +449,85 @@ fn password_literal(password: &str, mode: TenantUserPasswords) -> laravel::Resul
 /// Run `with_passwords` (the statements holding passwords, redacted by `secrets` on failure),
 /// then `rest`, in one transaction on `admin`: all or nothing, with no password in the query
 /// string that runs the grants, so a failing grant can't make the server log one.
+#[cfg(feature = "postgres")]
 async fn with_secrets(
     admin: &mut Admin,
     with_passwords: String,
     rest: String,
     secrets: &[String],
 ) -> laravel::Result<()> {
-    admin.run("BEGIN".to_owned()).await?;
+    // A transaction pins its connection: if the session were lost part way, the rest fails
+    // rather than run on another session outside the transaction.
+    let mut transaction = admin.0.begin().await?;
     let done = async {
-        admin.run_secret(with_passwords, secrets).await?;
-        if !rest.trim().is_empty() {
-            admin.run_secret(rest, secrets).await?;
+        for statement in with_passwords.split("; ").map(str::trim) {
+            let statement = statement.trim_end_matches(';');
+            if !statement.is_empty() {
+                run_secret_in(&mut transaction, statement.to_owned(), secrets).await?;
+            }
         }
-        // Redacted too: Neon applies role changes at commit, so its refusal arrives here.
-        admin.run_secret("COMMIT".to_owned(), secrets).await
+        if !rest.trim().is_empty() {
+            transaction
+                .query(laravel::db::AssertSqlSafe(rest))
+                .unprepared()
+                .await
+                .map_err(|error| redacted_error(&error, secrets))?;
+        }
+        Ok(())
     }
     .await;
-    if done.is_err() {
-        let _ = admin.run("ROLLBACK".to_owned()).await;
+    match done {
+        // Redacted too: Neon applies role changes at commit, so its refusal arrives here.
+        Ok(()) => transaction
+            .commit()
+            .await
+            .map_err(|error| redacted_error(&error, secrets)),
+        Err(error) => {
+            let _ = transaction.rollback().await;
+            Err(error)
+        }
     }
-    done
+}
+
+#[cfg(not(feature = "postgres"))]
+#[allow(clippy::unused_async)]
+async fn with_secrets(
+    _admin: &mut Admin,
+    _with_passwords: String,
+    _rest: String,
+    _secrets: &[String],
+) -> laravel::Result<()> {
+    Ok(())
+}
+
+/// Run `sql`, one statement that holds a password, in `transaction`; a failure is returned as
+/// [`redacted_error`].
+///
+/// Sent as one statement, never as text (`unprepared`): `tokio-postgres` logs the text of every
+/// simple query, and every statement it prepares, through the `log` crate at `DEBUG`, which
+/// Laravel Rust forwards to `tracing`. On the admin session, whose statement cache is off, one
+/// statement goes as an unnamed statement in one round trip (`execute_typed`), which logs
+/// nothing; Laravel's own span records it with the literal replaced by `?`.
+#[cfg(feature = "postgres")]
+async fn run_secret_in(
+    transaction: &mut laravel::db::Transaction<'static>,
+    sql: String,
+    secrets: &[String],
+) -> laravel::Result<()> {
+    transaction
+        .query(laravel::db::AssertSqlSafe(sql))
+        .statement()
+        .await
+        .map(|_| ())
+        .map_err(|error| redacted_error(&error, secrets))
+}
+
+/// `error`, from a statement that held `secrets`, as a new error holding only the server's
+/// message (or the driver's own text) with each of them [redacted](redacted). Laravel's error
+/// quotes the statement whole, so it's dropped here and never returned.
+#[cfg(feature = "postgres")]
+fn redacted_error(error: &laravel::Error, secrets: &[String]) -> laravel::Error {
+    laravel::Error::msg(redacted(&crate::session::message(error), secrets))
 }
 
 /// `sql`'s `;`-separated statements split into those that set a password and the rest, each
@@ -514,15 +598,22 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
-/// The admin account's statements, on a native connection of its own, detached from every pool,
-/// so the package's listeners and the application's never see them (a verifier is a
-/// credential, if not a password). Sent as text; nothing here is prepared.
+/// The admin account's statements, on a [session of the package's own](crate::session), outside
+/// every pool of the application, so the package's listeners and the application's never see
+/// them (a verifier is a credential, if not a password). Statements without a password may be
+/// sent as text; those with one go one at a time as unnamed statements (see [`run_secret_in`]),
+/// as queries with parameters do, never cached.
 #[cfg(feature = "postgres")]
-struct Admin(laravel::db::sqlx::PgConnection);
+struct Admin(Connection);
 
 #[cfg(feature = "postgres")]
 impl Admin {
     /// On the template connection, for statements about roles and databases.
+    #[allow(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "the session connects on first use; kept async like the stand-in without the driver, which every caller awaits"
+    )]
     async fn open() -> laravel::Result<Self> {
         // On a registered server, its admin account; otherwise the template's role.
         let connection = if let Some(admin) = crate::servers::admin_connection()? {
@@ -531,28 +622,21 @@ impl Admin {
             let template = with_config(|config| config.template_connection.clone())?;
             laravel::db::connection(&template)?.outside_transaction()
         };
-        let typed = connection.typed::<laravel::db::sqlx::Postgres>()?;
-        // A connection of its own, not one from the pool, with the driver's statement logging
-        // off: a role statement holds a password or a verifier, and the driver would otherwise
-        // write its text to the log (at DEBUG, or WARN when it takes over a second).
-        let options = typed.native_pool().await?.connect_options();
+        // A session of its own, not one from the application's pools: a role statement holds a
+        // password or a verifier, and a query listener would be given its text whole.
+        let config = connection.configuration().clone();
         // Every password statement goes through here: in plaintext mode, refused unless this
         // connection (the template's, or a registered server's admin) can't be read on the way.
+        // The session below connects with exactly what was judged.
         if password_mode()? == TenantUserPasswords::Plaintext {
-            judge_transport(connection.name(), &options)?;
+            judge_connection(connection.name(), &config)?;
         }
-        Self::connect(&options).await
+        Self::connect(config)
     }
 
-    /// A native connection with `options` and statement logging off.
-    async fn connect(
-        options: &laravel::db::sqlx::postgres::PgConnectOptions,
-    ) -> laravel::Result<Self> {
-        use laravel::db::sqlx::{ConnectOptions as _, Connection as _};
-        let options = options.clone().disable_statement_logging();
-        Ok(Self(
-            laravel::db::sqlx::PgConnection::connect_with(&options).await?,
-        ))
+    /// A session of the package's own with `config`.
+    fn connect(config: laravel::config::database::ConnectionConfig) -> laravel::Result<Self> {
+        Ok(Self(crate::session::dedicated(config)?))
     }
 
     /// Grant the admin the privileges of `roles` (`INHERIT TRUE, SET FALSE`): it may then end
@@ -599,7 +683,7 @@ impl Admin {
             .texts(
                 "SELECT coalesce(d.datname::text, '') FROM pg_catalog.pg_db_role_setting s \
                  LEFT JOIN pg_catalog.pg_database d ON d.oid = s.setdatabase \
-                 WHERE s.setrole = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1)",
+                 WHERE s.setrole = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1::text)",
                 role,
             )
             .await?;
@@ -618,79 +702,56 @@ impl Admin {
     }
 
     /// As the template's role, in the tenant database `database`, for its schemas and tables.
+    #[allow(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "the session connects on first use; kept async like the stand-in without the driver, which every caller awaits"
+    )]
     async fn in_database(database: &str) -> laravel::Result<Self> {
-        let options = crate::connections::postgres_login_options(database, None)?;
-        Self::connect(&options).await
+        Self::connect(crate::connections::postgres_login_config(database, None)?)
     }
 
     /// Run `sql`, one statement or several, as text. Several run in one implicit transaction:
     /// all or none.
     async fn run(&mut self, sql: String) -> laravel::Result<()> {
-        laravel::db::sqlx::raw_sql(laravel::db::sqlx::AssertSqlSafe(sql))
-            .execute(&mut self.0)
+        self.0
+            .query(laravel::db::AssertSqlSafe(sql))
+            .unprepared()
             .await?;
         Ok(())
     }
 
-    /// Run `sql`, which sets a role password, as [`run`](Self::run) does. When it fails, the
-    /// error returned is the server's message with each of `secrets` (the passwords and what was
-    /// sent for them) removed: the driver's error, which a caller might log whole, is dropped.
+    /// Run `sql`, one statement that sets a role password, as [`run_secret_in`] does: never as
+    /// text, which `tokio-postgres` would log. When it fails, the error returned is the server's
+    /// message with each of `secrets` (the passwords and what was sent for them) removed:
+    /// Laravel's error, which quotes the statement, is dropped.
     async fn run_secret(&mut self, sql: String, secrets: &[String]) -> laravel::Result<()> {
-        match laravel::db::sqlx::raw_sql(laravel::db::sqlx::AssertSqlSafe(sql))
-            .execute(&mut self.0)
+        self.0
+            .query(laravel::db::AssertSqlSafe(sql))
+            .statement()
             .await
-        {
-            Ok(_) => Ok(()),
-            Err(error) => {
-                let message = match error.as_database_error() {
-                    Some(database) => database.message().to_owned(),
-                    None => error.to_string(),
-                };
-                Err(laravel::Error::msg(redacted(&message, secrets)))
-            }
-        }
+            .map(|_| ())
+            .map_err(|error| redacted_error(&error, secrets))
     }
 
     /// The text column of each row `sql` returns, with `bind` as `$1`.
     async fn texts(&mut self, sql: &'static str, bind: &str) -> laravel::Result<Vec<String>> {
-        use laravel::db::sqlx::Row as _;
-        let rows = laravel::db::sqlx::query(sql)
-            .bind(bind)
-            .persistent(false)
-            .fetch_all(&mut self.0)
-            .await?;
-        rows.iter()
-            .map(|row| Ok(row.try_get::<String, _>(0)?))
-            .collect()
+        let rows = self.0.query(sql).bind(bind.to_owned()).select().await?;
+        rows.iter().map(|row| row.try_get::<String>(0)).collect()
     }
 
     /// The text column of each row `sql` returns; it takes no parameter.
     async fn texts_unbound(&mut self, sql: &'static str) -> laravel::Result<Vec<String>> {
-        use laravel::db::sqlx::Row as _;
-        let rows = laravel::db::sqlx::query(sql)
-            .persistent(false)
-            .fetch_all(&mut self.0)
-            .await?;
-        rows.iter()
-            .map(|row| Ok(row.try_get::<String, _>(0)?))
-            .collect()
+        let rows = self.0.query(sql).select().await?;
+        rows.iter().map(|row| row.try_get::<String>(0)).collect()
     }
 
     /// The two text columns of each row `sql` returns, the second possibly null; it takes no
     /// parameter.
     async fn pairs(&mut self, sql: &'static str) -> laravel::Result<Vec<Setting>> {
-        use laravel::db::sqlx::Row as _;
-        let rows = laravel::db::sqlx::query(sql)
-            .persistent(false)
-            .fetch_all(&mut self.0)
-            .await?;
+        let rows = self.0.query(sql).select().await?;
         rows.iter()
-            .map(|row| {
-                Ok((
-                    row.try_get::<String, _>(0)?,
-                    row.try_get::<Option<String>, _>(1)?,
-                ))
-            })
+            .map(|row| Ok((row.try_get::<String>(0)?, row.try_get::<Option<String>>(1)?)))
             .collect()
     }
 
@@ -702,7 +763,7 @@ impl Admin {
             "SELECT c.oid::regclass::text FROM pg_catalog.pg_class c \
              JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
              WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') \
-             AND c.relowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1) AND ",
+             AND c.relowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1::text) AND ",
             granted_schema!(),
             " AND c.oid NOT IN (",
             package_objects!(),
@@ -714,7 +775,7 @@ impl Admin {
             "SELECT c.oid::regclass::text FROM pg_catalog.pg_class c \
              JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
              WHERE c.relkind = 'S' \
-             AND c.relowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1) AND ",
+             AND c.relowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1::text) AND ",
             granted_schema!(),
             " AND c.oid NOT IN (",
             package_objects!(),
@@ -734,7 +795,7 @@ impl Admin {
             concat!(
                 "SELECT p.oid::regprocedure::text FROM pg_catalog.pg_proc p \
                  JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
-                 WHERE p.proowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1) AND ",
+                 WHERE p.proowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1::text) AND ",
                 granted_schema!(),
                 " ORDER BY 1"
             ),
@@ -755,7 +816,7 @@ impl Admin {
             concat!(
                 "SELECT p.oid::regprocedure::text FROM pg_catalog.pg_proc p \
                  JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
-                 WHERE p.proowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1) \
+                 WHERE p.proowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1::text) \
                  AND p.oid >= 16384 \
                  AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema' \
                  AND (p.proacl IS NULL OR EXISTS (SELECT 1 FROM aclexplode(p.proacl) a \
@@ -773,7 +834,7 @@ impl Admin {
         let found = self
             .texts(
                 "SELECT pg_catalog.pg_get_userbyid(datdba)::text || '|' || current_user::text \
-                 FROM pg_catalog.pg_database WHERE datname = $1",
+                 FROM pg_catalog.pg_database WHERE datname = $1::text",
                 database,
             )
             .await?;
@@ -796,15 +857,15 @@ impl Admin {
     /// End every session of `role`. The admin must have its privileges: see
     /// [`terminate`](Self::terminate).
     async fn end_sessions(&mut self, role: &str) -> laravel::Result<()> {
-        laravel::db::sqlx::query(
-            "SELECT count(*) FILTER (WHERE pg_catalog.pg_terminate_backend(pid)) \
-             FROM pg_catalog.pg_stat_activity WHERE usename = $1 \
-             AND pid <> pg_catalog.pg_backend_pid()",
-        )
-        .bind(role)
-        .persistent(false)
-        .fetch_all(&mut self.0)
-        .await?;
+        self.0
+            .query(
+                "SELECT count(*) FILTER (WHERE pg_catalog.pg_terminate_backend(pid)) \
+                 FROM pg_catalog.pg_stat_activity WHERE usename = $1::text \
+                 AND pid <> pg_catalog.pg_backend_pid()",
+            )
+            .bind(role.to_owned())
+            .select()
+            .await?;
         Ok(())
     }
 
@@ -823,22 +884,21 @@ impl Admin {
 
     /// Which of `roles` exist.
     async fn existing(&mut self, roles: &[&str]) -> laravel::Result<Vec<String>> {
-        use laravel::db::sqlx::Row as _;
-        let names: Vec<String> = roles.iter().map(|role| (*role).to_owned()).collect();
-        let rows = laravel::db::sqlx::query(
-            "SELECT rolname::text FROM pg_catalog.pg_roles WHERE rolname = ANY($1)",
-        )
-        .bind(names)
-        .persistent(false)
-        .fetch_all(&mut self.0)
-        .await?;
-        rows.iter()
-            .map(|row| Ok(row.try_get::<String, _>(0)?))
-            .collect()
+        let mut found = Vec::new();
+        for role in roles {
+            let exists = self
+                .0
+                .query("SELECT rolname::text FROM pg_catalog.pg_roles WHERE rolname = $1::text")
+                .bind((*role).to_owned())
+                .scalar::<String>()
+                .await?;
+            found.extend(exists);
+        }
+        Ok(found)
     }
 
     async fn close(self) {
-        let _ = laravel::db::sqlx::Connection::close(self.0).await;
+        self.0.close().await;
     }
 }
 
@@ -951,29 +1011,33 @@ impl std::fmt::Display for LoginFailure {
 /// pool, and close it.
 #[cfg(feature = "postgres")]
 async fn logs_in(database: &str, role: &str, password: &str) -> Result<(), LoginFailure> {
-    use laravel::db::sqlx::{Connection as _, PgConnection};
     let credentials = Credentials {
         username: role.to_owned(),
         password: password.to_owned(),
     };
-    let options = crate::connections::postgres_login_options(database, Some(&credentials))
-        .map_err(|error| LoginFailure {
-            rejected: false,
-            reason: error.to_string(),
-        })?;
-    match PgConnection::connect_with(&options).await {
-        Ok(connection) => {
-            let _ = connection.close().await;
-            Ok(())
-        }
-        Err(error) => Err(match error.as_database_error() {
-            Some(database_error) => LoginFailure {
-                rejected: database_error.code().is_some_and(|code| code == "28P01"),
-                reason: database_error.message().to_owned(),
+    let failed = |error: &laravel::Error| LoginFailure {
+        rejected: false,
+        reason: error.to_string(),
+    };
+    let config = crate::connections::postgres_login_config(database, Some(&credentials))
+        .map_err(|error| failed(&error))?;
+    let connection = crate::session::dedicated(config).map_err(|error| failed(&error))?;
+    // The pool connects on first use.
+    let logged_in = connection.query("SELECT 1").select_one().await;
+    connection.close().await;
+    match logged_in {
+        Ok(_) => Ok(()),
+        Err(error) => Err(match crate::session::server_error(&error) {
+            Some(server) => LoginFailure {
+                rejected: server.code.as_deref() == Some("28P01"),
+                reason: server.message.clone(),
             },
             None => LoginFailure {
                 rejected: false,
-                reason: format!("the server couldn't be reached ({error})"),
+                reason: format!(
+                    "the server couldn't be reached ({})",
+                    crate::session::message(&error)
+                ),
             },
         }),
     }
@@ -1414,7 +1478,7 @@ async fn grant_in(key: &TenantKey, database: &str, group: &str) -> laravel::Resu
         let schemas = admin
             .texts(
                 "SELECT quote_ident(nspname) FROM pg_catalog.pg_namespace \
-                 WHERE (nspowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1) \
+                 WHERE (nspowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1::text) \
                  OR nspname = 'public') \
                  AND nspname NOT LIKE 'pg\\_%' AND nspname <> 'information_schema' \
                  ORDER BY nspname",
@@ -1536,7 +1600,7 @@ async fn refuse_foreign_objects(
              c.oid::regclass, pg_catalog.pg_get_userbyid(c.relowner)) \
              FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
              WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S') \
-             AND c.relowner <> (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1) \
+             AND c.relowner <> (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1::text) \
              AND c.oid NOT IN (",
                 package_objects!(),
                 ") AND ",
@@ -1589,12 +1653,12 @@ pub(crate) async fn grant_problem(key: &TenantKey, database: &str) -> Option<Str
 
 #[cfg(feature = "postgres")]
 async fn current_user(admin: &mut Admin) -> laravel::Result<String> {
-    use laravel::db::sqlx::Row as _;
-    let row = laravel::db::sqlx::query("SELECT current_user::text")
-        .persistent(false)
-        .fetch_one(&mut admin.0)
-        .await?;
-    Ok(row.try_get::<String, _>(0)?)
+    Ok(admin
+        .0
+        .query("SELECT current_user::text")
+        .scalar::<String>()
+        .await?
+        .unwrap_or_default())
 }
 
 #[cfg(not(feature = "postgres"))]
@@ -1636,7 +1700,7 @@ async fn abandon(admin: &mut Admin, database: &str, group: &str) -> laravel::Res
         }
         let present = admin
             .texts(
-                "SELECT datname::text FROM pg_catalog.pg_database WHERE datname = $1",
+                "SELECT datname::text FROM pg_catalog.pg_database WHERE datname = $1::text",
                 database,
             )
             .await?;
@@ -1840,7 +1904,7 @@ impl Dropping {
 /// Delete `key`'s credentials row.
 async fn forget(key: &TenantKey) -> laravel::Result<()> {
     central()?
-        .query("DELETE FROM tenant_database_users WHERE tenant_key = $1")
+        .query("DELETE FROM tenant_database_users WHERE tenant_key = $1::text")
         .bind(key.as_str())
         .statement()
         .await?;
@@ -2290,16 +2354,16 @@ const LARGE_OBJECT_BATCH: u32 = 1000;
 /// How many large objects `login` owns in the database `admin` is in.
 #[cfg(feature = "postgres")]
 async fn owned_large_objects(admin: &mut Admin, login: &str) -> laravel::Result<i64> {
-    use laravel::db::sqlx::Row as _;
-    Ok(laravel::db::sqlx::query(
-        "SELECT count(*) FROM pg_catalog.pg_largeobject_metadata \
-         WHERE lomowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1)",
-    )
-    .bind(login)
-    .persistent(false)
-    .fetch_one(&mut admin.0)
-    .await?
-    .try_get(0)?)
+    Ok(admin
+        .0
+        .query(
+            "SELECT count(*) FROM pg_catalog.pg_largeobject_metadata \
+             WHERE lomowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1::text)",
+        )
+        .bind(login.to_owned())
+        .scalar::<i64>()
+        .await?
+        .unwrap_or_default())
 }
 
 #[cfg(not(feature = "postgres"))]
@@ -2438,7 +2502,7 @@ pub(crate) async fn privilege_problem(key: &TenantKey, database: &str) -> Option
                       || ' (TEMPORARY on its database, which no tenant role is given; \
                       `tenants:db-users` revokes it)' \
                     FROM pg_catalog.pg_roles r \
-                    WHERE r.rolname IN ($1, $1 || '_1', $1 || '_2') \
+                    WHERE r.rolname IN ($1::text, $1::text || '_1', $1::text || '_2') \
                     AND has_database_privilege(r.oid, current_database(), 'TEMPORARY')), \
                    (SELECT 'can''t read ' || string_agg(c.oid::regclass::text, ', ' ORDER BY 1) \
                     FROM pg_catalog.pg_class c \
@@ -2447,20 +2511,20 @@ pub(crate) async fn privilege_problem(key: &TenantKey, database: &str) -> Option
                     AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema' \
                     AND c.oid NOT IN (",
                 package_objects!(),
-                ") AND NOT has_table_privilege($1, c.oid, 'SELECT')), \
+                ") AND NOT has_table_privilege($1::text, c.oid, 'SELECT')), \
                    (SELECT 'owns ' || string_agg(c.oid::regclass::text, ', ' ORDER BY 1) \
                     FROM pg_catalog.pg_class c \
-                    WHERE pg_catalog.pg_get_userbyid(c.relowner) IN ($1, $1 || '_1', $1 || '_2')), \
+                    WHERE pg_catalog.pg_get_userbyid(c.relowner) IN ($1::text, $1::text || '_1', $1::text || '_2')), \
                    (SELECT 'holds privileges it shouldn''t on ' \
                       || string_agg(c.oid::regclass::text, ', ' ORDER BY 1) \
                     FROM pg_catalog.pg_class c WHERE c.oid IN (",
                 package_objects!(),
                 ") AND CASE WHEN c.relkind = 'S' \
-                      THEN has_sequence_privilege($1, c.oid, 'USAGE, SELECT, UPDATE') \
+                      THEN has_sequence_privilege($1::text, c.oid, 'USAGE, SELECT, UPDATE') \
                       WHEN c.oid = to_regclass('public.tenant_provisioning') \
-                      THEN has_table_privilege($1, c.oid, \
+                      THEN has_table_privilege($1::text, c.oid, \
                         'INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') \
-                      ELSE has_table_privilege($1, c.oid, \
+                      ELSE has_table_privilege($1::text, c.oid, \
                         'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') END))"
             ),
             &group,
@@ -2486,7 +2550,7 @@ pub(crate) async fn leftover_roles(stored: &[String]) -> laravel::Result<Vec<Str
     let pattern = prefix_pattern(&config);
     let found = admin
         .texts(
-            "SELECT rolname::text FROM pg_catalog.pg_roles WHERE rolname LIKE $1 ORDER BY 1",
+            "SELECT rolname::text FROM pg_catalog.pg_roles WHERE rolname LIKE $1::text ORDER BY 1",
             &pattern,
         )
         .await;
@@ -2525,31 +2589,31 @@ pub(crate) async fn leftover_roles(stored: &[String]) -> laravel::Result<Vec<Str
 pub(crate) async fn connectable_databases() -> laravel::Result<Vec<(String, String)>> {
     let config = with_config(Clone::clone)?;
     let pattern = prefix_pattern(&config);
-    let mut admin = Admin::open().await?;
+    let admin = Admin::open().await?;
     let rows = async {
         #[cfg(feature = "postgres")]
         {
-            use laravel::db::sqlx::Row as _;
-            let rows = laravel::db::sqlx::query(
-                "SELECT d.datname::text, CASE WHEN a.grantee = 0 THEN 'PUBLIC' \
+            let rows = admin
+                .0
+                .query(
+                    "SELECT d.datname::text, CASE WHEN a.grantee = 0 THEN 'PUBLIC' \
                  ELSE pg_catalog.pg_get_userbyid(a.grantee)::text END \
                  FROM pg_catalog.pg_database d, \
                  LATERAL aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a \
                  WHERE d.datallowconn AND a.privilege_type = 'CONNECT' \
-                 AND (a.grantee = 0 OR pg_catalog.pg_get_userbyid(a.grantee) LIKE $1) \
+                 AND (a.grantee = 0 OR pg_catalog.pg_get_userbyid(a.grantee) LIKE $1::text) \
                  ORDER BY 1, 2",
-            )
-            .bind(pattern)
-            .persistent(false)
-            .fetch_all(&mut admin.0)
-            .await?;
+                )
+                .bind(pattern)
+                .select()
+                .await?;
             rows.iter()
-                .map(|row| Ok((row.try_get::<String, _>(0)?, row.try_get::<String, _>(1)?)))
+                .map(|row| Ok((row.try_get::<String>(0)?, row.try_get::<String>(1)?)))
                 .collect::<laravel::Result<Vec<_>>>()
         }
         #[cfg(not(feature = "postgres"))]
         {
-            let _ = (pattern, &mut admin);
+            let _ = (pattern, &admin);
             laravel::Result::<Vec<(String, String)>>::Ok(Vec::new())
         }
     }
@@ -2589,7 +2653,7 @@ pub(crate) async fn admin_memberships() -> laravel::Result<Vec<String>> {
             "SELECT r.rolname::text FROM pg_catalog.pg_auth_members m \
              JOIN pg_catalog.pg_roles r ON r.oid = m.roleid \
              WHERE m.member = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user) \
-             AND (m.inherit_option OR m.set_option) AND r.rolname LIKE $1 ORDER BY 1",
+             AND (m.inherit_option OR m.set_option) AND r.rolname LIKE $1::text ORDER BY 1",
             &prefix_pattern(&config),
         )
         .await;
@@ -2642,36 +2706,36 @@ pub(crate) async fn revoke_admin_memberships(roles: &[String]) -> laravel::Resul
 /// database`. `tenants:db-users --rotate` resets them.
 pub(crate) async fn role_settings() -> laravel::Result<Vec<(String, String, String)>> {
     let config = with_config(Clone::clone)?;
-    let mut admin = Admin::open().await?;
+    let admin = Admin::open().await?;
     let found = async {
         #[cfg(feature = "postgres")]
         {
-            use laravel::db::sqlx::Row as _;
-            let rows = laravel::db::sqlx::query(
-                "SELECT r.rolname::text, coalesce(d.datname::text, 'every database'), \
+            let rows = admin
+                .0
+                .query(
+                    "SELECT r.rolname::text, coalesce(d.datname::text, 'every database'), \
                  array_to_string(s.setconfig, ', ') \
                  FROM pg_catalog.pg_db_role_setting s \
                  JOIN pg_catalog.pg_roles r ON r.oid = s.setrole \
                  LEFT JOIN pg_catalog.pg_database d ON d.oid = s.setdatabase \
-                 WHERE r.rolname LIKE $1 ORDER BY 1, 2",
-            )
-            .bind(prefix_pattern(&config))
-            .persistent(false)
-            .fetch_all(&mut admin.0)
-            .await?;
+                 WHERE r.rolname LIKE $1::text ORDER BY 1, 2",
+                )
+                .bind(prefix_pattern(&config))
+                .select()
+                .await?;
             rows.iter()
                 .map(|row| {
                     Ok((
-                        row.try_get::<String, _>(0)?,
-                        row.try_get::<String, _>(1)?,
-                        row.try_get::<String, _>(2)?,
+                        row.try_get::<String>(0)?,
+                        row.try_get::<String>(1)?,
+                        row.try_get::<String>(2)?,
                     ))
                 })
                 .collect::<laravel::Result<Vec<_>>>()
         }
         #[cfg(not(feature = "postgres"))]
         {
-            let _ = (&config, &mut admin);
+            let _ = (&config, &admin);
             laravel::Result::<Vec<(String, String, String)>>::Ok(Vec::new())
         }
     }
@@ -2719,7 +2783,7 @@ pub(crate) async fn central_connect() -> laravel::Result<Option<CentralConnect>>
         .texts(
             "SELECT pg_catalog.pg_get_userbyid(d.datdba)::text || '|' || current_user::text \
              FROM pg_catalog.pg_database d \
-             WHERE d.datname = $1 AND EXISTS (SELECT 1 FROM \
+             WHERE d.datname = $1::text AND EXISTS (SELECT 1 FROM \
              aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a \
              WHERE a.grantee = 0 AND a.privilege_type = 'CONNECT')",
             &database,
@@ -2815,7 +2879,7 @@ mod tests {
     use super::base64;
     use super::split_password_statements;
     #[cfg(feature = "postgres")]
-    use super::{judge_transport, password_literal, redacted};
+    use super::{judge_connection, password_literal, redacted};
 
     /// Statements that set a password are sent apart from the rest, in order.
     #[test]
@@ -2836,32 +2900,42 @@ mod tests {
     #[cfg(feature = "postgres")]
     #[test]
     fn plaintext_passwords_need_a_verified_or_local_transport() {
-        use laravel::db::sqlx::postgres::{PgConnectOptions, PgSslMode};
-        let remote = || PgConnectOptions::new().host("db.example.com");
+        use laravel::config::database::{ConnectionConfig, Endpoint};
+        let judged = |url: &str| judge_connection("pgsql", &ConnectionConfig::new(url));
         for allowed in [
-            PgConnectOptions::new()
-                .host("127.0.0.1")
-                .ssl_mode(PgSslMode::Disable),
-            PgConnectOptions::new()
-                .host("localhost")
-                .ssl_mode(PgSslMode::Prefer),
-            PgConnectOptions::new().host("::1"),
-            PgConnectOptions::new().socket("/tmp"),
-            remote().ssl_mode(PgSslMode::VerifyFull),
+            "postgres://u:p@127.0.0.1/app?sslmode=disable",
+            "postgres://u:p@localhost/app?sslmode=prefer",
+            "postgres://u:p@[::1]/app",
+            "postgres://u:p@db.example.com/app?host=/tmp",
+            "postgres://u:p@db.example.com/app?sslmode=verify-full",
+            "postgresql://u:p@db.example.com/app?sslmode=verify-full&sslrootcert=/etc/ssl/cert.pem",
+            "postgres://u:p@db.example.com/app?sslmode=disable&ssl-mode=verify-full",
         ] {
-            judge_transport("pgsql", &allowed).unwrap();
+            judged(allowed).unwrap_or_else(|error| panic!("{allowed}: {error}"));
         }
         for refused in [
-            remote().ssl_mode(PgSslMode::Disable),
-            remote().ssl_mode(PgSslMode::Prefer),
-            remote().ssl_mode(PgSslMode::Require),
-            remote().ssl_mode(PgSslMode::VerifyCa),
+            "postgres://u:p@db.example.com/app",
+            "postgres://u:p@db.example.com/app?sslmode=disable",
+            "postgres://u:p@db.example.com/app?sslmode=prefer",
+            "postgres://u:p@db.example.com/app?sslmode=require",
+            "postgres://u:p@db.example.com/app?sslmode=verify-ca",
+            // The last value wins, in the framework's reading as in this one.
+            "postgres://u:p@db.example.com/app?sslmode=verify-full&sslmode=require",
+            // A host parameter overrides the URL's host.
+            "postgres://u:p@127.0.0.1/app?host=db.example.com",
         ] {
-            let error = judge_transport("pgsql", &refused).unwrap_err().to_string();
-            assert!(error.contains("sslmode=verify-full"), "{error}");
+            let error = judged(refused).unwrap_err().to_string();
+            assert!(error.contains("sslmode=verify-full"), "{refused}: {error}");
             assert!(error.contains("`pgsql`"), "{error}");
             assert!(error.contains("no override"), "{error}");
         }
+        // What the framework would refuse to parse isn't judged safe.
+        assert!(judged("postgres://u:p@db.example.com/app?sslmode=verify-fully").is_err());
+        assert!(judged("mysql://u:p@127.0.0.1/app").is_err());
+        // A write endpoint would connect somewhere else.
+        let mut split = ConnectionConfig::new("postgres://u:p@127.0.0.1/app");
+        split.write = Some(Endpoint::new("postgres://u:p@db.example.com/app"));
+        assert!(judge_connection("pgsql", &split).is_err());
     }
 
     /// Scram mode sends a verifier, never the password; plaintext mode sends the password. A

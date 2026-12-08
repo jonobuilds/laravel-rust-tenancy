@@ -1,0 +1,254 @@
+//! Connections of the package's own: one physical session each, from a database manager the
+//! application never sees, and helpers for reading the database's errors.
+//!
+//! The package's admin statements (roles, accounts, passwords, grants) and its lock sessions run
+//! here rather than on the application's connections:
+//!
+//! - **No listener or hook sees them.** Laravel Rust's query listeners (`db::listen`) and
+//!   `before_executing` guards belong to a database manager, and this manager has none. A role
+//!   statement holds a password or a SCRAM verifier in its text, which a listener would receive
+//!   whole. The framework's `db_query` tracing span does carry the statement, with every literal
+//!   replaced by `?` (or left out when it can't be parsed), so a password never reaches it.
+//! - **One session.** The pool holds one connection, opened on first use and never closed for
+//!   being idle or old, so session state (`SET`, a session lock) stays. If the connection is
+//!   lost the pool opens another: what depends on the session checks it (see the migration lock),
+//!   and what must be one transaction runs in a [`Transaction`](laravel::db::Transaction), which
+//!   pins its connection and fails rather than move.
+//! - **No statement cache.** `statement_cache_capacity` is 0, so nothing is prepared under a
+//!   name and kept: the framework's retry of a statement whose cached plan went stale (PostgreSQL
+//!   `0A000`, `26000`) applies only to cached statements, so none of these is ever sent twice, and
+//!   on MySQL no prepared statement is executed again (see `tenant_users`).
+//!
+//! Close a connection with [`Connection::close`](laravel::db::Connection::close) when done.
+
+use laravel::config::database::{ConnectionConfig, Source};
+use laravel::db::{Connection, DatabaseError, DatabaseManager, ServerError};
+
+/// A connection of its own to what `config` describes: one session, outside every pool of the
+/// application, with no listener, no hook and no statement cache.
+///
+/// # Errors
+///
+/// When the configuration's driver isn't enabled, or its URL can't be read.
+pub(crate) fn dedicated(mut config: ConnectionConfig) -> laravel::Result<Connection> {
+    config.max_connections = 1;
+    config.idle_timeout = None;
+    config.max_lifetime = None;
+    // Reads go where writes go: a reader endpoint is another session.
+    config.read = None;
+    config.sticky = false;
+    config.source = without_statement_cache(config.source)?;
+    if let Some(write) = config.write.as_mut() {
+        // Writer hosts are tried in random order, a pool each: one, so it stays one session.
+        write.hosts.truncate(1);
+        for host in &mut write.hosts {
+            if let laravel::config::database::Host::Url(url) = host {
+                *url = url_without_statement_cache(url)?;
+            }
+        }
+    }
+    // Relative SQLite paths resolve as the application's manager resolves them. The package
+    // passes absolute ones; outside the application (a unit test) there is no base path.
+    let base_path = laravel::context::Context::current().map_or_else(Default::default, |_| {
+        laravel::config().app.base_path.clone()
+    });
+    let manager = DatabaseManager::new(&laravel::config::database::Database::default(), base_path);
+    manager.connect(config)
+}
+
+/// How [`sqlite_file`] opens a file.
+#[cfg(feature = "sqlite")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SqliteOpen {
+    /// Read-only; the file must exist.
+    ReadOnly,
+    /// Read and write, in WAL mode; the file must exist.
+    Wal,
+    /// Read and write, in WAL mode, creating the file if it's missing.
+    #[cfg_attr(not(test), allow(dead_code))]
+    CreateWal,
+}
+
+/// A [`dedicated`] connection to the SQLite file at `path`.
+#[cfg(feature = "sqlite")]
+pub(crate) fn sqlite_file(path: &std::path::Path, open: SqliteOpen) -> laravel::Result<Connection> {
+    use laravel::config::database::{SqliteJournalMode, SqliteOptions};
+    let mut options = SqliteOptions::new().filename(path);
+    options.in_memory = false;
+    options.read_only = open == SqliteOpen::ReadOnly;
+    options.create_if_missing = open == SqliteOpen::CreateWal;
+    options.journal_mode = (open != SqliteOpen::ReadOnly).then_some(SqliteJournalMode::Wal);
+    dedicated(ConnectionConfig::sqlite(options))
+}
+
+/// A writer lock on an SQLite file: a transaction that has written to `table` in it, held on a
+/// [`dedicated`] connection until [`release`](Self::release). Dropped without being released,
+/// the transaction rolls back and the connection closes, which releases the lock.
+#[cfg(feature = "sqlite")]
+pub(crate) struct SqliteFileLock {
+    connection: Connection,
+    transaction: laravel::db::Transaction<'static>,
+}
+
+#[cfg(feature = "sqlite")]
+impl SqliteFileLock {
+    /// Take the lock on the file at `path` (made if missing), writing `write` (statements that
+    /// make and write the lock table) in a transaction. Another connection writing the file
+    /// makes SQLite wait its busy timeout; this waits on until `deadline`, then returns `None`.
+    pub(crate) async fn acquire(
+        path: &std::path::Path,
+        write: &[&'static str],
+        deadline: std::time::Instant,
+    ) -> laravel::Result<Option<Self>> {
+        let connection = sqlite_file(path, SqliteOpen::CreateWal)?;
+        loop {
+            let attempt = async {
+                let mut transaction = connection.begin().await?;
+                for statement in write {
+                    if let Err(error) = transaction.query(*statement).unprepared().await {
+                        let _ = transaction.rollback().await;
+                        return Err(error);
+                    }
+                }
+                Ok(transaction)
+            }
+            .await;
+            match attempt {
+                Ok(transaction) => {
+                    return Ok(Some(Self {
+                        connection,
+                        transaction,
+                    }));
+                }
+                Err(error) if is_sqlite_busy(&error) && std::time::Instant::now() < deadline => {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                Err(error) => {
+                    connection.close().await;
+                    return if is_sqlite_busy(&error) {
+                        Ok(None)
+                    } else {
+                        Err(error)
+                    };
+                }
+            }
+        }
+    }
+
+    /// Roll the transaction back and close the connection, which releases the lock.
+    pub(crate) async fn release(self) -> laravel::Result<()> {
+        let rolled_back = self.transaction.rollback().await;
+        // Closing releases the file lock even if the rollback failed.
+        self.connection.close().await;
+        rolled_back
+    }
+}
+
+/// Whether `error` is SQLite's `SQLITE_BUSY` or `SQLITE_LOCKED` (any extended code of either).
+#[cfg(feature = "sqlite")]
+pub(crate) fn is_sqlite_busy(error: &laravel::Error) -> bool {
+    code(error)
+        .and_then(|code| code.parse::<u32>().ok())
+        .is_some_and(|code| matches!(code & 0xff, 5 | 6))
+}
+
+/// `source` with the statement cache off.
+fn without_statement_cache(source: Source) -> laravel::Result<Source> {
+    Ok(match source {
+        Source::Url(url) => Source::Url(url_without_statement_cache(&url)?),
+        #[cfg(feature = "postgres")]
+        Source::Postgres(mut options) => {
+            options.statement_cache_capacity = 0;
+            Source::Postgres(options)
+        }
+        #[cfg(feature = "mysql")]
+        Source::MySql(mut options) => {
+            options.statement_cache_capacity = 0;
+            Source::MySql(options)
+        }
+        other => other,
+    })
+}
+
+/// A PostgreSQL or MySQL `url` with `statement_cache_capacity=0`, replacing any value it gave;
+/// any other URL as it is.
+fn url_without_statement_cache(url: &str) -> laravel::Result<String> {
+    let networked = ["postgres:", "postgresql:", "mysql:", "mariadb:"]
+        .iter()
+        .any(|scheme| url.starts_with(scheme));
+    if !networked {
+        return Ok(url.to_owned());
+    }
+    let mut parsed =
+        url::Url::parse(url).map_err(|_| laravel::Error::msg("a database URL can't be parsed"))?;
+    let kept: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(key, _)| {
+            !matches!(
+                key.as_ref(),
+                "statement_cache_capacity" | "statement-cache-capacity"
+            )
+        })
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    parsed
+        .query_pairs_mut()
+        .clear()
+        .extend_pairs(kept)
+        .append_pair("statement_cache_capacity", "0");
+    Ok(parsed.into())
+}
+
+/// The database server's error behind `error`, if the server answered with one.
+pub(crate) fn server_error(error: &laravel::Error) -> Option<&ServerError> {
+    error
+        .downcast_ref::<DatabaseError>()
+        .and_then(DatabaseError::as_server_error)
+}
+
+/// The server's code for `error`: PostgreSQL's SQLSTATE, SQLite's extended result code, or
+/// MySQL's SQLSTATE. `None` when the server didn't answer.
+pub(crate) fn code(error: &laravel::Error) -> Option<&str> {
+    server_error(error).and_then(|server| server.code.as_deref())
+}
+
+/// MySQL's error number for `error`, such as 1396.
+#[cfg_attr(not(feature = "mysql"), allow(dead_code))]
+pub(crate) fn mysql_errno(error: &laravel::Error) -> Option<u16> {
+    server_error(error).and_then(|server| server.mysql_errno)
+}
+
+/// The server's message for `error` without the statement Laravel adds to it, or the error's
+/// own text when the server didn't answer. A failed query's error names its SQL; a statement
+/// that may hold a secret is reported with this instead.
+#[cfg_attr(not(any(feature = "postgres", feature = "mysql")), allow(dead_code))]
+pub(crate) fn message(error: &laravel::Error) -> String {
+    match server_error(error) {
+        Some(server) => server.message.clone(),
+        None => match error.downcast_ref::<DatabaseError>() {
+            Some(database) => database.to_string(),
+            None => error.to_string(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_statement_cache_is_switched_off_in_urls() {
+        assert_eq!(
+            url_without_statement_cache("postgres://a@h/db?sslmode=verify-full").unwrap(),
+            "postgres://a@h/db?sslmode=verify-full&statement_cache_capacity=0"
+        );
+        assert_eq!(
+            url_without_statement_cache("mysql://a@h/db?statement-cache-capacity=50").unwrap(),
+            "mysql://a@h/db?statement_cache_capacity=0"
+        );
+        assert_eq!(
+            url_without_statement_cache("sqlite:///tmp/x.sqlite").unwrap(),
+            "sqlite:///tmp/x.sqlite"
+        );
+    }
+}

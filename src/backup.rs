@@ -45,6 +45,8 @@ use sha2::Digest as _;
 
 use crate::config::with_config;
 use crate::database::{AnyDatabaseManager, TenantDatabaseManager as _};
+#[cfg(feature = "sqlite")]
+use crate::session::SqliteOpen;
 use crate::{StoredIdentity, TenancyConfig, TenantEntry, TenantKey, Tenants};
 
 /// The manifest format this version writes. It reads this one and 1, which recorded no identity
@@ -1102,18 +1104,12 @@ async fn sqlite_restore(file: &Path, target: &Path) -> laravel::Result<()> {
         .and_then(|_| make_private(&partial))
         .map_err(|error| failure(format!("couldn't copy the backup: {error}")))?;
     {
-        use laravel::db::sqlx::{ConnectOptions as _, Connection as _};
-        let connection = laravel::db::sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(&partial)
-            .create_if_missing(false)
-            .journal_mode(laravel::db::sqlx::sqlite::SqliteJournalMode::Wal)
-            .connect()
-            .await
+        // Opening it in WAL mode writes the mode into the file.
+        let connection = crate::session::sqlite_file(&partial, SqliteOpen::Wal)
             .map_err(|error| failure(format!("couldn't open the restored copy: {error}")))?;
-        connection
-            .close()
-            .await
-            .map_err(|error| failure(format!("couldn't close the restored copy: {error}")))?;
+        let opened = connection.query("SELECT 1").scalar::<i64>().await;
+        connection.close().await;
+        opened.map_err(|error| failure(format!("couldn't open the restored copy: {error}")))?;
     }
     for suffix in ["-wal", "-shm"] {
         let mut side = target.as_os_str().to_owned();
@@ -1133,22 +1129,17 @@ async fn sqlite_restore(file: &Path, target: &Path) -> laravel::Result<()> {
 /// package's tenant connections.
 #[cfg(feature = "sqlite")]
 async fn sqlite_backup(source: &Path, target: &Path) -> laravel::Result<()> {
-    use laravel::db::sqlx::{ConnectOptions as _, Connection as _};
-
-    let mut connection = laravel::db::sqlx::sqlite::SqliteConnectOptions::new()
-        .filename(source)
-        .read_only(true)
-        .connect()
-        .await
+    let connection = crate::session::sqlite_file(source, SqliteOpen::ReadOnly)
         .map_err(|error| failure(format!("couldn't open the tenant's database: {error}")))?;
     let target_text = target
         .to_str()
         .ok_or_else(|| failure("the backup directory's path isn't UTF-8"))?;
-    let result = laravel::db::sqlx::query("VACUUM INTO ?")
-        .bind(target_text)
-        .execute(&mut connection)
+    let result = connection
+        .query("VACUUM INTO ?")
+        .bind(target_text.to_owned())
+        .statement()
         .await;
-    let _ = connection.close().await;
+    connection.close().await;
     result.map_err(|error| failure(format!("couldn't copy the tenant's database: {error}")))?;
     Ok(())
 }
@@ -1546,8 +1537,6 @@ mod tests {
     #[cfg(feature = "sqlite")]
     #[tokio::test(flavor = "current_thread")]
     async fn a_restored_sqlite_file_is_in_wal_mode() {
-        use laravel::db::sqlx::{ConnectOptions as _, Connection as _};
-
         let dir =
             std::env::temp_dir().join(format!("tenancy_test_restore_wal_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1557,18 +1546,14 @@ mod tests {
             dir.join("backup.sqlite"),
             dir.join("target.sqlite"),
         );
-        let mut connection = laravel::db::sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(&source)
-            .create_if_missing(true)
-            .journal_mode(laravel::db::sqlx::sqlite::SqliteJournalMode::Wal)
-            .connect()
+        let connection =
+            crate::session::sqlite_file(&source, crate::session::SqliteOpen::CreateWal).unwrap();
+        connection
+            .query("CREATE TABLE notes (id INTEGER PRIMARY KEY)")
+            .unprepared()
             .await
             .unwrap();
-        laravel::db::sqlx::raw_sql("CREATE TABLE notes (id INTEGER PRIMARY KEY)")
-            .execute(&mut connection)
-            .await
-            .unwrap();
-        connection.close().await.unwrap();
+        connection.close().await;
         sqlite_backup(&source, &backup).await.unwrap();
         let versions = |path: &Path| std::fs::read(path).unwrap()[18..20].to_vec();
         assert_eq!(

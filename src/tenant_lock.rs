@@ -15,7 +15,7 @@
 
 use std::time::Duration;
 
-use laravel::db::AnyConnection;
+use laravel::db::Connection;
 
 use crate::TenantKey;
 use crate::config::with_config;
@@ -76,13 +76,6 @@ impl From<laravel::Error> for LockError {
     }
 }
 
-#[cfg(any(feature = "postgres", feature = "mysql"))]
-impl From<laravel::db::sqlx::Error> for LockError {
-    fn from(error: laravel::db::sqlx::Error) -> Self {
-        Self::Failed(error.into())
-    }
-}
-
 /// The configured wait.
 pub(crate) fn timeout() -> Duration {
     with_config(|config| config.migration_lock_timeout).unwrap_or(Duration::from_secs(30))
@@ -114,72 +107,75 @@ where
 /// The sessions blocking PostgreSQL backend `pid`, described, from a connection on the same
 /// server; [`UNNAMED`] when there are none or they can't be read.
 #[cfg(feature = "postgres")]
-pub(crate) async fn postgres_blockers(
-    probe: &mut laravel::db::sqlx::PgConnection,
-    pid: i32,
-) -> String {
-    use laravel::db::sqlx::Row as _;
-    let found = laravel::db::sqlx::query(
-        "SELECT coalesce(string_agg(format('session %s (role `%s`, database %s%s)', b.pid, \
-         coalesce(a.usename::text, '?'), coalesce(a.datname::text, '?'), \
-         CASE WHEN coalesce(a.application_name, '') <> '' \
-         THEN ', application ' || a.application_name ELSE '' END), '; ' ORDER BY b.pid), '') \
-         FROM unnest(pg_catalog.pg_blocking_pids($1)) AS b(pid) \
-         LEFT JOIN pg_catalog.pg_stat_activity a ON a.pid = b.pid",
-    )
-    .bind(pid)
-    .persistent(false)
-    .fetch_one(probe)
-    .await;
-    match found.and_then(|row| row.try_get::<String, _>(0)) {
-        Ok(text) if !text.is_empty() => text,
+pub(crate) async fn postgres_blockers(probe: &Connection, pid: i32) -> String {
+    let found = probe
+        .query(
+            "SELECT coalesce(string_agg(format('session %s (role `%s`, database %s%s)', b.pid, \
+             coalesce(a.usename::text, '?'), coalesce(a.datname::text, '?'), \
+             CASE WHEN coalesce(a.application_name, '') <> '' \
+             THEN ', application ' || a.application_name ELSE '' END), '; ' ORDER BY b.pid), '') \
+             FROM unnest(pg_catalog.pg_blocking_pids($1::integer)) AS b(pid) \
+             LEFT JOIN pg_catalog.pg_stat_activity a ON a.pid = b.pid",
+        )
+        .bind(pid)
+        .scalar::<String>()
+        .await;
+    match found {
+        Ok(Some(text)) if !text.is_empty() => text,
         Ok(_) => UNNAMED.to_owned(),
-        Err(error) => format!("{UNNAMED} ({error})"),
+        Err(error) => format!("{UNNAMED} ({})", crate::session::message(&error)),
     }
 }
 
 /// The sessions blocking MySQL connection `id`, from `performance_schema`, which the account may
 /// not be able to read; then [`UNNAMED`].
 #[cfg(feature = "mysql")]
-pub(crate) async fn mysql_blockers(
-    probe: &mut laravel::db::sqlx::MySqlConnection,
-    id: u64,
-) -> String {
-    use laravel::db::sqlx::Row as _;
-    let found = laravel::db::sqlx::query(
-        "SELECT COALESCE(GROUP_CONCAT(DISTINCT CONCAT('session ', t.PROCESSLIST_ID, ' (user `', \
-         COALESCE(t.PROCESSLIST_USER, '?'), '`)') SEPARATOR '; '), '') \
-         FROM performance_schema.data_lock_waits w \
-         JOIN performance_schema.threads r ON r.THREAD_ID = w.REQUESTING_THREAD_ID \
-         JOIN performance_schema.threads t ON t.THREAD_ID = w.BLOCKING_THREAD_ID \
-         WHERE r.PROCESSLIST_ID = ?",
-    )
-    .bind(id)
-    .persistent(false)
-    .fetch_one(probe)
-    .await;
-    match found.and_then(|row| row.try_get::<String, _>(0)) {
-        Ok(text) if !text.is_empty() => text,
+pub(crate) async fn mysql_blockers(probe: &Connection, id: u64) -> String {
+    let found = probe
+        .query(
+            "SELECT COALESCE(GROUP_CONCAT(DISTINCT CONCAT('session ', t.PROCESSLIST_ID, ' (user `', \
+             COALESCE(t.PROCESSLIST_USER, '?'), '`)') SEPARATOR '; '), '') \
+             FROM performance_schema.data_lock_waits w \
+             JOIN performance_schema.threads r ON r.THREAD_ID = w.REQUESTING_THREAD_ID \
+             JOIN performance_schema.threads t ON t.THREAD_ID = w.BLOCKING_THREAD_ID \
+             WHERE r.PROCESSLIST_ID = ?",
+        )
+        .bind(id)
+        .scalar::<String>()
+        .await;
+    match found {
+        Ok(Some(text)) if !text.is_empty() => text,
         Ok(_) => UNNAMED.to_owned(),
-        Err(error) => format!("{UNNAMED} ({error})"),
+        Err(error) => format!("{UNNAMED} ({})", crate::session::message(&error)),
     }
 }
 
-/// A held central lock. Released by [`release`](Self::release), or when its connection closes.
+/// A second session to `session`'s server, to ask who holds a lock it waits for. Closed by the
+/// caller.
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+pub(crate) fn probe(session: &Connection) -> laravel::Result<Connection> {
+    crate::session::dedicated(session.configuration().clone())
+}
+
+/// A held central lock: a transaction holding its row `FOR UPDATE`, on a session of its own (see
+/// [`session`](crate::session)). Released by [`release`](Self::release), or when its connection
+/// closes. Dropped without being released, the transaction rolls back and the lock goes.
 pub(crate) struct CentralLock {
-    connection: Held,
+    #[cfg_attr(
+        not(any(feature = "postgres", feature = "mysql")),
+        allow(dead_code, reason = "never made without PostgreSQL or MySQL")
+    )]
+    connection: Connection,
+    #[cfg_attr(
+        not(any(feature = "postgres", feature = "mysql")),
+        allow(dead_code, reason = "never made without PostgreSQL or MySQL")
+    )]
+    transaction: laravel::db::Transaction<'static>,
     name: String,
 }
 
-enum Held {
-    #[cfg(feature = "postgres")]
-    Postgres(laravel::db::sqlx::PgConnection),
-    #[cfg(feature = "mysql")]
-    MySql(laravel::db::sqlx::MySqlConnection),
-}
-
 /// The central connection.
-fn central() -> laravel::Result<AnyConnection> {
+fn central() -> laravel::Result<Connection> {
     let name = with_config(crate::driver::central_connection_name)?;
     Ok(laravel::db::connection(&name)?.outside_transaction())
 }
@@ -189,13 +185,9 @@ fn central() -> laravel::Result<AnyConnection> {
 /// one quoting a statement that uses it.
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 fn is_missing_table(error: &laravel::Error) -> bool {
-    error
-        .downcast_ref::<laravel::db::sqlx::Error>()
-        .and_then(laravel::db::sqlx::Error::as_database_error)
-        .is_some_and(|database| {
-            matches!(database.code().as_deref(), Some("42P01" | "42S02"))
-                && database.message().contains(TABLE)
-        })
+    crate::session::server_error(error).is_some_and(|server| {
+        matches!(server.code.as_deref(), Some("42P01" | "42S02")) && server.message.contains(TABLE)
+    })
 }
 
 /// What a missing lock table means; any other error as it is.
@@ -260,11 +252,7 @@ async fn missing_server_column() -> Option<String> {
         .select()
         .await;
     let error = checked.err()?;
-    let code = error
-        .downcast_ref::<laravel::db::sqlx::Error>()
-        .and_then(laravel::db::sqlx::Error::as_database_error)
-        .and_then(|database| database.code().map(std::borrow::Cow::into_owned));
-    Some(match code.as_deref() {
+    Some(match crate::session::code(&error) {
         // PostgreSQL's undefined_column, MySQL's ER_BAD_FIELD_ERROR.
         Some("42703" | "42S22") => format!(
             "the central table `tenant_database_users` has no `server` column ({error}): this \
@@ -341,26 +329,15 @@ impl CentralLock {
     }
 
     /// Fail unless the lock's session and transaction are still alive: for the MySQL migration
-    /// lock with per-tenant users, which is a central lock.
+    /// lock with per-tenant users, which is a central lock. A transaction never moves to another
+    /// session, so a lost one fails here.
     #[cfg(feature = "mysql")]
     pub(crate) async fn check(&mut self) -> laravel::Result<()> {
-        use laravel::db::sqlx;
-        match self.connection {
-            #[cfg(feature = "postgres")]
-            Held::Postgres(ref mut connection) => sqlx::query("SELECT 1")
-                .persistent(false)
-                .execute(connection)
-                .await
-                .map(|_| ())
-                .map_err(Into::into),
-            #[cfg(feature = "mysql")]
-            Held::MySql(ref mut connection) => sqlx::query("SELECT 1")
-                .persistent(false)
-                .execute(connection)
-                .await
-                .map(|_| ())
-                .map_err(Into::into),
-        }
+        self.transaction
+            .query("SELECT 1")
+            .select_one()
+            .await
+            .map(drop)
     }
 
     /// Delete the rows `also` names and this lock's own, then release it: the tenant is gone.
@@ -371,48 +348,37 @@ impl CentralLock {
         self.end(&names).await;
     }
 
-    #[cfg_attr(
-        not(any(feature = "postgres", feature = "mysql")),
-        allow(
-            clippy::unused_async,
-            reason = "without PostgreSQL or MySQL there's no lock to take"
-        )
-    )]
+    /// Delete the rows `forget` names, all or none, and commit, which releases the lock; then
+    /// close the session.
     async fn end(self, forget: &[String]) {
-        #[cfg(any(feature = "postgres", feature = "mysql"))]
-        use laravel::db::sqlx::{self, Connection as _};
-        #[cfg(not(any(feature = "postgres", feature = "mysql")))]
-        let _ = forget;
-        match self.connection {
-            #[cfg(feature = "postgres")]
-            Held::Postgres(mut connection) => {
-                if !forget.is_empty() {
-                    let deleted =
-                        sqlx::query("DELETE FROM tenant_database_user_locks WHERE name = ANY($1)")
-                            .bind(forget.to_vec())
-                            .persistent(false)
-                            .execute(&mut connection)
-                            .await;
-                    if deleted.is_err() {
-                        let _ = sqlx::raw_sql("ROLLBACK").execute(&mut connection).await;
-                    }
-                }
-                let _ = sqlx::raw_sql("COMMIT").execute(&mut connection).await;
-                let _ = connection.close().await;
-            }
-            #[cfg(feature = "mysql")]
-            Held::MySql(mut connection) => {
-                for name in forget {
-                    let _ = sqlx::query("DELETE FROM tenant_database_user_locks WHERE name = ?")
-                        .bind(name.clone())
-                        .persistent(false)
-                        .execute(&mut connection)
-                        .await;
-                }
-                let _ = sqlx::raw_sql("COMMIT").execute(&mut connection).await;
-                let _ = connection.close().await;
+        let Self {
+            connection,
+            mut transaction,
+            ..
+        } = self;
+        let delete = if transaction.driver() == laravel::db::Driver::Postgres {
+            "DELETE FROM tenant_database_user_locks WHERE name = $1::text"
+        } else {
+            "DELETE FROM tenant_database_user_locks WHERE name = ?"
+        };
+        let mut deleted = Ok(());
+        for name in forget {
+            deleted = transaction
+                .query(delete)
+                .bind(name.clone())
+                .statement()
+                .await
+                .map(drop);
+            if deleted.is_err() {
+                break;
             }
         }
+        let _ = if deleted.is_ok() {
+            transaction.commit().await
+        } else {
+            transaction.rollback().await
+        };
+        connection.close().await;
     }
 }
 
@@ -420,39 +386,47 @@ impl CentralLock {
 mod postgres {
     use std::time::{Duration, Instant};
 
-    use laravel::db::AnyConnection;
-    use laravel::db::sqlx::{self, Connection as _, PgConnection, Postgres, Row as _};
+    use laravel::db::{AssertSqlSafe, Connection, Transaction};
 
-    use super::{CentralLock, Held, LockError, missing_table, naming, postgres_blockers};
+    use super::{CentralLock, LockError, missing_table, naming, postgres_blockers, probe};
 
     pub(super) async fn acquire(
-        central: &AnyConnection,
+        central: &Connection,
         name: String,
         timeout: Duration,
     ) -> Result<CentralLock, LockError> {
-        let typed = central.typed::<Postgres>()?;
-        let mut connection = typed.acquire().await?.detach();
-        let pid: i32 = sqlx::query("SELECT pg_catalog.pg_backend_pid()")
-            .persistent(false)
-            .fetch_one(&mut connection)
-            .await?
-            .try_get(0)?;
+        let connection = crate::session::dedicated(central.configuration().clone())?;
+        let pid = match connection
+            .query("SELECT pg_catalog.pg_backend_pid()")
+            .scalar::<i32>()
+            .await
+        {
+            Ok(pid) => pid.unwrap_or_default(),
+            Err(error) => {
+                connection.close().await;
+                return Err(error.into());
+            }
+        };
         let deadline = Instant::now() + timeout;
-        let (locked, blocking) =
-            naming(lock(&mut connection, &name, deadline), timeout, || async {
-                match typed.acquire().await {
-                    Ok(mut probe) => postgres_blockers(&mut probe, pid).await,
-                    Err(error) => format!("{} ({error})", super::UNNAMED),
+        let (locked, blocking) = naming(lock(&connection, &name, deadline), timeout, || async {
+            match probe(&connection) {
+                Ok(probe) => {
+                    let blocking = postgres_blockers(&probe, pid).await;
+                    probe.close().await;
+                    blocking
                 }
-            })
-            .await;
+                Err(error) => format!("{} ({error})", super::UNNAMED),
+            }
+        })
+        .await;
         match locked {
-            Ok(()) => Ok(CentralLock {
-                connection: Held::Postgres(connection),
+            Ok(transaction) => Ok(CentralLock {
+                connection,
+                transaction,
                 name,
             }),
             Err(error) => {
-                let _ = connection.close().await;
+                connection.close().await;
                 Err(match error {
                     Waited::TimedOut => LockError::TimedOut {
                         blocking: blocking.unwrap_or_else(|| super::UNNAMED.to_owned()),
@@ -469,17 +443,13 @@ mod postgres {
         Failed(laravel::Error),
     }
 
-    impl From<sqlx::Error> for Waited {
-        fn from(error: sqlx::Error) -> Self {
+    impl From<laravel::Error> for Waited {
+        fn from(error: laravel::Error) -> Self {
             // 55P03: lock_not_available, what `lock_timeout` raises.
-            if error
-                .as_database_error()
-                .and_then(sqlx::error::DatabaseError::code)
-                .is_some_and(|code| code == "55P03")
-            {
+            if crate::session::code(&error) == Some("55P03") {
                 Self::TimedOut
             } else {
-                Self::Failed(error.into())
+                Self::Failed(error)
             }
         }
     }
@@ -487,41 +457,58 @@ mod postgres {
     /// In a transaction: make the row if it's missing, then lock it. A row deleted by the
     /// holder (its tenant deprovisioned) is made again.
     async fn lock(
-        connection: &mut PgConnection,
+        connection: &Connection,
+        name: &str,
+        deadline: Instant,
+    ) -> Result<Transaction<'static>, Waited> {
+        let mut transaction = connection.begin().await?;
+        match lock_in(&mut transaction, name, deadline).await {
+            Ok(()) => Ok(transaction),
+            Err(error) => {
+                let _ = transaction.rollback().await;
+                Err(error)
+            }
+        }
+    }
+
+    async fn lock_in(
+        transaction: &mut Transaction<'static>,
         name: &str,
         deadline: Instant,
     ) -> Result<(), Waited> {
         // The transaction sits idle while the change runs on other connections: a server
         // setting must not end it, and the lock with it.
-        sqlx::raw_sql("BEGIN; SET LOCAL idle_in_transaction_session_timeout = 0")
-            .execute(&mut *connection)
+        transaction
+            .query("SET LOCAL idle_in_transaction_session_timeout = 0")
+            .unprepared()
             .await?;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(Waited::TimedOut);
             }
-            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-                "SET LOCAL lock_timeout = {}",
-                left.as_millis().max(1)
-            )))
-            .execute(&mut *connection)
-            .await?;
-            sqlx::query(
-                "INSERT INTO tenant_database_user_locks (name) VALUES ($1) \
-                 ON CONFLICT (name) DO NOTHING",
-            )
-            .bind(name)
-            .persistent(false)
-            .execute(&mut *connection)
-            .await?;
-            let held = sqlx::query(
-                "SELECT name FROM tenant_database_user_locks WHERE name = $1 FOR UPDATE",
-            )
-            .bind(name)
-            .persistent(false)
-            .fetch_optional(&mut *connection)
-            .await?;
+            transaction
+                .query(AssertSqlSafe(format!(
+                    "SET LOCAL lock_timeout = {}",
+                    left.as_millis().max(1)
+                )))
+                .unprepared()
+                .await?;
+            transaction
+                .query(
+                    "INSERT INTO tenant_database_user_locks (name) VALUES ($1::text) \
+                     ON CONFLICT (name) DO NOTHING",
+                )
+                .bind(name.to_owned())
+                .statement()
+                .await?;
+            let held = transaction
+                .query(
+                    "SELECT name FROM tenant_database_user_locks WHERE name = $1::text FOR UPDATE",
+                )
+                .bind(name.to_owned())
+                .select_one()
+                .await?;
             if held.is_some() {
                 return Ok(());
             }
@@ -533,39 +520,47 @@ mod postgres {
 mod mysql {
     use std::time::{Duration, Instant};
 
-    use laravel::db::AnyConnection;
-    use laravel::db::sqlx::{self, Connection as _, MySql, MySqlConnection, Row as _};
+    use laravel::db::{AssertSqlSafe, Connection, Transaction};
 
-    use super::{CentralLock, Held, LockError, missing_table, mysql_blockers, naming};
+    use super::{CentralLock, LockError, missing_table, mysql_blockers, naming, probe};
 
     pub(super) async fn acquire(
-        central: &AnyConnection,
+        central: &Connection,
         name: String,
         timeout: Duration,
     ) -> Result<CentralLock, LockError> {
-        let typed = central.typed::<MySql>()?;
-        let mut connection = typed.acquire().await?.detach();
-        let id: u64 = sqlx::query("SELECT CONNECTION_ID()")
-            .persistent(false)
-            .fetch_one(&mut connection)
-            .await?
-            .try_get(0)?;
+        let connection = crate::session::dedicated(central.configuration().clone())?;
+        let id = match connection
+            .query("SELECT CONNECTION_ID()")
+            .scalar::<i64>()
+            .await
+        {
+            Ok(id) => u64::try_from(id.unwrap_or_default()).unwrap_or_default(),
+            Err(error) => {
+                connection.close().await;
+                return Err(error.into());
+            }
+        };
         let deadline = Instant::now() + timeout;
-        let (locked, blocking) =
-            naming(lock(&mut connection, &name, deadline), timeout, || async {
-                match typed.acquire().await {
-                    Ok(mut probe) => mysql_blockers(&mut probe, id).await,
-                    Err(error) => format!("{} ({error})", super::UNNAMED),
+        let (locked, blocking) = naming(lock(&connection, &name, deadline), timeout, || async {
+            match probe(&connection) {
+                Ok(probe) => {
+                    let blocking = mysql_blockers(&probe, id).await;
+                    probe.close().await;
+                    blocking
                 }
-            })
-            .await;
+                Err(error) => format!("{} ({error})", super::UNNAMED),
+            }
+        })
+        .await;
         match locked {
-            Ok(()) => Ok(CentralLock {
-                connection: Held::MySql(connection),
+            Ok(transaction) => Ok(CentralLock {
+                connection,
+                transaction,
                 name,
             }),
             Err(error) => {
-                let _ = connection.close().await;
+                connection.close().await;
                 Err(match error {
                     Waited::TimedOut => LockError::TimedOut {
                         blocking: blocking.unwrap_or_else(|| super::UNNAMED.to_owned()),
@@ -582,65 +577,65 @@ mod mysql {
         Failed(laravel::Error),
     }
 
-    impl From<sqlx::Error> for Waited {
-        fn from(error: sqlx::Error) -> Self {
+    impl From<laravel::Error> for Waited {
+        fn from(error: laravel::Error) -> Self {
             if is_wait_timeout(&error) {
                 Self::TimedOut
             } else {
-                Self::Failed(error.into())
+                Self::Failed(error)
             }
         }
     }
 
     /// 1205, `ER_LOCK_WAIT_TIMEOUT`.
-    pub(crate) fn is_wait_timeout(error: &sqlx::Error) -> bool {
-        error
-            .as_database_error()
-            .and_then(|database| database.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>())
-            .is_some_and(|database| database.number() == 1205)
+    pub(crate) fn is_wait_timeout(error: &laravel::Error) -> bool {
+        crate::session::mysql_errno(error) == Some(1205)
     }
 
     /// In a transaction: make the row if it's missing, then lock it, each statement waiting at
     /// most what's left (`innodb_lock_wait_timeout` counts whole seconds).
     async fn lock(
-        connection: &mut MySqlConnection,
+        connection: &Connection,
         name: &str,
         deadline: Instant,
-    ) -> Result<(), Waited> {
+    ) -> Result<Transaction<'static>, Waited> {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(Waited::TimedOut);
             }
             let seconds = left.as_secs_f64().ceil().max(1.0);
-            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-                "SET SESSION innodb_lock_wait_timeout = {seconds:.0}"
-            )))
-            .execute(&mut *connection)
-            .await?;
-            sqlx::raw_sql("START TRANSACTION")
-                .execute(&mut *connection)
+            // On the session the transaction then begins on: the pool holds one connection.
+            connection
+                .query(AssertSqlSafe(format!(
+                    "SET SESSION innodb_lock_wait_timeout = {seconds:.0}"
+                )))
+                .unprepared()
                 .await?;
+            let mut transaction = connection.begin().await?;
             let attempt = async {
-                sqlx::query("INSERT IGNORE INTO tenant_database_user_locks (name) VALUES (?)")
-                    .bind(name)
-                    .persistent(false)
-                    .execute(&mut *connection)
+                transaction
+                    .query("INSERT IGNORE INTO tenant_database_user_locks (name) VALUES (?)")
+                    .bind(name.to_owned())
+                    .statement()
                     .await?;
-                sqlx::query("SELECT name FROM tenant_database_user_locks WHERE name = ? FOR UPDATE")
-                    .bind(name)
-                    .persistent(false)
-                    .fetch_optional(&mut *connection)
+                transaction
+                    .query("SELECT name FROM tenant_database_user_locks WHERE name = ? FOR UPDATE")
+                    .bind(name.to_owned())
+                    .select_one()
                     .await
             }
             .await;
             match attempt {
-                Ok(Some(_)) => return Ok(()),
+                Ok(Some(_)) => return Ok(transaction),
                 // Deleted by its holder after the insert was skipped: try again.
                 Ok(None) => {
-                    sqlx::raw_sql("ROLLBACK").execute(&mut *connection).await?;
+                    transaction.rollback().await?;
                 }
-                Err(error) => return Err(error.into()),
+                Err(error) => {
+                    let _ = transaction.rollback().await;
+                    return Err(error.into());
+                }
             }
         }
     }

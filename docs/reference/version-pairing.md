@@ -4,14 +4,18 @@
 
 Each release of `laravel-rust-tenancy` is built and tested against exactly one release of `laravel-rust`, and pins it with `=`. This page says which package version to use with your framework version, and why the two move together.
 
-**The package's minor version follows the framework's.** `laravel-rust-tenancy` 0.2 pairs with `laravel-rust` 0.2, starting with 0.2.0-beta.1 for `laravel-rust` 0.2.0. 0.1.0-beta.10 is the last release for `laravel-rust` 0.1 (0.1.6), and stays available for applications that haven't moved.
+**The package's minor version follows the framework's.** `laravel-rust-tenancy` 0.3 pairs with `laravel-rust` 0.3, starting with 0.3.0-beta.1 for `laravel-rust` 0.3.0. 0.2.0-beta.8 is the last release for `laravel-rust` 0.2 (0.2.0), and 0.1.0-beta.10 the last for 0.1 (0.1.6); both stay available for applications that haven't moved.
 
 ## Choosing versions {#choosing-versions}
 
 Put the two lines for your framework version in `Cargo.toml`:
 
 ```toml
-# laravel-rust 0.2
+# laravel-rust 0.3
+laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database-postgres"] }
+laravel-rust-tenancy = "0.3.0-beta.1"
+
+# laravel-rust 0.2 (no further releases)
 laravel = { package = "laravel-rust", version = "=0.2.0", default-features = false, features = ["database-postgres"] }
 laravel-rust-tenancy = "0.2.0-beta.8"
 
@@ -20,21 +24,21 @@ laravel = { package = "laravel-rust", version = "=0.1.6", default-features = fal
 laravel-rust-tenancy = "0.1.0-beta.10"
 ```
 
-Cargo reads `"0.2.0-beta.8"` as `^0.2.0-beta.8`: later 0.2 releases, never 0.3. `"0.1.0-beta.10"` never resolves to a 0.2 release. Each package release still pins one exact framework version, so keep the two lines together.
+Cargo reads `"0.3.0-beta.1"` as `^0.3.0-beta.1`: later 0.3 releases, never 0.4. `"0.2.0-beta.8"` never resolves to a 0.3 release, nor `"0.1.0-beta.10"` to a 0.2 one. Each package release still pins one exact framework version, so keep the two lines together.
 
 The package relies on a few hidden framework APIs, and on framework behaviour that can change in a patch release while Laravel Rust is in beta, so a framework version it hasn't been checked against isn't allowed to build.
 
 ## Laravel's starter kits {#starter-kits}
 
-Which package line suits each of Laravel's Rust starter kits today (5th December 2026):
+Which package line suits each of Laravel's Rust starter kits today (8th December 2026):
 
 | Starter | Its framework | Use |
 |---|---|---|
-| `laravel/rust`, branch `0.x` (`laravel new --rust`) | 0.2 | **0.2** (`0.2.0-beta.8`): `cargo add laravel-rust-tenancy` |
-| `laravel/laravel-rust-flux-react` | 0.1 | **0.2**, after moving the starter to framework 0.2 (two edits) |
-| `laravel/cloud-starter-laravel-rust` | 0.1 (its `Cargo.lock` has 0.1.4) | **0.2**, after the same two edits |
+| `laravel/rust`, branch `0.x` (`laravel new --rust`), tagged `v0.3.0` | 0.3 | **0.3** (`0.3.0-beta.1`): `cargo add laravel-rust-tenancy` |
+| `laravel/cloud-starter-laravel-rust` | 0.3 | **0.3** (`0.3.0-beta.1`): `cargo add laravel-rust-tenancy` |
+| `laravel/laravel-rust-flux-react` | 0.1 | **0.3**, after moving the starter to framework 0.3 (three edits) |
 
-On a 0.1 starter, `cargo add laravel-rust-tenancy` picks the 0.2 line, and the first build that uses it fails with "there are multiple different versions of crate `laravel`". The two edits are `version = "0.2"` on the starter's `laravel-rust` line and the module-level `laravel::db::migrations!(fn migrations = "database/migrations")`: see [Starting from a Laravel starter kit](/guide/starter-kits#moving-a-starter-to-framework-0-2).
+On a 0.1 starter, `cargo add laravel-rust-tenancy` picks the 0.3 line, and the first build that uses it fails with "there are multiple different versions of crate `laravel`". The three edits are `version = "0.3"` on the starter's `laravel-rust` line, the module-level `laravel::db::migrations!(fn migrations = "database/migrations")`, and `Transaction` for `AnyTransaction` in the starter's migrations: see [Starting from a Laravel starter kit](/guide/starter-kits#moving-a-starter-to-framework-0-3).
 
 `0.1.0-beta.10` does build on the 0.1 starters (Cargo moves their framework to 0.1.6), but it has no `tenancy:install`, gets no further releases, and doesn't have the fix for [R8-1](/project/security-reviews#eighth-review), which affects MySQL tenants given their own accounts by `tenants:db-users`.
 
@@ -42,7 +46,8 @@ On a 0.1 starter, `cargo add laravel-rust-tenancy` picks the 0.2 line, and the f
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
-| 0.2.0-beta.8 | 0.2.0 |
+| 0.3.0-beta.1 | 0.3.0 |
+| 0.2.0-beta.8 | 0.2.0 (last release for 0.2) |
 | 0.2.0-beta.7 | 0.2.0 |
 | 0.2.0-beta.6 | 0.2.0 |
 | 0.2.0-beta.5 | 0.2.0 |
@@ -71,15 +76,15 @@ A daily workflow tests the package against the newest framework release. When it
 
 ### Hidden and undocumented framework APIs relied on {#hidden-and-undocumented-framework-apis-relied-on}
 
-Checked against `laravel-rust` 0.1.2 on 1st December 2026, and again against 0.1.3, 0.1.4, 0.1.5, 0.1.6 and 0.2.0 after each re-pin. The framework lines are unchanged through 0.2.0 (`expr.rs`, `lib.rs` and `auth/mod.rs` are identical in 0.2.0, at the same lines, and `UserProvider` is identical). The package lines were rechecked on 4th December 2026 for 0.2.0. Recheck every item on each re-pin; a hidden item can change or disappear in a patch release. Paths on the framework side are relative to each crate in `~/.cargo/registry/src/index.crates.io-*/`.
+Checked against `laravel-rust` 0.1.2 on 1st December 2026, and again against 0.1.3, 0.1.4, 0.1.5, 0.1.6, 0.2.0 and 0.3.0 after each re-pin (0.3.0 on 8th December 2026: every item below is still there; the line numbers are 0.3.0's). The framework lines are unchanged through 0.2.0 (`expr.rs`, `lib.rs` and `auth/mod.rs` are identical in 0.2.0, at the same lines, and `UserProvider` is identical). The package lines were rechecked on 4th December 2026 for 0.2.0. Recheck every item on each re-pin; a hidden item can change or disappear in a patch release. Paths on the framework side are relative to each crate in `~/.cargo/registry/src/index.crates.io-*/`.
 
 | API | Status | Framework | Used in the package | Why |
 |---|---|---|---|---|
-| `laravel::db::Raw::__verbatim(SqlStr)` | `#[doc(hidden)]` | `laravel-rust-database-0.2.0/src/db/builder/expr.rs:1523-1524` | `src/models.rs:565` (`literal_predicate`, called by `scoped_predicate` for `for_tenant()`); `src/resolvers.rs:499` (`__byte_ordered`, which the finder `tenant_finder!` generates calls to) | The only way to put runtime SQL text into a builder condition. The single-database guard can't see bound values, so `for_tenant()` writes the tenant key as a literal; the key is re-validated as a `TenantKey` immediately before. The finder macro's `chunk` orders and compares keys by their bytes (`COLLATE "C"`, `CAST(… AS BINARY)`), which the builder has no method for; the column is an identifier from the macro, not runtime input (R4-14) |
-| `UserProvider::__id_column()` | `#[doc(hidden)]` trait method with a default | `laravel-rust-http-0.2.0/src/auth/mod.rs:430-431` | `src/auth.rs:195` (`TenantUsers<P>` forwards it) | `model::Users` overrides it to return the model's key column. Without forwarding, `TenantUsers<model::Users>` would report `id` |
-| `UserProvider::__resolve(Container)` | `#[doc(hidden)]` trait method with a default | `laravel-rust-http-0.2.0/src/auth/mod.rs:437-438` | `src/auth.rs:201` (`TenantUsers<P>` forwards it) | `model::Users` builds itself rather than coming from the container. Without forwarding, resolving `TenantUsers<model::Users>` fails |
-| `laravel::axum` (re-export of the `axum` crate) | Public, but the re-export has no documentation | `laravel-rust-0.2.0/src/lib.rs:140` | `src/models.rs:54-55` (`TenantBound<M>` implements `FromRequestParts`), `src/auth.rs:31` (the `Auth` extractor, to log a mismatched user out), `src/impersonation.rs:58` (the `Auth` extractor, to sign the impersonated user in) | The framework's route-model binding and `Auth` extractor are `axum` extractors; there's no framework-level trait to implement instead |
-| `laravel_workflow::workflow::{now, Factories}` and the crate itself | `now` and `Factories` are `#[doc(hidden)]`; `ErasedStore`, `Manager` and `Drivers::register` are public in `laravel-rust-workflow` but not re-exported by `laravel` | `laravel-rust-workflow-0.2.0/src/workflow.rs:35-39` (`now`, `Factories`, `Drivers`, `ErasedStore`), `:406` and `:450` (`Manager`, `Manager::store`) | `src/workflows.rs:146`, `:381`, `:660-666` (the `tenancy` store builds the framework's `database` or `memory` store through `Manager` and wraps the `Arc<dyn ErasedStore>`; `now()` timestamps a cancellation) | The framework's `DatabaseStore` and `MemoryStore` can't be constructed through `laravel`, and the wrapper must call the store it wraps. The package depends on `laravel-rust-workflow` directly, pinned to the same version as `laravel-rust`; the re-pin scripts move both pins together |
+| `laravel::db::Raw::__verbatim(SqlStr)` | `#[doc(hidden)]` | `laravel-rust-database-0.3.0/src/db/builder/expr.rs:1543` | `src/models.rs:565` (`literal_predicate`, called by `scoped_predicate` for `for_tenant()`); `src/resolvers.rs:499` (`__byte_ordered`, which the finder `tenant_finder!` generates calls to) | The only way to put runtime SQL text into a builder condition. The single-database guard can't see bound values, so `for_tenant()` writes the tenant key as a literal; the key is re-validated as a `TenantKey` immediately before. The finder macro's `chunk` orders and compares keys by their bytes (`COLLATE "C"`, `CAST(… AS BINARY)`), which the builder has no method for; the column is an identifier from the macro, not runtime input (R4-14) |
+| `UserProvider::__id_column()` | `#[doc(hidden)]` trait method with a default | `laravel-rust-http-0.3.0/src/auth/mod.rs:433` | `src/auth.rs:195` (`TenantUsers<P>` forwards it) | `model::Users` overrides it to return the model's key column. Without forwarding, `TenantUsers<model::Users>` would report `id` |
+| `UserProvider::__resolve(Container)` | `#[doc(hidden)]` trait method with a default | `laravel-rust-http-0.3.0/src/auth/mod.rs:440` | `src/auth.rs:201` (`TenantUsers<P>` forwards it) | `model::Users` builds itself rather than coming from the container. Without forwarding, resolving `TenantUsers<model::Users>` fails |
+| `laravel::axum` (re-export of the `axum` crate) | Public, but the re-export has no documentation | `laravel-rust-0.3.0/src/lib.rs:140` | `src/models.rs:54-55` (`TenantBound<M>` implements `FromRequestParts`), `src/auth.rs:31` (the `Auth` extractor, to log a mismatched user out), `src/impersonation.rs:58` (the `Auth` extractor, to sign the impersonated user in) | The framework's route-model binding and `Auth` extractor are `axum` extractors; there's no framework-level trait to implement instead |
+| `laravel_workflow::workflow::Factories` and the crate itself | `Factories` is `#[doc(hidden)]`; `ErasedStore`, `Manager`, `Drivers` and `DriversInternals::register` are public in `laravel-rust-workflow` but not re-exported by `laravel` | `laravel-rust-workflow-0.3.0/src/workflow.rs:36-39` (`Factories`, `Drivers`, `DriversInternals`, `ErasedStore`), `:406` and `:450` (`Manager`, `Manager::store`) | `src/workflows.rs:170-171`, `:882-889`, `:1202` (the `tenancy` store builds the framework's `database` or `memory` store through `Manager` and wraps the `Arc<dyn ErasedStore>`). 0.3 made `now()` private: a cancellation is timestamped with `laravel::now()` in a context, else the system clock | The framework's `DatabaseStore` and `MemoryStore` can't be constructed through `laravel`, and the wrapper must call the store it wraps. The package depends on `laravel-rust-workflow` directly, pinned to the same version as `laravel-rust`; the re-pin scripts move both pins together |
 
 **Tripwire:** `tests/tripwire.rs` reads `UserProvider` from the framework source this crate builds against (found with `cargo metadata`) and compares its items with a reviewed snapshot. It fails, with instructions to review `TenantUsers`, when the framework adds, removes or renames an item, which catches a new defaulted method that `TenantUsers` would otherwise silently not forward.
 
@@ -91,8 +96,8 @@ Where this package departs from Laravel Rust's package development guide (`docs/
 
 | Guide says | This package | Why |
 |---|---|---|
-| Depend on `laravel-rust = { version = "0.1", default-features = false, … }` | `laravel = { package = "laravel-rust", version = "=0.2.0", default-features = false, features = ["database"] }` | An exact pin: the package relies on `#[doc(hidden)]` items and on framework behaviour (see above), which can change in a patch release. The dependency is renamed to `laravel` to match the crate's library name, as every example writes `laravel::` |
-| Depend on `laravel-rust` only | Also `laravel_workflow = { package = "laravel-rust-workflow", version = "=0.2.0", default-features = false }` | The tenant-aware workflow store wraps the framework's own store, whose types (`ErasedStore`, `Manager`) `laravel` doesn't re-export. Pinned to the same version as `laravel-rust`, and moved with it |
+| Depend on `laravel-rust = { version = "0.1", default-features = false, … }` | `laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database"] }` | An exact pin: the package relies on `#[doc(hidden)]` items and on framework behaviour (see above), which can change in a patch release. The dependency is renamed to `laravel` to match the crate's library name, as every example writes `laravel::` |
+| Depend on `laravel-rust` only | Also `laravel_workflow = { package = "laravel-rust-workflow", version = "=0.3.0", default-features = false }` | The tenant-aware workflow store wraps the framework's own store, whose types (`ErasedStore`, `Manager`) `laravel` doesn't re-export. Pinned to the same version as `laravel-rust`, and moved with it |
 | Derive `Section` with `#[env(..)]` fields and call `config.discover(env!("CARGO_CRATE_NAME"), env)` | `config.set(TenancyConfig::default())` in `ServiceProvider::config`; no environment variables | The guide allows `config.set` for sections built in Rust. Tenancy settings (mode, central connection, prefix, rules) are deployment structure, set in `src/app.rs`, not per-environment secrets. Env support could be added without breaking anything |
 | Ship migrations with `laravel::db::migrations!(fn name = "dir");` and `app.migrations().add(name())`; `migrate` runs them | Tenant migrations are a `TenantMigrations` service, run per tenant by `tenants:migrate` with the package's own migrator | Tenant tables live in every tenant database, not the application's. The framework's migrator isn't public and runs only against the default connection (upstream issue 1) |
 | Give domain errors a status with `#[derive(Status)]` | `TenancyError` derives `thiserror::Error` and maps statuses itself (`TenancyError::status`), returned as `laravel::Error` through `into_error()` | Written before the guide was available. `#[derive(Status)]` fits a struct per error with a fixed status; `TenancyError` is one enum with per-variant statuses. Worth revisiting so applications can use `?` on `TenancyError` directly |

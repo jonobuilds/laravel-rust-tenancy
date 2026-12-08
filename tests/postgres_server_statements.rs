@@ -12,8 +12,8 @@ mod support;
 
 use laravel::Application;
 use laravel::config::database::ConnectionConfig;
-use laravel::db::AnyConnection;
-use laravel::db::sqlx::AssertSqlSafe;
+use laravel::db::AssertSqlSafe;
+use laravel::db::Connection;
 use laravel::testing::MakesConsoleRequests as _;
 use laravel_rust_tenancy::resolvers::find_with;
 use laravel_rust_tenancy::{Mode, TenancyConfig, TenancyError, TenantKey, Tenants, tenancy};
@@ -85,7 +85,7 @@ fn refused(result: &laravel::Result<()>) -> bool {
     })
 }
 
-async fn text(admin: &AnyConnection, sql: &str) -> String {
+async fn text(admin: &Connection, sql: &str) -> String {
     admin
         .query(AssertSqlSafe(format!(
             "SELECT coalesce(({sql})::text, 'none')"
@@ -97,7 +97,7 @@ async fn text(admin: &AnyConnection, sql: &str) -> String {
 }
 
 /// What the statements below could change: the databases, this role's defaults, and B's ACL.
-async fn snapshot(admin: &AnyConnection, central: &str, b: &str) -> String {
+async fn snapshot(admin: &Connection, central: &str, b: &str) -> String {
     text(
         admin,
         &format!(
@@ -251,7 +251,7 @@ async fn single_database_code_in_a_tenant_scope_does_not_manage_the_server(app: 
 /// key, B's database name and an admin connection.
 async fn with_two_tenants<F, Fut>(app: &Application, label: &str, body: F)
 where
-    F: FnOnce(String, String, AnyConnection) -> Fut,
+    F: FnOnce(String, String, Connection) -> Fut,
     Fut: Future<Output = ()>,
 {
     let Some(url) = database_url(label) else {
@@ -280,7 +280,7 @@ where
     .await;
 }
 
-async fn settings_of(admin: &AnyConnection, database: &str) -> String {
+async fn settings_of(admin: &Connection, database: &str) -> String {
     text(
         admin,
         &format!(

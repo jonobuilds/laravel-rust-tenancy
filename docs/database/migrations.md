@@ -10,9 +10,9 @@ The two sets are kept apart on purpose, so a central migration never runs in a t
 
 ```rust
 // database/tenant_migrations/2026_12_02_000001_create_projects_table.rs
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .create("projects", |table| {
             table.id();

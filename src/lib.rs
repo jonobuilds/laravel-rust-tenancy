@@ -89,6 +89,7 @@ pub mod resolvers;
 pub mod rolling;
 pub mod seeders;
 pub mod servers;
+mod session;
 pub mod settings;
 pub mod signed;
 mod single_guard;

@@ -29,7 +29,7 @@ use laravel::auth::{Auth, Authenticatable, RememberToken};
 use laravel::config::Env;
 use laravel::config::filesystems::LocalDisk;
 use laravel::config::queue;
-use laravel::db::sqlx::AssertSqlSafe;
+use laravel::db::AssertSqlSafe;
 use laravel::hash::PasswordHash;
 use laravel::http::{Redirect, Request};
 use laravel::model::{self, model};
@@ -120,7 +120,7 @@ impl TenantUser for User {
 }
 
 /// The tenant's own tables: users to impersonate, and a note a job writes.
-async fn create_tables(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+async fn create_tables(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     tx.query(support::q(
         "CREATE TABLE users (id BIGINT PRIMARY KEY, tenant_id VARCHAR(191) NOT NULL, \
          email VARCHAR(191) NOT NULL, password VARCHAR(191) NOT NULL, remember_token VARCHAR(191))",

@@ -39,7 +39,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use laravel::container::Inject;
-use laravel::db::{AnyConnection, Driver};
+use laravel::db::{Connection, Driver};
 use laravel::queue::{Attempt, job};
 
 use crate::config::with_config;
@@ -122,7 +122,7 @@ pub(crate) struct Marker {
 }
 
 /// The current database's marker.
-pub(crate) async fn marker(connection: &AnyConnection) -> laravel::Result<Marker> {
+pub(crate) async fn marker(connection: &Connection) -> laravel::Result<Marker> {
     let driver = connection.driver();
     if table_exists(connection, driver, marker_table(driver)).await? {
         // Columns by name, never `*`: SQLx's SQLite statement cache keeps a `SELECT *`'s column
@@ -174,7 +174,7 @@ pub(crate) async fn marker(connection: &AnyConnection) -> laravel::Result<Marker
 
 /// Whether the application registers tenant migrations and every one is recorded as applied on
 /// `connection`'s database.
-async fn all_migrations_applied(connection: &AnyConnection) -> laravel::Result<bool> {
+async fn all_migrations_applied(connection: &Connection) -> laravel::Result<bool> {
     let Ok(migrations) = laravel::resolve::<TenantMigrations>().await else {
         return Ok(false);
     };
@@ -205,14 +205,14 @@ pub(crate) fn well_formed(identity: &str) -> bool {
 
 /// Whether the marker table has `column`.
 pub(crate) async fn has_column(
-    connection: &AnyConnection,
+    connection: &Connection,
     column: &'static str,
 ) -> laravel::Result<bool> {
     let sql = match connection.driver() {
         Driver::Postgres => {
             "SELECT CAST(count(*) AS BIGINT) FROM information_schema.columns \
              WHERE table_schema = 'public' AND table_name = 'tenant_provisioning' \
-             AND column_name = $1"
+             AND column_name = $1::text"
         }
         Driver::MySql | Driver::MariaDb => {
             "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() \
@@ -234,7 +234,7 @@ pub(crate) async fn has_column(
 /// Add `column` with `definition` to the marker table unless it has it. Both are the package's
 /// own constants.
 pub(crate) async fn add_column_if_missing(
-    connection: &AnyConnection,
+    connection: &Connection,
     column: &'static str,
     definition: &'static str,
 ) -> laravel::Result<()> {
@@ -244,7 +244,7 @@ pub(crate) async fn add_column_if_missing(
             marker_table(connection.driver())
         );
         connection
-            .query(laravel::db::sqlx::AssertSqlSafe(sql))
+            .query(laravel::db::AssertSqlSafe(sql))
             .statement()
             .await?;
     }
@@ -253,7 +253,7 @@ pub(crate) async fn add_column_if_missing(
 
 /// Give the marker an identity if it has none: a database marked before identities existed, or
 /// whose marker table predates the column.
-async fn ensure_identity(connection: &AnyConnection) -> laravel::Result<()> {
+async fn ensure_identity(connection: &Connection) -> laravel::Result<()> {
     let driver = connection.driver();
     add_column_if_missing(connection, "identity", "VARCHAR(64)").await?;
     crate::maintenance::add_columns(connection).await?;
@@ -271,14 +271,14 @@ async fn ensure_identity(connection: &AnyConnection) -> laravel::Result<()> {
 }
 
 async fn table_exists(
-    connection: &AnyConnection,
+    connection: &Connection,
     driver: Driver,
     table: &'static str,
 ) -> laravel::Result<bool> {
     // On PostgreSQL `table` may be schema-qualified; unqualified, it's found on the search path.
     let sql = match driver {
         Driver::Postgres => {
-            "SELECT CAST(count(*) AS BIGINT) FROM pg_catalog.pg_class WHERE oid = to_regclass($1)"
+            "SELECT CAST(count(*) AS BIGINT) FROM pg_catalog.pg_class WHERE oid = to_regclass($1::text)"
         }
         Driver::MySql | Driver::MariaDb => {
             "SELECT COUNT(*) FROM information_schema.TABLES \
@@ -295,7 +295,7 @@ async fn table_exists(
         > 0)
 }
 
-async fn create_table(connection: &AnyConnection) -> laravel::Result<()> {
+async fn create_table(connection: &Connection) -> laravel::Result<()> {
     let sql = match connection.driver() {
         Driver::Postgres => {
             "CREATE TABLE IF NOT EXISTS public.tenant_provisioning (\
@@ -334,7 +334,7 @@ async fn create_table(connection: &AnyConnection) -> laravel::Result<()> {
 
 /// Write `provisioning` unless the database already has a marker: provisioning never makes a
 /// ready tenant unready.
-async fn mark_provisioning(connection: &AnyConnection) -> laravel::Result<()> {
+async fn mark_provisioning(connection: &Connection) -> laravel::Result<()> {
     create_table(connection).await?;
     let sql = match connection.driver() {
         Driver::Postgres => {
@@ -355,7 +355,7 @@ async fn mark_provisioning(connection: &AnyConnection) -> laravel::Result<()> {
 /// Write the marker of a database this run created: `provisioning`, with `identity`, the one
 /// already stored for the tenant.
 pub(crate) async fn write_new_marker(
-    connection: &AnyConnection,
+    connection: &Connection,
     identity: &str,
 ) -> laravel::Result<()> {
     create_table(connection).await?;
@@ -381,18 +381,18 @@ pub(crate) async fn write_new_marker(
 /// Returns an error when the marker table can't be created or written.
 ///
 /// ```no_run
-/// # async fn example(restored: laravel::db::AnyConnection) -> laravel::Result<()> {
+/// # async fn example(restored: laravel::db::Connection) -> laravel::Result<()> {
 /// laravel_rust_tenancy::provisioning::mark_ready(&restored).await?;
 /// # Ok(()) }
 /// ```
-pub async fn mark_ready(connection: &AnyConnection) -> laravel::Result<()> {
+pub async fn mark_ready(connection: &Connection) -> laravel::Result<()> {
     create_table(connection).await?;
     write_ready(connection).await
 }
 
 /// Write `ready` to an existing marker table. A `pending` marker is never made ready: the
 /// statement leaves it as it is, and the call fails.
-async fn write_ready(connection: &AnyConnection) -> laravel::Result<()> {
+async fn write_ready(connection: &Connection) -> laravel::Result<()> {
     let sql = match connection.driver() {
         Driver::Postgres => {
             "INSERT INTO public.tenant_provisioning (id, status) VALUES (1, 'ready') \
@@ -453,7 +453,7 @@ fn pending_refusal(database: &str) -> laravel::Error {
 /// Create the marker of a pending database: `pending`, with `identity`, the one its central row
 /// records.
 pub(crate) async fn write_pending_marker(
-    connection: &AnyConnection,
+    connection: &Connection,
     identity: &str,
 ) -> laravel::Result<()> {
     create_table(connection).await?;
@@ -470,7 +470,7 @@ pub(crate) async fn write_pending_marker(
 /// still says `pending` with exactly `pending_identity` (compared by bytes). Returns whether it
 /// did.
 pub(crate) async fn claim_marker(
-    connection: &AnyConnection,
+    connection: &Connection,
     pending_identity: &str,
     identity: &str,
 ) -> laravel::Result<bool> {
@@ -780,7 +780,7 @@ async fn prepare_database(
 /// tenant's, then its marker as it stands or `provisioning`. Returns whether the tenant wasn't
 /// ready when the run started.
 async fn write_start(
-    connection: &AnyConnection,
+    connection: &Connection,
     fresh: Option<&str>,
     owner: &Owner,
     refuse_ready: bool,
@@ -1266,7 +1266,7 @@ async fn drop_accounts(key: &TenantKey, made: Made) {
 /// would check them doesn't run.
 async fn migrate_and_grant(
     migrations: Option<&TenantMigrations>,
-    connection: &AnyConnection,
+    connection: &Connection,
     lock: &mut Lock,
     roles: bool,
     key: &TenantKey,
@@ -1492,7 +1492,7 @@ pub(crate) async fn with_tenant_database<F>(
 ) -> laravel::Result<()>
 where
     F: FnOnce(
-            AnyConnection,
+            Connection,
         )
             -> std::pin::Pin<Box<dyn std::future::Future<Output = laravel::Result<()>> + Send>>
         + Send
@@ -1510,7 +1510,7 @@ where
 async fn with_tenant_database_in<F>(tenant: &TenantEntry, work: F) -> laravel::Result<()>
 where
     F: FnOnce(
-            AnyConnection,
+            Connection,
         )
             -> std::pin::Pin<Box<dyn std::future::Future<Output = laravel::Result<()>> + Send>>
         + Send
@@ -1691,7 +1691,7 @@ fn new_identity_message(database: &str, reason: &NewIdentity, dry_run: bool) -> 
 /// For `tenants:record-identity`, on the tenant's database under its migration lock: what its
 /// marker means for the tenant's row, writing a new identity to the marker unless `dry_run`.
 async fn adoption(
-    connection: &AnyConnection,
+    connection: &Connection,
     owner: &Owner,
     stored: &StoredIdentity,
     named: &str,
@@ -1902,7 +1902,7 @@ async fn mark_dropping(database: &str) -> laravel::Result<()> {
 }
 
 /// Write `dropping` to the marker, made if missing. A `pending` marker is never changed.
-async fn write_dropping(connection: &AnyConnection) -> laravel::Result<()> {
+async fn write_dropping(connection: &Connection) -> laravel::Result<()> {
     create_table(connection).await?;
     let sql = match connection.driver() {
         Driver::Postgres => {

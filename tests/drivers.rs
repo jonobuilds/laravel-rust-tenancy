@@ -17,7 +17,7 @@ use std::time::Duration;
 use laravel::Application;
 use laravel::config::database::ConnectionConfig;
 use laravel::config::{Env, cache};
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 use laravel::model::model;
 use laravel::testing::MakesConsoleRequests;
 use laravel_rust_tenancy::database::{
@@ -164,8 +164,6 @@ fn outside(error: &laravel::Error) -> bool {
 /// asks for no journal mode (a tool's, the migrator's) uses WAL too, and nothing is left beside it.
 #[laravel::test]
 async fn sqlite_tenant_files_are_made_in_wal_mode() {
-    use laravel::db::sqlx::{ConnectOptions as _, Connection as _};
-
     let directory = fresh_directory("wal");
     let manager = SqliteDatabaseManager::new(&directory).unwrap();
     manager.create("tenancy_test_wal").await.unwrap();
@@ -184,17 +182,14 @@ async fn sqlite_tenant_files_are_made_in_wal_mode() {
             "{suffix} left beside it"
         );
     }
-    let mut connection = laravel::db::sqlx::sqlite::SqliteConnectOptions::new()
-        .filename(&path)
-        .connect()
+    // Read-only, so the connection sets no journal mode of its own: Laravel Rust's SQLite
+    // connections ask for WAL otherwise.
+    let connection = support::Raw::connect(&format!("sqlite://{}?mode=ro", path.display()))
         .await
         .unwrap();
-    let mode: String = laravel::db::sqlx::query_scalar("PRAGMA journal_mode")
-        .fetch_one(&mut connection)
-        .await
-        .unwrap();
-    connection.close().await.unwrap();
-    assert_eq!(mode, "wal");
+    let mode = connection.text("PRAGMA journal_mode").await.unwrap();
+    connection.close().await;
+    assert_eq!(mode.as_deref(), Some("wal"));
     manager.drop("tenancy_test_wal").await.unwrap();
 }
 
@@ -539,7 +534,7 @@ fn app() -> Application {
     support::database_app(&url_or_unreachable(), |_| {})
 }
 
-async fn create_then_fail(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+async fn create_then_fail(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.query(support::q(
         "CREATE TABLE first_half (id BIGINT PRIMARY KEY)",
     ))
@@ -554,7 +549,7 @@ async fn create_then_fail(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
     Ok(())
 }
 
-async fn create_second(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+async fn create_second(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.query(support::q("CREATE TABLE second (id BIGINT PRIMARY KEY)"))
         .statement()
         .await?;
@@ -611,7 +606,7 @@ async fn a_migration_failing_after_a_schema_change_is_reported_by_driver(_app: A
 static STARTED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 static RELEASE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
-async fn wait_for_release(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+async fn wait_for_release(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     STARTED.notify_one();
     RELEASE.notified().await;
     tx.query(support::q("CREATE TABLE gated (id BIGINT PRIMARY KEY)"))
@@ -861,7 +856,7 @@ async fn the_write_guard_reads_each_dialects_quoting_comments_and_multi_table_wr
         for sql in COMMON_ATTACKS.iter().chain(dialect_attacks()) {
             let result = Box::pin(tenancy::run(&Team("tenant_a".into()), async {
                 laravel::db::default_connection()?
-                    .query(laravel::db::sqlx::AssertSqlSafe(*sql))
+                    .query(laravel::db::AssertSqlSafe(*sql))
                     .statement()
                     .await
             }))
@@ -1065,28 +1060,19 @@ const LOCK_HOLDER_VAR: &str = "TENANCY_TEST_LOCK_HOLDER";
 /// Without it, it does nothing.
 #[tokio::test]
 async fn sqlite_lock_holder() {
-    use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
-    use laravel::db::sqlx::{self, Connection as _};
-
     let Ok(path) = std::env::var(LOCK_HOLDER_VAR) else {
         return;
     };
-    let options = SqliteConnectOptions::new()
-        .filename(&path)
-        .create_if_missing(true);
-    let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
-    sqlx::query("BEGIN IMMEDIATE")
-        .execute(&mut connection)
+    let connection = support::Raw::connect(&format!("sqlite://{path}?mode=rwc"))
         .await
         .unwrap();
-    sqlx::query("CREATE TABLE IF NOT EXISTS tenant_migration_lock (id INTEGER PRIMARY KEY CHECK (id = 1), acquired_at TEXT NOT NULL)")
-        .execute(&mut connection)
-        .await
-        .unwrap();
-    sqlx::query("INSERT OR REPLACE INTO tenant_migration_lock (id, acquired_at) VALUES (1, CURRENT_TIMESTAMP)")
-        .execute(&mut connection)
-        .await
-        .unwrap();
+    for sql in [
+        "BEGIN IMMEDIATE",
+        "CREATE TABLE IF NOT EXISTS tenant_migration_lock (id INTEGER PRIMARY KEY CHECK (id = 1), acquired_at TEXT NOT NULL)",
+        "INSERT OR REPLACE INTO tenant_migration_lock (id, acquired_at) VALUES (1, CURRENT_TIMESTAMP)",
+    ] {
+        connection.run(sql).await.unwrap();
+    }
     println!("LOCKED");
     std::io::Write::flush(&mut std::io::stdout()).unwrap();
     tokio::time::sleep(Duration::from_secs(300)).await;

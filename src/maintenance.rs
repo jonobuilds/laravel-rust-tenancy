@@ -31,7 +31,7 @@
 //! Single-database mode has no tenant databases to keep the state in: [`down`], [`up`] and the
 //! commands refuse with [`TenancyError::RequiresDatabaseMode`].
 
-use laravel::db::AnyConnection;
+use laravel::db::Connection;
 
 use crate::config::with_config;
 use crate::{Mode, TenancyError, tenancy};
@@ -136,7 +136,7 @@ pub(crate) async fn refuse_if_down() -> laravel::Result<()> {
 /// Add the maintenance columns to `connection`'s marker table where they're missing: a marker
 /// made before 0.1.0-beta.4. New markers have them from the start, so their shape never changes
 /// under a connection that has already read them.
-pub(crate) async fn add_columns(connection: &AnyConnection) -> laravel::Result<()> {
+pub(crate) async fn add_columns(connection: &Connection) -> laravel::Result<()> {
     #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
     for (column, definition) in [
         (SINCE, "VARCHAR(64)"),
@@ -152,7 +152,7 @@ pub(crate) async fn add_columns(connection: &AnyConnection) -> laravel::Result<(
 
 /// The maintenance `connection`'s marker records, or `None` when it isn't down. A marker from
 /// before 0.1.0-beta.4 that was never taken down has no maintenance columns: it isn't down.
-pub(crate) async fn read(connection: &AnyConnection) -> laravel::Result<Option<Maintenance>> {
+pub(crate) async fn read(connection: &Connection) -> laravel::Result<Option<Maintenance>> {
     // The columns by name, not `*`: SQLx's SQLite statement cache keeps a `SELECT *`'s column
     // list from before a column was added.
     let row = connection
@@ -193,7 +193,7 @@ pub(crate) async fn read(connection: &AnyConnection) -> laravel::Result<Option<M
 }
 
 /// Whether the marker table has the maintenance columns.
-async fn has_columns(connection: &AnyConnection) -> laravel::Result<bool> {
+async fn has_columns(connection: &Connection) -> laravel::Result<bool> {
     #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
     return crate::provisioning::has_column(connection, SINCE).await;
     #[cfg(not(any(feature = "postgres", feature = "mysql", feature = "sqlite")))]
@@ -236,7 +236,7 @@ pub async fn down(tenant: &crate::TenantEntry, maintenance: Maintenance) -> lara
 /// `tenants:migrate-fresh` to carry a tenant's state to its new database.
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
 pub(crate) async fn write(
-    connection: &AnyConnection,
+    connection: &Connection,
     maintenance: &Maintenance,
 ) -> laravel::Result<()> {
     add_columns(connection).await?;

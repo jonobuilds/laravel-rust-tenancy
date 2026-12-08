@@ -51,8 +51,8 @@ ArchiveProject { tenant: JobTenant::require()?, project_id: 7 }.dispatch().await
 
 <a id="model-fields-use-tenantref"></a>
 
-::: danger Model fields in tenant jobs can load another database's row, silently.
-In database-per-tenant mode, the worker reloads a job's model fields on the central connection before `TenantAware` runs, so the job gets a central row with the same key, or is deleted as "missing models", with no error. Hold a `TenantRef<M>` instead of the model.
+::: warning Model fields in tenant jobs fail on the worker.
+In database-per-tenant mode, the worker reloads a job's model fields before `TenantAware` runs, outside the tenant's scope, so the job fails. Hold a `TenantRef<M>` instead of the model. (Before `laravel-rust` 0.3, the reload read the central database and could silently give the job a central row with the same key.)
 :::
 
 ```rust
@@ -143,7 +143,9 @@ The tenant isn't put in the job's context payload: Laravel shares one context be
 
 ### Model fields {#model-fields}
 
-The worker reads a job's model fields from the database before any job middleware runs, so on the central connection, outside the tenant scope. If the central database has a row with the same key, the job runs with that wrong row; if it doesn't, the job is deleted as "missing models", unless it sets `fail_when_missing_models`. The package can't detect or prevent either (see [`UPSTREAM_ISSUE.md`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPSTREAM_ISSUE.md), issue 2). `tenant_ref_loads_the_tenants_row_where_a_model_field_loads_the_central_one` in `tests/tenant_ref.rs` demonstrates the wrong-row case.
+The worker reads a job's model fields from the database before any job middleware runs, so outside the tenant scope. Since `laravel-rust` 0.3, a model field records the connection it was loaded on, so a tenant model is reloaded on the tenant's connection, which the package refuses outside the tenant's scope (`TenantConnectionOutsideScope`): the job fails, and is retried and recorded as failed like any other. It never runs with another database's row. `tenant_ref_loads_the_tenants_row_where_a_model_field_fails` in `tests/tenant_ref.rs` shows it.
+
+Under `laravel-rust` 0.2 the reload ran on the central connection: a central row with the same key was loaded silently, and without one the job was deleted as "missing models" (see [`UPSTREAM_ISSUE.md`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPSTREAM_ISSUE.md), issue 2). Jobs dispatched by 0.2 and still queued carry no connection, and are reloaded that way.
 
 ### Queued mail and notifications {#queued-mail-and-notifications}
 

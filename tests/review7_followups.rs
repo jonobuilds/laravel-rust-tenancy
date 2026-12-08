@@ -25,12 +25,12 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use laravel::Application;
-use laravel::db::sqlx::AssertSqlSafe;
-use laravel::db::sqlx::PgConnection;
+use laravel::db::AssertSqlSafe;
 use laravel::testing::MakesConsoleRequests as _;
 use laravel_rust_tenancy::migrations::TenantMigrations;
 use laravel_rust_tenancy::resolvers::find_with;
 use laravel_rust_tenancy::{TenancyConfig, TenantKey, Tenants, tenant_migration};
+use support::Raw as PgConnection;
 use support::{
     PREFIX, Team, TestDriver, database_builder_on, driver, process_key, with_database_name,
 };
@@ -60,7 +60,7 @@ fn central_for(label: &str) -> String {
     format!("{PREFIX}{}", process_key(&format!("f8_{label}")))
 }
 
-async fn run_all(tx: &mut laravel::db::AnyTransaction<'_>, sqls: &[&str]) -> laravel::Result<()> {
+async fn run_all(tx: &mut laravel::db::Transaction<'_>, sqls: &[&str]) -> laravel::Result<()> {
     for sql in sqls {
         tx.query(support::q(sql)).statement().await?;
     }
@@ -68,7 +68,7 @@ async fn run_all(tx: &mut laravel::db::AnyTransaction<'_>, sqls: &[&str]) -> lar
 }
 
 /// A pinned `SECURITY DEFINER` routine, which the tenant may execute.
-async fn pinned_notes(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+async fn pinned_notes(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     run_all(
         tx,
         &[
@@ -83,7 +83,7 @@ async fn pinned_notes(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Resu
 }
 
 /// In phase 1, an unpinned `SECURITY DEFINER` routine; otherwise nothing.
-async fn later_unpinned(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+async fn later_unpinned(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     if PHASE.load(Ordering::SeqCst) == 0 {
         return Ok(());
     }
@@ -99,7 +99,7 @@ async fn later_unpinned(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Re
 }
 
 /// In phase 1, fails; otherwise nothing.
-async fn later_failing(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+async fn later_failing(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     if PHASE.load(Ordering::SeqCst) == 0 {
         return Ok(());
     }
@@ -183,7 +183,6 @@ async fn stored_password(key: &str) -> String {
 
 /// A native connection to `database`, as `url`'s user or as `role`.
 async fn connect(url: &str, database: &str, login: Option<(&str, &str)>) -> PgConnection {
-    use laravel::db::sqlx::Connection as _;
     let mut parsed = url::Url::parse(&with_database_name(url, database)).unwrap();
     if let Some((role, password)) = login {
         parsed.set_username(role).unwrap();
@@ -193,25 +192,19 @@ async fn connect(url: &str, database: &str, login: Option<(&str, &str)>) -> PgCo
 }
 
 async fn raw(connection: &mut PgConnection, sql: &str) -> Result<(), String> {
-    laravel::db::sqlx::raw_sql(AssertSqlSafe(sql.to_owned()))
-        .execute(connection)
-        .await
-        .map(drop)
-        .map_err(|error| error.to_string())
+    connection.run(sql).await
 }
 
 async fn raw_text(connection: &mut PgConnection, sql: &str) -> String {
-    use laravel::db::sqlx::Row as _;
-    laravel::db::sqlx::query(AssertSqlSafe(sql.to_owned()))
-        .persistent(false)
-        .fetch_one(connection)
+    connection
+        .text(sql)
         .await
-        .and_then(|row| row.try_get::<String, _>(0))
+        .and_then(|text| text.ok_or_else(|| "no row".to_owned()))
         .unwrap_or_else(|error| format!("ERROR: {error}"))
 }
 
 async fn close(connection: PgConnection) {
-    let _ = laravel::db::sqlx::Connection::close(connection).await;
+    connection.close().await;
 }
 
 /// As the admin account (the test role), in `key`'s database.

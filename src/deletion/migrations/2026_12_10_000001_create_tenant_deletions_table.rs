@@ -1,10 +1,10 @@
 //! The central `tenant_deletions` table of scheduled tenant deletions.
 
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
 /// Create `tenant_deletions`: at most one row per tenant, its key compared by bytes, with the
 /// time it's due and the time a run claimed it.
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     let collation = match tx.driver() {
         laravel::db::Driver::Postgres => Some("C"),
         laravel::db::Driver::MySql | laravel::db::Driver::MariaDb => Some("utf8mb4_bin"),

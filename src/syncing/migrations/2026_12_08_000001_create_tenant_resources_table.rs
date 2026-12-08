@@ -1,10 +1,10 @@
 //! The central `tenant_resources` table of resource syncing.
 
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
 /// Create `tenant_resources`: which tenants hold a copy of which central row. One row per
 /// resource name, global id and tenant key, each compared by bytes.
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     let collation = match tx.driver() {
         laravel::db::Driver::Postgres => Some("C"),
         laravel::db::Driver::MySql | laravel::db::Driver::MariaDb => Some("utf8mb4_bin"),

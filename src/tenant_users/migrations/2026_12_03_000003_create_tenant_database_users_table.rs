@@ -1,14 +1,14 @@
 //! The central `tenant_database_users` table, for
 //! [`tenant_users`](crate::tenant_users).
 
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
 /// Create `tenant_database_users`: each tenant's MySQL user and its password, encrypted with the
 /// application key.
 ///
 /// The key and user name are compared by bytes (`C` on PostgreSQL, `utf8mb4_bin` on MySQL;
 /// SQLite compares bytes), as `tenants.key` is.
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     let collation = match tx.driver() {
         laravel::db::Driver::Postgres => Some("C"),
         laravel::db::Driver::MySql | laravel::db::Driver::MariaDb => Some("utf8mb4_bin"),

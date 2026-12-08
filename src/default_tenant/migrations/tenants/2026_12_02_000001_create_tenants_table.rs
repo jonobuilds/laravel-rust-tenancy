@@ -1,11 +1,11 @@
 //! The central `tenants` table of the `default-tenant` feature.
 
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
 /// Create `tenants`: an id, a unique tenant key, a name and timestamps. The key compares by its
 /// bytes (collation `C` on PostgreSQL, `utf8mb4_bin` on MySQL, SQLite's default), the order the
 /// package walks tenants in.
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     let collation = match tx.driver() {
         laravel::db::Driver::Postgres => Some("C"),
         laravel::db::Driver::MySql | laravel::db::Driver::MariaDb => Some("utf8mb4_bin"),

@@ -1,6 +1,6 @@
 //! The central `tenant_database_servers` table, for [`servers`](crate::servers).
 
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
 /// Create `tenant_database_servers`: one row per approved tenant database server.
 ///
@@ -12,7 +12,7 @@ use laravel::db::AnyTransaction;
 /// - `fingerprints`: the fingerprints accepted for it, one per line.
 /// - `plaintext`: `1` when it was registered with `--insecure-plaintext`.
 /// - `shared_account`: `1` when it was registered with `--insecure-shared-admin-account`.
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     let collation = match tx.driver() {
         laravel::db::Driver::Postgres => Some("C"),
         laravel::db::Driver::MySql | laravel::db::Driver::MariaDb => Some("utf8mb4_bin"),

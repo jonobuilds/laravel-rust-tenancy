@@ -1,7 +1,7 @@
 //! Tenant databases on a MySQL server.
 
-use laravel::db::sqlx::AssertSqlSafe;
-use laravel::db::{AnyConnection, Driver};
+use laravel::db::AssertSqlSafe;
+use laravel::db::{Connection, Driver};
 
 use super::{TenantDatabaseManager, check_database_name, check_prefix};
 use crate::config::{check_database_prefix, with_config};
@@ -33,7 +33,7 @@ use crate::{TenancyConfig, TenancyError};
 /// ```
 #[derive(Debug, Clone)]
 pub struct MySqlDatabaseManager {
-    admin: AnyConnection,
+    admin: Connection,
     prefix: Option<String>,
 }
 
@@ -44,7 +44,7 @@ impl MySqlDatabaseManager {
     ///
     /// Returns [`TenancyError::WrongDriver`] when `admin` isn't a MySQL connection. MariaDB is
     /// refused too: the package doesn't support it.
-    pub fn new(admin: AnyConnection) -> laravel::Result<Self> {
+    pub fn new(admin: Connection) -> laravel::Result<Self> {
         if admin.driver() != Driver::MySql {
             return Err(TenancyError::WrongDriver {
                 connection: admin.name().to_owned(),

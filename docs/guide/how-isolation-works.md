@@ -200,7 +200,7 @@ The trade-off is that some ordinary-looking code errors instead of working, and 
 - A spawned task doesn't inherit the scope. Start it with `tenancy::spawn`.
 - An inline job runs in a fresh context. Give it `TenantAware`.
 
-[Essentials](#essentials) below sums up the rules. Where the framework gives the package no way to check something (queued mail, job model fields, native SQLx queries), the documentation says so in a warning, and [Known limits](/project/known-limits) collects them.
+[Essentials](#essentials) below sums up the rules. Where the framework gives the package no way to check something (queued mail, job model fields, connections from another database manager), the documentation says so in a warning, and [Known limits](/project/known-limits) collects them.
 
 ## Essentials
 

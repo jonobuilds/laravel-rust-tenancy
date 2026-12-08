@@ -41,6 +41,8 @@ use crate::tenants::Teams;
 
 On a session's first request, the middleware records the tenant in the session, or that it's central. On every later request it compares. When they differ, it invalidates the session (clearing its data and giving it a new ID) and responds `403`.
 
+This `403` is the package's own, not a CSRF failure, and never carries the `X-CSRF-Error` header. Since Laravel Rust 0.3, a CSRF token mismatch is also `403`, marked `X-CSRF-Error: token-mismatch`, so a client that refreshes its token on a mismatch must check that header, not only the status. A `403` without it, after a session was bound to another tenant, won't go away on retry.
+
 Order matters. The middleware needs the session and the tenant, so it goes after the `web` group's `StartSession` and after the tenant decision, and before anything that reads the signed-in user:
 
 ```text

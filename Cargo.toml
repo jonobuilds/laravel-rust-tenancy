@@ -1,6 +1,6 @@
 [package]
 name = "laravel-rust-tenancy"
-version = "0.2.0-beta.8"
+version = "0.3.0-beta.1"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -50,11 +50,11 @@ default-tenant = []
 testing = []
 
 [dependencies]
-laravel = { version = "=0.2.0", package = "laravel-rust", default-features = false, features = ["database"] }
+laravel = { version = "=0.3.0", package = "laravel-rust", default-features = false, features = ["database"] }
 # The framework's internal workflow crate, already in the graph through `laravel`, at the same
 # pinned version: `laravel` doesn't re-export what a wrapping workflow store needs (the erased
 # store, the store manager, the clock it keeps runs by). See `workflows`.
-laravel_workflow = { version = "=0.2.0", package = "laravel-rust-workflow", default-features = false }
+laravel_workflow = { version = "=0.3.0", package = "laravel-rust-workflow", default-features = false }
 url = "2"
 inventory = "0.3"
 serde = { version = "1", features = ["derive"] }
@@ -80,7 +80,7 @@ pbkdf2 = { version = "0.13", optional = true, default-features = false, features
 [dev-dependencies]
 # The framework's local Reverb server, for the package's own WebSocket tests only. A
 # dev-dependency's features never reach a build that depends on this package.
-laravel = { package = "laravel-rust", version = "=0.2.0", default-features = false, features = ["reverb"] }
+laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["reverb"] }
 # The WebSocket client those tests use, the version Reverb's own server uses.
 tokio-tungstenite = "0.29"
 futures-util = "0.3"
@@ -89,6 +89,10 @@ tokio = { version = "1", features = ["io-util", "macros", "process", "sync", "ti
 # For a test subscriber that reports the current span (`tests/tenant_span.rs`); `tracing` already
 # depends on it.
 tracing-core = "0.1"
+# For a test logger that captures `log` records (`tests/role_password_secrecy.rs`): drivers such
+# as `tokio-postgres` log through `log`, which Laravel Rust forwards to `tracing`. Already in the
+# dependency graph.
+log = "0.4"
 
 [lints.rust]
 unsafe_code = "forbid"

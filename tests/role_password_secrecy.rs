@@ -1,9 +1,11 @@
 //! A tenant role's password never leaves the package except to the server, in either
 //! `tenant_user_passwords` mode (0.2.0-beta.8): not in `tracing` output (the package's, or
-//! `SQLx`'s statement log, which would hold `PASSWORD '…'`), not in an error, not in a command's
-//! output. Each test provisions two tenants, rotates, repairs a changed password and restores a
+//! Laravel Rust's `db_query` spans, whose statement text would hold `PASSWORD '…'` were its
+//! literals not replaced), not in an error, not in a command's output. Each test provisions two tenants, rotates, repairs a changed password and restores a
 //! missing role, capturing every event and span field at every level, and fails if a password,
-//! a verifier or a `PASSWORD '` clause shows up.
+//! a verifier or a `PASSWORD '` clause shows up. It captures `log` records too, at every level:
+//! `tokio-postgres` logs the text of each simple query and prepared statement through `log` at
+//! `DEBUG`, and Laravel Rust forwards `log` to `tracing` (0.3.0-beta.1).
 //!
 //! Needs `TENANCY_TEST_ROLES_URL` (PostgreSQL 16+, `CREATEDB` and `CREATEROLE`) and
 //! `TENANCY_TEST_POSTGRES_SUPERUSER_URL` (to change a password behind the package's back).
@@ -22,7 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use laravel::Application;
-use laravel::db::sqlx::AssertSqlSafe;
+use laravel::db::AssertSqlSafe;
 use laravel::testing::MakesConsoleRequests as _;
 use laravel_rust_tenancy::migrations::TenantMigrations;
 use laravel_rust_tenancy::resolvers::find_with;
@@ -73,6 +75,9 @@ impl Subscriber for Capture {
     }
 
     fn new_span(&self, attributes: &Attributes<'_>) -> Id {
+        if attributes.metadata().name() == "db_query" {
+            self.statements.fetch_add(1, Ordering::Relaxed);
+        }
         self.write(attributes.metadata(), |writer| attributes.record(writer));
         Id::from_u64(self.next.fetch_add(1, Ordering::Relaxed) + 1)
     }
@@ -85,15 +90,48 @@ impl Subscriber for Capture {
     fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
 
     fn event(&self, event: &Event<'_>) {
-        if event.metadata().target().starts_with("sqlx") {
-            self.statements.fetch_add(1, Ordering::Relaxed);
-        }
         self.write(event.metadata(), |writer| event.record(writer));
     }
 
     fn enter(&self, _span: &Id) {}
 
     fn exit(&self, _span: &Id) {}
+}
+
+// A `log` logger that writes down every record, as Laravel Rust's bridge forwards them all. ----
+
+static LOGGED: Mutex<String> = Mutex::new(String::new());
+
+struct LogCapture;
+
+impl log::Log for LogCapture {
+    fn enabled(&self, _metadata: &log::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        let mut text = LOGGED.lock().unwrap_or_else(PoisonError::into_inner);
+        text.push_str(&format!(
+            "\n[log {} {}] {}",
+            record.level(),
+            record.target(),
+            record.args()
+        ));
+    }
+
+    fn flush(&self) {}
+}
+
+fn capture_log() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        log::set_logger(&LogCapture).expect("no other `log` logger in this test binary");
+        log::set_max_level(log::LevelFilter::Trace);
+    });
+    LOGGED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
 }
 
 // The application. --------------------------------------------------------------------------------
@@ -107,7 +145,7 @@ impl Tenant for Team {
     }
 }
 
-async fn create_notes(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+async fn create_notes(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     tx.query(support::q(
         "CREATE TABLE notes (id BIGINT PRIMARY KEY, body TEXT NOT NULL)",
     ))
@@ -202,32 +240,25 @@ async fn stored_password(key: &str) -> String {
 
 /// `role` logging in to `database` with `password`: `Err` holds the server's message.
 async fn login(url: &str, database: &str, role: &str, password: &str) -> Result<(), String> {
-    use laravel::db::sqlx::Connection as _;
     let mut parsed = url::Url::parse(&with_database_name(url, database)).unwrap();
     parsed.set_username(role).unwrap();
     parsed.set_password(Some(password)).unwrap();
-    match laravel::db::sqlx::PgConnection::connect(parsed.as_str()).await {
-        Ok(connection) => {
-            let _ = connection.close().await;
-            Ok(())
-        }
-        Err(error) => Err(error.to_string()),
-    }
+    support::Raw::connect(parsed.as_str()).await?.close().await;
+    Ok(())
 }
 
 async fn as_superuser(url: &str, sql: String) {
-    use laravel::db::sqlx::{ConnectOptions as _, Connection as _};
-    // Statement logging off: this is the test's own `ALTER ROLE … PASSWORD`, not the package's.
-    let options: laravel::db::sqlx::postgres::PgConnectOptions = url.parse().unwrap();
-    let mut connection =
-        laravel::db::sqlx::PgConnection::connect_with(&options.disable_statement_logging())
-            .await
-            .unwrap();
-    laravel::db::sqlx::raw_sql(AssertSqlSafe(sql))
-        .execute(&mut connection)
+    // The test's own `ALTER ROLE … PASSWORD` is traced too, so it's sent as the package sends
+    // its own: one statement, not as text (which `tokio-postgres` logs), on a session with no
+    // statement cache.
+    let connection = support::Raw::connect(url).await.unwrap();
+    connection
+        .connection()
+        .query(AssertSqlSafe(sql))
+        .statement()
         .await
         .unwrap();
-    let _ = connection.close().await;
+    connection.close().await;
 }
 
 /// Run the whole flow in `mode` and check nothing leaked.
@@ -243,6 +274,7 @@ async fn nothing_leaks(app: &Application, label: &'static str, _mode: TenantUser
         app.command("migrate").await.assert_successful();
         support::with_cleanup(&url, &[a.clone(), b.clone()], async {
             let capture = Arc::new(Capture::default());
+            capture_log();
             let mut said = String::new();
             let mut passwords = Vec::new();
             {
@@ -347,7 +379,24 @@ async fn nothing_leaks(app: &Application, label: &'static str, _mode: TenantUser
             let logged = capture.text.lock().unwrap().clone();
             assert!(
                 capture.statements.load(Ordering::Relaxed) > 0,
-                "the capture saw no SQLx statement events, so it proves nothing"
+                "the capture saw no `db_query` spans, so it proves nothing"
+            );
+            let log_records = LOGGED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            // The driver's own statement log reached the logger, so its check below isn't
+            // passing for want of records.
+            assert!(
+                log_records.contains("[log DEBUG tokio_postgres"),
+                "the `log` capture saw nothing from tokio-postgres, so it proves nothing"
+            );
+            let logged = format!("{logged}{log_records}");
+            // The role statements reached tracing, with the password replaced: the capture
+            // sees them, and the check below isn't passing for want of them.
+            assert!(
+                logged.contains("PASSWORD ?"),
+                "no password statement reached tracing, so the check proves nothing"
             );
             for (place, text) in [("tracing", &logged), ("output and errors", &said)] {
                 for (index, password) in passwords.iter().enumerate() {

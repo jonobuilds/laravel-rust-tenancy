@@ -143,7 +143,7 @@ impl laravel_rust_tenancy::resolvers::TenantFinder for Finder {
     }
 }
 
-async fn create_notes(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+async fn create_notes(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     tx.query(support::q(
         "CREATE TABLE notes (id BIGINT PRIMARY KEY, body TEXT NOT NULL)",
     ))

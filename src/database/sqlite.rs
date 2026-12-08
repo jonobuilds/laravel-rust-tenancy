@@ -18,8 +18,8 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 
 use laravel::config::database::Source;
-use laravel::db::sqlx::Connection as _;
-use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+use laravel::config::database::{SqliteJournalMode, SqliteOptions, SqliteSynchronous};
+use laravel::db::Connection;
 use laravel::db::{DatabaseManager, Driver};
 
 use super::{TenantDatabaseManager, check_database_name, check_prefix};
@@ -305,15 +305,10 @@ impl TenantDatabaseManager for SqliteDatabaseManager {
         // Write-ahead logging from the start: the mode is kept in the file, so every connection
         // to it (the migrator's, a backup's, a tool's) uses it, and no tenant connection has to
         // switch a busy file over on its first open.
-        let options = SqliteConnectOptions::new()
-            .filename(&path)
-            .create_if_missing(false)
-            .journal_mode(laravel::db::sqlx::sqlite::SqliteJournalMode::Wal);
-        let mut connection = SqliteConnection::connect_with(&options).await?;
-        let verified = verify_file(&mut connection, &path).await;
-        let closed = connection.close().await;
+        let connection = crate::session::sqlite_file(&path, crate::session::SqliteOpen::Wal)?;
+        let verified = verify_file(&connection, &path).await;
+        connection.close().await;
         verified?;
-        closed?;
         // Check the file again, as a later open would.
         checked_file(&self.directory, &file_name(database, ""))?;
         Ok(())
@@ -623,10 +618,8 @@ pub(crate) fn verify_file_sql(expected: &str) -> String {
 }
 
 /// Fail unless `connection`'s main database is the file at `expected`.
-async fn verify_file(connection: &mut SqliteConnection, expected: &Path) -> laravel::Result<()> {
-    let actual: Option<String> = laravel::db::sqlx::query_scalar(MAIN_FILE_SQL)
-        .fetch_optional(&mut *connection)
-        .await?;
+async fn verify_file(connection: &Connection, expected: &Path) -> laravel::Result<()> {
+    let actual: Option<String> = connection.query(MAIN_FILE_SQL).scalar::<String>().await?;
     if actual.as_deref().map(Path::new) == Some(expected) {
         Ok(())
     } else {
@@ -643,15 +636,15 @@ async fn verify_file(connection: &mut SqliteConnection, expected: &Path) -> lara
 /// use write-ahead logging, so readers don't wait for a writer. `synchronous` and `busy_timeout`
 /// come from the template URL when it sets them.
 pub(crate) fn tenant_source(path: &Path, pragmas: TemplatePragmas) -> Source {
-    let mut options = SqliteConnectOptions::new()
-        .filename(path)
-        .create_if_missing(false)
-        .journal_mode(laravel::db::sqlx::sqlite::SqliteJournalMode::Wal);
+    let mut options = SqliteOptions::new().filename(path);
+    options.in_memory = false;
+    options.create_if_missing = false;
+    options.journal_mode = Some(SqliteJournalMode::Wal);
     if let Some(synchronous) = pragmas.synchronous {
-        options = options.synchronous(synchronous);
+        options.synchronous = Some(synchronous);
     }
     if let Some(busy_timeout) = pragmas.busy_timeout {
-        options = options.busy_timeout(busy_timeout);
+        options.busy_timeout = busy_timeout.into();
     }
     Source::Sqlite(options)
 }
@@ -660,7 +653,7 @@ pub(crate) fn tenant_source(path: &Path, pragmas: TemplatePragmas) -> Source {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TemplatePragmas {
     /// `synchronous`, when the template sets it.
-    pub(crate) synchronous: Option<laravel::db::sqlx::sqlite::SqliteSynchronous>,
+    pub(crate) synchronous: Option<SqliteSynchronous>,
     /// `busy_timeout`, when the template sets it.
     pub(crate) busy_timeout: Option<std::time::Duration>,
 }
@@ -688,17 +681,18 @@ pub(crate) fn check_template(
 ///
 /// When it can, returns the pragmas tenant connections take from it.
 ///
-/// `laravel-rust` parses SQLite URLs with `SQLx` 0.9, which accepts four query parameters:
-/// `mode` (`ro`, `rw`, `rwc`, `memory`), `cache` (`private`, `shared`), `immutable` and `vfs`.
-/// The framework also applies `journal_mode`, `synchronous` and `busy_timeout` itself (new in
-/// 0.1.5), which don't change where a connection goes. They're accepted here with the values the
-/// framework accepts, spelled in lowercase, with one narrowing: tenant files are made, opened
-/// and restored in WAL mode, so `journal_mode` may only be `wal`; another mode would disagree
-/// with every tenant file and is refused. `synchronous` is one of `off`, `normal`, `full`,
-/// `extra`; `busy_timeout` a whole number of milliseconds. Both apply to tenant connections.
-/// Anything else, a parameter or a value, is refused as unrecognised.
+/// `laravel-rust` 0.3 parses SQLite URLs itself. It reads `mode` (`ro`, `rw`, `rwc`, `memory`),
+/// `cache` (`private`, `shared`), `journal_mode`, `synchronous`, `busy_timeout`, `foreign_keys`
+/// and `statement_cache_capacity`, and ignores any other parameter. Only `mode`, `cache`,
+/// `journal_mode`, `synchronous` and `busy_timeout` are accepted here, with the values the
+/// framework accepts, spelled in lowercase, and one narrowing: tenant files are made, opened and
+/// restored in WAL mode, so `journal_mode` may only be `wal`; another mode would disagree with
+/// every tenant file and is refused. `synchronous` is one of `off`, `normal`, `full`, `extra`;
+/// `busy_timeout` a whole number of milliseconds. Both apply to tenant connections. `immutable`
+/// and `vfs`, which `SQLx` read and 0.3 ignores, are still refused, so a template written for
+/// them fails at boot rather than quietly opening differently. Anything else, a parameter or a
+/// value, is refused as unrecognised.
 pub(crate) fn check_template_source(source: &Source) -> Result<TemplatePragmas, &'static str> {
-    use laravel::db::sqlx::sqlite::SqliteSynchronous;
     let Source::Url(url) = source else {
         return Err(
             "an SQLite template must be a URL, so the package can check it isn't in memory",
@@ -784,7 +778,7 @@ mod tests {
         assert_eq!(
             url("sqlite://a.sqlite?synchronous=full&busy_timeout=9&synchronous=normal"),
             Ok(TemplatePragmas {
-                synchronous: Some(laravel::db::sqlx::sqlite::SqliteSynchronous::Normal),
+                synchronous: Some(SqliteSynchronous::Normal),
                 busy_timeout: Some(std::time::Duration::from_millis(9)),
             })
         );
@@ -840,18 +834,21 @@ mod tests {
         );
         let run = |path: PathBuf, expected: PathBuf| {
             tokio::runtime::Builder::new_current_thread()
+                .enable_all()
                 .build()
                 .unwrap()
                 .block_on(async move {
-                    let options = SqliteConnectOptions::new()
-                        .filename(&path)
-                        .create_if_missing(true);
-                    let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
+                    let connection =
+                        crate::session::sqlite_file(&path, crate::session::SqliteOpen::CreateWal)
+                            .unwrap();
                     let sql = verify_file_sql(expected.to_str().unwrap());
-                    laravel::db::sqlx::raw_sql(laravel::db::sqlx::AssertSqlSafe(sql))
-                        .execute(&mut connection)
+                    let result = connection
+                        .query(laravel::db::AssertSqlSafe(sql))
+                        .select()
                         .await
-                        .map(drop)
+                        .map(drop);
+                    connection.close().await;
+                    result
                 })
         };
         assert!(run(mine.clone(), mine.clone()).is_ok());

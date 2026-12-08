@@ -75,8 +75,8 @@
 
 use std::time::Duration;
 
-use laravel::db::sqlx::AssertSqlSafe;
-use laravel::db::{AnyConnection, Driver};
+use laravel::db::AssertSqlSafe;
+use laravel::db::{Connection, Driver};
 
 use crate::config::with_config;
 use crate::database::{AnyDatabaseManager, TenantDatabaseManager as _};
@@ -210,7 +210,7 @@ fn require_on(config: &TenancyConfig) -> laravel::Result<()> {
 
 // Queries on the central connection -------------------------------------------------------------
 
-fn central() -> laravel::Result<AnyConnection> {
+fn central() -> laravel::Result<Connection> {
     let name = with_config(crate::driver::central_connection_name)?;
     Ok(laravel::db::connection(&name)?.outside_transaction())
 }
@@ -322,7 +322,7 @@ enum PoolLock {
     Central(crate::tenant_lock::CentralLock),
     /// A writer lock on a file in the SQLite directory, for a SQLite central database.
     #[cfg(feature = "sqlite")]
-    File(laravel::db::sqlx::sqlite::SqliteConnection),
+    File(crate::session::SqliteFileLock),
 }
 
 impl PoolLock {
@@ -330,10 +330,8 @@ impl PoolLock {
         match self {
             Self::Central(lock) => lock.release().await,
             #[cfg(feature = "sqlite")]
-            Self::File(mut connection) => {
-                use laravel::db::sqlx::{self, Connection as _};
-                let _ = sqlx::raw_sql("ROLLBACK").execute(&mut connection).await;
-                let _ = connection.close().await;
+            Self::File(lock) => {
+                let _ = lock.release().await;
             }
         }
     }
@@ -386,9 +384,6 @@ async fn lock(config: &TenancyConfig, name: String, file: &str) -> laravel::Resu
 
 #[cfg(feature = "sqlite")]
 async fn file_lock(config: &TenancyConfig, file: &str) -> laravel::Result<PoolLock> {
-    use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
-    use laravel::db::sqlx::{self, Connection as _};
-
     use crate::database::sqlite;
 
     let directory = config.sqlite_directory.as_deref().ok_or_else(|| {
@@ -401,60 +396,24 @@ async fn file_lock(config: &TenancyConfig, file: &str) -> laravel::Result<PoolLo
         sqlite::LOCK_SUFFIX
     );
     let path = sqlite::checked_file(&directory, &name)?;
-    let options = SqliteConnectOptions::new()
-        .filename(&path)
-        .create_if_missing(true);
-    let mut connection = SqliteConnection::connect_with(&options).await?;
     let timeout = crate::tenant_lock::timeout();
     let deadline = std::time::Instant::now() + timeout;
-    loop {
-        match sqlx::query("BEGIN IMMEDIATE")
-            .execute(&mut connection)
-            .await
-        {
-            Ok(_) => break,
-            Err(error) if is_busy(&error) && std::time::Instant::now() < deadline => {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            Err(error) => {
-                let _ = connection.close().await;
-                return Err(if is_busy(&error) {
-                    refusal(format!(
-                        "another process holds the lock file {} (SQLite doesn't say which); it \
-                         wasn't free within {timeout:?}, so nothing was changed",
-                        path.display()
-                    ))
-                } else {
-                    error.into()
-                });
-            }
-        }
-    }
-    let written = async {
-        sqlx::query(
+    let lock = crate::session::SqliteFileLock::acquire(
+        &path,
+        &[
             "CREATE TABLE IF NOT EXISTS pending_lock (id INTEGER PRIMARY KEY CHECK (id = 1), acquired_at TEXT NOT NULL)",
-        )
-        .execute(&mut connection)
-        .await?;
-        sqlx::query("INSERT OR REPLACE INTO pending_lock (id, acquired_at) VALUES (1, CURRENT_TIMESTAMP)")
-            .execute(&mut connection)
-            .await
-    }
-    .await;
-    if let Err(error) = written {
-        let _ = connection.close().await;
-        return Err(error.into());
-    }
-    Ok(PoolLock::File(connection))
-}
-
-#[cfg(feature = "sqlite")]
-fn is_busy(error: &laravel::db::sqlx::Error) -> bool {
-    error
-        .as_database_error()
-        .and_then(laravel::db::sqlx::error::DatabaseError::code)
-        .and_then(|code| code.parse::<u32>().ok())
-        .is_some_and(|code| matches!(code & 0xff, 5 | 6))
+            "INSERT OR REPLACE INTO pending_lock (id, acquired_at) VALUES (1, CURRENT_TIMESTAMP)",
+        ],
+        deadline,
+    )
+    .await?;
+    lock.map(PoolLock::File).ok_or_else(|| {
+        refusal(format!(
+            "another process holds the lock file {} (SQLite doesn't say which); it wasn't free \
+             within {timeout:?}, so nothing was changed",
+            path.display()
+        ))
+    })
 }
 
 #[cfg(not(feature = "sqlite"))]

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use laravel::cache::Store;
-use laravel::db::{AnyConnection, Builder, DatabaseManager, Driver, Values, col, values};
+use laravel::db::{Builder, Connection, DatabaseManager, Driver, Values, col, values};
 use laravel::time::Timestamp;
 
 /// The settings of a `tenancy-database` store, given to
@@ -135,14 +135,14 @@ impl DatabaseStore {
         })
     }
 
-    fn connection(&self) -> laravel::Result<AnyConnection> {
+    fn connection(&self) -> laravel::Result<Connection> {
         self.database.connection(&self.connection)
     }
 
     /// Locks stay outside any open transaction, so other connections see a lock while it's held.
     /// On SQLite, which allows one writer, a lock outside would wait for a transaction that has
     /// written, so it joins the transaction there, as the framework's store does.
-    fn lock_connection(&self) -> laravel::Result<AnyConnection> {
+    fn lock_connection(&self) -> laravel::Result<Connection> {
         let connection = self.connection()?;
         Ok(match connection.driver() {
             Driver::Sqlite => connection,

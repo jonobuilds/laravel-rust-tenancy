@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use laravel::Application;
 use laravel::config::database::ConnectionConfig;
 use laravel::config::queue;
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 use laravel::routing::Router;
 use laravel::testing::{MakesConsoleRequests, MakesHttpRequests};
 use laravel::time::ToSpan as _;
@@ -44,7 +44,7 @@ fn teams() -> Finder {
     find_with(find as fn(_) -> _)
 }
 
-async fn create_notes(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+async fn create_notes(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.query(support::q(
         "CREATE TABLE notes (id BIGSERIAL PRIMARY KEY, body TEXT NOT NULL)",
     ))
@@ -60,7 +60,7 @@ static GATE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// Creates a table, then fails for `flaky_*` tenants until fixed, or waits at a gate for
 /// `gated_*` tenants.
-async fn second(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+async fn second(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     let key = tenancy::current_key().unwrap_or_default();
     tx.query(support::q(
         "CREATE TABLE second_half (id BIGINT PRIMARY KEY)",

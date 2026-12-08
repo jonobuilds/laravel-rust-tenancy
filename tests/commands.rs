@@ -12,7 +12,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use laravel::Application;
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 use laravel::testing::MakesConsoleRequests;
 use laravel_rust_tenancy::database::{AnyDatabaseManager, TenantDatabaseManager as _};
 use laravel_rust_tenancy::migrations::TenantMigrations;
@@ -61,7 +61,7 @@ async fn listed(app: &Application, args: &str) -> Vec<serde_json::Value> {
     listed.as_array().expect("a JSON array").clone()
 }
 
-async fn create_projects(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+async fn create_projects(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.query(support::q(
         "CREATE TABLE projects (id BIGSERIAL PRIMARY KEY)",
     ))
@@ -71,7 +71,7 @@ async fn create_projects(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 }
 
 /// Fails for tenants whose key starts with `broken`.
-async fn create_tasks(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+async fn create_tasks(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     if tenancy::current_key().is_some_and(|key| key.starts_with("broken")) {
         return Err(laravel::Error::msg(
             "this tenant's migration fails on purpose",
@@ -87,7 +87,7 @@ async fn create_tasks(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 static RERUN_ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// For tenants whose key starts with `rerun`, fails until [`RERUN_ALLOWED`] is set.
-async fn create_reports(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+async fn create_reports(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     if tenancy::current_key().is_some_and(|key| key.starts_with("rerun"))
         && !RERUN_ALLOWED.load(std::sync::atomic::Ordering::SeqCst)
     {
@@ -135,7 +135,7 @@ async fn recorded(team: &Team) -> Vec<(String, i64)> {
     applied
 }
 
-fn tenant_database(team: &Team) -> laravel::db::AnyConnection {
+fn tenant_database(team: &Team) -> laravel::db::Connection {
     let url = support::url_or_unreachable();
     support::direct_connection(&url, &format!("{PREFIX}{}", team.0))
 }

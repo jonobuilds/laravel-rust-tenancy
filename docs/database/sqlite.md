@@ -12,8 +12,8 @@ Turn off the package's default features and enable `sqlite`, with the framework'
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "=0.2.0", default-features = false, features = ["database-sqlite"] }
-laravel-rust-tenancy = { version = "0.2.0-beta.8", default-features = false, features = ["sqlite"] }
+laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database-sqlite"] }
+laravel-rust-tenancy = { version = "0.3.0-beta.1", default-features = false, features = ["sqlite"] }
 ```
 
 ## Choosing where tenant files live {#tenant-databases-are-files}
@@ -59,7 +59,7 @@ The package keeps every query it makes, and every model and builder query, in th
 - **The [path check](#the-path-check)** proves each tenant's file is a plain file inside `sqlite_directory`. It runs when a connection is registered, again on every scope entry, and by every new connection the pool opens.
 - **A backstop** refuses, on tenant connections, `ATTACH`, `DETACH` and `VACUUM INTO`, and anything the reader can't classify (`OutsideTenantDatabase`).
 
-Neither sees statements on the raw `SQLx` pool from `AnyConnection::typed()` (see [Connections](/database/connections#what-the-checks-don-t-see)), or SQL that reaches other files another way.
+Neither sees statements on a connection from a database manager other than the application's (see [Connections](/database/connections#what-the-checks-don-t-see)), or SQL that reaches other files another way.
 
 ## Running tenant migrations {#migrations}
 
@@ -87,7 +87,7 @@ Writers to one file take turns (see [Limits](#limits)), and migrations of one te
 
 ## Limits {#limits}
 
-- One writer per tenant file at a time. Writers wait up to five seconds (`SQLx`'s busy timeout), then fail.
+- One writer per tenant file at a time. Writers wait up to five seconds (Laravel Rust's default `busy_timeout`, which the template may change), then fail.
 - Database names are at most **128 characters**, leaving room for the suffixes in a 255-byte file name.
 - A tenant file named like the central file is refused, even in another directory: the central-database protection compares file names without their extension and without regard to case, the safe side. It also compares device and inode, so the central file reached through a symlink with another name is recognised.
 
@@ -114,7 +114,7 @@ Anything else is refused with `TenancyError::OutsideDirectory` or `SqliteDirecto
 
 ### Template options {#template-options}
 
-`laravel-rust` 0.2.0 parses SQLite URLs with `SQLx` 0.9, which accepts `mode`, `cache`, `immutable` and `vfs`, plus `journal_mode`, `synchronous` and `busy_timeout`, which the framework applies itself; none of the last three changes where a connection goes. The template may set:
+`laravel-rust` 0.3 parses SQLite URLs itself. It reads `mode`, `cache`, `journal_mode`, `synchronous`, `busy_timeout`, `foreign_keys` and `statement_cache_capacity`, and ignores any other parameter. The package accepts fewer, and refuses the rest at boot rather than let a template open tenant files differently from what it says. The template may set:
 
 | Option | Accepted values | On tenant connections |
 |---|---|---|
@@ -125,7 +125,7 @@ Anything else is refused with `TenancyError::OutsideDirectory` or `SqliteDirecto
 | `synchronous` | `off`, `normal`, `full`, `extra` | yes |
 | `busy_timeout` | a whole number of milliseconds, digits only | yes |
 
-Values are matched exactly, in lowercase: `journal_mode=WAL` is refused, though `SQLx` would accept it. When an option is given twice, the last one counts, as in the framework. Any other option, or any other value, is refused (`UnsupportedTemplate`).
+Values are matched exactly, in lowercase: `journal_mode=WAL` is refused. When an option is given twice, the last one counts, as in the framework. Any other option, or any other value, is refused (`UnsupportedTemplate`): `immutable` other than `false`, and `vfs`, which `laravel-rust` 0.2 read and 0.3 ignores, and `foreign_keys` and `statement_cache_capacity`, which tenant connections don't take from the template.
 
 **`journal_mode` may only be `wal`** because every tenant file is made, opened and restored in WAL mode: a template asking for `delete`, `truncate`, `persist`, `memory` or `off` would disagree with every tenant file, and switching a file a pool has open out of WAL fails while other connections hold it. A restored file is put back in WAL mode before anything opens it, and tenant connections open files with write-ahead logging too.
 

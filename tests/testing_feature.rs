@@ -8,7 +8,7 @@
 mod support;
 
 use laravel::Application;
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 use laravel_rust_tenancy::database::{AnyDatabaseManager, TenantDatabaseManager as _};
 use laravel_rust_tenancy::migrations::TenantMigrations;
 use laravel_rust_tenancy::testing::{as_tenant, with_tenant_database};
@@ -18,7 +18,7 @@ use support::{
     url_or_unreachable,
 };
 
-async fn create_notes(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+async fn create_notes(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.query(support::q(
         "CREATE TABLE notes (id BIGSERIAL PRIMARY KEY, body TEXT NOT NULL)",
     ))

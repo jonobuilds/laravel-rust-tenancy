@@ -1,7 +1,7 @@
 //! The `primary_domain` column of the `default-tenant` feature's `tenants` table, added after
 //! 0.1.0-beta.8.
 
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
 /// Add `primary_domain`: the host the tenant's URLs are built on, one of its `tenant_domains`
 /// rows, set by [`TenantDomain::make_primary`](crate::default_tenant::TenantDomain::make_primary).
@@ -9,7 +9,7 @@ use laravel::db::AnyTransaction;
 /// compared by its bytes as `tenant_domains.domain` is. No foreign key: one to `tenant_domains`
 /// would make MySQL refuse to delete a tenant that has a primary domain. The package's own
 /// writes keep it one of the tenant's domains instead.
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     let collation = match tx.driver() {
         laravel::db::Driver::Postgres => Some("C"),
         laravel::db::Driver::MySql | laravel::db::Driver::MariaDb => Some("utf8mb4_bin"),

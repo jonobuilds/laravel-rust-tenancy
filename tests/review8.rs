@@ -219,7 +219,7 @@ impl laravel_rust_tenancy::resolvers::TenantFinder for Finder {
 
 // Tenant migrations -----------------------------------------------------------------------------
 
-async fn create_notes(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+async fn create_notes(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     tx.query(support::q(
         "CREATE TABLE notes (id BIGINT PRIMARY KEY, body TEXT NOT NULL)",
     ))
@@ -230,7 +230,7 @@ async fn create_notes(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Resu
 
 /// What an application's migration might add on MySQL: a plain view, a procedure and a trigger.
 /// Nothing in them is dynamic SQL, and none names a `DEFINER` or `SQL SECURITY`.
-async fn mysql_definer_objects(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+async fn mysql_definer_objects(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     for sql in [
         "CREATE VIEW notes_v AS SELECT id, body FROM notes",
         "CREATE PROCEDURE notes_touch() BEGIN UPDATE notes SET body = body; END",
@@ -242,7 +242,7 @@ async fn mysql_definer_objects(tx: &mut laravel::db::AnyTransaction<'_>) -> lara
 }
 
 /// The same without the procedure.
-async fn mysql_view_and_trigger(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+async fn mysql_view_and_trigger(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     for sql in [
         "CREATE VIEW notes_v AS SELECT id, body FROM notes",
         "CREATE TRIGGER notes_bi BEFORE INSERT ON notes FOR EACH ROW SET NEW.body = TRIM(NEW.body)",
@@ -505,7 +505,7 @@ async fn with_central<Fut: Future<Output = ()>>(
 }
 
 /// A connection to `key`'s database as the tenant's own stored account, outside the package.
-async fn as_tenant_account(url: &str, key: &str) -> laravel::db::AnyConnection {
+async fn as_tenant_account(url: &str, key: &str) -> laravel::db::Connection {
     let row = laravel::db::connection(support::CENTRAL)
         .unwrap()
         .query(support::q(
@@ -525,7 +525,7 @@ async fn as_tenant_account(url: &str, key: &str) -> laravel::db::AnyConnection {
         .unwrap()
 }
 
-async fn try_sql(connection: &laravel::db::AnyConnection, sql: &str) -> Result<(), String> {
+async fn try_sql(connection: &laravel::db::Connection, sql: &str) -> Result<(), String> {
     connection
         .query(support::q(sql))
         .unprepared()
@@ -534,7 +534,7 @@ async fn try_sql(connection: &laravel::db::AnyConnection, sql: &str) -> Result<(
         .map_err(|error| error.to_string())
 }
 
-async fn text(connection: &laravel::db::AnyConnection, sql: &str) -> Result<String, String> {
+async fn text(connection: &laravel::db::Connection, sql: &str) -> Result<String, String> {
     connection
         .query(support::q(sql))
         .scalar::<String>()
@@ -1421,19 +1421,14 @@ async fn r8_5_one_file_the_pool_cannot_use_never_blocks_the_rest(app: Applicatio
             row.1 = Some(identity.clone());
         }
         {
-            use laravel::db::sqlx::Connection as _;
-            let options = laravel::db::sqlx::sqlite::SqliteConnectOptions::new().filename(&from);
-            let mut connection =
-                laravel::db::sqlx::sqlite::SqliteConnection::connect_with(&options)
-                    .await
-                    .unwrap();
-            laravel::db::sqlx::raw_sql(laravel::db::sqlx::AssertSqlSafe(
-                "UPDATE tenant_provisioning SET status = 'provisioning' WHERE id = 1".to_owned(),
-            ))
-            .execute(&mut connection)
-            .await
-            .ok();
-            connection.close().await.unwrap();
+            let connection = support::Raw::connect(&format!("sqlite://{}?mode=rw", from.display()))
+                .await
+                .unwrap();
+            connection
+                .run("UPDATE tenant_provisioning SET status = 'provisioning' WHERE id = 1")
+                .await
+                .ok();
+            connection.close().await;
         }
         std::fs::hard_link(&from, &to).unwrap();
         // And a symlink under the pending prefix, to a file outside the directory.

@@ -26,8 +26,8 @@ Add the package beside `laravel-rust` in `Cargo.toml`:
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "=0.2.0", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.2.0-beta.8"
+laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database-postgres"] }
+laravel-rust-tenancy = "0.3.0-beta.1"
 ```
 
 This page uses PostgreSQL. For MySQL or SQLite, swap the features as the [MySQL](/database/mysql) and [SQLite](/database/sqlite) pages show. SQLite also needs `sqlite_directory`.
@@ -40,9 +40,9 @@ First, the central migration for the `teams` table. It also adds the two example
 
 ```rust
 // database/migrations/2026_12_01_000001_create_teams_table.rs
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .create("teams", |table| {
             table.id();
@@ -133,9 +133,9 @@ Tenant migrations run in every tenant's database. They live apart from your cent
 
 ```rust
 // database/tenant_migrations/2026_12_01_000001_create_projects_table.rs
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .create("projects", |table| {
             table.id();

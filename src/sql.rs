@@ -144,9 +144,9 @@ pub(crate) fn runs_dynamic_sql(sql: &str, dialect: Dialect) -> bool {
     })
 }
 
-/// Whether `sql` holds a NUL byte anywhere. SQLite stops reading a statement at a NUL, and the
-/// `SQLx` driver then never returns (see `UPSTREAM_ISSUE.md`), so every reader refuses one on
-/// every driver.
+/// Whether `sql` holds a NUL byte anywhere. SQLite stops reading a statement at a NUL (under
+/// `laravel-rust` 0.2 the `SQLx` driver then never returned; see `UPSTREAM_ISSUE.md`), so every
+/// reader refuses one on every driver.
 pub(crate) fn has_nul(sql: &str) -> bool {
     sql.as_bytes().contains(&0)
 }

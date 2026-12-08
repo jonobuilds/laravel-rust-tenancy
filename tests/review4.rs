@@ -18,7 +18,7 @@ use std::future::Future;
 use std::path::PathBuf;
 
 use laravel::Application;
-use laravel::db::sqlx::AssertSqlSafe;
+use laravel::db::AssertSqlSafe;
 use laravel::model::model;
 use laravel_rust_tenancy::{Mode, TenancyError, belongs_to_tenant, tenancy};
 use support::{
@@ -493,7 +493,7 @@ async fn sound_the_write_guard_refuses_these_on_each_driver(_app: Application) {
 // =============================================================================================
 
 use laravel::config::database::ConnectionConfig;
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 use laravel_rust_tenancy::database::{
     AnyDatabaseManager, SqliteDatabaseManager, TenantDatabaseManager as _,
 };
@@ -774,7 +774,7 @@ async fn r4_9_a_central_database_that_differs_only_in_case_is_not_protected(_app
     .await;
 }
 
-async fn create_notes(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+async fn create_notes(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.query(support::q(
         "CREATE TABLE notes (id BIGINT PRIMARY KEY, body TEXT NOT NULL)",
     ))
@@ -783,7 +783,7 @@ async fn create_notes(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
     Ok(())
 }
 
-async fn half_done(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+async fn half_done(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.query(support::q(
         "CREATE TABLE second_half (id BIGINT PRIMARY KEY)",
     ))

@@ -28,12 +28,12 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
 use laravel::Application;
-use laravel::db::sqlx::AssertSqlSafe;
-use laravel::db::sqlx::PgConnection;
+use laravel::db::AssertSqlSafe;
 use laravel::testing::MakesConsoleRequests as _;
 use laravel_rust_tenancy::migrations::TenantMigrations;
 use laravel_rust_tenancy::resolvers::find_with;
 use laravel_rust_tenancy::{TenancyConfig, TenantKey, Tenants, tenancy, tenant_migration};
+use support::Raw as PgConnection;
 use support::{
     PREFIX, Team, TestDriver, database_builder_on, driver, process_key, with_database_name,
 };
@@ -65,7 +65,7 @@ fn central_for(label: &str) -> String {
     format!("{PREFIX}{}", process_key(&format!("v7_{label}")))
 }
 
-async fn run_all(tx: &mut laravel::db::AnyTransaction<'_>, sqls: &[&str]) -> laravel::Result<()> {
+async fn run_all(tx: &mut laravel::db::Transaction<'_>, sqls: &[&str]) -> laravel::Result<()> {
     for sql in sqls {
         tx.query(support::q(sql)).statement().await?;
     }
@@ -75,7 +75,7 @@ async fn run_all(tx: &mut laravel::db::AnyTransaction<'_>, sqls: &[&str]) -> lar
 /// In phase 1, a `SECURITY DEFINER` function whose every table is schema-qualified, with its
 /// search path written as one quoted string, a common way to write it: the server reads it as
 /// one schema named `public, pg_temp`, so `pg_temp` is searched first. Otherwise nothing.
-async fn quoted_definer(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+async fn quoted_definer(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     if PHASE.load(Ordering::SeqCst) == 0 {
         return Ok(());
     }
@@ -92,7 +92,7 @@ async fn quoted_definer(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Re
 }
 
 /// A pinned base, as `tests/review7.rs` has it.
-async fn pinned_notes(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+async fn pinned_notes(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     run_all(
         tx,
         &[
@@ -107,7 +107,7 @@ async fn pinned_notes(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Resu
 }
 
 /// REVIEW-7's own migration, unpinned.
-async fn unpinned_notes(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+async fn unpinned_notes(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     run_all(
         tx,
         &[
@@ -121,7 +121,7 @@ async fn unpinned_notes(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Re
 }
 
 /// In phase 1, an unpinned `SECURITY DEFINER` function; otherwise nothing.
-async fn later_unpinned(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+async fn later_unpinned(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     if PHASE.load(Ordering::SeqCst) == 0 {
         return Ok(());
     }
@@ -137,7 +137,7 @@ async fn later_unpinned(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Re
 }
 
 /// In phase 1, fails, as a migration with a mistake does; otherwise nothing.
-async fn later_failing(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+async fn later_failing(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     if PHASE.load(Ordering::SeqCst) == 0 {
         return Ok(());
     }
@@ -148,7 +148,7 @@ async fn later_failing(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Res
 }
 
 /// In phase 1, takes three seconds, and notes whether another session was in it meanwhile.
-async fn slow_migration(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+async fn slow_migration(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     if PHASE.load(Ordering::SeqCst) == 0 {
         return Ok(());
     }
@@ -277,13 +277,10 @@ async fn connect(
     role: &str,
     password: &str,
 ) -> Result<PgConnection, String> {
-    use laravel::db::sqlx::Connection as _;
     let mut parsed = url::Url::parse(&with_database_name(url, database)).unwrap();
     parsed.set_username(role).unwrap();
     parsed.set_password(Some(password)).unwrap();
-    PgConnection::connect(parsed.as_str())
-        .await
-        .map_err(|error| error.to_string())
+    PgConnection::connect(parsed.as_str()).await
 }
 
 /// The stored login role's own session in the tenant's database.
@@ -299,25 +296,18 @@ async fn tenant_session(url: &str, key: &str) -> PgConnection {
 }
 
 async fn raw(connection: &mut PgConnection, sql: &str) -> Result<(), String> {
-    laravel::db::sqlx::raw_sql(AssertSqlSafe(sql.to_owned()))
-        .execute(connection)
-        .await
-        .map(drop)
-        .map_err(|error| error.to_string())
+    connection.run(sql).await
 }
 
 async fn raw_text(connection: &mut PgConnection, sql: &str) -> Result<String, String> {
-    use laravel::db::sqlx::Row as _;
-    laravel::db::sqlx::query(AssertSqlSafe(sql.to_owned()))
-        .persistent(false)
-        .fetch_one(connection)
+    connection
+        .text(sql)
         .await
-        .and_then(|row| row.try_get::<String, _>(0))
-        .map_err(|error| error.to_string())
+        .and_then(|text| text.ok_or_else(|| "no row".to_owned()))
 }
 
 async fn close(connection: PgConnection) {
-    let _ = laravel::db::sqlx::Connection::close(connection).await;
+    connection.close().await;
 }
 
 /// Provision `keys`, run `body`, deprovision them and drop what's left, whatever `body` did.
@@ -760,7 +750,7 @@ async fn v7_3_a_run_that_loses_its_lock_stops_and_says_so(app: Application) {
 }
 
 /// A migration that does nothing: what runs after the slow one.
-async fn after_slow(_tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+async fn after_slow(_tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     Ok(())
 }
 
@@ -956,17 +946,17 @@ async fn v7_6_per_tenant_locks_are_not_bounded_by_the_central_pool(app: Applicat
             let sampler = {
                 let (done, url, central) = (done.clone(), url.clone(), central.clone());
                 tokio::spawn(async move {
-                    use laravel::db::sqlx::{Connection as _, Row as _};
-                    let mut probe = PgConnection::connect(&url).await.unwrap();
+                    let probe = PgConnection::connect(&url).await.unwrap();
                     let mut peak = 0i64;
                     while !done.load(Ordering::SeqCst) {
-                        let row = laravel::db::sqlx::query(AssertSqlSafe(format!(
-                            "SELECT count(*) FROM pg_stat_activity WHERE datname = '{central}'"
-                        )))
-                        .fetch_one(&mut probe)
-                        .await
-                        .unwrap();
-                        peak = peak.max(row.get::<i64, _>(0));
+                        let count = probe
+                            .text(format!(
+                                "SELECT count(*) FROM pg_stat_activity WHERE datname = '{central}'"
+                            ))
+                            .await
+                            .unwrap()
+                            .unwrap_or_default();
+                        peak = peak.max(count.parse::<i64>().unwrap());
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
                     peak

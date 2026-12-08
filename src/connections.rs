@@ -3,6 +3,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
+#[cfg(feature = "postgres")]
+use laravel::config::database::PostgresOptions;
 use laravel::config::database::{ConnectionConfig, Source};
 use laravel::db::Driver;
 
@@ -462,15 +464,7 @@ pub(crate) fn postgres_user_of(connection: &str) -> Option<String> {
         .configuration(connection)
         .ok()?
         .source;
-    let user = match source {
-        Source::Url(url) if url.starts_with("postgres") => url
-            .parse::<laravel::db::sqlx::postgres::PgConnectOptions>()
-            .ok()?
-            .get_username()
-            .to_owned(),
-        Source::Postgres(options) => options.get_username().to_owned(),
-        _ => return None,
-    };
+    let user = postgres_options(&source)?.username;
     Some(user).filter(|user| !user.is_empty())
 }
 
@@ -481,16 +475,13 @@ pub(crate) fn database_of(connection: &str) -> Option<String> {
         .source;
     match source {
         #[cfg(feature = "postgres")]
-        Source::Url(url) if url.starts_with("postgres") => Some(postgres_database(
-            &url.parse::<laravel::db::sqlx::postgres::PgConnectOptions>()
-                .ok()?,
-        )),
+        Source::Url(url) if is_postgres_url(&url) => {
+            Some(postgres_database(&postgres_options(&Source::Url(url))?))
+        }
         #[cfg(feature = "mysql")]
-        Source::Url(url) if url.starts_with("mysql:") => url
-            .parse::<laravel::db::sqlx::mysql::MySqlConnectOptions>()
-            .ok()?
-            .get_database()
-            .map(str::to_owned),
+        Source::Url(url) if url.starts_with("mysql:") || url.starts_with("mariadb:") => {
+            mysql_url_database(&url)
+        }
         Source::Url(url) if url.starts_with("sqlite:") => sqlite_stem(&sqlite_url_path(&url)?),
         Source::Url(url) => {
             let url = url::Url::parse(&url).ok()?;
@@ -499,9 +490,9 @@ pub(crate) fn database_of(connection: &str) -> Option<String> {
         #[cfg(feature = "postgres")]
         Source::Postgres(options) => Some(postgres_database(&options)),
         #[cfg(feature = "mysql")]
-        Source::MySql(options) => options.get_database().map(str::to_owned),
+        Source::MySql(options) | Source::MariaDb(options) => options.database,
         #[cfg(feature = "sqlite")]
-        Source::Sqlite(options) => sqlite_stem(options.get_filename()),
+        Source::Sqlite(options) => sqlite_stem(&options.filename),
         #[allow(
             unreachable_patterns,
             reason = "reachable with other drivers' features"
@@ -510,9 +501,9 @@ pub(crate) fn database_of(connection: &str) -> Option<String> {
     }
 }
 
-/// The file an SQLite connection opens, as its configuration gives it (relative paths are
-/// relative to the working directory, as SQLite reads them); `None` for an in-memory database or
-/// another driver.
+/// The file an SQLite connection opens, as its configuration gives it, with a relative path
+/// joined to the application's base path as Laravel Rust 0.3 joins it; `None` for an in-memory
+/// database or another driver.
 #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 pub(crate) fn sqlite_path_of(connection: &str) -> Option<std::path::PathBuf> {
     let source = laravel::db::manager()
@@ -522,13 +513,18 @@ pub(crate) fn sqlite_path_of(connection: &str) -> Option<std::path::PathBuf> {
     let path = match source {
         Source::Url(url) if url.starts_with("sqlite:") => sqlite_url_path(&url)?,
         #[cfg(feature = "sqlite")]
-        Source::Sqlite(options) => options.get_filename().to_path_buf(),
+        Source::Sqlite(options) if !options.in_memory => options.filename,
         _ => return None,
     };
-    sqlite_stem(&path).map(|_| path)
+    sqlite_stem(&path)?;
+    Some(if path.is_absolute() {
+        path
+    } else {
+        laravel::config().app.base_path.join(path)
+    })
 }
 
-/// The file an `sqlite:` URL names, percent-decoded as `SQLx` decodes it.
+/// The file an `sqlite:` URL names, percent-decoded as Laravel Rust decodes it.
 fn sqlite_url_path(url: &str) -> Option<std::path::PathBuf> {
     let rest = url
         .strip_prefix("sqlite://")
@@ -537,8 +533,9 @@ fn sqlite_url_path(url: &str) -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(percent_decode(file)?))
 }
 
-/// `text` with `%XX` escapes decoded, as `SQLx` decodes an SQLite URL's file name; `None` when
-/// the result isn't UTF-8 or an escape is malformed.
+/// `text` with `%XX` escapes decoded, as an SQLite URL's file name is decoded; `None` when the
+/// result isn't UTF-8 or an escape is malformed, where Laravel Rust would substitute characters:
+/// such a template is never matched.
 fn percent_decode(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
@@ -567,11 +564,102 @@ fn sqlite_stem(path: &std::path::Path) -> Option<String> {
 /// The database PostgreSQL connects to with `options`: the one named, or, when none is (as in
 /// `postgres://app@host`), the user name, as the server defaults to.
 #[cfg(feature = "postgres")]
-fn postgres_database(options: &laravel::db::sqlx::postgres::PgConnectOptions) -> String {
+fn postgres_database(options: &PostgresOptions) -> String {
     options
-        .get_database()
-        .unwrap_or_else(|| options.get_username())
-        .to_owned()
+        .database
+        .clone()
+        .unwrap_or_else(|| options.username.clone())
+}
+
+/// Whether `url` is a PostgreSQL URL, by its scheme.
+#[cfg(feature = "postgres")]
+fn is_postgres_url(url: &str) -> bool {
+    url.starts_with("postgres:") || url.starts_with("postgresql:")
+}
+
+/// A PostgreSQL connection's options as Laravel Rust 0.3 reads them from `source`: typed options
+/// as they are, or a URL read by the framework's rules (`localhost:5432`, user `postgres` and
+/// `sslmode=prefer` unless it says otherwise; `host`, `port`, `user`, `password`, `dbname`,
+/// `sslmode` and `sslrootcert` parameters override the rest). The framework has no public
+/// parser, so this one follows it, and reads only what the package needs. Unlike `SQLx`, no
+/// `PG*` environment variable is read. `None` for another driver, or a URL that can't be read.
+#[cfg(feature = "postgres")]
+pub(crate) fn postgres_options(source: &Source) -> Option<PostgresOptions> {
+    let url = match source {
+        Source::Postgres(options) => return Some(options.clone()),
+        Source::Url(url) if is_postgres_url(url) => url,
+        _ => return None,
+    };
+    let parsed = url::Url::parse(url).ok()?;
+    let mut options = PostgresOptions::new();
+    if let Some(host) = parsed.host_str().filter(|host| !host.is_empty()) {
+        options.host = url_decode(host.trim_start_matches('[').trim_end_matches(']'));
+    }
+    if let Some(port) = parsed.port() {
+        options.port = port;
+    }
+    if !parsed.username().is_empty() {
+        options.username = url_decode(parsed.username());
+    }
+    if let Some(password) = parsed.password() {
+        options.password = Some(url_decode(password));
+    }
+    let database = parsed.path().trim_start_matches('/');
+    if !database.is_empty() {
+        options.database = Some(url_decode(database));
+    }
+    for (key, value) in parsed.query_pairs() {
+        match key.as_ref() {
+            "host" if value.starts_with('/') => {
+                options.socket = Some(value.into_owned().into());
+            }
+            "host" if !value.is_empty() => options.host = value.into_owned(),
+            "port" => options.port = value.parse().ok()?,
+            "user" => options.username = value.into_owned(),
+            "password" => options.password = Some(value.into_owned()),
+            "dbname" => options.database = Some(value.into_owned()),
+            "sslmode" | "ssl-mode" => options.ssl_mode = value.parse().ok()?,
+            "sslrootcert" => options.ssl_root_cert = Some(value.into_owned().into()),
+            _ => {}
+        }
+    }
+    Some(options)
+}
+
+/// The database a MySQL URL names: its path, percent-decoded.
+#[cfg(feature = "mysql")]
+fn mysql_url_database(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    let database = parsed.path().trim_start_matches('/');
+    (!database.is_empty()).then(|| url_decode(database))
+}
+
+/// `text` percent-decoded, as the framework decodes URL parts: `%XX` becomes its byte, anything
+/// else (`+` and a `%` without two hex digits included) stays as written, and invalid UTF-8 is
+/// replaced.
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+fn url_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let hex = |at: usize| {
+            bytes
+                .get(at)
+                .and_then(|byte| char::from(*byte).to_digit(16))
+        };
+        if bytes[index] == b'%'
+            && let (Some(high), Some(low)) = (hex(index + 1), hex(index + 2))
+        {
+            #[allow(clippy::cast_possible_truncation, reason = "two hex digits fit a byte")]
+            decoded.push((high * 16 + low) as u8);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
 }
 
 /// Where a tenant connection points, per driver.
@@ -775,7 +863,7 @@ fn not_ready(key: &TenantKey, config: &TenancyConfig) -> laravel::Error {
 /// also read the tenant's provisioning marker and return it; otherwise return `None`. Closes
 /// `connection`.
 async fn verify_database(
-    connection: &laravel::db::AnyConnection,
+    connection: &laravel::db::Connection,
     expected: &str,
     read_marker: bool,
 ) -> laravel::Result<Option<crate::provisioning::Marker>> {
@@ -1046,8 +1134,8 @@ fn tenant_config(
             // discards it) otherwise.
             template
                 .init_sql
-                .push(laravel::db::sqlx::SqlSafeStr::into_sql_str(
-                    laravel::db::sqlx::AssertSqlSafe(crate::database::sqlite::verify_file_sql(
+                .push(laravel::db::SqlSafeStr::into_sql_str(
+                    laravel::db::AssertSqlSafe(crate::database::sqlite::verify_file_sql(
                         &target.expected,
                     )),
                 ));
@@ -1095,7 +1183,7 @@ fn tenant_config(
 /// A connection to the pending database `database`, outside every tenant scope and registry:
 /// the template's configuration pointed at it, as provisioning's would be, logging in as the
 /// template's user. For building and claiming pending databases. Close it when done.
-pub(crate) fn pending_connection(database: &str) -> laravel::Result<laravel::db::AnyConnection> {
+pub(crate) fn pending_connection(database: &str) -> laravel::Result<laravel::db::Connection> {
     let config = with_config(Clone::clone)?;
     let manager = laravel::db::manager();
     let template = crate::servers::template_config(&config)?;
@@ -1107,13 +1195,15 @@ pub(crate) fn pending_connection(database: &str) -> laravel::Result<laravel::db:
 }
 
 /// How to log in to `database` as `credentials`' user on its own, outside every pool: the
-/// template connection's settings with the database, user and password swapped, as a tenant
-/// connection would get them. For checking a MySQL account's password before it's stored.
+/// template connection's source with the database, user and password swapped, as a tenant
+/// connection would get them, and nothing else of the template's (no `init_sql`). Open it with
+/// [`session::dedicated`](crate::session::dedicated). For checking a MySQL account's password
+/// before it's stored.
 #[cfg(feature = "mysql")]
-pub(crate) fn mysql_login_options(
+pub(crate) fn mysql_login_config(
     database: &str,
     credentials: &crate::tenant_users::Credentials,
-) -> laravel::Result<laravel::db::sqlx::mysql::MySqlConnectOptions> {
+) -> laravel::Result<ConnectionConfig> {
     let config = with_config(Clone::clone)?;
     let template = crate::servers::template_config(&config)?;
     match template.source {
@@ -1121,30 +1211,32 @@ pub(crate) fn mysql_login_options(
             let url = with_database(&url, database)
                 .and_then(|url| with_credentials(&url, credentials))
                 .map_err(|reason| unsupported(&config, reason))?;
-            url.parse()
-                .map_err(|_| unsupported(&config, "its URL can't be parsed"))
+            Ok(ConnectionConfig::new(url))
         }
-        Source::MySql(options) => Ok(options
-            .database(database)
-            .username(&credentials.username)
-            .password(&credentials.password)),
+        Source::MySql(options) => Ok(ConnectionConfig::mysql(
+            options
+                .database(database)
+                .username(&credentials.username)
+                .password(&credentials.password),
+        )),
         _ => Err(unsupported(&config, "it isn't a MySQL connection")),
     }
 }
 
 /// How to log in to `database` on its own, outside every pool: the template connection's
-/// settings with the database swapped, and with `credentials` the role and password too. For
-/// the admin account's statements inside a tenant database, and for checking a tenant role's
-/// password.
+/// source with the database swapped, and with `credentials` the role and password too, and
+/// nothing else of the template's (no `init_sql`). Open it with
+/// [`session::dedicated`](crate::session::dedicated). For the admin account's statements inside
+/// a tenant database, and for checking a tenant role's password.
 #[cfg(feature = "postgres")]
-pub(crate) fn postgres_login_options(
+pub(crate) fn postgres_login_config(
     database: &str,
     credentials: Option<&crate::tenant_users::Credentials>,
-) -> laravel::Result<laravel::db::sqlx::postgres::PgConnectOptions> {
+) -> laravel::Result<ConnectionConfig> {
     let config = with_config(Clone::clone)?;
     let template = crate::servers::template_config(&config)?;
-    let options = match template.source {
-        Source::Url(url) if url.starts_with("postgres:") || url.starts_with("postgresql:") => {
+    match template.source {
+        Source::Url(url) if is_postgres_url(&url) => {
             let url =
                 with_database(&url, database).map_err(|reason| unsupported(&config, reason))?;
             let url = match credentials {
@@ -1152,27 +1244,41 @@ pub(crate) fn postgres_login_options(
                     .map_err(|reason| unsupported(&config, reason))?,
                 None => url,
             };
-            url.parse::<laravel::db::sqlx::postgres::PgConnectOptions>()
-                .map_err(|_| unsupported(&config, "its URL can't be parsed"))?
+            Ok(ConnectionConfig::new(url))
         }
-        Source::Postgres(options) => options.database(database),
-        _ => return Err(unsupported(&config, "it isn't a PostgreSQL connection")),
-    };
-    Ok(match credentials {
-        Some(credentials) => options
-            .username(&credentials.username)
-            .password(&credentials.password),
-        None => options,
-    })
+        Source::Postgres(options) => {
+            let options = options.database(database);
+            Ok(ConnectionConfig::postgres(match credentials {
+                Some(credentials) => options
+                    .username(&credentials.username)
+                    .password(&credentials.password),
+                None => options,
+            }))
+        }
+        _ => Err(unsupported(&config, "it isn't a PostgreSQL connection")),
+    }
 }
 
 /// `url` with its user and password replaced by `credentials`'. The user name is letters, digits
 /// and `_`; the password is the server's, generated with punctuation, so it's percent-encoded.
+///
+/// `user` and `password` query parameters are removed: Laravel Rust reads them after the URL's
+/// user info, so a template URL holding `?user=` would log every tenant in as that user.
 fn with_credentials(
     url: &str,
     credentials: &crate::tenant_users::Credentials,
 ) -> Result<String, &'static str> {
     let mut url = url::Url::parse(url).map_err(|_| "its URL can't be parsed")?;
+    let kept: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(key, _)| key != "user" && key != "password")
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    if kept.is_empty() {
+        url.set_query(None);
+    } else {
+        url.query_pairs_mut().clear().extend_pairs(kept);
+    }
     url.set_username(&credentials.username)
         .map_err(|()| "its URL can't carry a user")?;
     // Every byte but letters and digits percent-encoded: `set_password` leaves `%` as it is,
@@ -1197,8 +1303,8 @@ pub(crate) fn percent_encoded(text: &str) -> String {
 
 /// `url` with its path replaced by `/database`.
 ///
-/// Refuses a URL with a `dbname` query parameter: `SQLx` applies it after the path, so every
-/// tenant would connect to the template's database.
+/// Refuses a URL with a `dbname` query parameter: Laravel Rust applies it after the path, so
+/// every tenant would connect to the template's database.
 pub(crate) fn with_database(url: &str, database: &str) -> Result<String, &'static str> {
     let mut url = url::Url::parse(url).map_err(|_| "its URL can't be parsed")?;
     if url.cannot_be_a_base() {
@@ -1228,6 +1334,46 @@ fn unsupported(config: &TenancyConfig, reason: &str) -> laravel::Error {
 mod tests {
     use super::*;
 
+    /// URL parts decode as Laravel Rust decodes them (`percent_decode_str`, lossy UTF-8).
+    #[cfg(any(feature = "postgres", feature = "mysql"))]
+    #[test]
+    fn url_parts_decode_as_the_framework_decodes_them() {
+        assert_eq!(url_decode("a%20b"), "a b");
+        assert_eq!(url_decode("a+b"), "a+b");
+        assert_eq!(url_decode("a&b=c"), "a&b=c");
+        assert_eq!(url_decode("100%"), "100%");
+        assert_eq!(url_decode("%zz%4"), "%zz%4");
+        assert_eq!(url_decode("%C3%A9"), "\u{e9}");
+        assert_eq!(url_decode("%FF"), "\u{fffd}");
+    }
+
+    /// The package reads a PostgreSQL URL's host, TLS mode and user as Laravel Rust does.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn postgres_urls_read_as_the_framework_reads_them() {
+        use laravel::config::database::SslMode;
+        let read = |url: &str| postgres_options(&Source::Url(url.to_owned())).unwrap();
+        let options =
+            read("postgresql://us%26er:p%40ss@db.example.com:6543/app%20db?sslmode=verify-full");
+        assert_eq!(options.host, "db.example.com");
+        assert_eq!(options.port, 6543);
+        assert_eq!(options.username, "us&er");
+        assert_eq!(options.password.as_deref(), Some("p@ss"));
+        assert_eq!(options.database.as_deref(), Some("app db"));
+        assert_eq!(options.ssl_mode, SslMode::VerifyFull);
+        let options = read("postgres://u@127.0.0.1/app?host=/tmp&sslmode=require&ssl-mode=disable");
+        assert_eq!(
+            options.socket.as_deref(),
+            Some(std::path::Path::new("/tmp"))
+        );
+        assert_eq!(options.ssl_mode, SslMode::Disable);
+        let options = read("postgres://u@127.0.0.1/app?host=db.example.com&user=other");
+        assert_eq!(options.host, "db.example.com");
+        assert_eq!(options.username, "other");
+        assert!(postgres_options(&Source::Url("postgres://u@h/app?sslmode=nope".into())).is_none());
+        assert!(postgres_options(&Source::Url("postgres://u@h/app?port=x".into())).is_none());
+    }
+
     #[test]
     fn generated_passwords_survive_the_url() {
         assert_eq!(percent_encoded("aZ9"), "aZ9");
@@ -1244,6 +1390,37 @@ mod tests {
             url,
             "mysql://tnt_abc:p%254f%40d%2Fs@127.0.0.1:3306/tenant_a"
         );
+    }
+
+    /// A template URL's `user` and `password` parameters would win over the tenant's own user
+    /// info, so they're dropped, and the other parameters kept.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn credentials_in_query_parameters_never_replace_the_tenants() {
+        let url = with_credentials(
+            "postgres://admin:admin-pw@127.0.0.1/t?user=admin&sslmode=verify-full&password=x",
+            &crate::tenant_users::Credentials {
+                username: "tnt_abc".into(),
+                password: "secret".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            url,
+            "postgres://tnt_abc:secret@127.0.0.1/t?sslmode=verify-full"
+        );
+        let options = postgres_options(&Source::Url(url)).unwrap();
+        assert_eq!(options.username, "tnt_abc");
+        assert_eq!(options.password.as_deref(), Some("secret"));
+        let only = with_credentials(
+            "postgres://a@127.0.0.1/t?user=admin",
+            &crate::tenant_users::Credentials {
+                username: "tnt_abc".into(),
+                password: "secret".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(only, "postgres://tnt_abc:secret@127.0.0.1/t");
     }
 
     fn state(entries: &[(&str, usize, u64)]) -> State {
@@ -1421,7 +1598,7 @@ mod tests {
     }
 
     #[test]
-    fn sqlite_file_names_are_decoded_as_sqlx_decodes_them() {
+    fn sqlite_file_names_are_decoded_as_the_framework_decodes_them() {
         assert_eq!(percent_decode("a%5Fb").as_deref(), Some("a_b"));
         assert_eq!(percent_decode("plain").as_deref(), Some("plain"));
         assert_eq!(percent_decode("bad%5"), None);

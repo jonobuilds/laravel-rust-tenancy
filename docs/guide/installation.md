@@ -6,12 +6,12 @@
 
 In a new application, the `tenancy:install` command can also write the tenant model, its finder, its migration and the configuration for you.
 
-Starting from one of Laravel's Rust starter kits? Follow [Starting from a Laravel starter kit](./starter-kits) instead: a starter already has the framework line, and two of the three need moving to framework 0.2 first.
+Starting from one of Laravel's Rust starter kits? Follow [Starting from a Laravel starter kit](./starter-kits) instead: a starter already has the framework line, and the Flux React one needs moving to framework 0.3 first.
 
 ## Requirements
 
 - Rust 1.99 or newer.
-- `laravel-rust` `=0.2.0`. Each release of this package supports exactly one `laravel-rust` version: see [Version pairing](/reference/version-pairing).
+- `laravel-rust` `=0.3.0`. Each release of this package supports exactly one `laravel-rust` version: see [Version pairing](/reference/version-pairing).
 - PostgreSQL, MySQL or SQLite. CI tests MySQL 8.4. MariaDB isn't supported.
 
 ## Adding the package {#add-the-package-and-its-provider}
@@ -20,8 +20,8 @@ Add the package beside `laravel-rust` in `Cargo.toml`:
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "=0.2.0", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.2.0-beta.8"
+laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database-postgres"] }
+laravel-rust-tenancy = "0.3.0-beta.1"
 ```
 
 That's PostgreSQL, the default. For MySQL or SQLite, swap both features as the driver pages show: [PostgreSQL](/database/postgresql), [MySQL](/database/mysql), [SQLite](/database/sqlite). The central and template connections must use the same driver, or the application refuses to boot.
@@ -172,7 +172,7 @@ Turn `testing` on in dev-dependencies only, with your driver's feature:
 
 ```toml
 [dev-dependencies]
-laravel-rust-tenancy = { version = "0.2.0-beta.8", features = ["testing"] }
+laravel-rust-tenancy = { version = "0.3.0-beta.1", features = ["testing"] }
 ```
 
 Next: the [Quick start](./quick-start).
