@@ -70,6 +70,8 @@ Insert the row, then call `Tenants::provision(&tenant)`. It creates the tenant's
 
 **The database must not exist.** When it does, `provision` fails with `TenancyError::DatabaseExists` (`409`) and leaves it alone, as above: a new tenant never adopts an existing database, or the data in it.
 
+**A run that fails leaves nothing behind.** If anything fails after the run created the database (the tenant's account, its stored credentials, a migration, a grant), the run drops that database, removes the identity it stored on the tenant's row, and its error starts "provisioning tenant `acme` failed, and the database `tenant_acme` it created was dropped". The next run starts afresh. Before it lets go of the tenant's migration lock, the failed run marks the database `dropping`, so no other run continues it in the meantime; if another run had already taken it over, or its state can't be confirmed (its lock or marker can't be read), it's left as it is, with the tenant's row, and the error says so and what to check. If the drop itself fails, the error says "COULDN'T BE DROPPED", lists what remains and gives the statement that drops it; on PostgreSQL the database stays closed to `PUBLIC` meanwhile.
+
 On SQLite the database is the tenant's file: see [SQLite](/database/sqlite). In single-database mode there are no tenant databases, and `provision`, `resume_provisioning` and `deprovision` fail with `RequiresDatabaseMode`.
 
 ### From a queued job
@@ -98,7 +100,7 @@ The job carries only the key, and runs centrally even when dispatched inside a t
 
 A database that's already marked `ready` is refused with `AlreadyProvisioned`, unless `if_ready` is `IfReady::Migrate`. Only the caller knows whether a ready database belongs to this tenant, or was left behind by an earlier owner of the key. For a tenant that [tracks database identities](/database/database-identity), an existing database is continued only when its marker carries the identity stored on the row, whatever `if_ready` says.
 
-**Resuming is safe after a partial failure, on every driver.** A database that exists is kept, migrations that ran are skipped, and the tenant stays not ready until a run finishes. See [What a resumed run keeps](#what-a-resumed-run-keeps).
+**Resuming is safe after a partial failure, on every driver.** A database the run didn't create (one an older release, or a run whose cleanup failed, left behind) is kept, migrations that ran are skipped, and the tenant stays not ready until a run finishes. A database the run created is dropped if the run fails, as above. See [What a resumed run keeps](#what-a-resumed-run-keeps).
 
 Each run holds the tenant's migration lock, so runs for one tenant take turns. Two runs started together for a new tenant are covered [under the hood](#two-runs-for-one-tenant-at-once): the loser fails with `IdentityConflict` (`409`), which is safe to retry.
 
@@ -169,7 +171,7 @@ The commands work on tenants the finder knows, so they continue with existing da
 Applications that don't want their own tenant model can enable the **`default-tenant`** feature. It adds a central `tenants` table (`id`, a unique `key`, `name`, the database identity, an optional [primary domain](/features/custom-domains#a-tenant-s-primary-domain), timestamps), its migrations, the `TenantRecord` model and the `TenantRecords` finder. Optionally, a `tenant_domains` table plugs into `DomainResolver`. Both tables are central, and work on every driver and in both modes.
 
 ```toml
-laravel-rust-tenancy = { version = "0.2.0-beta.7", features = ["default-tenant"] }
+laravel-rust-tenancy = { version = "0.2.0-beta.8", features = ["default-tenant"] }
 ```
 
 ```rust

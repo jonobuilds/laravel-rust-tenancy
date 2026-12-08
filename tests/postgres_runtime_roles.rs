@@ -420,7 +420,9 @@ async fn part_1_statements_are_refused_by_the_server(app: Application) {
                 (format!("GRANT CONNECT ON DATABASE \"{b_db}\" TO CURRENT_USER"), true),
                 // A holds CONNECT on central through PUBLIC, so the server only warns that nothing
                 // could be revoked: no effect, which the state check below confirms.
-                (format!("REVOKE CONNECT ON DATABASE \"{central_db}\" FROM PUBLIC"), false),
+                // Refused since 0.2.0-beta.8: provisioning closes the central database, so A holds
+                // no privilege on it to revoke.
+                (format!("REVOKE CONNECT ON DATABASE \"{central_db}\" FROM PUBLIC"), true),
                 (
                     format!(
                         "DO $$ BEGIN EXECUTE 'GRANT CONNECT ON DATABASE \"{b_db}\" TO CURRENT_USER'; END $$"
@@ -717,15 +719,19 @@ async fn doctor_lists_connectable_databases_and_missing_roles(app: Application) 
         support::with_cleanup(&url, std::slice::from_ref(&a), async {
             let team = Team(a.clone());
             tenants().await.provision(&team).await.unwrap();
-            // `postgres`, `template1` and the central database grant CONNECT to PUBLIC.
+            // `postgres` and `template1` grant CONNECT to PUBLIC; provisioning closed the central
+            // database (0.2.0-beta.8).
             app.command("tenants:doctor")
                 .await
                 .assert_output_contains("Database a tenant role can connect to")
                 .assert_output_contains("postgres")
                 .assert_output_contains("template1")
-                .assert_output_contains(&central)
+                .assert_output_missing(&central)
                 .assert_error_output_contains("Warning: tenant roles can connect to these databases");
             let statement = format!("REVOKE CONNECT ON DATABASE \"{central}\" FROM PUBLIC");
+            // Opened again, as a central database made before beta.8 is.
+            support::execute(&format!("GRANT CONNECT ON DATABASE \"{central}\" TO PUBLIC")).await;
+            app.command("tenants:doctor").await.assert_output_contains(&central);
 
             // Owned by another role: `tenants:doctor` and `tenants:db-users` print the statement
             // for that owner to run, and the package revokes nothing.

@@ -83,18 +83,15 @@ async fn create_tasks(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
     Ok(())
 }
 
-/// For tenants whose key starts with `rerun`, fails until an `allow_finish` table exists.
+/// Lets the `rerun` tenants' last migration finish.
+static RERUN_ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// For tenants whose key starts with `rerun`, fails until [`RERUN_ALLOWED`] is set.
 async fn create_reports(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
-    if tenancy::current_key().is_some_and(|key| key.starts_with("rerun")) {
-        let allowed = tx
-            .query(support::q(&support::table_exists_sql("allow_finish")))
-            .scalar::<i64>()
-            .await?
-            .unwrap_or(0)
-            > 0;
-        if !allowed {
-            return Err(laravel::Error::msg("not allowed to finish yet"));
-        }
+    if tenancy::current_key().is_some_and(|key| key.starts_with("rerun"))
+        && !RERUN_ALLOWED.load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return Err(laravel::Error::msg("not allowed to finish yet"));
     }
     tx.query(support::q(
         "CREATE TABLE reports (id BIGSERIAL PRIMARY KEY)",
@@ -423,54 +420,41 @@ async fn create_then_migrate_can_be_rerun_after_a_partial_failure(app: Applicati
     with_cleanup(&url, std::slice::from_ref(&key), async {
         let command = format!("tenants:create-database --tenant={key} --migrate");
 
-        // First run: the database is created, two migrations apply, the third fails. The tenant
-        // isn't ready, so requests for it are refused.
+        // First run: the database is created, two migrations apply, the third fails. Since
+        // 0.2.0-beta.8 the database it made goes with the failure, and the tenant isn't ready.
         app.command(&command)
             .await
             .assert_exit_code(1)
-            .assert_error_output_contains("not allowed to finish yet");
-        assert_eq!(recorded(&team).await.len(), 2);
+            .assert_error_output_contains("not allowed to finish yet")
+            .assert_error_output_contains(&format!(
+                "the database `{database}` it created was dropped"
+            ));
+        let manager = AnyDatabaseManager::from_config().unwrap();
+        assert!(
+            !manager.exists(&database).await.unwrap(),
+            "the database was kept"
+        );
         assert!(!is_ready(&team).await, "a half-provisioned tenant is ready");
 
-        // Running again before the cause is fixed changes nothing and fails the same way.
+        // Running again before the cause is fixed fails the same way and leaves nothing.
         app.command(&command).await.assert_exit_code(1);
-        assert_eq!(recorded(&team).await.len(), 2);
+        assert!(!manager.exists(&database).await.unwrap());
 
-        // Fix the cause, then run again: the database is kept, and only the rest migrates. On
-        // MySQL the failed migration is partially applied: the run refuses to pass it until it's
-        // repaired, which ends with deleting its row.
-        if support::driver() == support::TestDriver::MySql {
-            assert_eq!(partial(&team).await, ["2026_12_01_000003_create_reports"]);
-            app.command(&command)
-                .await
-                .assert_exit_code(1)
-                .assert_error_output_contains("partially applied");
-        }
-        let connection = tenant_database(&team);
-        connection
-            .query("CREATE TABLE allow_finish (id INT)")
-            .statement()
-            .await
-            .unwrap();
-        if support::driver() == support::TestDriver::MySql {
-            connection
-                .query("DELETE FROM tenant_migrations WHERE status <> 'applied'")
-                .statement()
-                .await
-                .unwrap();
-        }
-        connection.close().await;
+        // Fix the cause, then run again: a fresh database, every migration applied.
+        RERUN_ALLOWED.store(true, std::sync::atomic::Ordering::SeqCst);
         app.command(&command)
             .await
             .assert_successful()
-            .assert_output_contains(&format!("database {database} exists"))
-            .assert_output_contains("migrated 2026_12_01_000003_create_reports");
+            .assert_output_contains(&format!("created database {database}"))
+            .assert_output_contains(
+                "2026_12_01_000002_create_tasks, 2026_12_01_000003_create_reports",
+            );
         assert_eq!(
             recorded(&team).await,
             [
                 ("2026_12_01_000001_create_projects".to_owned(), 1),
                 ("2026_12_01_000002_create_tasks".to_owned(), 1),
-                ("2026_12_01_000003_create_reports".to_owned(), 2),
+                ("2026_12_01_000003_create_reports".to_owned(), 1),
             ]
         );
         assert!(

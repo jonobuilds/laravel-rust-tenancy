@@ -632,6 +632,7 @@ pub(crate) fn require_database_mode(operation: &'static str) -> laravel::Result<
 /// stored. The central side is the authority: a tenant that tracks identities stores a new
 /// database's identity on its row before the database exists, and an existing database is its
 /// own only when its marker carries that identity.
+#[derive(Clone)]
 struct Owner {
     key: TenantKey,
     database: String,
@@ -757,6 +758,9 @@ async fn prepare_database(
         Ok(()) => Ok(Some(identity)),
         Err(error) => {
             let _ = owner.restore(&identity).await;
+            if crate::database::left_open(&error) {
+                return Err(error);
+            }
             if manager.exists(database).await.unwrap_or(false) {
                 // Created by something else: it doesn't carry this run's identity.
                 if steps.existing == Existing::Refuse || owner.stored.is_tracked() {
@@ -906,7 +910,20 @@ async fn provision_keeping_in(
     let fresh = prepare_database(&database, steps, &owner).await?;
     let created = fresh.is_some();
     let fresh_identity = fresh.clone();
-    let made = Box::pin(make_accounts(&config, tenant.key(), &database)).await?;
+    let cleanup = owner.clone();
+    let made = match Box::pin(make_accounts(&config, tenant.key(), &database)).await {
+        Ok(made) => made,
+        // Nothing has connected to a database this run created yet: it goes, with the identity
+        // stored for it.
+        Err(error) => {
+            return Err(match &fresh {
+                Some(identity) => {
+                    discard_created(&cleanup, &database, identity, false, error).await
+                }
+                None => error,
+            });
+        }
+    };
     let roles = crate::postgres_roles::enabled(&config);
     let granted_key = tenant.key().clone();
     let migrations = registered_migrations(steps.migrate).await;
@@ -955,6 +972,11 @@ async fn provision_keeping_in(
                 Ok::<_, laravel::Error>(())
             }
             .await;
+            // A database this run created and failed: marked `dropping` before the lock goes, so
+            // no other run continues it before `conclude` drops it.
+            if outcome.is_err() && fresh.is_some() {
+                let _ = write_dropping(&connection).await;
+            }
             let released = lock.release().await;
             outcome?;
             released
@@ -970,6 +992,7 @@ async fn provision_keeping_in(
             config: &config,
             database,
             fresh: fresh_identity,
+            owner: cleanup,
             created,
             migrate,
             made,
@@ -988,6 +1011,8 @@ struct Concluding<'a> {
     database: String,
     /// The identity of the database this run created, if it created one.
     fresh: Option<String>,
+    /// Whose database it is, to put the tenant's row back when it's dropped.
+    owner: Owner,
     created: bool,
     migrate: bool,
     made: Made,
@@ -1033,50 +1058,173 @@ async fn conclude(
             if let Some(generation) = generation {
                 forget_run(&connections, run.tenant, run.config, generation);
             }
-            // The row no longer holds the identity this run stored, so the database this run
-            // created is no tenant's: nothing would ever serve or continue it. It goes, once
-            // its marker shows it's this run's own.
+            // A database this run created goes, once its marker shows it's this run's own, with
+            // the identity stored for it: a retry starts afresh rather than continuing a
+            // database that failed. When the row no longer holds that identity (another run
+            // changed it), the database is no tenant's, and the row is left as it is.
             let lost = matches!(
                 error.downcast_ref::<TenancyError>(),
                 Some(TenancyError::IdentityConflict { .. })
             );
-            let left = match (&run.fresh, lost) {
-                (Some(identity), true) => {
-                    Box::pin(drop_created(run.tenant.key(), &run.database, identity))
-                        .await
-                        .err()
-                }
-                _ => None,
-            };
             Box::pin(drop_accounts(run.tenant.key(), run.made)).await;
-            match left {
+            match &run.fresh {
+                Some(identity) => {
+                    Err(discard_created(&run.owner, &run.database, identity, lost, error).await)
+                }
                 None => Err(error),
-                Some(left) => Err(laravel::Error::msg(format!(
-                    "{error}. But the database `{}` this run created couldn't be dropped \
-                     again ({left}); it carries an identity nothing stores, so drop it by hand",
-                    run.database
-                ))),
             }
         }
     }
 }
 
-/// Drop `database`, which this provisioning run created and marked with `identity`, after its
-/// marker is shown to carry exactly that.
-async fn drop_created(key: &TenantKey, database: &str, identity: &str) -> laravel::Result<()> {
-    let manager = AnyDatabaseManager::from_config()?;
-    if !manager.exists(database).await? {
-        return Ok(());
+/// After a provisioning run that created `database` (with `identity`) failed with `error`: drop
+/// the database and, unless the row was `lost` to another run, put back what the tenant's row
+/// stored before. Returns the error to report: `error`, saying what was undone, or what remains
+/// and how to remove it.
+async fn discard_created(
+    owner: &Owner,
+    database: &str,
+    identity: &str,
+    lost: bool,
+    error: laravel::Error,
+) -> laravel::Error {
+    let key = &owner.key;
+    let dropped = match Box::pin(drop_created(database, identity)).await {
+        Ok(Dropped::Yes) => Ok(()),
+        // Another run continued it: it's that run's now, and so is the tenant's row.
+        Ok(Dropped::TakenOver) => {
+            return error.context(format!(
+                "provisioning tenant `{key}` failed; the database `{database}` it created was \
+                 taken over by another run before it could be dropped, so it and the tenant's \
+                 row were left to that run"
+            ));
+        }
+        Ok(Dropped::Unknown(why)) => {
+            return error.context(format!(
+                "provisioning tenant `{key}` failed, and whether the database `{database}` it \
+                 created is still in use couldn't be told ({why}), so it and the tenant's row \
+                 were left as they are. Check its `tenant_provisioning` marker: only if no run \
+                 is using it, drop it as the admin account with {}, then clear the identity on \
+                 the tenant's row",
+                drop_statement(database)
+            ));
+        }
+        Err(drop) => Err(drop),
+    };
+    let restored = if lost || !owner.stored.is_tracked() {
+        Ok(())
+    } else {
+        owner.restore(identity).await
+    };
+    let untracked = lost || !owner.stored.is_tracked();
+    let context = match (dropped, restored) {
+        (Ok(()), Ok(())) => format!(
+            "provisioning tenant `{key}` failed, and the database `{database}` it created was \
+             dropped{}",
+            if untracked {
+                ""
+            } else {
+                " and the identity stored for it removed"
+            }
+        ),
+        (Ok(()), Err(restore)) => format!(
+            "provisioning tenant `{key}` failed, and the database `{database}` it created was \
+             dropped, but the identity stored for it on the tenant's row COULDN'T BE REMOVED \
+             ({restore}); nothing serves it, and the next `tenants:create-database \
+             --tenant={key}` replaces it"
+        ),
+        (Err(drop), restored) => format!(
+            "provisioning tenant `{key}` failed, and the database `{database}` it created \
+             COULDN'T BE DROPPED ({drop}). It remains, closed to PUBLIC, {}. Drop it as the admin account with {}",
+            match (&restored, untracked) {
+                (_, true) => "and no tenant's row stores its identity".to_owned(),
+                (Ok(()), false) => "and the tenant's row no longer stores its identity".to_owned(),
+                (Err(restore), false) => format!(
+                    "and the tenant's row still stores its identity, which couldn't be removed \
+                     ({restore}); the next `tenants:create-database --tenant={key}` replaces it"
+                ),
+            },
+            drop_statement(database)
+        ),
+    };
+    error.context(context)
+}
+
+/// The statement that drops `database` by hand, for the tenant driver.
+fn drop_statement(database: &str) -> String {
+    match with_config(crate::driver::tenant_driver) {
+        Ok(Ok(Driver::MySql)) => format!("DROP DATABASE `{database}`;"),
+        Ok(Ok(Driver::Sqlite)) => {
+            "`tenants:drop-database` for the tenant, or by removing its database file".to_owned()
+        }
+        _ => format!("DROP DATABASE \"{database}\" WITH (FORCE);"),
     }
-    let stored = StoredIdentity::Stored(identity.to_owned());
-    Box::pin(check_owned(
-        key,
-        database,
-        Some(&stored),
-        "drop what it created",
-    ))
-    .await?;
-    manager.drop(database).await
+}
+
+/// Drop `database`, which this provisioning run created and gave `identity`, once its marker
+/// shows it's this run's: none yet (the run failed before writing one), or one carrying exactly
+/// `identity`. A database that no longer exists is fine.
+async fn drop_created(database: &str, identity: &str) -> laravel::Result<Dropped> {
+    let manager = AnyDatabaseManager::from_config()?;
+    match manager.exists(database).await {
+        Ok(false) => return Ok(Dropped::Yes),
+        Ok(true) => {}
+        Err(error) => return Ok(Dropped::Unknown(error.to_string())),
+    }
+    // Checked and marked `dropping` under the tenant's migration lock, so a run that continues
+    // the database (an untracked tenant, or one whose row holds this identity) either finished
+    // first, and the database is left to it, or refuses it from now on. Only a database that
+    // shows no run (no marker) or this run's `dropping` mark is dropped: `provisioning` with
+    // this identity may be another run that continued it after this run's mark failed.
+    let checked = async {
+        let connection = crate::connections::pending_connection(database)?;
+        let marked = async {
+            let lock = Lock::acquire(&connection).await?;
+            let checked = async {
+                let found = Box::pin(marker(&connection)).await?;
+                let ours = found.identity.as_deref() == Some(identity);
+                let verdict = match found.readiness {
+                    Readiness::Unprovisioned => None,
+                    Readiness::Dropping if ours => None,
+                    Readiness::Provisioning if ours => Some(Dropped::Unknown(
+                        "its marker still shows a run in progress, which may be another run \
+                         that continued it"
+                            .to_owned(),
+                    )),
+                    _ => Some(Dropped::TakenOver),
+                };
+                if verdict.is_none() {
+                    write_dropping(&connection).await?;
+                }
+                Ok::<_, laravel::Error>(verdict)
+            }
+            .await;
+            let released = lock.release().await;
+            let verdict = checked?;
+            released.map(|()| verdict)
+        }
+        .await;
+        connection.close().await;
+        marked
+    }
+    .await;
+    match checked {
+        Ok(Some(verdict)) => Ok(verdict),
+        Err(error) => Ok(Dropped::Unknown(error.to_string())),
+        // Marked `dropping`: from here no run continues it, and a failed drop is reported as
+        // what remains.
+        Ok(None) => manager.drop(database).await.map(|()| Dropped::Yes),
+    }
+}
+
+/// What [`drop_created`] did.
+enum Dropped {
+    Yes,
+    /// Another run continued the database (its marker shows that run's progress): left alone.
+    TakenOver,
+    /// Its marker couldn't be checked, or shows a run that may not be this one: left alone,
+    /// with why.
+    Unknown(String),
 }
 
 /// Which accounts [`make_accounts`] made: a MySQL user, PostgreSQL roles.

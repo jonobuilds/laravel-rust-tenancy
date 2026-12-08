@@ -22,8 +22,8 @@ use laravel_rust_tenancy::provisioning::{IfReady, ProvisionTenant};
 use laravel_rust_tenancy::resolvers::{FindWith, HeaderResolver, find_with};
 use laravel_rust_tenancy::{Mode, TenancyError, TenantKey, Tenants, tenancy, tenant_migration};
 use support::{
-    PREFIX, Team, TestDriver, database_builder, database_url, driver, process_key,
-    url_or_unreachable, with_cleanup, with_keys,
+    PREFIX, Team, database_builder, database_url, process_key, url_or_unreachable, with_cleanup,
+    with_keys,
 };
 
 const QUEUE_DB: &str = "queue_db";
@@ -258,39 +258,33 @@ async fn provision_can_be_rerun_after_a_forced_mid_migration_failure(app: Applic
     with_lifecycle("rerun", &url, std::slice::from_ref(&team.0), || async {
         let error = tenants().provision(&team).await.unwrap_err();
         assert!(error.to_string().contains("second"), "{error}");
-        assert_eq!(get(&app, "/db", &team).await.0, 503, "half-provisioned");
+        // Since 0.2.0-beta.8 the database this run created goes with the failure.
+        assert!(error.to_string().contains("was dropped"), "{error}");
+        let manager = laravel_rust_tenancy::database::AnyDatabaseManager::from_config().unwrap();
+        let exists = |name: String| {
+            let manager = manager.clone();
+            async move { manager.exists(&name).await.unwrap() }
+        };
+        assert!(
+            !exists(database(&team)).await,
+            "the half-provisioned database was kept"
+        );
+        assert_eq!(get(&app, "/db", &team).await.0, 503);
 
-        // Run again before the cause is fixed: still failing, still not ready, nothing worse.
+        // Run again before the cause is fixed: still failing, nothing left behind.
         let resumer = tenants();
         let resume = || resumer.resume_provisioning(&team, IfReady::Refuse);
         assert!(resume().await.is_err());
+        assert!(!exists(database(&team)).await);
         assert_eq!(get(&app, "/db", &team).await.0, 503);
 
         FLAKY_FIXED.store(true, Ordering::SeqCst);
-        if driver() == TestDriver::MySql {
-            // MySQL kept the half-done migration's table and reports it partially applied: the
-            // run refuses to pass it until it's repaired.
-            let error = resume().await.unwrap_err();
-            assert!(
-                matches!(
-                    error.downcast_ref(),
-                    Some(TenancyError::PartiallyApplied { .. })
-                ),
-                "{error}"
-            );
-            let connection = support::direct_connection(&url, &database(&team));
-            for sql in [
-                "DROP TABLE second_half",
-                "DELETE FROM tenant_migrations WHERE status <> 'applied'",
-            ] {
-                connection.query(sql).statement().await.unwrap();
-            }
-            connection.close().await;
-        }
-
         let report = resume().await.unwrap();
-        assert!(!report.created, "the database was kept");
-        assert_eq!(report.migrated, ["2026_12_02_000002_second"]);
+        assert!(report.created, "a fresh database is made");
+        assert_eq!(
+            report.migrated,
+            ["2026_12_02_000001_create_notes", "2026_12_02_000002_second"]
+        );
         assert_eq!(get(&app, "/db", &team).await, (200, database(&team)));
     })
     .await;

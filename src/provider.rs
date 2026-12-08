@@ -172,6 +172,9 @@ impl ServiceProvider for TenancyServiceProvider {
             && let Ok(template) = manager.connection(&tenancy.template_connection)
             && template.driver() == laravel::db::Driver::Postgres
         {
+            if tenancy.tenant_user_passwords == crate::TenantUserPasswords::Plaintext {
+                crate::postgres_roles::check_transport(&template).await?;
+            }
             crate::postgres_roles::check_server(&template).await?;
         }
         match tenancy.mode {

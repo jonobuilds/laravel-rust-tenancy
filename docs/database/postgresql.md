@@ -13,7 +13,7 @@ The `postgres` feature is on by default, so the package's dependency line needs 
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.2.0", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.2.0-beta.7"
+laravel-rust-tenancy = "0.2.0-beta.8"
 ```
 
 If you turn the package's default features off, add `features = ["postgres"]`.
@@ -132,9 +132,41 @@ cargo run -- tenants:db-users --tenant=acme
 REVOKE CONNECT ON DATABASE postgres, template1 FROM PUBLIC;
 ```
 
-PostgreSQL lets every role connect to every new database, tenant roles included, and a tenant can set its own role's password. Tenant databases are closed when they're made, and `tenants:db-users` closes the central one (or prints the `REVOKE` for its owner). `postgres`, `template1` and any other database need a superuser to run the statement above: grant `CONNECT` first to the roles that need it, such as monitoring and backups.
+PostgreSQL lets every role connect to every new database, tenant roles included, and a tenant can set its own role's password. Tenant databases (and pending ones) are closed the moment they're made, with or without a role per tenant. With roles on, provisioning a tenant and `tenants:db-users` close the central one too, when the admin account owns it; otherwise `tenants:db-users` and `tenants:doctor` print the `REVOKE` for its owner. `postgres`, `template1` and any other database need a superuser to run the statement above: grant `CONNECT` first to the roles that need it, such as monitoring and backups.
 
 This is recommended, not required: boot doesn't refuse without it, and some managed services don't allow it. See [Closing databases](#closing-databases).
+
+## Laravel Cloud and Neon {#laravel-cloud-and-neon}
+
+Laravel Cloud's Serverless Postgres runs on Neon, whose control plane refuses a role password given as a SCRAM-SHA-256 verifier ("Neon only supports being given plaintext passwords"). Have the package send the password itself:
+
+```rust no_run
+use laravel::Application;
+use laravel_rust_tenancy::{TenancyConfig, TenantUserPasswords, tenant_users};
+
+let app = Application::configure()
+    .with_migrations(tenant_users::migrations())
+    .with_config(|config, _env| {
+        let tenancy = config.section_mut::<TenancyConfig>();
+        tenancy.tenant_database_users = true;
+        tenancy.tenant_user_passwords = TenantUserPasswords::Plaintext;
+    })
+    .create();
+```
+
+A password sent as written must reach only the server, so **the template connection must verify the server's certificate and host name**. Use the direct (not pooled) URL, with `sslmode=verify-full`:
+
+```dotenv
+DATABASE_URL="postgres://app:secret@ep-example-123456.eu-west-2.aws.neon.tech/main?sslmode=verify-full"
+```
+
+Neon's certificates are signed by a public CA, so the system's store is enough; elsewhere add `sslrootcert=/path/to/ca.pem`. With `TenantUserPasswords::Plaintext` the application refuses to boot unless the template connection uses `verify-full` or reaches a server on loopback or a Unix socket, and every statement that sets a password checks its own connection the same way, so a [registered server](/database/database-servers) reached with `--insecure-plaintext` is refused too. There is no override. Loopback is trusted as it is: if a local proxy (PgBouncer, an SSH tunnel) forwards it elsewhere, make sure that hop is encrypted.
+
+What else to know:
+
+- **The server may log the statement.** The package never logs a password, in either mode: its role statements bypass `SQLx`'s statement log, the server's messages are redacted before they reach an error, and each statement that sets a password is sent on its own, so a failing grant doesn't make the server log it. But a `CREATE ROLE … PASSWORD '…'` the server receives can appear in the server's own logs if it logs statements (or if that statement itself fails), and Neon controls its logs. Rotate (`tenants:db-users --rotate`, then `--discard-old`) if you have reason to think they leaked.
+- **The `postgres` database stays reachable by every role.** On Neon it's owned by `cloud_admin`, so nobody you control can revoke `PUBLIC`'s `CONNECT` on it, and `tenants:doctor` keeps listing it. It holds no tenant data. Tenant databases and the central database are closed as everywhere else.
+- **Without the setting, nothing is left behind.** Provisioning fails at the first role, the error names `tenant_user_passwords`, and the database the run created is dropped. The package doesn't retry in plaintext by itself.
 
 ## Running tenant migrations {#migrations}
 
@@ -206,7 +238,7 @@ Single-database mode is experimental on every driver. PostgreSQL is the one driv
 
 ### Creating and dropping databases {#creating-and-dropping-databases}
 
-`PostgresDatabaseManager` runs `CREATE DATABASE` and `DROP DATABASE … WITH (FORCE)` on the central connection. `WITH (FORCE)` ends other sessions on the database being dropped, but only those the central role may signal. Another role's session, such as an autovacuum worker or a monitoring tool, fails the drop with "permission denied to terminate process". The manager then tries again, five times over about 1.5 seconds, and returns the error if the session is still there. MySQL waits for other sessions instead, and SQLite removes the file regardless, so they don't need this.
+`PostgresDatabaseManager` runs `CREATE DATABASE` and `DROP DATABASE … WITH (FORCE)` on the central connection. Straight after `CREATE DATABASE` it revokes `CONNECT` and `TEMPORARY` from `PUBLIC` and grants them back to the template connection's role (when a role of that name exists: a pooler such as Supavisor maps its user names to roles), so a new database is never open to other roles, even for a moment; if that fails, it drops the database again, and if that fails too, the error says so and gives the statement. A `PostgresDatabaseManager::new` you build yourself grants nothing back: tenant connections that log in as another role than the admin account need `CONNECT` granted. `WITH (FORCE)` ends other sessions on the database being dropped, but only those the central role may signal. Another role's session, such as an autovacuum worker or a monitoring tool, fails the drop with "permission denied to terminate process". The manager then tries again, five times over about 1.5 seconds, and returns the error if the session is still there. MySQL waits for other sessions instead, and SQLite removes the file regardless, so they don't need this.
 
 A new tenant connection is checked once, with `SELECT current_database()`. Then its [provisioning marker](/database/creating-and-removing-tenants#not-ready-tenants) is read.
 
@@ -243,7 +275,7 @@ cargo run -- tenants:db-users --tenant=acme
 
 ### Passwords {#passwords}
 
-Passwords are 40 random letters and digits (`laravel::str::random`, the operating system's secure generator). The server is sent a SCRAM-SHA-256 verifier computed by the package, never the password, so no statement, query listener or server log holds it. A new password is logged in with before it's stored. They're kept in the central `tenant_database_users` table, encrypted with the application key, as [MySQL's](/database/mysql#where-the-credentials-are-kept) are.
+Passwords are 40 random letters and digits (`laravel::str::random`, the operating system's secure generator). By default (`TenantUserPasswords::Scram`) the server is sent a SCRAM-SHA-256 verifier computed by the package, never the password, so no statement, query listener or server log holds it. With [`TenantUserPasswords::Plaintext`](#laravel-cloud-and-neon) the server is sent the password itself, over a connection that verifies the server. In both modes the role statements run on a connection whose statement logging is off, and a failed statement's error is rebuilt from the server's message with every password and verifier replaced by `[redacted]`. A new password is logged in with before it's stored. They're kept in the central `tenant_database_users` table, encrypted with the application key, as [MySQL's](/database/mysql#where-the-credentials-are-kept) are.
 
 ### Large objects {#large-objects}
 
@@ -276,7 +308,8 @@ Any failure other than a rejected password changes nothing, with or without `--r
 
 PostgreSQL grants `CONNECT` on every new database to `PUBLIC`, which includes every tenant role. A tenant role can't use it from SQL: a session can't switch databases, and `dblink` needs a superuser to install. But whoever holds its password could connect there directly, if they can reach the server.
 
-- `tenants:db-users` revokes `PUBLIC`'s `CONNECT` on the central database once, when the admin account owns it, and `--dry-run` shows it. When another role owns it, `tenants:db-users` and `tenants:doctor` print the statement for that owner, or a superuser, to run: `REVOKE CONNECT ON DATABASE "app_central" FROM PUBLIC;`. Then grant `CONNECT` back to any role that needs it.
+- Provisioning a tenant revokes `PUBLIC`'s `CONNECT` on the central database before it makes the tenant's roles, when the admin account owns it, and grants `CONNECT` back to the admin account and the central connection's role: `REVOKE CONNECT ON DATABASE "app_central" FROM PUBLIC; GRANT CONNECT ON DATABASE "app_central" TO CURRENT_USER, "app"`. It logs a warning when it does, naming the statement. When another role owns it, provisioning logs a warning and goes on. Roles that reached the central database only through `PUBLIC` (a reporting user, a read replica's user) need `CONNECT` granted. Tenants on a [registered server](/database/database-servers) don't touch it, since their roles live on another server.
+- `tenants:db-users` does the same once, and `--dry-run` shows it. When another role owns it, `tenants:db-users` and `tenants:doctor` print the statement for that owner, or a superuser, to run: `REVOKE CONNECT ON DATABASE "app_central" FROM PUBLIC;`. Then grant `CONNECT` back to any role that needs it.
 - `postgres` and `template1` usually belong to the bootstrap superuser, so only a superuser can revoke it. Revoking it stops every role that has `CONNECT` only through `PUBLIC` connecting to them.
 - `tenants:doctor` lists every database a tenant role can connect to besides its own, as a warning, without failing.
 

@@ -36,6 +36,10 @@ pub struct PostgresDatabaseManager {
     prefix: Option<String>,
     /// The pending pool's prefix, allowed as a second prefix only on the manager the pool uses.
     pending_prefix: Option<String>,
+    /// The role tenant connections log in as without per-tenant roles (the template
+    /// connection's), given back `CONNECT` and `TEMPORARY` on each new database once `PUBLIC`'s
+    /// are revoked.
+    connect_role: Option<String>,
 }
 
 impl PostgresDatabaseManager {
@@ -57,6 +61,7 @@ impl PostgresDatabaseManager {
             admin: admin.outside_transaction(),
             prefix: None,
             pending_prefix: None,
+            connect_role: None,
         })
     }
 
@@ -84,7 +89,12 @@ impl PostgresDatabaseManager {
             None => laravel::db::connection(&central)?,
         };
         // `restrict_to_prefix` refuses an empty prefix, so this never runs unrestricted.
-        Self::new(admin)?.restrict_to_prefix(prefix)
+        let mut manager = Self::new(admin)?.restrict_to_prefix(prefix)?;
+        manager.connect_role = crate::connections::postgres_login_options("postgres", None)
+            .ok()
+            .map(|options| options.get_username().to_owned())
+            .filter(|role| !role.is_empty());
+        Ok(manager)
     }
 
     /// Refuse to create or drop any database whose name doesn't start with `prefix`.
@@ -242,12 +252,69 @@ impl PostgresDatabaseManager {
     }
 }
 
+impl PostgresDatabaseManager {
+    /// Revoke `PUBLIC`'s `CONNECT` and `TEMPORARY` on the new `database`, and give them to the
+    /// template connection's role.
+    async fn close_new(&self, database: &str) -> laravel::Result<()> {
+        self.admin
+            .query(AssertSqlSafe(format!(
+                "REVOKE CONNECT, TEMPORARY ON DATABASE \"{database}\" FROM PUBLIC"
+            )))
+            .unprepared()
+            .await?;
+        if let Some(role) = &self.connect_role {
+            self.admin
+                .query(AssertSqlSafe(grant_if_role_exists(
+                    "CONNECT, TEMPORARY",
+                    database,
+                    role,
+                )))
+                .unprepared()
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+/// A `DO` block granting `privileges` on `database` to `role` if such a role exists. The name a
+/// connection is configured with isn't always a role: a pooler such as Supabase's Supavisor
+/// maps `postgres.<project>` to `postgres`, which owns what it creates and needs no grant.
+/// Both names reach the server as literals, quoted by `format('%I')` there.
+pub(crate) fn grant_if_role_exists(privileges: &str, database: &str, role: &str) -> String {
+    let literal = |value: &str| format!("'{}'", value.replace('\'', "''"));
+    format!(
+        "DO $tenancy_grant$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = {role}) THEN \
+         EXECUTE format('GRANT {privileges} ON DATABASE %I TO %I', {database}, {role}); \
+         END IF; END $tenancy_grant$",
+        role = literal(role).replace("$tenancy_grant$", ""),
+        database = literal(database),
+    )
+}
+
 /// The SQLSTATE of a database error.
 fn sqlstate(error: &laravel::Error) -> Option<String> {
     error
         .downcast_ref::<laravel::db::sqlx::Error>()
         .and_then(laravel::db::sqlx::Error::as_database_error)
         .and_then(|database| database.code().map(std::borrow::Cow::into_owned))
+}
+
+/// A new database that couldn't be closed to `PUBLIC` nor dropped again: callers report it as
+/// it is, never as a database something else made.
+#[derive(Debug)]
+pub(crate) struct LeftOpen(String);
+
+impl std::fmt::Display for LeftOpen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LeftOpen {}
+
+/// Whether `error` is a [`LeftOpen`].
+pub(crate) fn left_open(error: &laravel::Error) -> bool {
+    error.downcast_ref::<LeftOpen>().is_some()
 }
 
 impl TenantDatabaseManager for PostgresDatabaseManager {
@@ -259,6 +326,26 @@ impl TenantDatabaseManager for PostgresDatabaseManager {
             .query(AssertSqlSafe(format!("CREATE DATABASE \"{database}\"")))
             .unprepared()
             .await?;
+        // Closed at once: PostgreSQL lets every role connect to a new database (`PUBLIC` holds
+        // `CONNECT` and `TEMPORARY`), and nothing below may leave it open. Its owner keeps both;
+        // the template connection's role, which tenant connections use without per-tenant roles,
+        // gets them back.
+        if let Err(error) = self.close_new(database).await {
+            return Err(match self.drop(database).await {
+                Ok(()) => error.context(format!(
+                    "the new database {database} couldn't be closed to PUBLIC, so it was \
+                     dropped again"
+                )),
+                Err(dropped) => laravel::Error::new(
+                    500,
+                    LeftOpen(format!(
+                        "the new database {database} couldn't be closed to PUBLIC ({error}), and \
+                         COULDN'T BE DROPPED again ({dropped}); every role may connect to it \
+                         until it's dropped: `DROP DATABASE \"{database}\" WITH (FORCE)`"
+                    )),
+                ),
+            });
+        }
         Ok(())
     }
 
@@ -343,6 +430,17 @@ fn is_in_use(error: &laravel::Error) -> bool {
 mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
+
+    /// The role and database reach the server as literals, quoted there by `format('%I')`; a
+    /// quote or the block's dollar tag can't end either.
+    #[test]
+    fn a_grant_names_its_role_as_a_literal() {
+        let sql =
+            super::grant_if_role_exists("CONNECT", "tenant_acme", "postgres.abc'x$tenancy_grant$");
+        assert!(sql.contains("rolname = 'postgres.abc''x'"), "{sql}");
+        assert!(sql.contains("'tenant_acme', 'postgres.abc''x')"), "{sql}");
+        assert_eq!(sql.matches("$tenancy_grant$").count(), 2, "{sql}");
+    }
 
     use super::retry_while_in_use;
 

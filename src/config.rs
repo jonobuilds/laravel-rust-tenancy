@@ -179,6 +179,15 @@ pub struct TenancyConfig {
     /// name, and may be 1 to 20 characters. On PostgreSQL it starts each tenant's role names,
     /// and may be 1 to 18 characters, since the login roles add `_1` or `_2`.
     pub tenant_user_prefix: String,
+    /// How a tenant role's password is given to a PostgreSQL server, with
+    /// [`tenant_database_users`](Self::tenant_database_users) on: wherever the package sets one
+    /// (provisioning, `tenants:db-users`, `--rotate`, `--repair`, and on
+    /// [registered servers](crate::servers)). [`TenantUserPasswords::Scram`], the default,
+    /// sends a SCRAM-SHA-256 verifier computed by the package. Use
+    /// [`TenantUserPasswords::Plaintext`] on servers that refuse verifiers, such as Laravel
+    /// Cloud's Serverless Postgres (Neon). Not used on MySQL, where the server generates each
+    /// password.
+    pub tenant_user_passwords: TenantUserPasswords,
     /// The earlier name of [`tenant_user_prefix`](Self::tenant_user_prefix). It's used only
     /// while `tenant_user_prefix` is left at its default.
     #[deprecated(since = "0.2.0-beta.4", note = "use `tenant_user_prefix`")]
@@ -281,6 +290,7 @@ impl Default for TenancyConfig {
             mysql_tenant_user_host: "%".into(),
             tenant_user_prefix: DEFAULT_TENANT_USER_PREFIX.into(),
             mysql_tenant_user_prefix: DEFAULT_TENANT_USER_PREFIX.into(),
+            tenant_user_passwords: TenantUserPasswords::Scram,
             sql_backstop: true,
             check_tenant_maintenance_per_request: false,
             pending_pool_size: 0,
@@ -437,6 +447,32 @@ pub enum CentralTableRule {
     /// code that lost its scope entirely, such as a streamed response body or a task spawned
     /// without the scope. Use it when tenant tables don't exist in the central database.
     Always,
+}
+
+/// How a tenant role's password is given to a PostgreSQL server: see
+/// [`TenancyConfig::tenant_user_passwords`].
+///
+/// ```
+/// use laravel_rust_tenancy::TenantUserPasswords;
+///
+/// assert_eq!(TenantUserPasswords::default(), TenantUserPasswords::Scram);
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TenantUserPasswords {
+    /// The default. The server is sent a SCRAM-SHA-256 verifier the package computes
+    /// (`PASSWORD 'SCRAM-SHA-256$4096:…'`), never the password itself.
+    #[default]
+    Scram,
+    /// The server is sent the password itself (`PASSWORD '…'`), and computes its own verifier.
+    /// For servers that refuse verifiers, such as Laravel Cloud's Serverless Postgres (Neon).
+    ///
+    /// The application refuses to boot with it unless the admin connection is on loopback (or a
+    /// Unix socket) or uses TLS with full certificate verification (`sslmode=verify-full`), and
+    /// a [registered server](crate::servers) added with `--insecure-plaintext` off loopback is
+    /// refused. There is no override. The server may still log the statement: on a managed
+    /// service, its operator controls those logs.
+    Plaintext,
 }
 
 /// How tenants are isolated.

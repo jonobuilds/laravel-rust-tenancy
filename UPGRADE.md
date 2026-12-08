@@ -4,6 +4,7 @@
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.2.0-beta.8 | `=0.2.0` |
 | 0.2.0-beta.7 | `=0.2.0` |
 | 0.2.0-beta.6 | `=0.2.0` |
 | 0.2.0-beta.5 | `=0.2.0` |
@@ -21,6 +22,21 @@
 | 0.1.0-beta.3 | `=0.1.4` |
 | 0.1.0-beta.2 | `=0.1.4` |
 | 0.1.0-beta.1 | `=0.1.4` |
+
+## Upgrading to 0.2.0-beta.8
+
+It still pins `laravel-rust` `=0.2.0`:
+
+```toml
+laravel-rust-tenancy = "0.2.0-beta.8"
+```
+
+Nothing has to change. What behaves differently:
+
+- **A provisioning run that fails drops the database it created**, and removes the identity it stored on the tenant's row, instead of leaving them for a resume. A retry starts afresh. Code that inspected a half-provisioned database after a failure (in tests, say) will find none. A database a run didn't create is still kept.
+- **New PostgreSQL tenant and pending databases are closed to `PUBLIC`** the moment they're made, with or without a role per tenant: `CONNECT` and `TEMPORARY` are granted to the template connection's role only. If another role (a reporting user, say) connected to tenant databases through `PUBLIC`, grant it `CONNECT` on each.
+- **With a role per tenant, provisioning closes the central database** when the admin account owns it, as `tenants:db-users` already did: `PUBLIC` loses `CONNECT`, and the admin account and the central connection's role get it. Grant `CONNECT` to any other role that needs the central database.
+- **On Laravel Cloud's Serverless Postgres (Neon)**, set `tenant_user_passwords = TenantUserPasswords::Plaintext` and add `sslmode=verify-full` to the template connection's URL: see [Laravel Cloud and Neon](https://jonobuilds.github.io/laravel-rust-tenancy/database/postgresql#laravel-cloud-and-neon).
 
 ## Upgrading to 0.2.0-beta.7
 
