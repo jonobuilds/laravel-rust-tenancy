@@ -573,7 +573,10 @@ async fn build_one(
         .await
         .map_err(missing_table)?;
     if let Err(error) = manager.create(&name).await {
-        let _ = delete_row(&name).await;
+        // A database left open keeps its row, so `tenants:pending-clear` finds and drops it.
+        if !crate::database::left_open(&error) {
+            let _ = delete_row(&name).await;
+        }
         return Err(error);
     }
     let built = Box::pin(build_in(config, &name, &identity)).await;
@@ -583,8 +586,19 @@ async fn build_one(
             Ok(name)
         }
         Err(error) => {
-            let _ = manager.drop(&name).await;
-            let _ = delete_row(&name).await;
+            // The row goes only with the database: while it's there, `tenants:pending-clear`
+            // finds and drops what's left.
+            let error = match manager.drop(&name).await {
+                Ok(()) => {
+                    let _ = delete_row(&name).await;
+                    error
+                }
+                Err(dropped) => error.context(format!(
+                    "the pending database {name} COULDN'T BE DROPPED after this failure \
+                     ({dropped}); it remains, closed to PUBLIC, with \
+                     its row in `tenant_pending_databases`. `tenants:pending-clear` drops both"
+                )),
+            };
             Err(if needs_tenant(&error) {
                 refusal(format!(
                     "a tenant migration needs a tenant ({error:#}), so pending databases can't \
@@ -909,8 +923,49 @@ async fn claim(
             .await?;
         }
         delete_row(&row.name).await?;
-        if roles {
-            Box::pin(crate::postgres_roles::create_holding(key, target)).await?;
+        if roles
+            && let Err(error) = Box::pin(crate::postgres_roles::create_holding(key, target)).await
+        {
+            // The database is the tenant's by name and marker, but no role of its may connect:
+            // it goes, with the identity stored for it, so the next run starts afresh.
+            let dropped = manager.drop(target).await;
+            let restored = if tracked {
+                tenants
+                    .swap_identity(key, Some(&identity), expected.clone())
+                    .await
+            } else {
+                Ok(())
+            };
+            return Err(error.context(match (dropped, restored) {
+                (Ok(()), Ok(())) => format!(
+                    "claiming a pending database for tenant `{key}` failed, and the database \
+                     `{target}` it was renamed to was dropped{}",
+                    if tracked {
+                        " and the identity stored for it removed"
+                    } else {
+                        ""
+                    }
+                ),
+                (Ok(()), Err(restore)) => format!(
+                    "claiming a pending database for tenant `{key}` failed, and the database \
+                     `{target}` it was renamed to was dropped, but the identity stored for it \
+                     COULDN'T BE REMOVED ({restore}); nothing serves it, and the next \
+                     `tenants:create-database --tenant={key}` replaces it"
+                ),
+                (Err(drop), restored) => format!(
+                    "claiming a pending database for tenant `{key}` failed, and the database \
+                     `{target}` it was renamed to COULDN'T BE DROPPED ({drop}). It remains, \
+                     closed to PUBLIC{}. Drop it as the admin \
+                     account: `DROP DATABASE \"{target}\" WITH (FORCE)`",
+                    match restored {
+                        Ok(()) if tracked =>
+                            ", and the tenant's row no longer stores its identity".to_owned(),
+                        Ok(()) => String::new(),
+                        Err(restore) =>
+                            format!(", and the tenant's row still stores its identity ({restore})"),
+                    }
+                ),
+            }));
         }
         return Ok(Some(identity));
     }

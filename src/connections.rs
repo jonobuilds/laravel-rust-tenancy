@@ -455,6 +455,25 @@ pub(crate) fn tenant_connection_in_use() -> Option<String> {
 /// the file's name without its extension, so `tenant_acme.sqlite` is `tenant_acme`: the central
 /// and template protections then compare it like a server's database name, which errs on the
 /// side of refusing (two files of the same name in different directories count as the same).
+/// The user a PostgreSQL connection logs in as, or `None` when it isn't one or can't be told.
+#[cfg(feature = "postgres")]
+pub(crate) fn postgres_user_of(connection: &str) -> Option<String> {
+    let source = laravel::db::manager()
+        .configuration(connection)
+        .ok()?
+        .source;
+    let user = match source {
+        Source::Url(url) if url.starts_with("postgres") => url
+            .parse::<laravel::db::sqlx::postgres::PgConnectOptions>()
+            .ok()?
+            .get_username()
+            .to_owned(),
+        Source::Postgres(options) => options.get_username().to_owned(),
+        _ => return None,
+    };
+    Some(user).filter(|user| !user.is_empty())
+}
+
 pub(crate) fn database_of(connection: &str) -> Option<String> {
     let source = laravel::db::manager()
         .configuration(connection)

@@ -109,7 +109,9 @@ pub mod testing;
 pub mod urls;
 pub mod workflows;
 
-pub use config::{CentralTableRule, HostSource, Mode, TenancyConfig, Unresolved};
+pub use config::{
+    CentralTableRule, HostSource, Mode, TenancyConfig, TenantUserPasswords, Unresolved,
+};
 pub use directory::{TenantEntry, TenantResults, TenantWalk, Tenants};
 pub use error::TenancyError;
 pub use key::TenantKey;

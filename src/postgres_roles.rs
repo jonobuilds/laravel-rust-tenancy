@@ -42,11 +42,15 @@
 //! # Passwords
 //!
 //! Generated with `laravel::str::random` (the operating system's secure generator), 40
-//! letters and digits. The server is sent a SCRAM-SHA-256 verifier computed here
-//! (`PASSWORD 'SCRAM-SHA-256$4096:…'`), never the password, so no statement, listener or server
-//! log holds it; the statement is sent on a connection detached from the pool, so the package's
-//! listeners don't see it either. Every new password is checked by logging in before it's
-//! stored. Stored encrypted with the application key, in the central `tenant_database_users`
+//! letters and digits. By default the server is sent a SCRAM-SHA-256 verifier computed here
+//! (`PASSWORD 'SCRAM-SHA-256$4096:…'`), never the password, so no statement or server log holds
+//! it. With [`TenantUserPasswords::Plaintext`] (for servers that refuse verifiers, such as Neon)
+//! the server is sent the password itself, only over TLS with full verification or on loopback.
+//! Either way the statement is sent on a connection of its own, outside every pool and with
+//! the driver's statement logging off, so no listener, log or trace event of the package or
+//! the application sees it, and an error from such a statement has every password and verifier
+//! it held removed before it's returned. Every new password is checked by logging in before
+//! it's stored. Stored encrypted with the application key, in the central `tenant_database_users`
 //! table, as MySQL's are (see [`tenant_users`](crate::tenant_users)).
 //!
 //! # What it doesn't cover
@@ -77,7 +81,7 @@ use laravel::db::Driver;
 use crate::config::with_config;
 use crate::tenant_lock::CentralLock;
 use crate::tenant_users::Credentials;
-use crate::{TenancyConfig, TenancyError, TenantKey};
+use crate::{TenancyConfig, TenancyError, TenantKey, TenantUserPasswords};
 
 /// Characters of randomness after the role name prefix.
 const ROLE_SUFFIX: usize = 12;
@@ -204,6 +208,42 @@ pub(crate) async fn check_server(template: &AnyConnection) -> laravel::Result<()
         .await?
         .unwrap_or_default();
     judge_server(&found)
+}
+
+/// At boot, with [`TenantUserPasswords::Plaintext`]: refuse unless the template connection, the
+/// admin account's, is on loopback or a Unix socket or uses `sslmode=verify-full`. There is no
+/// override: a password sent in the clear, or to a server whose certificate isn't checked,
+/// could be read on the way.
+#[cfg(feature = "postgres")]
+pub(crate) async fn check_transport(template: &AnyConnection) -> laravel::Result<()> {
+    let options = template
+        .typed::<laravel::db::sqlx::Postgres>()?
+        .native_pool()
+        .await?
+        .connect_options();
+    judge_transport(template.name(), &options)
+}
+
+/// [`check_transport`]'s verdict on the connection `name`'s options.
+#[cfg(feature = "postgres")]
+pub(crate) fn judge_transport(
+    name: &str,
+    options: &laravel::db::sqlx::postgres::PgConnectOptions,
+) -> laravel::Result<()> {
+    use laravel::db::sqlx::postgres::PgSslMode;
+    if options.get_socket().is_some()
+        || crate::servers::is_loopback(options.get_host())
+        || matches!(options.get_ssl_mode(), PgSslMode::VerifyFull)
+    {
+        return Ok(());
+    }
+    Err(refusal(format!(
+        "`tenant_user_passwords = TenantUserPasswords::Plaintext` sends each tenant role's \
+         password to the server as written, so the connection `{name}`, which sets them, must \
+         verify the server's certificate and host name: add `sslmode=verify-full` to its URL \
+         (with `sslrootcert` when the server's CA isn't in the system's store), or use a server \
+         on loopback. There is no override"
+    )))
 }
 
 /// [`check_server`]'s verdict on what the server said: `number|version|role|createrole|createdb`,
@@ -365,6 +405,92 @@ fn verifier(password: &str) -> String {
     scram_verifier(password, laravel::str::random(24).as_bytes())
 }
 
+/// What a role statement gives as `password`'s value, for `mode`: a SCRAM-SHA-256 verifier with a
+/// new salt, or the password itself. The password is letters and digits only (see
+/// [`new_password`]), so neither can close the quote it's put in.
+#[cfg(feature = "postgres")]
+fn password_literal(password: &str, mode: TenantUserPasswords) -> laravel::Result<String> {
+    if !password.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        return Err(refusal(
+            "a generated password isn't letters and digits only",
+        ));
+    }
+    Ok(match mode {
+        TenantUserPasswords::Plaintext => password.to_owned(),
+        _ => verifier(password),
+    })
+}
+
+/// Run `with_passwords` (the statements holding passwords, redacted by `secrets` on failure),
+/// then `rest`, in one transaction on `admin`: all or nothing, with no password in the query
+/// string that runs the grants, so a failing grant can't make the server log one.
+async fn with_secrets(
+    admin: &mut Admin,
+    with_passwords: String,
+    rest: String,
+    secrets: &[String],
+) -> laravel::Result<()> {
+    admin.run("BEGIN".to_owned()).await?;
+    let done = async {
+        admin.run_secret(with_passwords, secrets).await?;
+        if !rest.trim().is_empty() {
+            admin.run_secret(rest, secrets).await?;
+        }
+        // Redacted too: Neon applies role changes at commit, so its refusal arrives here.
+        admin.run_secret("COMMIT".to_owned(), secrets).await
+    }
+    .await;
+    if done.is_err() {
+        let _ = admin.run("ROLLBACK".to_owned()).await;
+    }
+    done
+}
+
+/// `sql`'s `;`-separated statements split into those that set a password and the rest, each
+/// part keeping its statements' order and ending with `; ` when it isn't empty.
+fn split_password_statements(sql: &str) -> (String, String) {
+    let (mut passwords, mut rest) = (String::new(), String::new());
+    for statement in sql.split("; ").map(str::trim).filter(|s| !s.is_empty()) {
+        let statement = statement.trim_end_matches(';');
+        let part = if statement.contains(" PASSWORD '") {
+            &mut passwords
+        } else {
+            &mut rest
+        };
+        part.push_str(statement);
+        part.push_str("; ");
+    }
+    (passwords, rest)
+}
+
+/// The configured [`TenantUserPasswords`].
+fn password_mode() -> laravel::Result<TenantUserPasswords> {
+    with_config(|config| config.tenant_user_passwords)
+}
+
+/// The text Neon's control plane answers a verifier with.
+#[cfg(feature = "postgres")]
+const PLAINTEXT_ONLY: &str = "only supports being given plaintext passwords";
+
+/// `message` with every one of `secrets` (passwords and the literals sent for them) replaced by
+/// `[redacted]`, and, when the server refused a verifier as Neon does, the setting to change.
+#[cfg(feature = "postgres")]
+fn redacted(message: &str, secrets: &[String]) -> String {
+    let mut message = message.to_owned();
+    for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
+        message = message.replace(secret.as_str(), "[redacted]");
+    }
+    if message.contains(PLAINTEXT_ONLY) {
+        message.push_str(
+            ". This server accepts only plaintext role passwords (as Laravel Cloud's Serverless \
+             Postgres, on Neon, does): set `tenant_user_passwords = \
+             TenantUserPasswords::Plaintext`, which needs the admin connection to use \
+             `sslmode=verify-full` or to be on loopback",
+        );
+    }
+    message
+}
+
 /// Standard base64 with padding, as PostgreSQL writes verifiers.
 #[cfg(feature = "postgres")]
 fn base64(bytes: &[u8]) -> String {
@@ -406,7 +532,27 @@ impl Admin {
             laravel::db::connection(&template)?.outside_transaction()
         };
         let typed = connection.typed::<laravel::db::sqlx::Postgres>()?;
-        Ok(Self(typed.acquire().await?.detach()))
+        // A connection of its own, not one from the pool, with the driver's statement logging
+        // off: a role statement holds a password or a verifier, and the driver would otherwise
+        // write its text to the log (at DEBUG, or WARN when it takes over a second).
+        let options = typed.native_pool().await?.connect_options();
+        // Every password statement goes through here: in plaintext mode, refused unless this
+        // connection (the template's, or a registered server's admin) can't be read on the way.
+        if password_mode()? == TenantUserPasswords::Plaintext {
+            judge_transport(connection.name(), &options)?;
+        }
+        Self::connect(&options).await
+    }
+
+    /// A native connection with `options` and statement logging off.
+    async fn connect(
+        options: &laravel::db::sqlx::postgres::PgConnectOptions,
+    ) -> laravel::Result<Self> {
+        use laravel::db::sqlx::{ConnectOptions as _, Connection as _};
+        let options = options.clone().disable_statement_logging();
+        Ok(Self(
+            laravel::db::sqlx::PgConnection::connect_with(&options).await?,
+        ))
     }
 
     /// Grant the admin the privileges of `roles` (`INHERIT TRUE, SET FALSE`): it may then end
@@ -473,11 +619,8 @@ impl Admin {
 
     /// As the template's role, in the tenant database `database`, for its schemas and tables.
     async fn in_database(database: &str) -> laravel::Result<Self> {
-        use laravel::db::sqlx::Connection as _;
         let options = crate::connections::postgres_login_options(database, None)?;
-        Ok(Self(
-            laravel::db::sqlx::PgConnection::connect_with(&options).await?,
-        ))
+        Self::connect(&options).await
     }
 
     /// Run `sql`, one statement or several, as text. Several run in one implicit transaction:
@@ -487,6 +630,25 @@ impl Admin {
             .execute(&mut self.0)
             .await?;
         Ok(())
+    }
+
+    /// Run `sql`, which sets a role password, as [`run`](Self::run) does. When it fails, the
+    /// error returned is the server's message with each of `secrets` (the passwords and what was
+    /// sent for them) removed: the driver's error, which a caller might log whole, is dropped.
+    async fn run_secret(&mut self, sql: String, secrets: &[String]) -> laravel::Result<()> {
+        match laravel::db::sqlx::raw_sql(laravel::db::sqlx::AssertSqlSafe(sql))
+            .execute(&mut self.0)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                let message = match error.as_database_error() {
+                    Some(database) => database.message().to_owned(),
+                    None => error.to_string(),
+                };
+                Err(laravel::Error::msg(redacted(&message, secrets)))
+            }
+        }
     }
 
     /// The text column of each row `sql` returns, with `bind` as `$1`.
@@ -649,10 +811,12 @@ impl Admin {
     /// Give `role` a random password nothing stores, and end its sessions. Hold the tenant's
     /// lock.
     async fn scramble(&mut self, role: &str) -> laravel::Result<()> {
-        self.run(format!(
-            "ALTER ROLE \"{role}\" PASSWORD '{}'",
-            verifier(&new_password())
-        ))
+        let password = new_password();
+        let literal = password_literal(&password, password_mode()?)?;
+        self.run_secret(
+            format!("ALTER ROLE \"{role}\" PASSWORD '{literal}'"),
+            &[password, literal],
+        )
         .await?;
         self.terminate(&[role]).await
     }
@@ -709,6 +873,9 @@ impl Admin {
     fn run(&mut self, _sql: String) -> Ready<laravel::Result<()>> {
         ready(Ok(()))
     }
+    fn run_secret(&mut self, _sql: String, _secrets: &[String]) -> Ready<laravel::Result<()>> {
+        ready(Ok(()))
+    }
     fn texts(&mut self, _sql: &'static str, _bind: &str) -> Ready<laravel::Result<Vec<String>>> {
         ready(Ok(Vec::new()))
     }
@@ -749,8 +916,9 @@ impl Admin {
 }
 
 #[cfg(not(feature = "postgres"))]
-fn verifier(_password: &str) -> String {
-    String::new()
+#[allow(clippy::unnecessary_wraps, reason = "the PostgreSQL build's signature")]
+fn password_literal(_password: &str, _mode: TenantUserPasswords) -> laravel::Result<String> {
+    Ok(String::new())
 }
 
 /// `roles`, each double-quoted, joined with `, `. Every name is one the package made or read
@@ -960,6 +1128,7 @@ async fn create_locked(
     if row(key).await?.is_some() {
         return Ok(false);
     }
+    close_central_for_provisioning().await?;
     let group = format!(
         "{}{}",
         config.account_prefix(),
@@ -967,29 +1136,37 @@ async fn create_locked(
     );
     let (first, second) = (format!("{group}_1"), format!("{group}_2"));
     let password = new_password();
+    let idle_password = new_password();
+    let sent_as = password_mode()?;
+    let literal = password_literal(&password, sent_as)?;
+    let idle_literal = password_literal(&idle_password, sent_as)?;
     let mut admin = Admin::open().await?;
     if let Err(error) = admin.require_owner(database).await {
         admin.close().await;
         return Err(error);
     }
-    // Letters, digits and `_` only in the names, a validated database name, and verifiers in
-    // base64: no quote can be closed. One implicit transaction: every role and grant, or none.
-    let made = admin
-        .run(format!(
+    // Letters, digits and `_` only in the names, a validated database name, and passwords of
+    // letters and digits or verifiers in base64: no quote can be closed. One transaction:
+    // every role and grant, or none.
+    let made = with_secrets(
+        &mut admin,
+        format!(
+            "CREATE ROLE \"{first}\" {LOGIN_ATTRIBUTES} PASSWORD '{literal}'; \
+             CREATE ROLE \"{second}\" {LOGIN_ATTRIBUTES} PASSWORD '{idle_literal}'"
+        ),
+        format!(
             "CREATE ROLE \"{group}\" {GROUP_ATTRIBUTES}; \
-             CREATE ROLE \"{first}\" {LOGIN_ATTRIBUTES} PASSWORD '{}'; \
-             CREATE ROLE \"{second}\" {LOGIN_ATTRIBUTES} PASSWORD '{}'; \
              GRANT \"{group}\" TO \"{first}\", \"{second}\" WITH INHERIT TRUE, SET FALSE; \
              {}",
-            verifier(&password),
-            verifier(&new_password()),
             database_grants(database, &group),
-        ))
-        .await;
+        ),
+        &[password.clone(), literal, idle_password, idle_literal],
+    )
+    .await;
     if let Err(error) = made {
         admin.close().await;
         return Err(refusal(format!(
-            "tenant `{key}`'s roles couldn't be created ({error}); nothing was made"
+            "tenant `{key}`'s roles couldn't be created ({error}); no role was made"
         )));
     }
     let checked = match logs_in(database, &first, &password).await {
@@ -1708,6 +1885,8 @@ async fn restore_locked(key: &TenantKey, database: &str) -> laravel::Result<Vec<
             );
         }
         let mut members = Vec::new();
+        let mode = password_mode()?;
+        let mut secrets = Vec::new();
         for login in [&active, &idle] {
             if missing.contains(login) {
                 let password = if *login == active {
@@ -1721,22 +1900,30 @@ async fn restore_locked(key: &TenantKey, database: &str) -> laravel::Result<Vec<
                 } else {
                     new_password()
                 };
+                let literal = password_literal(&password, mode)?;
                 let _ = write!(
                     sql,
-                    "CREATE ROLE \"{login}\" {LOGIN_ATTRIBUTES} PASSWORD '{}'; ",
-                    verifier(&password)
+                    "CREATE ROLE \"{login}\" {LOGIN_ATTRIBUTES} PASSWORD '{literal}'; "
                 );
+                secrets.push(password);
+                secrets.push(literal);
             }
             if group_missing || missing.contains(login) {
                 members.push(login.as_str());
             }
         }
-        let _ = write!(
-            sql,
+        let grant = format!(
             "GRANT \"{group}\" TO {} WITH INHERIT TRUE, SET FALSE",
             quoted(&members)
         );
-        admin.run(sql).await?;
+        if secrets.is_empty() {
+            admin.run(format!("{sql}{grant}")).await?;
+        } else {
+            // The statements that hold passwords alone, so a failing grant doesn't make the
+            // server log them (`log_min_error_statement` logs the whole failed query string).
+            let (passwords, rest) = split_password_statements(&sql);
+            with_secrets(&mut admin, passwords, format!("{rest}{grant}"), &secrets).await?;
+        }
         Ok::<_, laravel::Error>(missing)
     }
     .await;
@@ -1880,6 +2067,7 @@ async fn rotate_locked(
             ))
         })?;
     let password = new_password();
+    let literal = password_literal(&password, password_mode()?)?;
     let mut admin = Admin::open().await?;
     // Settings the tenant gave either login role (`ALTER ROLE CURRENT_USER SET`, such as
     // `default_transaction_read_only`) go first: the role being switched to starts clean.
@@ -1887,10 +2075,10 @@ async fn rotate_locked(
         admin.reset_settings(&idle).await?;
         admin.reset_settings(&active).await?;
         admin
-            .run(format!(
-                "ALTER ROLE \"{idle}\" LOGIN PASSWORD '{}'",
-                verifier(&password)
-            ))
+            .run_secret(
+                format!("ALTER ROLE \"{idle}\" LOGIN PASSWORD '{literal}'"),
+                &[password.clone(), literal.clone()],
+            )
             .await
     }
     .await;
@@ -2548,8 +2736,10 @@ pub(crate) async fn central_connect() -> laravel::Result<Option<CentralConnect>>
     }))
 }
 
-/// Revoke `PUBLIC`'s `CONNECT` on the central database, which the admin account owns: the
-/// setup step `tenants:db-users` takes.
+/// Revoke `PUBLIC`'s `CONNECT` on the central database, which the admin account owns, and grant
+/// it to the admin account and to the central connection's role: the step `tenants:db-users`
+/// takes, and every provisioning run on the default server with tenant roles. One implicit
+/// transaction: closed with both grants, or unchanged.
 pub(crate) async fn revoke_central_connect(central: &CentralConnect) -> laravel::Result<()> {
     crate::database::check_database_name(&central.database, Driver::Postgres)?;
     if !central.owned() {
@@ -2558,16 +2748,174 @@ pub(crate) async fn revoke_central_connect(central: &CentralConnect) -> laravel:
             central.database, central.owner, central.admin
         )));
     }
+    let database = &central.database;
+    #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
+    let mut sql = format!(
+        "{}; GRANT CONNECT ON DATABASE \"{database}\" TO CURRENT_USER",
+        central.statement()
+    );
+    // The central connection's role too, when it's another role that exists.
+    #[cfg(feature = "postgres")]
+    if let Some(user) = with_config(crate::driver::central_connection_name)
+        .ok()
+        .and_then(|name| crate::connections::postgres_user_of(&name))
+    {
+        sql.push_str("; ");
+        sql.push_str(&crate::database::grant_if_role_exists(
+            "CONNECT", database, &user,
+        ));
+    }
     let mut admin = Admin::open().await?;
-    let revoked = admin.run(central.statement()).await;
+    let revoked = admin.run(sql).await;
     admin.close().await;
     revoked
+}
+
+/// Before a provisioning run makes a tenant's roles on the default server: close the central
+/// database to them, as `tenants:doctor` and `tenants:db-users` would, when the admin account
+/// owns it and `PUBLIC` may connect. When another role owns it, it's left as it is (only its
+/// owner can close it) and a warning names the statement; `tenants:doctor` reports it too.
+async fn close_central_for_provisioning() -> laravel::Result<()> {
+    if crate::servers::current().is_some() {
+        // The central database is on the default server, not this one.
+        return Ok(());
+    }
+    let Some(central) = central_connect().await? else {
+        return Ok(());
+    };
+    if central.owned() {
+        revoke_central_connect(&central).await?;
+        tracing::warn!(
+            target: "laravel_rust_tenancy",
+            "closed the central database {} to tenant roles: {}; only the admin account and the \
+             central connection's role were granted CONNECT back, so grant it to any other role \
+             that needs it",
+            central.database,
+            central.statement()
+        );
+        Ok(())
+    } else {
+        tracing::warn!(
+            target: "laravel_rust_tenancy",
+            "tenant roles can connect to the central database {}: it's owned by `{}`, not the \
+             admin account `{}`, so as `{}` or a superuser run: {}",
+            central.database,
+            central.owner,
+            central.admin,
+            central.owner,
+            central.statement()
+        );
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "postgres")]
     use super::base64;
+    use super::split_password_statements;
+    #[cfg(feature = "postgres")]
+    use super::{judge_transport, password_literal, redacted};
+
+    /// Statements that set a password are sent apart from the rest, in order.
+    #[test]
+    fn password_statements_are_split_from_the_rest() {
+        let (passwords, rest) = split_password_statements(
+            "CREATE ROLE \"g\" NOLOGIN; CREATE ROLE \"g_1\" LOGIN PASSWORD 'abc'; \
+             GRANT CONNECT ON DATABASE \"d\" TO \"g\"; ",
+        );
+        assert_eq!(passwords, "CREATE ROLE \"g_1\" LOGIN PASSWORD 'abc'; ");
+        assert_eq!(
+            rest,
+            "CREATE ROLE \"g\" NOLOGIN; GRANT CONNECT ON DATABASE \"d\" TO \"g\"; "
+        );
+    }
+
+    /// Plaintext passwords are sent only where nobody between can read them: loopback, a Unix
+    /// socket, or TLS that verifies the server.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn plaintext_passwords_need_a_verified_or_local_transport() {
+        use laravel::db::sqlx::postgres::{PgConnectOptions, PgSslMode};
+        let remote = || PgConnectOptions::new().host("db.example.com");
+        for allowed in [
+            PgConnectOptions::new()
+                .host("127.0.0.1")
+                .ssl_mode(PgSslMode::Disable),
+            PgConnectOptions::new()
+                .host("localhost")
+                .ssl_mode(PgSslMode::Prefer),
+            PgConnectOptions::new().host("::1"),
+            PgConnectOptions::new().socket("/tmp"),
+            remote().ssl_mode(PgSslMode::VerifyFull),
+        ] {
+            judge_transport("pgsql", &allowed).unwrap();
+        }
+        for refused in [
+            remote().ssl_mode(PgSslMode::Disable),
+            remote().ssl_mode(PgSslMode::Prefer),
+            remote().ssl_mode(PgSslMode::Require),
+            remote().ssl_mode(PgSslMode::VerifyCa),
+        ] {
+            let error = judge_transport("pgsql", &refused).unwrap_err().to_string();
+            assert!(error.contains("sslmode=verify-full"), "{error}");
+            assert!(error.contains("`pgsql`"), "{error}");
+            assert!(error.contains("no override"), "{error}");
+        }
+    }
+
+    /// Scram mode sends a verifier, never the password; plaintext mode sends the password. A
+    /// password that could close its quote is refused either way.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn the_literal_is_a_verifier_or_the_password() {
+        use crate::TenantUserPasswords;
+        let password = "Abc123xyz789Abc123xyz789Abc123xy";
+        let scram = password_literal(password, TenantUserPasswords::Scram).unwrap();
+        assert!(scram.starts_with("SCRAM-SHA-256$4096:"), "{scram}");
+        assert!(!scram.contains(password));
+        assert_eq!(
+            password_literal(password, TenantUserPasswords::Plaintext).unwrap(),
+            password
+        );
+        for mode in [TenantUserPasswords::Scram, TenantUserPasswords::Plaintext] {
+            let error = password_literal("x' ; DROP", mode).unwrap_err().to_string();
+            assert!(!error.contains("DROP"), "{error}");
+        }
+    }
+
+    /// Every secret is redacted from a server's message, and Neon's refusal names the setting.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn server_messages_are_redacted_and_neons_refusal_names_the_setting() {
+        let secrets = vec![
+            "Secret1".to_owned(),
+            "SCRAM-SHA-256$4096:abc".to_owned(),
+            String::new(),
+        ];
+        let message = redacted(
+            "CREATE ROLE x PASSWORD 'SCRAM-SHA-256$4096:abc' failed near Secret1 and Secret1",
+            &secrets,
+        );
+        assert!(
+            !message.contains("Secret1") && !message.contains("SCRAM-SHA-256$"),
+            "{message}"
+        );
+        assert_eq!(message.matches("[redacted]").count(), 3, "{message}");
+        assert!(!message.contains("tenant_user_passwords"));
+
+        let neon = redacted(
+            "Received HTTP code 400 from control plane: {\"error\":\"Neon only supports being \
+             given plaintext passwords\"}",
+            &secrets,
+        );
+        assert!(
+            neon.contains("set `tenant_user_passwords = TenantUserPasswords::Plaintext`"),
+            "{neon}"
+        );
+        assert!(neon.contains("sslmode=verify-full"), "{neon}");
+        assert!(!neon.contains("  "), "{neon}");
+    }
     use super::group_and_sibling;
     use super::{pins_pg_temp_last, split_identifiers};
 

@@ -585,6 +585,7 @@ pub(crate) async fn add(new: NewServer) -> laravel::Result<Added> {
     if server.username.is_empty() || server.username.len() > 128 {
         return Err(refusal("the admin user name must be 1 to 128 characters"));
     }
+    refuse_plaintext_passwords(&server, &config)?;
     let admin_config = admin_config(&server, &config)?;
     let admin = laravel::db::manager().connect(admin_config)?;
     let inspected = Box::pin(inspect(&admin, driver)).await;
@@ -990,6 +991,31 @@ pub(crate) fn admin_connection() -> laravel::Result<Option<AnyConnection>> {
     Ok(Some(laravel::db::connection(&name)?.outside_transaction()))
 }
 
+/// Refuse a PostgreSQL server whose tenants have roles, reached without TLS off loopback
+/// (`--insecure-plaintext`), while role passwords are sent as written
+/// ([`TenantUserPasswords::Plaintext`](crate::TenantUserPasswords::Plaintext)). There is no
+/// override.
+pub(crate) fn refuse_plaintext_passwords(
+    server: &Server,
+    config: &TenancyConfig,
+) -> laravel::Result<()> {
+    if config.tenant_user_passwords == crate::TenantUserPasswords::Plaintext
+        && server.driver == Driver::Postgres
+        && server.tenant_accounts()
+        && server.plaintext
+        && !is_loopback(&server.host)
+    {
+        return Err(refusal(format!(
+            "the server `{}` is reached without TLS (`--insecure-plaintext`), and \
+             `tenant_user_passwords = TenantUserPasswords::Plaintext` would send its tenants' \
+             role passwords across the network as written. Register it again with TLS (without \
+             `--insecure-plaintext`), or use `TenantUserPasswords::Scram`",
+            server.name
+        )));
+    }
+    Ok(())
+}
+
 /// `template` with host, port, the admin account and TLS swapped for `server`'s.
 fn pointed_at(
     mut template: ConnectionConfig,
@@ -1112,6 +1138,24 @@ mod tests {
             plaintext,
             shared_account: false,
         }
+    }
+
+    /// Plaintext role passwords are refused for a server reached without TLS off loopback.
+    #[test]
+    fn plaintext_role_passwords_need_tls_to_a_registered_server() {
+        let plaintext = TenancyConfig {
+            tenant_user_passwords: crate::TenantUserPasswords::Plaintext,
+            ..TenancyConfig::default()
+        };
+        let accounts = server("db.example.com", true);
+        let error = refuse_plaintext_passwords(&accounts, &plaintext)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("--insecure-plaintext"), "{error}");
+        assert!(!error.contains("p@ss"), "{error}");
+        refuse_plaintext_passwords(&server("db.example.com", false), &plaintext).unwrap();
+        refuse_plaintext_passwords(&server("127.0.0.1", true), &plaintext).unwrap();
+        refuse_plaintext_passwords(&accounts, &TenancyConfig::default()).unwrap();
     }
 
     #[test]

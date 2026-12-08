@@ -12,7 +12,7 @@ Enable the `testing` feature in your dev-dependencies:
 
 ```toml
 [dev-dependencies]
-laravel-rust-tenancy = { version = "0.2.0-beta.7", features = ["testing"] }
+laravel-rust-tenancy = { version = "0.2.0-beta.8", features = ["testing"] }
 ```
 
 Use the same version and driver feature as your main dependency on the package. Then write a test:

@@ -102,6 +102,23 @@ pub(crate) fn check_prefix(
 mod mysql;
 #[cfg(feature = "postgres")]
 mod postgres;
+
+#[cfg(feature = "postgres")]
+pub(crate) use postgres::grant_if_role_exists;
+
+/// Whether `error` is a new PostgreSQL database that couldn't be closed to `PUBLIC` nor dropped
+/// again, which callers report as it is.
+pub(crate) fn left_open(error: &laravel::Error) -> bool {
+    #[cfg(feature = "postgres")]
+    {
+        postgres::left_open(error)
+    }
+    #[cfg(not(feature = "postgres"))]
+    {
+        let _ = error;
+        false
+    }
+}
 #[cfg(feature = "sqlite")]
 pub(crate) mod sqlite;
 
