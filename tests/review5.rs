@@ -28,7 +28,7 @@ use laravel::auth::{Auth, Authenticatable, RememberToken};
 use laravel::config::Env;
 use laravel::config::database::ConnectionConfig;
 use laravel::config::filesystems::LocalDisk;
-use laravel::db::sqlx::AssertSqlSafe;
+use laravel::db::AssertSqlSafe;
 use laravel::hash::PasswordHash;
 use laravel::http::{Redirect, Request};
 use laravel::model::{self, model};
@@ -146,7 +146,7 @@ async fn seed_mark() -> laravel::Result<()> {
     Ok(())
 }
 
-async fn create_notes(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+async fn create_notes(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     tx.query(support::q(NOTES)).statement().await?;
     Ok(())
 }
@@ -1516,7 +1516,7 @@ async fn credentials(key: &str) -> (String, String) {
 }
 
 /// A connection to `database` as `user`, outside the package.
-fn connect_as(url: &str, user: &str, password: &str, database: &str) -> laravel::db::AnyConnection {
+fn connect_as(url: &str, user: &str, password: &str, database: &str) -> laravel::db::Connection {
     laravel::db::manager()
         .connect(ConnectionConfig::new(support::url_logging_in(
             url, database, user, password,
@@ -1524,10 +1524,7 @@ fn connect_as(url: &str, user: &str, password: &str, database: &str) -> laravel:
         .unwrap()
 }
 
-async fn column(
-    connection: &laravel::db::AnyConnection,
-    sql: &str,
-) -> laravel::Result<Vec<String>> {
+async fn column(connection: &laravel::db::Connection, sql: &str) -> laravel::Result<Vec<String>> {
     Ok(connection
         .query(AssertSqlSafe(sql.to_owned()))
         .select()

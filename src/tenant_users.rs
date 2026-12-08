@@ -33,9 +33,9 @@
 //! The central database therefore holds the means to log in as every tenant's user, as it holds
 //! the template user's credentials already: protect it accordingly.
 
-use laravel::db::AnyConnection;
 #[cfg(feature = "mysql")]
-use laravel::db::sqlx::AssertSqlSafe;
+use laravel::db::AssertSqlSafe;
+use laravel::db::Connection;
 
 use crate::config::with_config;
 use crate::{TenancyConfig, TenancyError, TenantKey};
@@ -131,7 +131,7 @@ pub(crate) fn check_settings(config: &TenancyConfig) -> laravel::Result<()> {
 }
 
 /// The central connection, for the credentials table and the account statements.
-fn central() -> laravel::Result<AnyConnection> {
+fn central() -> laravel::Result<Connection> {
     let name = with_config(crate::driver::central_connection_name)?;
     Ok(laravel::db::connection(&name)?.outside_transaction())
 }
@@ -262,46 +262,50 @@ const MIN_GENERATED_PASSWORD: usize = 20;
 /// The central connection's account statements (`CREATE USER`, `ALTER USER`, `DROP USER`,
 /// `GRANT`), on a connection of their own, sent as text.
 ///
-/// They're never prepared: MySQL 8.4 and 9.7 mishandle `ALTER USER … IDENTIFIED BY RANDOM PASSWORD
-/// RETAIN CURRENT PASSWORD` executed again from one prepared statement (V5-2: the third
-/// execution returns a password the account doesn't accept, the fourth leaves it with an empty
-/// one), and a prepared statement the driver caches is executed again whenever the same text
-/// runs on the same connection. Sent as text, each one is parsed afresh. The connection is a
-/// native one detached from the pool, so query listeners and hooks aren't given the statements,
-/// and the generated password comes back only in the result row, which nothing logs.
+/// No prepared statement is ever executed twice: MySQL 8.4 and 9.7 mishandle `ALTER USER …
+/// IDENTIFIED BY RANDOM PASSWORD RETAIN CURRENT PASSWORD` executed again from one prepared
+/// statement (V5-2: the third execution returns a password the account doesn't accept, the
+/// fourth leaves it with an empty one), and a prepared statement a driver caches is executed
+/// again whenever the same text runs on the same connection. The connection is a
+/// [session of the package's own](crate::session), whose statement cache is off: statements
+/// without results are sent as text, and one that returns the generated password (Laravel
+/// Rust returns rows from prepared statements only) is prepared, executed once and closed.
+/// No query listener or hook is given the statements, and the generated password comes back only
+/// in the result row, which nothing logs.
 #[cfg(feature = "mysql")]
-struct Admin(laravel::db::sqlx::MySqlConnection);
+struct Admin(Connection);
 
 #[cfg(feature = "mysql")]
 impl Admin {
+    #[allow(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "the session connects on first use; kept async like the stand-in without the driver, which every caller awaits"
+    )]
     async fn open() -> laravel::Result<Self> {
         // On a registered server, its admin account; otherwise the central connection's user.
         let central = match crate::servers::admin_connection()? {
             Some(admin) => admin,
             None => central()?,
         };
-        let typed = central.typed::<laravel::db::sqlx::MySql>()?;
-        Ok(Self(typed.acquire().await?.detach()))
+        Ok(Self(crate::session::dedicated(
+            central.configuration().clone(),
+        )?))
     }
 
     /// Run `sql` as text.
     async fn run(&mut self, sql: String) -> laravel::Result<()> {
-        laravel::db::sqlx::raw_sql(AssertSqlSafe(sql))
-            .execute(&mut self.0)
-            .await?;
+        self.0.query(AssertSqlSafe(sql)).unprepared().await?;
         Ok(())
     }
 
     /// Run `sql`, a `CREATE USER` or `ALTER USER` with `IDENTIFIED BY RANDOM PASSWORD`, as text,
     /// and return the password the server generated. The statement's text holds no secret.
     async fn generated(&mut self, sql: String) -> laravel::Result<String> {
-        use laravel::db::sqlx::Row as _;
-        let rows = laravel::db::sqlx::raw_sql(AssertSqlSafe(sql))
-            .fetch_all(&mut self.0)
-            .await?;
+        let rows = self.0.query(AssertSqlSafe(sql)).select().await?;
         let password = rows
             .first()
-            .and_then(|row| row.try_get::<String, _>("generated password").ok())
+            .and_then(|row| row.try_get::<String>("generated password").ok())
             .ok_or_else(|| refusal("the server didn't return the generated password"))?;
         if password.chars().count() < MIN_GENERATED_PASSWORD {
             return Err(refusal(&format!(
@@ -317,29 +321,28 @@ impl Admin {
     /// variable, and the server quotes it into an `ALTER USER` it prepares, executes once and
     /// deallocates. Nothing prepared here is executed twice, and bindings aren't logged.
     async fn restore(&mut self, account: &str, password: &str) -> laravel::Result<()> {
-        use laravel::db::sqlx;
-        // `QUOTE` escapes with backslashes, which this session must read as escapes.
-        self.run(
-            "SET SESSION sql_mode = REPLACE(@@SESSION.sql_mode, 'NO_BACKSLASH_ESCAPES', '')"
-                .to_owned(),
-        )
-        .await?;
-        sqlx::query("SET @tenancy_password = ?")
-            .bind(password)
-            .persistent(false)
-            .execute(&mut self.0)
-            .await?;
+        self.0
+            .query("SET @tenancy_password = ?")
+            .bind(password.to_owned())
+            .statement()
+            .await
+            .map_err(|error| redacted(&error, password))?;
         // The account clause is quoted, inside a string literal here: double its quotes.
+        // `QUOTE` escapes with backslashes, which the session must read as escapes: set in the
+        // same round trip as the statement that reads them, so a reconnect between round trips
+        // can't leave a session that doesn't (where the variable is unset anyway).
         let quoted = account.replace('\'', "''");
         let restored = self
             .run(format!(
-                "SET @tenancy_statement = CONCAT('ALTER USER {quoted} IDENTIFIED BY ', \
+                "SET SESSION sql_mode = REPLACE(@@SESSION.sql_mode, 'NO_BACKSLASH_ESCAPES', ''); \
+                 SET @tenancy_statement = CONCAT('ALTER USER {quoted} IDENTIFIED BY ', \
                  QUOTE(@tenancy_password)); \
                  PREPARE tenancy_restore FROM @tenancy_statement; \
                  EXECUTE tenancy_restore; \
                  DEALLOCATE PREPARE tenancy_restore"
             ))
-            .await;
+            .await
+            .map_err(|error| redacted(&error, password));
         let _ = self
             .run("SET @tenancy_password = NULL, @tenancy_statement = NULL".to_owned())
             .await;
@@ -347,7 +350,7 @@ impl Admin {
     }
 
     async fn close(self) {
-        let _ = laravel::db::sqlx::Connection::close(self.0).await;
+        self.0.close().await;
     }
 }
 
@@ -383,7 +386,9 @@ fn refusal(reason: &str) -> laravel::Error {
 /// Why a login failed.
 struct LoginFailure {
     /// The server refused the account: a wrong password (1045), a locked account (3118) or an
-    /// expired password (1862). The only answers that mean the stored password no longer works.
+    /// expired password (1862), or it asked for an authentication method the driver doesn't
+    /// speak, as MySQL does for an account that doesn't exist. The only answers that mean the
+    /// stored password no longer works.
     rejected: bool,
     /// The server's reason, which names the user but never the password.
     reason: String,
@@ -399,30 +404,35 @@ impl std::fmt::Display for LoginFailure {
 /// every pool, and close it.
 #[cfg(feature = "mysql")]
 async fn logs_in(database: &str, username: &str, password: &str) -> Result<(), LoginFailure> {
-    use laravel::db::sqlx::mysql::MySqlDatabaseError;
-    use laravel::db::sqlx::{Connection as _, MySqlConnection};
     let credentials = Credentials {
         username: username.to_owned(),
         password: password.to_owned(),
     };
-    let options =
-        crate::connections::mysql_login_options(database, &credentials).map_err(|error| {
-            LoginFailure {
-                rejected: false,
-                reason: error.to_string(),
-            }
-        })?;
-    match MySqlConnection::connect_with(&options).await {
-        Ok(connection) => {
-            let _ = connection.close().await;
-            Ok(())
-        }
-        Err(error) => Err(match error.as_database_error() {
-            Some(database_error) => LoginFailure {
-                rejected: database_error
-                    .try_downcast_ref::<MySqlDatabaseError>()
-                    .is_some_and(|mysql| matches!(mysql.number(), 1045 | 3118 | 1862)),
-                reason: database_error.message().to_owned(),
+    let failed = |error: &laravel::Error| LoginFailure {
+        rejected: false,
+        reason: error.to_string(),
+    };
+    let config =
+        crate::connections::mysql_login_config(database, &credentials).map_err(|e| failed(&e))?;
+    let connection = crate::session::dedicated(config).map_err(|e| failed(&e))?;
+    // The pool connects on first use.
+    let logged_in = connection.query("SELECT 1").select_one().await;
+    connection.close().await;
+    match logged_in {
+        Ok(_) => Ok(()),
+        Err(error) => Err(match crate::session::server_error(&error) {
+            Some(server) => LoginFailure {
+                rejected: matches!(server.mysql_errno, Some(1045 | 3118 | 1862)),
+                reason: server.message.clone(),
+            },
+            // The server answered, with an authentication method the driver doesn't speak:
+            // MySQL proposes one (`sha256_password` on 9.7) for an account that doesn't exist,
+            // where `SQLx` saw error 1045. Either way the stored credential doesn't log in.
+            None if unsupported_authentication(&error) => LoginFailure {
+                rejected: true,
+                reason: "the server asked for `sha256_password`, which the client doesn't \
+                         support and MySQL asks for when the account may not exist"
+                    .to_owned(),
             },
             None => LoginFailure {
                 rejected: false,
@@ -430,6 +440,36 @@ async fn logs_in(database: &str, username: &str, password: &str) -> Result<(), L
             },
         }),
     }
+}
+
+/// `error` as the server's message alone (or the driver's text), with `password` and its quoted
+/// form replaced by `[redacted]`. A syntax error, which quotes the statement near where it failed
+/// and so could hold part of the password, is reported by its number only.
+#[cfg(feature = "mysql")]
+fn redacted(error: &laravel::Error, password: &str) -> laravel::Error {
+    let mut message = crate::session::message(error);
+    if crate::session::mysql_errno(error) == Some(1064) || message.contains("near '") {
+        return laravel::Error::msg("MySQL error 1064, a syntax error (its text isn't shown)");
+    }
+    if !password.is_empty() {
+        for form in [
+            password.replace('\\', "\\\\").replace('\'', "\\'"),
+            password.to_owned(),
+        ] {
+            message = message.replace(&form, "[redacted]");
+        }
+    }
+    laravel::Error::msg(message)
+}
+
+/// Whether `error` is the driver's refusal of the authentication method the server asked for.
+#[cfg(feature = "mysql")]
+fn unsupported_authentication(error: &laravel::Error) -> bool {
+    matches!(
+        error.downcast_ref::<laravel::db::DatabaseError>(),
+        Some(laravel::db::DatabaseError::Protocol(message))
+            if message.starts_with("Unknown authentication plugin `sha256_password'")
+    )
 }
 
 #[cfg(not(feature = "mysql"))]

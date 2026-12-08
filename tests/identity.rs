@@ -471,7 +471,7 @@ async fn a_malformed_marker_identity_is_no_identity(app: Application) {
     rows().remove(&key);
 }
 
-async fn create_notes(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+async fn create_notes(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     tx.query(support::q(
         "CREATE TABLE notes (id BIGINT PRIMARY KEY, body TEXT NOT NULL)",
     ))

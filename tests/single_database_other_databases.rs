@@ -10,7 +10,7 @@
 mod support;
 
 use laravel::Application;
-use laravel::db::sqlx::AssertSqlSafe;
+use laravel::db::AssertSqlSafe;
 use laravel_rust_tenancy::resolvers::find_with;
 use laravel_rust_tenancy::{Mode, TenancyError, TenantKey, Tenants, tenancy};
 use support::{

@@ -373,10 +373,10 @@ fn skill() -> String {
 const CACHE_TABLES_MIGRATION: &str = "// The framework's `cache` and `cache_locks` tables, on the central connection: the\n// `tenancy-database` cache store keeps each tenant's entries there.\nlaravel::cache::tables!();\n";
 
 /// Each tenant's `users` table, as Laravel's starter kits define it.
-const USERS_MIGRATION: &str = r#"use laravel::db::AnyTransaction;
+const USERS_MIGRATION: &str = r#"use laravel::db::Transaction;
 
 /// Each tenant's users, in the tenant's own database.
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .create("users", |table| {
             table.id();
@@ -650,10 +650,10 @@ fn table_migration(plan: &Plan) -> String {
         ""
     };
     format!(
-        r#"use laravel::db::AnyTransaction;
+        r#"use laravel::db::Transaction;
 
 /// The tenants: one row each, found by `{key}`.
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {{
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {{
     tx.schema()
         .create({table:?}, |table| {{
             table.id();
@@ -881,7 +881,7 @@ fn next_steps(plan: &Plan, project: &Project) -> String {
     if let Some(starter) = &project.starter {
         let _ = writeln!(
             out,
-            "\nThis looks like one of Laravel's starter kits{}, on laravel-rust 0.2.",
+            "\nThis looks like one of Laravel's starter kits{}, on laravel-rust 0.3.",
             if starter.package.is_empty() {
                 String::new()
             } else {

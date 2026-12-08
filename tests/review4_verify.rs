@@ -23,7 +23,7 @@ use laravel_rust_tenancy::resolvers::IdentityWrite;
 use std::future::Future;
 
 use laravel::Application;
-use laravel::db::sqlx::AssertSqlSafe;
+use laravel::db::AssertSqlSafe;
 use laravel::model::model;
 use laravel::testing::{MakesConsoleRequests as _, MakesHttpRequests as _};
 use laravel_rust_tenancy::database::TenantDatabaseManager as _;

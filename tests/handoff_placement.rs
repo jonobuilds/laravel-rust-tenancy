@@ -180,7 +180,7 @@ impl TenantFinder for Finder {
     }
 }
 
-async fn create_users(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+async fn create_users(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     tx.query(support::q(
         "CREATE TABLE users (id BIGINT PRIMARY KEY, tenant_id TEXT NOT NULL, \
          email TEXT NOT NULL, password TEXT NOT NULL, remember_token TEXT)",

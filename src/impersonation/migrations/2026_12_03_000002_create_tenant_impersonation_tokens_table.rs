@@ -1,12 +1,12 @@
 //! The central `tenant_impersonation_tokens` table, for
 //! [`impersonation`](crate::impersonation).
 
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
 /// Create `tenant_impersonation_tokens`. A token's secret half is stored only as a bcrypt hash.
 /// The lookup half compares by bytes (`C` on PostgreSQL, `utf8mb4_bin` on MySQL, SQLite's
 /// default), so a token differing only in case finds nothing.
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     let collation = match tx.driver() {
         laravel::db::Driver::Postgres => Some("C"),
         laravel::db::Driver::MySql | laravel::db::Driver::MariaDb => Some("utf8mb4_bin"),

@@ -39,11 +39,11 @@ The worst case is roughly (registered tenant connections) × `max_connections`, 
 
 ## What the checks don't see {#what-the-checks-don-t-see}
 
-::: warning `AnyConnection::typed()` skips every check.
-It hands out the raw `SQLx` pool, which no query hook sees, so a query on it can run on a tenant connection outside its scope, on the central connection against a tenant table, or across databases on MySQL and SQLite. Treat code that calls it as you would raw SQL on a database with no tenancy.
+::: warning A connection from another database manager skips every check.
+Every check the package makes on a query (the scope check, the [central-connection rule](/database/tenant-tables), the single-database write guard, and the MySQL and SQLite backstops) is a `before_executing` hook on the application's database manager. A connection from a `DatabaseManager` you make yourself (`DatabaseManager::new(..).connect(..)`), or from another database client crate, isn't checked at all: a query on it can run outside a tenant's scope, on the central database against a tenant table, or across databases on MySQL and SQLite. Treat code that does so as you would raw SQL on a database with no tenancy.
 :::
 
-Every check the package makes on a query (the scope check, the [central-connection rule](/database/tenant-tables), the single-database write guard, and the MySQL and SQLite backstops) runs in the framework's query hook. A query run on the raw pool, or on a connection or transaction taken from it, isn't checked at all. The package itself uses `typed()` only for the migration lock.
+Since Laravel Rust 0.3 there's no raw driver pool to reach past the hooks: every query on a connection from `laravel::db`, a transaction's included, runs them. The package's own sessions for role passwords, account statements and locks come from a manager of its own, so no hook of the application's, or listener, sees what they send (see [PostgreSQL](/database/postgresql#passwords)); the guards don't need to, since those statements are the package's.
 
 ## Under the hood
 

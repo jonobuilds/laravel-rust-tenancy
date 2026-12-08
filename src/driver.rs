@@ -190,7 +190,7 @@ pub(crate) fn is_mariadb_version(version: &str) -> bool {
 /// [`TenancyError::UnsupportedDriver`], or the query's error.
 #[cfg(feature = "mysql")]
 pub(crate) async fn refuse_mariadb_server(
-    connection: &laravel::db::AnyConnection,
+    connection: &laravel::db::Connection,
 ) -> laravel::Result<()> {
     let version = connection
         .query("SELECT VERSION()")
@@ -246,7 +246,7 @@ pub(crate) async fn postgres_role_warning(
              CASE WHEN rolsuper THEN 'superuser' END, \
              CASE WHEN rolcreatedb THEN 'createdb' END, \
              CASE WHEN rolcreaterole THEN 'createrole' END, \
-             CASE WHEN EXISTS (SELECT 1 FROM pg_database d WHERE d.datname = $1 \
+             CASE WHEN EXISTS (SELECT 1 FROM pg_database d WHERE d.datname = $1::text \
              AND pg_has_role(current_user, d.datdba, 'MEMBER')) THEN 'owner' END) \
              FROM pg_roles WHERE rolname = current_user",
         )

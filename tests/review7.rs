@@ -27,12 +27,12 @@ use std::io::Write as _;
 use std::time::Duration;
 
 use laravel::Application;
-use laravel::db::sqlx::AssertSqlSafe;
-use laravel::db::sqlx::PgConnection;
+use laravel::db::AssertSqlSafe;
 use laravel::testing::MakesConsoleRequests as _;
 use laravel_rust_tenancy::migrations::TenantMigrations;
 use laravel_rust_tenancy::resolvers::find_with;
 use laravel_rust_tenancy::{TenancyConfig, TenantKey, Tenants, tenancy, tenant_migration};
+use support::Raw as PgConnection;
 use support::{
     PREFIX, Team, TestDriver, database_builder_on, driver, process_key, with_database_name,
 };
@@ -68,7 +68,7 @@ fn central_for(label: &str) -> String {
 /// `notes`, a sequence, and a `SECURITY DEFINER` function of the kind applications write, owned
 /// by whoever ran the migration (the admin account). Its `search_path` is pinned with `pg_temp`
 /// last: since R7-1's fix a migration run fails on one that isn't, so `r7_1` unpins it itself.
-async fn create_notes(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+async fn create_notes(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     for sql in [
         "CREATE TABLE notes (id BIGINT PRIMARY KEY, body TEXT NOT NULL)",
         "CREATE SEQUENCE note_numbers",
@@ -81,7 +81,7 @@ async fn create_notes(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Resu
     Ok(())
 }
 
-async fn add_later(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+async fn add_later(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     tx.query(support::q("CREATE TABLE later (id BIGINT PRIMARY KEY)"))
         .statement()
         .await?;
@@ -186,13 +186,10 @@ async fn connect(
     role: &str,
     password: &str,
 ) -> Result<PgConnection, String> {
-    use laravel::db::sqlx::Connection as _;
     let mut parsed = url::Url::parse(&with_database_name(url, database)).unwrap();
     parsed.set_username(role).unwrap();
     parsed.set_password(Some(password)).unwrap();
-    PgConnection::connect(parsed.as_str())
-        .await
-        .map_err(|error| error.to_string())
+    PgConnection::connect(parsed.as_str()).await
 }
 
 /// The stored login role's own session in the tenant's database.
@@ -208,25 +205,18 @@ async fn tenant_session(url: &str, key: &str) -> PgConnection {
 }
 
 async fn raw(connection: &mut PgConnection, sql: &str) -> Result<(), String> {
-    laravel::db::sqlx::raw_sql(AssertSqlSafe(sql.to_owned()))
-        .execute(connection)
-        .await
-        .map(drop)
-        .map_err(|error| error.to_string())
+    connection.run(sql).await
 }
 
 async fn raw_text(connection: &mut PgConnection, sql: &str) -> Result<String, String> {
-    use laravel::db::sqlx::Row as _;
-    laravel::db::sqlx::query(AssertSqlSafe(sql.to_owned()))
-        .persistent(false)
-        .fetch_one(connection)
+    connection
+        .text(sql)
         .await
-        .and_then(|row| row.try_get::<String, _>(0))
-        .map_err(|error| error.to_string())
+        .and_then(|text| text.ok_or_else(|| "no row".to_owned()))
 }
 
 async fn close(connection: PgConnection) {
-    let _ = laravel::db::sqlx::Connection::close(connection).await;
+    connection.close().await;
 }
 
 /// Provision `keys`, run `body`, deprovision them and drop what's left, whatever `body` did.
@@ -449,7 +439,6 @@ async fn r7_4_rotate_and_discard_old_together_leave_a_dead_credential(app: Appli
     let a = process_key("r7a4");
     let app = &app;
     with_tenants("r7_4", "four", app, vec![a.clone()], |url| async move {
-        use laravel::db::sqlx::Connection as _;
         // Another process holds the tenant's lock while both commands start. Since R7-5's fix
         // the lock is a row of the central `tenant_database_user_locks`, not an advisory lock.
         let mut holder = PgConnection::connect(&with_database_name(&url, &central_for("four")))

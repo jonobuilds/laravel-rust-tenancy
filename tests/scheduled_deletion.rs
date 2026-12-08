@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use laravel::Application;
 use laravel::config::Env;
-use laravel::db::sqlx::AssertSqlSafe;
+use laravel::db::AssertSqlSafe;
 use laravel::foundation::ApplicationBuilder;
 use laravel::testing::MakesConsoleRequests as _;
 use laravel::time::ToSpan as _;

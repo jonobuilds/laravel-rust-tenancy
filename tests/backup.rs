@@ -417,7 +417,7 @@ fn accounts_central() -> String {
     format!("{PREFIX}{}", process_key("backup_accounts"))
 }
 
-async fn create_notes(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+async fn create_notes(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     tx.query(support::q(
         "CREATE TABLE notes (id BIGINT PRIMARY KEY, body VARCHAR(100) NOT NULL)",
     ))
@@ -466,32 +466,26 @@ fn accounts_app() -> Application {
 /// (`roles:{key}` in `tenant_database_user_locks`) in an open transaction, as another process
 /// changing the tenant's account would.
 enum LockHolder {
-    Postgres(laravel::db::sqlx::PgConnection),
-    MySql(laravel::db::sqlx::MySqlConnection),
+    Postgres(support::Raw),
+    MySql(support::Raw),
 }
 
 impl LockHolder {
     async fn hold(url: &str, central: &str, key: &str) -> Self {
-        use laravel::db::sqlx::{AssertSqlSafe, Connection as _};
         let central_url = with_database_name(url, central);
         let row = format!("roles:{key}");
+        let connection = support::Raw::connect(&central_url).await.unwrap();
         if driver() == TestDriver::Postgres {
-            let mut connection = laravel::db::sqlx::PgConnection::connect(&central_url)
+            connection
+                .run(format!(
+                    "BEGIN; INSERT INTO tenant_database_user_locks (name) VALUES ('{row}') \
+                     ON CONFLICT (name) DO NOTHING; \
+                     SELECT name FROM tenant_database_user_locks WHERE name = '{row}' FOR UPDATE"
+                ))
                 .await
                 .unwrap();
-            laravel::db::sqlx::raw_sql(AssertSqlSafe(format!(
-                "BEGIN; INSERT INTO tenant_database_user_locks (name) VALUES ('{row}') \
-                 ON CONFLICT (name) DO NOTHING; \
-                 SELECT name FROM tenant_database_user_locks WHERE name = '{row}' FOR UPDATE"
-            )))
-            .execute(&mut connection)
-            .await
-            .unwrap();
             Self::Postgres(connection)
         } else {
-            let mut connection = laravel::db::sqlx::MySqlConnection::connect(&central_url)
-                .await
-                .unwrap();
             for sql in [
                 "START TRANSACTION".to_owned(),
                 format!("INSERT IGNORE INTO tenant_database_user_locks (name) VALUES ('{row}')"),
@@ -499,33 +493,16 @@ impl LockHolder {
                     "SELECT name FROM tenant_database_user_locks WHERE name = '{row}' FOR UPDATE"
                 ),
             ] {
-                laravel::db::sqlx::raw_sql(AssertSqlSafe(sql))
-                    .execute(&mut connection)
-                    .await
-                    .unwrap();
+                connection.run(sql).await.unwrap();
             }
             Self::MySql(connection)
         }
     }
 
     async fn release(self) {
-        use laravel::db::sqlx::Connection as _;
-        match self {
-            Self::Postgres(mut connection) => {
-                laravel::db::sqlx::raw_sql("COMMIT")
-                    .execute(&mut connection)
-                    .await
-                    .unwrap();
-                connection.close().await.unwrap();
-            }
-            Self::MySql(mut connection) => {
-                laravel::db::sqlx::raw_sql("COMMIT")
-                    .execute(&mut connection)
-                    .await
-                    .unwrap();
-                connection.close().await.unwrap();
-            }
-        }
+        let (Self::Postgres(connection) | Self::MySql(connection)) = self;
+        connection.run("COMMIT").await.unwrap();
+        connection.close().await;
     }
 }
 

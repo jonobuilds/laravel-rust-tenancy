@@ -20,10 +20,9 @@ use laravel::Application;
 use laravel::config::database::ConnectionConfig;
 use laravel::config::queue;
 use laravel::config::workflow::StoreConfig;
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 use laravel::testing::MakesConsoleRequests;
 use laravel::time::ToSpan as _;
-use laravel::workflow::RunId;
 use laravel::workflow::store::NewRun;
 use laravel_rust_tenancy::migrations::TenantMigrations;
 use laravel_rust_tenancy::resolvers::find_with;
@@ -81,7 +80,7 @@ fn holds(of: &Mutex<Option<HashSet<String>>>, key: &str) -> bool {
         .is_some_and(|keys| keys.contains(key))
 }
 
-async fn create_projects(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+async fn create_projects(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     let key = tenancy::current_key().unwrap_or_default();
     *STARTED
         .lock()
@@ -791,14 +790,15 @@ fn store() -> Arc<dyn laravel_workflow::workflow::ErasedStore> {
 
 /// A new run of `workflow`, with `context` and `attributes`, created through the store as is.
 fn new_run(workflow: &str, context: &str, attributes: &[(&str, &str)]) -> NewRun {
-    let mut run = NewRun::__starting(
-        RunId::generate(),
+    let current = laravel::context::Context::current().expect("a context");
+    let mut run = laravel_workflow::workflow::starting_run(
         workflow.to_owned(),
         "{}".to_owned(),
-        context.to_owned(),
+        &current,
         ("database".to_owned(), "default".to_owned()),
-        laravel_workflow::workflow::now(),
+        Vec::new(),
     );
+    context.clone_into(&mut run.context);
     for (name, value) in attributes {
         run.attributes
             .insert((*name).to_owned(), (*value).to_owned());
@@ -844,7 +844,7 @@ async fn old_row(
     attributes: &[(&str, &str)],
     failed: &str,
 ) -> String {
-    let id = RunId::generate().to_string();
+    let id = laravel::str::uuid7().to_string();
     let (connection, queue) = (quoted("connection"), quoted("queue"));
     on_queue_db(&format!(
         "INSERT INTO workflow_runs (id, workflow, input, context, {connection}, {queue}, status, \

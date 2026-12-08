@@ -38,7 +38,7 @@ esac
 
 if [ "$mode" = starter ]; then
     [ "$driver" = postgres ] || fail "the starter mode is PostgreSQL only"
-    ref=${STARTER_REF:-1f0686d53a8ee50dceb6c6f858cf2a3d5909cd40}
+    ref=${STARTER_REF:-fbfe5334914f8dcb3808d6ca4233a80dc5bbc2a2}
     git -C "$app" init -q
     git -C "$app" fetch -q --depth 1 https://github.com/laravel/rust "$ref"
     git -C "$app" checkout -q FETCH_HEAD
@@ -46,7 +46,7 @@ if [ "$mode" = starter ]; then
     # The starter's `.cargo/config.toml` puts the build directory under Cargo's home; keep it
     # with the rest of the build.
     export CARGO_BUILD_BUILD_DIR="${CARGO_TARGET_DIR:-$app/target}"
-    grep -q '^laravel-rust = { version = "0.2"' Cargo.toml || fail "the starter isn't on laravel-rust 0.2"
+    grep -q '^laravel-rust = { version = "0.3"' Cargo.toml || fail "the starter isn't on laravel-rust 0.3"
     cp "$repo/examples/saas/Cargo.lock" Cargo.lock
     # The one Cargo.toml line the documentation gives for a starter.
     sed -i.bak "/^laravel-rust = /a\\
@@ -119,9 +119,9 @@ pub fn routes(route: &mut Router) {
 }
 RS
     cat >database/tenancy_migrations/9999_12_31_000000_add_acme.rs <<'RS'
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.query("INSERT INTO teams (slug, name) VALUES ('acme', 'Acme')")
         .statement()
         .await?;
@@ -160,7 +160,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-laravel = { package = "laravel-rust", version = "=0.2.0", default-features = false, features = ["database-$driver"] }
+laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database-$driver"] }
 laravel-rust-tenancy = { path = "$repo", default-features = false, features = ["$driver"] }
 
 [workspace]
@@ -228,9 +228,9 @@ if [ "$driver" = sqlite ] && [ "$mode" != single ]; then mkdir -p database/tenan
 
 # A tenant, added by one more central migration.
 cat >database/tenancy_migrations/9999_12_31_000000_add_acme.rs <<'RS'
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.query("INSERT INTO teams (slug, name) VALUES ('acme', 'Acme')")
         .statement()
         .await?;

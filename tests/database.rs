@@ -10,7 +10,7 @@
 mod support;
 
 use laravel::Application;
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 use laravel::routing::Router;
 use laravel::testing::MakesHttpRequests;
 use laravel_rust_tenancy::database::{AnyDatabaseManager, TenantDatabaseManager};
@@ -177,7 +177,7 @@ async fn the_manager_creates_checks_and_drops_databases(_app: Application) {
 
 // The tenant migrator
 
-async fn create_projects(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+async fn create_projects(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.query(support::q(
         "CREATE TABLE projects (id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL)",
     ))
@@ -186,21 +186,21 @@ async fn create_projects(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
     Ok(())
 }
 
-async fn add_project_owner(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+async fn add_project_owner(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.query(support::q("ALTER TABLE projects ADD COLUMN owner TEXT"))
         .statement()
         .await?;
     Ok(())
 }
 
-async fn create_tasks(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+async fn create_tasks(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.query(support::q("CREATE TABLE tasks (id BIGSERIAL PRIMARY KEY)"))
         .statement()
         .await?;
     Ok(())
 }
 
-async fn create_half_then_fail(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+async fn create_half_then_fail(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.query(support::q(
         "CREATE TABLE half_done (id BIGSERIAL PRIMARY KEY)",
     ))
@@ -209,7 +209,7 @@ async fn create_half_then_fail(tx: &mut AnyTransaction<'_>) -> laravel::Result<(
     Err(laravel::Error::msg("the migration failed on purpose"))
 }
 
-async fn create_slowly(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+async fn create_slowly(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.query(support::q("SELECT pg_sleep(0.5)"))
         .statement()
         .await?;

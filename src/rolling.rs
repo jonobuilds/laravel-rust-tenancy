@@ -880,7 +880,7 @@ async fn send(console: &mut Console, action: Action) -> laravel::Result<u8> {
         })
         .unwrap_or(0);
     let message = Message {
-        id: RunId::generate().to_string(),
+        id: laravel::str::uuid7().to_string(),
         action,
     };
     let mut delivered = false;

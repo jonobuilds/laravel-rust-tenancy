@@ -12,8 +12,8 @@ The `postgres` feature is on by default, so the package's dependency line needs 
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "=0.2.0", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.2.0-beta.8"
+laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database-postgres"] }
+laravel-rust-tenancy = "0.3.0-beta.1"
 ```
 
 If you turn the package's default features off, add `features = ["postgres"]`.
@@ -24,7 +24,24 @@ Each tenant's database is named `database_prefix` plus the tenant's key, on the 
 
 - **Names are at most 63 bytes**, PostgreSQL's limit for a name. The package checks the length before it builds any SQL.
 - **The central connection's role needs `CREATEDB`**, to create and drop tenant databases.
-- **The template is a `postgres://` URL or typed `PgConnectOptions`.** A URL with a `dbname` parameter is refused: `SQLx` applies it after the path, so every tenant would reach the template's database.
+- **The template is a `postgres://` URL or typed `PostgresOptions`.** A URL with a `dbname` parameter is refused: Laravel Rust applies it after the path, so every tenant would reach the template's database. Its `user` and `password` parameters are dropped from each tenant's URL, which carries the tenant's own credentials: Laravel Rust applies them after the URL's user, so a tenant would otherwise log in as the template's account.
+
+## Connection poolers {#connection-poolers}
+
+Laravel Rust 0.3 keeps named prepared statements per connection (`statement_cache_capacity`, 100 by default). A pooler in **transaction mode**, PgBouncer's `pool_mode = transaction` or Neon's `-pooler` host, may run each transaction on a different server session, where those statements don't exist. Turn the cache off on every URL that goes through one, the central connection's and the template's:
+
+```dotenv
+DATABASE_URL="postgres://app:secret@ep-example-123456-pooler.eu-west-2.aws.neon.tech/main?sslmode=verify-full&statement_cache_capacity=0"
+```
+
+Tenant connections take the template's URL, so they inherit it. The package's own sessions (role statements, locks, logins it checks) always run with the cache off.
+
+Some of the package's work needs one server session from start to end, which a transaction-mode pooler doesn't give:
+
+- **The migration lock without per-tenant roles** is a session-level advisory lock (`pg_advisory_lock`). Through a transaction-mode pooler it can be taken on one server session and checked on another, and `tenants:migrate` stops, saying the lock was lost. Run tenant migrations, and `migrate`, against the direct host (Neon's host without `-pooler`), or a pooler in session mode. With [per-tenant roles](#a-postgresql-role-per-tenant) the lock is a table locked in a transaction, which a transaction-mode pooler keeps on one session.
+- **Plaintext role passwords** ([Laravel Cloud and Neon](#laravel-cloud-and-neon)) need the direct URL anyway.
+
+Session-mode pooling needs none of this: each client connection keeps its server session, prepared statements included.
 
 ## Giving each tenant its own role {#a-postgresql-role-per-tenant}
 
@@ -160,11 +177,20 @@ A password sent as written must reach only the server, so **the template connect
 DATABASE_URL="postgres://app:secret@ep-example-123456.eu-west-2.aws.neon.tech/main?sslmode=verify-full"
 ```
 
-Neon's certificates are signed by a public CA, so the system's store is enough; elsewhere add `sslrootcert=/path/to/ca.pem`. With `TenantUserPasswords::Plaintext` the application refuses to boot unless the template connection uses `verify-full` or reaches a server on loopback or a Unix socket, and every statement that sets a password checks its own connection the same way, so a [registered server](/database/database-servers) reached with `--insecure-plaintext` is refused too. There is no override. Loopback is trusted as it is: if a local proxy (PgBouncer, an SSH tunnel) forwards it elsewhere, make sure that hop is encrypted.
+Neon's certificates are signed by a public CA, so `verify-full` alone works: without `sslrootcert`, Laravel Rust 0.3 trusts the public CAs it bundles (Mozilla's list) and the operating system's store. To trust **only** the system's CA bundle, name it: `sslrootcert` makes the connection trust that file and nothing else, the bundled list included.
+
+```dotenv
+# Debian and Ubuntu (Laravel Cloud and most containers); on macOS, /etc/ssl/cert.pem
+DATABASE_URL="postgres://app:secret@ep-example-123456.eu-west-2.aws.neon.tech/main?sslmode=verify-full&sslrootcert=/etc/ssl/certs/ca-certificates.crt"
+```
+
+No Cargo feature or environment variable is involved. (Under `laravel-rust` 0.2, `sslrootcert` added to the bundled list instead of replacing it; see [UPGRADE.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPGRADE.md#upgrading-to-030-beta1).) For a server signed by your own CA, name its file instead.
+
+With `TenantUserPasswords::Plaintext` the application refuses to boot unless the template connection uses `verify-full` or reaches a server on loopback or a Unix socket, and every statement that sets a password checks its own connection the same way, so a [registered server](/database/database-servers) reached with `--insecure-plaintext` is refused too. There is no override. Loopback is trusted as it is: if a local proxy (PgBouncer, an SSH tunnel) forwards it elsewhere, make sure that hop is encrypted.
 
 What else to know:
 
-- **The server may log the statement.** The package never logs a password, in either mode: its role statements bypass `SQLx`'s statement log, the server's messages are redacted before they reach an error, and each statement that sets a password is sent on its own, so a failing grant doesn't make the server log it. But a `CREATE ROLE … PASSWORD '…'` the server receives can appear in the server's own logs if it logs statements (or if that statement itself fails), and Neon controls its logs. Rotate (`tenants:db-users --rotate`, then `--discard-old`) if you have reason to think they leaked.
+- **The server may log the statement.** The package never logs a password, in either mode: its role statements run on a session no query listener sees, Laravel Rust's trace spans replace their literals with `?`, the server's messages are redacted before they reach an error, and each statement that sets a password is sent on its own, so a failing grant doesn't make the server log it. But a `CREATE ROLE … PASSWORD '…'` the server receives can appear in the server's own logs if it logs statements (or if that statement itself fails), and Neon controls its logs. Rotate (`tenants:db-users --rotate`, then `--discard-old`) if you have reason to think they leaked.
 - **The `postgres` database stays reachable by every role.** On Neon it's owned by `cloud_admin`, so nobody you control can revoke `PUBLIC`'s `CONNECT` on it, and `tenants:doctor` keeps listing it. It holds no tenant data. Tenant databases and the central database are closed as everywhere else.
 - **Without the setting, nothing is left behind.** Provisioning fails at the first role, the error names `tenant_user_passwords`, and the database the run created is dropped. The package doesn't retry in plaintext by itself.
 
@@ -275,7 +301,7 @@ cargo run -- tenants:db-users --tenant=acme
 
 ### Passwords {#passwords}
 
-Passwords are 40 random letters and digits (`laravel::str::random`, the operating system's secure generator). By default (`TenantUserPasswords::Scram`) the server is sent a SCRAM-SHA-256 verifier computed by the package, never the password, so no statement, query listener or server log holds it. With [`TenantUserPasswords::Plaintext`](#laravel-cloud-and-neon) the server is sent the password itself, over a connection that verifies the server. In both modes the role statements run on a connection whose statement logging is off, and a failed statement's error is rebuilt from the server's message with every password and verifier replaced by `[redacted]`. A new password is logged in with before it's stored. They're kept in the central `tenant_database_users` table, encrypted with the application key, as [MySQL's](/database/mysql#where-the-credentials-are-kept) are.
+Passwords are 40 random letters and digits (`laravel::str::random`, the operating system's secure generator). By default (`TenantUserPasswords::Scram`) the server is sent a SCRAM-SHA-256 verifier computed by the package, never the password, so no statement, query listener or server log holds it. With [`TenantUserPasswords::Plaintext`](#laravel-cloud-and-neon) the server is sent the password itself, over a connection that verifies the server. In both modes the role statements run on a session of the package's own, from a database manager the application never sees: no query listener or hook is given them, each is sent alone as an unnamed statement (never as text, which the PostgreSQL driver logs at `DEBUG` and Laravel Rust forwards to `tracing`, and never cached or retried), and Laravel Rust's `db_query` trace span records them with every literal replaced by `?`. A failed statement's error, `COMMIT` included, is rebuilt from the server's message with every password and verifier replaced by `[redacted]`; Laravel's own error, which quotes the statement, is dropped. A new password is logged in with before it's stored. They're kept in the central `tenant_database_users` table, encrypted with the application key, as [MySQL's](/database/mysql#where-the-credentials-are-kept) are.
 
 ### Large objects {#large-objects}
 

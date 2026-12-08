@@ -59,7 +59,6 @@ pub(crate) async fn foreign(key: &TenantKey, database: &str) -> laravel::Result<
 /// Every view, routine, trigger and event in `database`, with its definer.
 #[cfg(feature = "mysql")]
 async fn listed(admin: &mut super::Admin, database: &str) -> laravel::Result<Vec<Foreign>> {
-    use laravel::db::sqlx;
     crate::database::check_database_name(database, laravel::db::Driver::MySql)?;
     let queries = [
         "SELECT 'view' AS kind, TABLE_NAME AS name, DEFINER AS definer \
@@ -73,10 +72,11 @@ async fn listed(admin: &mut super::Admin, database: &str) -> laravel::Result<Vec
     ];
     let mut found = Vec::new();
     for sql in queries {
-        let rows = sqlx::query(sql)
-            .bind(database)
-            .persistent(false)
-            .fetch_all(&mut admin.0)
+        let rows = admin
+            .0
+            .query(sql)
+            .bind(database.to_owned())
+            .select()
             .await?;
         for row in rows {
             let kind: String = text(&row, "kind")?;
@@ -100,9 +100,8 @@ async fn listed(admin: &mut super::Admin, database: &str) -> laravel::Result<Vec
 
 /// A text column, which `information_schema` may return as binary.
 #[cfg(feature = "mysql")]
-fn text(row: &laravel::db::sqlx::mysql::MySqlRow, column: &str) -> laravel::Result<String> {
-    use laravel::db::sqlx::Row as _;
-    if let Ok(text) = row.try_get::<String, _>(column) {
+fn text(row: &laravel::db::Row, column: &str) -> laravel::Result<String> {
+    if let Ok(text) = row.try_get::<String>(column) {
         return Ok(text);
     }
     let bytes: Vec<u8> = row.try_get(column)?;
@@ -113,7 +112,6 @@ fn text(row: &laravel::db::sqlx::mysql::MySqlRow, column: &str) -> laravel::Resu
 /// account. Returns what was made again. Under the tenant's lock, held by the caller.
 #[cfg(feature = "mysql")]
 pub(crate) async fn recreate(key: &TenantKey, database: &str) -> laravel::Result<Vec<Foreign>> {
-    use laravel::db::sqlx::{self, Connection as _};
     let objects = foreign(key, database).await?;
     if objects.is_empty() {
         return Ok(objects);
@@ -133,18 +131,22 @@ pub(crate) async fn recreate(key: &TenantKey, database: &str) -> laravel::Result
     admin.close().await;
     read?;
 
-    let options = crate::connections::mysql_login_options(database, &credentials)?;
-    let mut tenant = sqlx::MySqlConnection::connect_with(&options)
-        .await
-        .map_err(|error| {
+    let config = crate::connections::mysql_login_config(database, &credentials)?;
+    let tenant = crate::session::dedicated(config)?;
+    // The pool connects on first use: log in now, so a refusal is reported as one.
+    if let Err(error) = tenant.query("SELECT 1").select_one().await {
+        tenant.close().await;
+        return Err({
+            let error = crate::session::message(&error);
             super::refusal(&format!(
                 "tenant `{key}`'s account couldn't log in to re-create its objects: {error}"
             ))
-        })?;
+        });
+    }
     let mut done = Vec::new();
     let mut result = Ok(());
     for (object, (table, create)) in objects.iter().zip(&statements) {
-        let ran = again(&mut tenant, object, table.as_deref(), create).await;
+        let ran = again(&tenant, object, table.as_deref(), create).await;
         if let Err(error) = ran {
             result = Err(super::refusal(&format!(
                 "tenant `{key}`'s {object} couldn't be made again with its own account as \
@@ -155,7 +157,7 @@ pub(crate) async fn recreate(key: &TenantKey, database: &str) -> laravel::Result
         }
         done.push(object.clone());
     }
-    let _ = tenant.close().await;
+    tenant.close().await;
     result.map(|()| done)
 }
 
@@ -166,7 +168,6 @@ async fn created(
     database: &str,
     object: &Foreign,
 ) -> laravel::Result<(Option<String>, String)> {
-    use laravel::db::sqlx;
     let name = quote(&object.name);
     let (show, column) = match object.kind {
         "view" => ("VIEW", "Create View"),
@@ -175,12 +176,14 @@ async fn created(
         "trigger" => ("TRIGGER", "SQL Original Statement"),
         _ => ("EVENT", "Create Event"),
     };
-    let row = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "SHOW CREATE {show} `{database}`.{name}"
-    )))
-    .fetch_optional(&mut admin.0)
-    .await?
-    .ok_or_else(|| laravel::Error::msg(format!("{object} wasn't found")))?;
+    let row = admin
+        .0
+        .query(laravel::db::AssertSqlSafe(format!(
+            "SHOW CREATE {show} `{database}`.{name}"
+        )))
+        .select_one()
+        .await?
+        .ok_or_else(|| laravel::Error::msg(format!("{object} wasn't found")))?;
     let text = text(&row, column).map_err(|_| {
         super::refusal(&format!(
             "the admin account can't read {object}'s definition, so it wasn't made again"
@@ -194,16 +197,17 @@ async fn created(
         statement
     };
     let table = if object.kind == "trigger" {
-        let rows = sqlx::query(
-            "SELECT EVENT_OBJECT_TABLE AS name FROM information_schema.TRIGGERS \
-             WHERE TRIGGER_SCHEMA = ? AND TRIGGER_NAME = ?",
-        )
-        .bind(database)
-        .bind(&object.name)
-        .persistent(false)
-        .fetch_optional(&mut admin.0)
-        .await?
-        .ok_or_else(|| laravel::Error::msg(format!("{object}'s table wasn't found")))?;
+        let rows = admin
+            .0
+            .query(
+                "SELECT EVENT_OBJECT_TABLE AS name FROM information_schema.TRIGGERS \
+                 WHERE TRIGGER_SCHEMA = ? AND TRIGGER_NAME = ?",
+            )
+            .bind(database.to_owned())
+            .bind(object.name.clone())
+            .select_one()
+            .await?
+            .ok_or_else(|| laravel::Error::msg(format!("{object}'s table wasn't found")))?;
         Some(self::text(&rows, "name")?)
     } else {
         None
@@ -215,42 +219,37 @@ async fn created(
 /// trigger with its table locked.
 #[cfg(feature = "mysql")]
 async fn again(
-    tenant: &mut laravel::db::sqlx::MySqlConnection,
+    tenant: &laravel::db::Connection,
     object: &Foreign,
     table: Option<&str>,
     create: &str,
 ) -> laravel::Result<()> {
-    use laravel::db::sqlx;
-    let run = |sql: String| sqlx::raw_sql(sqlx::AssertSqlSafe(sql));
+    // As text, on the tenant session's one connection: `LOCK TABLES` holds for the session.
+    let run = |sql: String| async move {
+        tenant
+            .query(laravel::db::AssertSqlSafe(sql))
+            .unprepared()
+            .await
+            .map(drop)
+    };
     let name = quote(&object.name);
     match object.kind {
-        "view" => {
-            run(create.to_owned()).execute(&mut *tenant).await?;
-        }
+        "view" => run(create.to_owned()).await?,
         "trigger" => {
             let table = quote(table.unwrap_or_default());
-            run(format!("LOCK TABLES {table} WRITE"))
-                .execute(&mut *tenant)
-                .await?;
+            run(format!("LOCK TABLES {table} WRITE")).await?;
             let made = async {
-                run(format!("DROP TRIGGER {name}"))
-                    .execute(&mut *tenant)
-                    .await?;
-                run(create.to_owned()).execute(&mut *tenant).await?;
-                Ok::<_, laravel::Error>(())
+                run(format!("DROP TRIGGER {name}")).await?;
+                run(create.to_owned()).await
             }
             .await;
-            run("UNLOCK TABLES".to_owned())
-                .execute(&mut *tenant)
-                .await?;
+            run("UNLOCK TABLES".to_owned()).await?;
             made?;
         }
         kind => {
             let drop = kind.to_ascii_uppercase();
-            run(format!("DROP {drop} {name}"))
-                .execute(&mut *tenant)
-                .await?;
-            run(create.to_owned()).execute(&mut *tenant).await?;
+            run(format!("DROP {drop} {name}")).await?;
+            run(create.to_owned()).await?;
         }
     }
     Ok(())

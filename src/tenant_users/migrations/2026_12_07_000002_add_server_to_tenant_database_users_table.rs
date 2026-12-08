@@ -1,10 +1,10 @@
 //! The `server` column of `tenant_database_users`, for [`servers`](crate::servers).
 
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
 /// Add `server`: the registered server the tenant's account is on, or `NULL` for the default
 /// server. Compared by bytes.
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     let collation = match tx.driver() {
         laravel::db::Driver::Postgres => Some("C"),
         laravel::db::Driver::MySql | laravel::db::Driver::MariaDb => Some("utf8mb4_bin"),

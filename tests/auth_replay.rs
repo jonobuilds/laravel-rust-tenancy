@@ -289,11 +289,14 @@ async fn single_db_session_replay_is_rejected_by_session_binding(app: Applicatio
             .await
             .assert_see("a@acme.test of acme");
 
+        // The package's 403, not a CSRF failure: Laravel Rust 0.3 marks only its own token
+        // mismatch with `X-CSRF-Error`.
         app.get("/me")
             .header("x-tenant", B)
             .with_cookies_from(&login)
             .await
-            .assert_status(403);
+            .assert_status(403)
+            .assert_header_missing("x-csrf-error");
     })
     .await;
 }

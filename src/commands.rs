@@ -1205,15 +1205,31 @@ impl TenantMigrationStatus {
             for tenant in chunk {
                 let statuses = Arc::new(Mutex::new(Vec::new()));
                 let (recorded, migrations) = (Arc::clone(&statuses), Arc::clone(&migrations));
-                let result = tenant
-                    .run(async move {
-                        let status = migrations
-                            .status(&laravel::db::default_connection()?)
-                            .await?;
-                        *recorded.lock().unwrap_or_else(PoisonError::into_inner) = status;
-                        Ok(())
-                    })
-                    .await;
+                let read = async move {
+                    let status = migrations
+                        .status(&laravel::db::default_connection()?)
+                        .await?;
+                    *recorded.lock().unwrap_or_else(PoisonError::into_inner) = status;
+                    Ok(())
+                };
+                let roles = crate::config::with_config(crate::postgres_roles::enabled)?;
+                let result = if roles {
+                    // With per-tenant PostgreSQL roles the tenant's role can't read
+                    // `tenant_migrations`, so it's read as the admin account, as the migrators
+                    // do. Entered as a request first, so a tenant that isn't ready, or whose
+                    // database carries another identity, is refused as it is without roles.
+                    match tenant.run(async { Ok(()) }).await {
+                        Ok(()) => Box::pin(crate::servers::scoped(
+                            tenant.database_server(),
+                            tenant.run_provisioning(read),
+                        ))
+                        .await
+                        .and_then(|ran| ran),
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    tenant.run(read).await
+                };
 
                 let statuses =
                     std::mem::take(&mut *statuses.lock().unwrap_or_else(PoisonError::into_inner));
@@ -1991,7 +2007,7 @@ fn report_unrecorded(console: &mut Console, unrecorded: Vec<[String; 2]>) -> boo
 /// declared `notes`. On PostgreSQL only schemas on the search path count, as for an unqualified
 /// name in a query; on MySQL, the connection's database; on SQLite, the `main` database.
 async fn central_table_matches(
-    connection: &laravel::db::AnyConnection,
+    connection: &laravel::db::Connection,
     table: &str,
 ) -> laravel::Result<Option<String>> {
     use laravel::db::Driver;
@@ -2000,7 +2016,7 @@ async fn central_table_matches(
             "SELECT string_agg(quote_ident(c.relname), ', ' ORDER BY c.relname) \
              FROM pg_catalog.pg_class c \
              JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-             WHERE lower(c.relname) = lower($1) \
+             WHERE lower(c.relname) = lower($1::text) \
              AND n.nspname = ANY (current_schemas(false)) \
              AND c.relkind IN ('r', 'p', 'v', 'm', 'f')"
         }

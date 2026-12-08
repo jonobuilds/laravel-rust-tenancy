@@ -486,7 +486,7 @@ macro_rules! tenant_finder {
 /// For [`tenant_finder!`]; `column` is an identifier from the macro.
 #[doc(hidden)]
 pub fn __byte_ordered(column: &'static str) -> laravel::Result<laravel::db::Raw> {
-    use laravel::db::sqlx::SqlSafeStr as _;
+    use laravel::db::SqlSafeStr as _;
 
     let sql = match laravel::db::default_connection()?.driver() {
         laravel::db::Driver::Postgres => format!("\"{column}\" COLLATE \"C\""),
@@ -497,7 +497,7 @@ pub fn __byte_ordered(column: &'static str) -> laravel::Result<laravel::db::Raw>
     };
     // `#[doc(hidden)]` in the framework: the only way to put runtime SQL text into a query.
     Ok(laravel::db::Raw::__verbatim(
-        laravel::db::sqlx::AssertSqlSafe(sql).into_sql_str(),
+        laravel::db::AssertSqlSafe(sql).into_sql_str(),
     ))
 }
 

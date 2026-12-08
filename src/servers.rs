@@ -50,8 +50,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use laravel::config::database::{ConnectionConfig, Source};
-use laravel::db::sqlx::AssertSqlSafe;
-use laravel::db::{AnyConnection, Driver};
+use laravel::db::AssertSqlSafe;
+use laravel::db::{Connection, Driver};
 
 use crate::config::with_config;
 use crate::{Mode, TenancyConfig, TenancyError};
@@ -327,7 +327,7 @@ pub(crate) fn check_account_server(
 
 // The registry -----------------------------------------------------------------------------------
 
-fn central() -> laravel::Result<AnyConnection> {
+fn central() -> laravel::Result<Connection> {
     let name = with_config(crate::driver::central_connection_name)?;
     Ok(laravel::db::connection(&name)?.outside_transaction())
 }
@@ -384,7 +384,7 @@ pub(crate) const fn driver_name(driver: Driver) -> &'static str {
     }
 }
 
-fn server_from(row: &laravel::db::AnyRow) -> laravel::Result<Server> {
+fn server_from(row: &laravel::db::Row) -> laravel::Result<Server> {
     let name: String = row.try_get("name")?;
     let encrypted: String = row.try_get("password")?;
     let password = laravel::crypt::decrypt_string(&encrypted).map_err(|error| {
@@ -763,7 +763,7 @@ pub(crate) const MYSQL_SERVER_WIDE: [&str; 17] = [
 /// of [`MYSQL_SERVER_WIDE`] held globally. `Some` says what it holds, as the end of a sentence
 /// about the account.
 pub(crate) async fn superuser_rights(
-    admin: &AnyConnection,
+    admin: &Connection,
     driver: Driver,
 ) -> laravel::Result<Option<String>> {
     if driver == Driver::Postgres {
@@ -810,7 +810,7 @@ pub(crate) fn superuser_warning(server: &Server, rights: &str) -> String {
     )
 }
 
-async fn inspect(admin: &AnyConnection, driver: Driver) -> laravel::Result<Inspected> {
+async fn inspect(admin: &Connection, driver: Driver) -> laravel::Result<Inspected> {
     let fingerprint = read_fingerprint(admin).await?;
     let superuser = superuser_rights(admin, driver).await?;
     if driver != Driver::Postgres {
@@ -852,7 +852,7 @@ async fn inspect(admin: &AnyConnection, driver: Driver) -> laravel::Result<Inspe
 }
 
 /// What `connection`'s server reports as its fingerprint.
-pub(crate) async fn read_fingerprint(connection: &AnyConnection) -> laravel::Result<String> {
+pub(crate) async fn read_fingerprint(connection: &Connection) -> laravel::Result<String> {
     let sql = match connection.driver() {
         Driver::Postgres => "SELECT system_identifier::text FROM pg_catalog.pg_control_system()",
         _ => "SELECT @@server_uuid",
@@ -977,7 +977,7 @@ fn admin_config(server: &Server, config: &TenancyConfig) -> laravel::Result<Conn
     not(any(feature = "postgres", feature = "mysql")),
     allow(dead_code, reason = "servers hold PostgreSQL or MySQL tenants only")
 )]
-pub(crate) fn admin_connection() -> laravel::Result<Option<AnyConnection>> {
+pub(crate) fn admin_connection() -> laravel::Result<Option<Connection>> {
     let Some(server) = current() else {
         return Ok(None);
     };
@@ -1039,7 +1039,9 @@ fn pointed_at(
                 .username(&server.username)
                 .password(&server.password);
             Source::Postgres(if tls {
-                options.ssl_mode(laravel::db::sqlx::postgres::PgSslMode::VerifyFull)
+                let mut options = options;
+                options.ssl_mode = laravel::config::database::SslMode::VerifyFull;
+                options
             } else {
                 options
             })
@@ -1052,7 +1054,9 @@ fn pointed_at(
                 .username(&server.username)
                 .password(&server.password);
             Source::MySql(if tls {
-                options.ssl_mode(laravel::db::sqlx::mysql::MySqlSslMode::VerifyIdentity)
+                let mut options = options;
+                options.ssl_mode = laravel::config::database::SslMode::VerifyFull;
+                options
             } else {
                 options
             })
@@ -1175,8 +1179,7 @@ mod tests {
     }
 
     /// The template's trusted CA (`sslrootcert`, `ssl-ca`) is kept: with `verify-full` and
-    /// `VERIFY_IDENTITY`, `SQLx` trusts only it and the Mozilla roots it bundles, and the client
-    /// tools only it.
+    /// `VERIFY_IDENTITY`, Laravel Rust 0.3 and the client tools trust only it.
     #[test]
     fn the_templates_trusted_ca_is_kept() {
         let remote = server("db.example.com", false);

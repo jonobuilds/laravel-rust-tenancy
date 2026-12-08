@@ -21,7 +21,7 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 
 use laravel::Application;
-use laravel::db::sqlx::AssertSqlSafe;
+use laravel::db::AssertSqlSafe;
 use laravel::testing::MakesConsoleRequests as _;
 use laravel_rust_tenancy::migrations::TenantMigrations;
 use laravel_rust_tenancy::resolvers::find_with;
@@ -71,7 +71,7 @@ fn central_for(label: &str) -> String {
 
 const NOTES: &str = "CREATE TABLE notes (id BIGINT PRIMARY KEY, body TEXT NOT NULL)";
 
-async fn create_notes(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+async fn create_notes(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     tx.query(support::q(NOTES)).statement().await?;
     tx.query(support::q("CREATE SEQUENCE note_numbers"))
         .statement()
@@ -190,40 +190,23 @@ async fn stored_password(key: &str) -> String {
 /// `role` logging in to `database` with `password` on a connection of its own: `Err` holds the
 /// server's message.
 async fn login(url: &str, database: &str, role: &str, password: &str) -> Result<(), String> {
-    use laravel::db::sqlx::Connection as _;
     let mut parsed = url::Url::parse(&with_database_name(url, database)).unwrap();
     parsed.set_username(role).unwrap();
     parsed.set_password(Some(password)).unwrap();
-    match laravel::db::sqlx::PgConnection::connect(parsed.as_str()).await {
-        Ok(connection) => {
-            let _ = connection.close().await;
-            Ok(())
-        }
-        Err(error) => Err(error.to_string()),
-    }
+    support::Raw::connect(parsed.as_str()).await?.close().await;
+    Ok(())
 }
 
-/// A native connection to `database` as `role`, kept open.
-async fn session(
-    url: &str,
-    database: &str,
-    role: &str,
-    password: &str,
-) -> laravel::db::sqlx::PgConnection {
-    use laravel::db::sqlx::Connection as _;
+/// A session of its own to `database` as `role`, kept open.
+async fn session(url: &str, database: &str, role: &str, password: &str) -> support::Raw {
     let mut parsed = url::Url::parse(&with_database_name(url, database)).unwrap();
     parsed.set_username(role).unwrap();
     parsed.set_password(Some(password)).unwrap();
-    laravel::db::sqlx::PgConnection::connect(parsed.as_str())
-        .await
-        .unwrap()
+    support::Raw::connect(parsed.as_str()).await.unwrap()
 }
 
-async fn alive(connection: &mut laravel::db::sqlx::PgConnection) -> bool {
-    laravel::db::sqlx::raw_sql(AssertSqlSafe("SELECT 1".to_owned()))
-        .execute(connection)
-        .await
-        .is_ok()
+async fn alive(connection: &mut support::Raw) -> bool {
+    connection.alive().await
 }
 
 /// Run `sql` as text on the tenant scope's own connection, the tenant's role, through the pool's
@@ -231,18 +214,10 @@ async fn alive(connection: &mut laravel::db::sqlx::PgConnection) -> bool {
 /// `Err` holds the server's message.
 async fn raw_as_tenant(sql: &str) -> Result<(), String> {
     let connection = laravel::db::default_connection().map_err(|error| error.to_string())?;
-    let typed = connection
-        .typed::<laravel::db::sqlx::Postgres>()
-        .map_err(|error| error.to_string())?;
-    let mut native = typed.acquire().await.map_err(|error| error.to_string())?;
-    laravel::db::sqlx::raw_sql(AssertSqlSafe(sql.to_owned()))
-        .execute(&mut *native)
-        .await
-        .map(drop)
-        .map_err(|error| match error.as_database_error() {
-            Some(database) => database.message().to_owned(),
-            None => error.to_string(),
-        })
+    let native = support::Raw::from_config(connection.configuration().clone()).await?;
+    let ran = native.run(sql).await;
+    native.close().await;
+    ran
 }
 
 /// Run `sql` the ordinary way, through the package: the text refusal sees it first.
@@ -500,7 +475,7 @@ async fn part_1_statements_are_refused_by_the_server(app: Application) {
             .await
             .unwrap();
             assert_eq!(marker, "ready");
-            let _ = laravel::db::sqlx::Connection::close(b_session).await;
+            b_session.close().await;
 
             // A's own role settings, which PostgreSQL lets any role change, go with its roles.
             tenants().await.deprovision(&team_a).await.unwrap();
@@ -568,18 +543,14 @@ async fn rotation_alternates_and_repairs_a_changed_password(app: Application) {
             // Discard the previous one: its password stops working and its sessions end. Another
             // process holds this tenant's roles lock meanwhile, a row of the central
             // `tenant_database_user_locks`: the command waits for it.
-            let mut holder = {
-                use laravel::db::sqlx::Connection as _;
-                laravel::db::sqlx::PgConnection::connect(&with_database_name(&url, &central))
-                    .await
-                    .unwrap()
-            };
-            laravel::db::sqlx::raw_sql(AssertSqlSafe(format!(
+            let holder = support::Raw::connect(&with_database_name(&url, &central))
+                .await
+                .unwrap();
+            holder.run(format!(
                 "BEGIN; INSERT INTO tenant_database_user_locks (name) VALUES ('roles:{a}') \
                  ON CONFLICT (name) DO NOTHING; \
                  SELECT name FROM tenant_database_user_locks WHERE name = 'roles:{a}' FOR UPDATE"
-            )))
-            .execute(&mut holder)
+            ))
             .await
             .unwrap();
             let held_for = std::time::Duration::from_millis(700);
@@ -592,18 +563,12 @@ async fn rotation_alternates_and_repairs_a_changed_password(app: Application) {
                 },
                 async {
                     tokio::time::sleep(held_for).await;
-                    laravel::db::sqlx::raw_sql("COMMIT")
-                        .execute(&mut holder)
-                        .await
-                        .unwrap();
+                    holder.run("COMMIT").await.unwrap();
                 }
             );
             discarded.assert_successful();
             assert!(took >= held_for, "it waited for the lock: {took:?}");
-            {
-                use laravel::db::sqlx::Connection as _;
-                let _ = holder.close().await;
-            }
+            holder.close().await;
             assert!(login(&url, &database, &first, &first_password).await.is_err());
             assert!(!alive(&mut old_session).await, "the previous role's session was ended");
             login(&url, &database, &second, &second_password).await.unwrap();
@@ -623,13 +588,9 @@ async fn rotation_alternates_and_repairs_a_changed_password(app: Application) {
             assert!(login(&url, &database, &second, &second_password).await.is_err());
             login(&url, &database, &second, "chosen-by-the-tenant").await.unwrap();
             let mut read_only = session(&url, &database, &second, "chosen-by-the-tenant").await;
-            let written = laravel::db::sqlx::raw_sql(AssertSqlSafe(
-                "INSERT INTO notes (id, body) VALUES (999, 'x')".to_owned(),
-            ))
-            .execute(&mut read_only)
-            .await;
+            let written = read_only.run("INSERT INTO notes (id, body) VALUES (999, 'x')").await;
             assert!(
-                written.is_err_and(|error| error.to_string().contains("read-only")),
+                written.is_err_and(|error| error.contains("read-only")),
                 "the role's own setting makes its new sessions read-only"
             );
             let settings = format!(
@@ -892,18 +853,13 @@ async fn boot_needs_createrole() {
     })
     .create();
     let createrole: String = {
-        use laravel::db::sqlx::{Connection as _, Row as _};
-        let mut probe = laravel::db::sqlx::PgConnection::connect(&url)
+        let probe = support::Raw::connect(&url).await.unwrap();
+        let value = probe
+            .text("SELECT (rolcreaterole AND rolcreatedb)::text FROM pg_roles WHERE rolname = current_user")
             .await
-            .unwrap();
-        let row = laravel::db::sqlx::query(
-            "SELECT (rolcreaterole AND rolcreatedb)::text FROM pg_roles WHERE rolname = current_user",
-        )
-        .fetch_one(&mut probe)
-        .await
-        .unwrap();
-        let value = row.get::<String, _>(0);
-        let _ = probe.close().await;
+            .unwrap()
+            .unwrap_or_default();
+        probe.close().await;
         value
     };
     let booted = app.boot().await;
@@ -963,18 +919,13 @@ async fn admin_membership_scales_to_2000_tenants(app: Application) {
             let connect = |then: &'static str| {
                 let admin_url = admin_url.clone();
                 async move {
-                    use laravel::db::sqlx::Connection as _;
                     let mut samples = Vec::new();
                     for _ in 0..25 {
                         let started = std::time::Instant::now();
-                        let mut connection =
-                            laravel::db::sqlx::PgConnection::connect(&admin_url).await.unwrap();
-                        laravel::db::sqlx::raw_sql(AssertSqlSafe(then.to_owned()))
-                            .execute(&mut connection)
-                            .await
-                            .unwrap();
+                        let connection = support::Raw::connect(&admin_url).await.unwrap();
+                        connection.run(then).await.unwrap();
                         samples.push(started.elapsed());
-                        let _ = connection.close().await;
+                        connection.close().await;
                     }
                     samples.sort();
                     samples[samples.len() / 2]
@@ -1062,36 +1013,22 @@ const LOCK_MODES: [&str; 8] = [
 ];
 
 /// Run `sql` as text on `connection`; `Err` holds the server's message.
-async fn raw_on(connection: &mut laravel::db::sqlx::PgConnection, sql: &str) -> Result<(), String> {
-    laravel::db::sqlx::raw_sql(AssertSqlSafe(sql.to_owned()))
-        .execute(connection)
-        .await
-        .map(drop)
-        .map_err(|error| match error.as_database_error() {
-            Some(database) => database.message().to_owned(),
-            None => error.to_string(),
-        })
+async fn raw_on(connection: &mut support::Raw, sql: &str) -> Result<(), String> {
+    connection.run(sql).await
 }
 
 /// A native connection as the admin account (the roles server's role) to `database`, named
 /// `application` in `pg_stat_activity`.
-async fn admin_session(
-    url: &str,
-    database: &str,
-    application: &str,
-) -> laravel::db::sqlx::PgConnection {
-    use laravel::db::sqlx::Connection as _;
+async fn admin_session(url: &str, database: &str, application: &str) -> support::Raw {
     let mut parsed = url::Url::parse(&with_database_name(url, database)).unwrap();
     parsed
         .query_pairs_mut()
         .append_pair("application_name", application);
-    laravel::db::sqlx::PgConnection::connect(parsed.as_str())
-        .await
-        .unwrap()
+    support::Raw::connect(parsed.as_str()).await.unwrap()
 }
 
 /// The stored login role's own session in `key`'s database.
-async fn tenant_session(url: &str, key: &str) -> laravel::db::sqlx::PgConnection {
+async fn tenant_session(url: &str, key: &str) -> support::Raw {
     session(
         url,
         &format!("{PREFIX}{key}"),
@@ -1135,7 +1072,7 @@ async fn assert_package_objects_refused(url: &str, key: &str, stage: &str) {
     raw_on(&mut tenant, "SELECT status FROM public.tenant_provisioning")
         .await
         .unwrap_or_else(|error| panic!("{stage}: the marker isn't readable: {error}"));
-    let _ = laravel::db::sqlx::Connection::close(tenant).await;
+    tenant.close().await;
 }
 
 fn locks_app() -> Application {
@@ -1170,6 +1107,15 @@ async fn the_lock_tables_refuse_tenant_roles_and_waits_name_the_holder(app: Appl
                 .await
                 .assert_successful();
             assert_package_objects_refused(&url, &a, "after tenants:migrate").await;
+            // The status is read as the admin account: the tenant's role can't read
+            // `tenant_migrations` (0.3.0-beta.1; before, every tenant failed here).
+            let status = app
+                .command(&format!("tenants:migrate:status --tenant={a}"))
+                .await;
+            let said = format!("{}{}", status.output(), status.error_output());
+            assert_eq!(status.exit_code(), 0, "{said}");
+            assert!(said.contains("0 pending"), "{said}");
+            assert!(!said.contains("permission denied"), "{said}");
             app.command("tenants:db-users").await.assert_successful();
             assert_package_objects_refused(&url, &a, "after tenants:db-users for every tenant")
                 .await;
@@ -1178,16 +1124,16 @@ async fn the_lock_tables_refuse_tenant_roles_and_waits_name_the_holder(app: Appl
             let mut admin = admin_session(&url, &database, "tenancy-test-check").await;
             let mut acl = String::new();
             {
-                use laravel::db::sqlx::Row as _;
-                let row = laravel::db::sqlx::query(
-                    "SELECT count(*)::text FROM pg_class c, aclexplode(c.relacl) a \
-                     WHERE c.oid = 'public.tenant_migration_lock'::regclass \
-                     AND a.grantee <> c.relowner",
-                )
-                .fetch_one(&mut admin)
-                .await
-                .unwrap();
-                let _ = write!(acl, "{}", row.get::<String, _>(0));
+                let count = admin
+                    .text(
+                        "SELECT count(*)::text FROM pg_class c, aclexplode(c.relacl) a \
+                         WHERE c.oid = 'public.tenant_migration_lock'::regclass \
+                         AND a.grantee <> c.relowner",
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap_or_default();
+                let _ = write!(acl, "{count}");
             }
             assert_eq!(
                 acl, "0",
@@ -1206,7 +1152,7 @@ async fn the_lock_tables_refuse_tenant_roles_and_waits_name_the_holder(app: Appl
             let took = started.elapsed();
             let said = format!("{}{}", migrated.output(), migrated.error_output());
             let _ = raw_on(&mut admin, "ROLLBACK").await;
-            let _ = laravel::db::sqlx::Connection::close(admin).await;
+            admin.close().await;
             assert_ne!(migrated.exit_code(), 0, "{said}");
             assert!(took < std::time::Duration::from_secs(8), "waited {took:?}");
             assert!(said.contains("held by session"), "{said}");
@@ -1233,7 +1179,7 @@ async fn the_lock_tables_refuse_tenant_roles_and_waits_name_the_holder(app: Appl
             let took = started.elapsed();
             let said = format!("{}{}", rotated.output(), rotated.error_output());
             let _ = raw_on(&mut holder, "COMMIT").await;
-            let _ = laravel::db::sqlx::Connection::close(holder).await;
+            holder.close().await;
             assert_ne!(rotated.exit_code(), 0, "{said}");
             assert!(took < std::time::Duration::from_secs(8), "waited {took:?}");
             assert!(said.contains("held by session"), "{said}");
@@ -1320,7 +1266,7 @@ async fn rotate_changes_nothing_unless_the_password_is_rejected(app: Application
             assert_eq!(stored_login(&a).await, login_role);
             login(&url, &database, &login_role, &password).await.unwrap();
             assert!(alive(&mut open).await, "the working role's session was ended");
-            let _ = laravel::db::sqlx::Connection::close(open).await;
+            open.close().await;
 
             // The stored login role dropped by hand: reported, and made again with the stored
             // password; requests work again.
@@ -1420,7 +1366,7 @@ async fn large_objects_survive_rotation_and_nothing_else_is_owned(app: Applicati
                 .await
                 .assert_successful();
             assert!(!alive(&mut old).await);
-            let _ = laravel::db::sqlx::Connection::close(old).await;
+            old.close().await;
             assert_eq!(read(424_243).await, "after the rotation");
             // The tenant may still remove them: the group owns them.
             Box::pin(tenancy::run(&team, async {
@@ -1529,8 +1475,8 @@ async fn unpinned_security_definer_routines_fail_every_check(app: Application) {
             app.command("tenants:doctor")
                 .await
                 .assert_output_missing("bare_definer()");
-            let _ = laravel::db::sqlx::Connection::close(tenant).await;
-            let _ = laravel::db::sqlx::Connection::close(admin).await;
+            tenant.close().await;
+            admin.close().await;
             tenants().await.deprovision(&team).await.unwrap();
         })
         .await;
@@ -1763,8 +1709,8 @@ async fn execute_is_default_deny_and_temporary_is_reported(app: Application) {
             app.command("tenants:doctor")
                 .await
                 .assert_output_missing("temporary objects");
-            let _ = laravel::db::sqlx::Connection::close(tenant).await;
-            let _ = laravel::db::sqlx::Connection::close(admin).await;
+            tenant.close().await;
+            admin.close().await;
             tenants().await.deprovision(&team).await.unwrap();
         })
         .await;

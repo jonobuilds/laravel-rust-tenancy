@@ -147,10 +147,9 @@ fn laravel_rust_tenancy_central_database() -> Option<String> {
     let laravel::config::database::Source::Url(url) = config.source else {
         return None;
     };
-    url.parse::<laravel::db::sqlx::mysql::MySqlConnectOptions>()
-        .ok()?
-        .get_database()
-        .map(str::to_owned)
+    let parsed = url::Url::parse(&url).ok()?;
+    let database = parsed.path().trim_start_matches('/');
+    (!database.is_empty()).then(|| database.to_owned())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -302,35 +301,23 @@ fn native_app() -> Application {
     single_app("native")
 }
 
-/// The framework doesn't run `before_executing` for native `SQLx` queries, so they bypass both
-/// guards. This test records that; the README says so.
+/// The guards are `before_executing` hooks on the application's database manager: a connection
+/// from a manager of its own (here, the tests' raw session) doesn't run them, so its queries
+/// bypass both guards. This test records that; the docs say so.
 #[laravel::test(app = native_app)]
-async fn native_sqlx_queries_bypass_the_guards_by_design(_app: Application) {
-    let Some(url) = database_url("native_sqlx_queries_bypass_the_guards_by_design") else {
+async fn queries_outside_the_application_manager_bypass_the_guards_by_design(_app: Application) {
+    let Some(url) =
+        database_url("queries_outside_the_application_manager_bypass_the_guards_by_design")
+    else {
         return;
     };
     let shared_url = with_database_name(&url, &shared("native"));
     with_posts("native", async {
-        use laravel::db::sqlx;
         let delete = "DELETE FROM posts WHERE tenant_id = 'tenant_a'";
         Box::pin(tenancy::run(&Team("tenant_b".into()), async {
-            match support::driver() {
-                support::TestDriver::Postgres => {
-                    let pool = sqlx::PgPool::connect(&shared_url).await.unwrap();
-                    sqlx::query(delete).execute(&pool).await.unwrap();
-                    pool.close().await;
-                }
-                support::TestDriver::MySql => {
-                    let pool = sqlx::MySqlPool::connect(&shared_url).await.unwrap();
-                    sqlx::query(delete).execute(&pool).await.unwrap();
-                    pool.close().await;
-                }
-                support::TestDriver::Sqlite => {
-                    let pool = sqlx::SqlitePool::connect(&shared_url).await.unwrap();
-                    sqlx::query(delete).execute(&pool).await.unwrap();
-                    pool.close().await;
-                }
-            }
+            let raw = support::Raw::connect(&shared_url).await.unwrap();
+            raw.run(delete).await.unwrap();
+            raw.close().await;
         }))
         .await
         .unwrap();

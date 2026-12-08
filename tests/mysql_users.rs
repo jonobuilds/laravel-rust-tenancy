@@ -18,7 +18,7 @@ mod support;
 
 use laravel::Application;
 use laravel::config::database::ConnectionConfig;
-use laravel::db::sqlx::AssertSqlSafe;
+use laravel::db::AssertSqlSafe;
 use laravel::testing::MakesConsoleRequests as _;
 use laravel_rust_tenancy::resolvers::find_with;
 use laravel_rust_tenancy::{Mode, TenancyConfig, TenancyError, TenantKey, Tenants, tenancy};
@@ -540,7 +540,7 @@ async fn an_account_that_cannot_be_dropped_is_reported_and_listed(app: Applicati
     .await;
 }
 
-async fn add_notes(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+async fn add_notes(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     tx.query("CREATE TABLE notes (id BIGINT PRIMARY KEY)")
         .statement()
         .await?;
@@ -581,28 +581,17 @@ fn locks_app() -> Application {
     .create()
 }
 
-/// A native MySQL connection to `database` as `user`, kept open.
-async fn native(
-    url: &str,
-    database: &str,
-    user: Option<(&str, &str)>,
-) -> laravel::db::sqlx::MySqlConnection {
-    use laravel::db::sqlx::Connection as _;
+/// A MySQL session of its own to `database` as `user`, kept open.
+async fn native(url: &str, database: &str, user: Option<(&str, &str)>) -> support::Raw {
     let url = match user {
         Some((user, password)) => support::url_logging_in(url, database, user, password),
         None => with_database_name(url, database),
     };
-    laravel::db::sqlx::MySqlConnection::connect(&url)
-        .await
-        .unwrap()
+    support::Raw::connect(&url).await.unwrap()
 }
 
-async fn on(connection: &mut laravel::db::sqlx::MySqlConnection, sql: &str) -> Result<(), String> {
-    laravel::db::sqlx::raw_sql(AssertSqlSafe(sql.to_owned()))
-        .execute(connection)
-        .await
-        .map(drop)
-        .map_err(|error| error.to_string())
+async fn on(connection: &mut support::Raw, sql: &str) -> Result<(), String> {
+    connection.run(sql).await
 }
 
 /// R7-5 on MySQL: with per-tenant users, the migration lock and the tenant's account lock are
@@ -657,7 +646,7 @@ async fn the_central_locks_hold_against_tenant_users(app: Application) {
             )
             .await;
             assert!(reached.is_err(), "a tenant user read the central lock table");
-            let _ = laravel::db::sqlx::Connection::close(tenant).await;
+            tenant.close().await;
 
             // Another session holds the tenant's migration row, then its account row.
             for (row, command) in [
@@ -683,7 +672,7 @@ async fn the_central_locks_hold_against_tenant_users(app: Application) {
                 let took = started.elapsed();
                 let said = format!("{}{}", ran.output(), ran.error_output());
                 let _ = on(&mut holder, "COMMIT").await;
-                let _ = laravel::db::sqlx::Connection::close(holder).await;
+                holder.close().await;
                 assert_ne!(ran.exit_code(), 0, "`{command}`: {said}");
                 assert!(took < std::time::Duration::from_secs(8), "`{command}` waited {took:?}");
                 assert!(said.contains("held by"), "`{command}`: {said}");
@@ -896,18 +885,20 @@ async fn the_login_helpers_keep_a_percent_in_a_password(_app: Application) {
     .await;
     // Both helpers' ways in, checked after the account is dropped, so a failure leaves none.
     let logged_in = login(&url, &user, password, "information_schema").await;
-    let native_ok =
-        match <laravel::db::sqlx::MySqlConnection as laravel::db::sqlx::Connection>::connect(
-            &support::url_logging_in(&url, "information_schema", &user, password),
-        )
-        .await
-        {
-            Ok(connection) => {
-                let _ = laravel::db::sqlx::Connection::close(connection).await;
-                Ok(())
-            }
-            Err(error) => Err(error.to_string()),
-        };
+    let native_ok = match support::Raw::connect(&support::url_logging_in(
+        &url,
+        "information_schema",
+        &user,
+        password,
+    ))
+    .await
+    {
+        Ok(connection) => {
+            connection.close().await;
+            Ok(())
+        }
+        Err(error) => Err(error),
+    };
     run(format!("DROP USER '{user}'@'%'")).await;
     admin.close().await;
     logged_in.unwrap();

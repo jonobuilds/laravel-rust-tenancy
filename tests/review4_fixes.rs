@@ -201,7 +201,7 @@ async fn r4_11_a_reprovisioned_database_is_served_afresh(_app: Application) {
 // R4-10 and suspicion 1: tenants from before the marker, and `tenants:mark-ready`.
 // ---------------------------------------------------------------------------------------------
 
-async fn create_notes(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+async fn create_notes(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     tx.query(support::q(
         "CREATE TABLE notes (id BIGINT PRIMARY KEY, body TEXT NOT NULL)",
     ))
@@ -210,7 +210,7 @@ async fn create_notes(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Resu
     Ok(())
 }
 
-async fn create_more(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+async fn create_more(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     tx.query(support::q("CREATE TABLE more (id BIGINT PRIMARY KEY)"))
         .statement()
         .await?;
@@ -674,7 +674,7 @@ mod behind_a_proxy {
 // REVIEW-4's unverified suspicions.
 // ---------------------------------------------------------------------------------------------
 
-async fn fails_part_way(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+async fn fails_part_way(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     tx.query(support::q("CREATE TABLE half_done (id BIGINT PRIMARY KEY)"))
         .statement()
         .await?;

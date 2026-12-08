@@ -17,14 +17,14 @@ use std::num::NonZeroUsize;
 
 use laravel::Application;
 use laravel::config::Env;
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 use laravel::testing::MakesConsoleRequests as _;
 use laravel_rust_tenancy::migrations::TenantMigrations;
 use laravel_rust_tenancy::seeders::TenantSeeders;
 use laravel_rust_tenancy::{StoredIdentity, Tenant, TenantKey, Tenants, tenancy, tenant_migration};
 use support::{PREFIX, database_url, execute, process_key, scalar, url_or_unreachable};
 
-async fn create_notes(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+async fn create_notes(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.query(support::q(
         "CREATE TABLE notes (id BIGINT PRIMARY KEY, body TEXT NOT NULL)",
     ))

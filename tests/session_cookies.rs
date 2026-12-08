@@ -74,6 +74,7 @@ fn app(scoped: bool) -> Application {
                         });
                         route.get("/whoami", whoami);
                     });
+                route.fallback(async || laravel::abort(404));
             });
         })
         .create()
@@ -186,4 +187,22 @@ async fn central_paths_and_unknown_tenants_keep_the_configured_names(app: Applic
         .await
         .assert_status(404)
         .assert_cookie_missing(&format!("{}_initech", session_cookie()));
+}
+
+/// Laravel Rust 0.3 runs a fallback for `GET` and `HEAD` only. A `GET` for an unknown path runs
+/// the `web` group, so the tenant's own cookie names apply there as on its routes; any other
+/// method gets a bare `404` that starts no session and sets no cookie, scoped or not.
+#[laravel::test(app = scoped_app)]
+async fn fallbacks_scope_get_requests_and_other_methods_start_no_session(app: Application) {
+    app.get(format!("{HOST}/acme/missing/page"))
+        .await
+        .assert_status(404)
+        .assert_cookie_present(&format!("{}_acme", session_cookie()))
+        .assert_cookie_missing(&session_cookie());
+    app.post(format!("{HOST}/acme/missing/page"))
+        .await
+        .assert_status(404)
+        .assert_header_missing("x-csrf-error")
+        .assert_cookie_missing(&format!("{}_acme", session_cookie()))
+        .assert_cookie_missing(&session_cookie());
 }

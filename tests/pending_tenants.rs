@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use laravel::Application;
 use laravel::config::database::ConnectionConfig;
-use laravel::db::sqlx::AssertSqlSafe;
+use laravel::db::AssertSqlSafe;
 use laravel::event::Event;
 use laravel::testing::MakesConsoleRequests as _;
 use laravel_rust_tenancy::database::TenantDatabaseManager as _;
@@ -135,7 +135,7 @@ impl laravel_rust_tenancy::resolvers::TenantFinder for Shops {
 
 // Tenant migrations -----------------------------------------------------------------------------
 
-async fn create_notes(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+async fn create_notes(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     tx.query(support::q(
         "CREATE TABLE notes (id BIGINT PRIMARY KEY, body TEXT NOT NULL)",
     ))
@@ -145,7 +145,7 @@ async fn create_notes(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Resu
 }
 
 /// Needs a tenant: fails outside a tenant scope, as a pending database's build is.
-async fn needs_a_tenant(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+async fn needs_a_tenant(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     let key = tenancy::require_key()?;
     tx.query(support::q("CREATE TABLE owner (key TEXT)"))
         .statement()
@@ -155,7 +155,7 @@ async fn needs_a_tenant(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Re
 }
 
 /// An unpinned `SECURITY DEFINER` routine (PostgreSQL only).
-async fn unpinned_definer(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+async fn unpinned_definer(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     tx.query(support::q(
         "CREATE FUNCTION bump() RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS \
          $f$ BEGIN PERFORM 1; END $f$",
@@ -166,7 +166,7 @@ async fn unpinned_definer(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::
 }
 
 /// Ignores its transaction and writes through the central connection.
-async fn writes_centrally(_tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+async fn writes_centrally(_tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     laravel::db::connection(support::CENTRAL)?
         .query(support::q("CREATE TABLE tenancy_probe (id INT)"))
         .statement()
@@ -283,7 +283,7 @@ async fn tenants() -> laravel::container::Inject<Tenants> {
 }
 
 /// A connection to `database` as `url`'s user, outside every pool.
-fn direct(url: &str, database: &str) -> laravel::db::AnyConnection {
+fn direct(url: &str, database: &str) -> laravel::db::Connection {
     let target = if driver() == TestDriver::Sqlite {
         format!(
             "sqlite://{}/{database}.sqlite",

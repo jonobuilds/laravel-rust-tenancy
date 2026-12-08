@@ -133,7 +133,7 @@ An account counts as a superuser when it holds, globally, `SUPER`, `SYSTEM_USER`
 
 Both the chain and the name are checked: the certificate must chain to a CA the connection trusts, and must name the host the server was registered with (`--host`, a name or an address). A certificate that's only encrypted, or that names another host, is refused. Which CAs are trusted depends on who connects:
 
-- **The package's own connections** (requests, provisioning, the admin account, `tenants:doctor`) go through SQLx. SQLx trusts the CA file the template's URL names and the public CAs it bundles (Mozilla's list). It doesn't read the operating system's trust store.
+- **The package's own connections** (requests, provisioning, the admin account, `tenants:doctor`) go through Laravel Rust 0.3's drivers. When the URL names a CA file (`sslrootcert` on PostgreSQL, `ssl-ca` on MySQL), only that file is trusted. Without one, PostgreSQL trusts the public CAs Laravel Rust bundles (Mozilla's list) and the operating system's store (or the files `SSL_CERT_FILE` and `SSL_CERT_DIR` name, when set, in place of the store); MySQL trusts the bundled public CAs only.
 - **`tenants:backup` and `tenants:restore`** run `pg_dump`, `pg_restore`, `mysqldump` and `mysql`, with the same mode and CA file, and trust only that file. Without one, the PostgreSQL tools read `~/.postgresql/root.crt`, and the MySQL tools refuse `VERIFY_IDENTITY`.
 
 ### When fingerprints are checked {#when-fingerprints-are-checked}

@@ -12,8 +12,8 @@ Turn off the package's default features and enable `mysql`, with the framework's
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "=0.2.0", default-features = false, features = ["database-mysql"] }
-laravel-rust-tenancy = { version = "0.2.0-beta.8", default-features = false, features = ["mysql"] }
+laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database-mysql"] }
+laravel-rust-tenancy = { version = "0.3.0-beta.1", default-features = false, features = ["mysql"] }
 ```
 
 CI tests MySQL 8.4. **MariaDB isn't supported**: it shares the driver but not all of MySQL's SQL, so a `mariadb://` connection refuses to boot, and a MariaDB server behind a `mysql://` URL is refused when the package first talks to it.
@@ -129,6 +129,8 @@ In the central `tenant_database_users` table: the tenant key, the user name, and
 
 Whoever can read the central database and the application key can log in as any tenant's user, as they can already as the template's user: protect both.
 
+**Verify the server on the central and template connections.** The admin session reads each new tenant password from the server and, when it restores one, sends it back, on the central connection's settings. `ssl-mode=PREFERRED` or `REQUIRED` encrypts without checking the server's certificate, so a machine in the middle could read them: use `ssl-mode=VERIFY_IDENTITY` (with `ssl-ca` for a private CA), or a server on loopback or a Unix socket. The package doesn't check this on MySQL, as it does for [plaintext role passwords on PostgreSQL](/database/postgresql#laravel-cloud-and-neon).
+
 ## Running without a user per tenant {#isolation-between-tenants}
 
 ::: danger Without a user per tenant, one raw query can reach another tenant's data.
@@ -139,7 +141,7 @@ A MySQL schema *is* a database, and a connection can name any database its user 
 
 As a **backstop, not a boundary**, the package refuses (`OutsideTenantDatabase`) the statements it recognises as reaching another database: `USE`, database statements, names qualified with another database, SQL run from a string, and anything it can't read. See [What the backstop refuses](#what-the-backstop-refuses).
 
-It can't prove a statement stays in the tenant's database. A stored routine, a view or a trigger defined elsewhere, or a form it doesn't know, isn't seen, and `information_schema` lists other tenants' columns (metadata, not rows). Nor does it see the raw `SQLx` pool from `AnyConnection::typed()`: see [Connections](/database/connections#what-the-checks-don-t-see).
+It can't prove a statement stays in the tenant's database. A stored routine, a view or a trigger defined elsewhere, or a form it doesn't know, isn't seen, and `information_schema` lists other tenants' columns (metadata, not rows). Nor does it see a connection from a database manager other than the application's: see [Connections](/database/connections#what-the-checks-don-t-see).
 
 ### Turning the backstop off {#the-sql-backstop}
 

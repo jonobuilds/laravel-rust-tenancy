@@ -2,7 +2,10 @@
 //!
 //! The central database is `tenancy_test_c_ref_<pid>`, so the test can write to it. It holds the
 //! queue tables, a `seen` table, and an `invoices` row with the **same key** as the tenant's row.
-//! A plain model field silently loads the central row. A `TenantRef` loads the tenant's.
+//! A `TenantRef` loads the tenant's row. A plain model field, which the worker reloads before
+//! `TenantAware` runs, loaded the central row silently under `laravel-rust` 0.2; 0.3 records the
+//! model's connection, so the reload is a query on the tenant's connection outside its scope,
+//! which the package refuses: the job fails, and no wrong row is read.
 
 // Tests stay async so `#[laravel::test]` runs them inside the application's context. Their
 // futures hold the framework's query futures, which are large; boxing them would only add noise.
@@ -54,7 +57,8 @@ async fn record(job: &str, label: &str) -> laravel::Result<()> {
     Ok(())
 }
 
-/// Holds the invoice as a model field: the queue reloads it on the central connection.
+/// Holds the invoice as a model field: the worker reloads it, on its recorded tenant connection,
+/// before `TenantAware` enters the tenant.
 #[derive(laravel::queue::Queueable)]
 struct WithModel {
     tenant: JobTenant,
@@ -118,11 +122,8 @@ async fn create_invoices(label: &'static str) {
 }
 
 #[laravel::test(app = ref_app)]
-async fn tenant_ref_loads_the_tenants_row_where_a_model_field_loads_the_central_one(
-    app: Application,
-) {
-    let Some(url) =
-        database_url("tenant_ref_loads_the_tenants_row_where_a_model_field_loads_the_central_one")
+async fn tenant_ref_loads_the_tenants_row_where_a_model_field_fails(app: Application) {
+    let Some(url) = database_url("tenant_ref_loads_the_tenants_row_where_a_model_field_fails")
     else {
         return;
     };
@@ -189,13 +190,22 @@ async fn tenant_ref_loads_the_tenants_row_where_a_model_field_loads_the_central_
                 .iter()
                 .map(|row| (row.try_get("job").unwrap(), row.try_get("label").unwrap()))
                 .collect();
-            assert_eq!(
-                seen,
-                [
-                    // The silent failure the README warns about: the central row with the same key.
-                    ("model".to_owned(), "CENTRAL".to_owned()),
-                    ("ref".to_owned(), "TENANT".to_owned()),
-                ]
+            // The model job never ran: not with the central row (0.2's silent failure), nor at
+            // all.
+            assert_eq!(seen, [("ref".to_owned(), "TENANT".to_owned())]);
+            let failed: Vec<String> = laravel::db::connection(CENTRAL)
+                .unwrap()
+                .query(support::q("SELECT error FROM failed_jobs"))
+                .select()
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.try_get("error").unwrap())
+                .collect();
+            assert_eq!(failed.len(), 1, "{failed:?}");
+            assert!(
+                failed[0].contains("ran outside that tenant's scope"),
+                "{failed:?}"
             );
 
             // Outside a tenant scope, load refuses; inside, a missing row is a 404.

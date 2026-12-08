@@ -1,6 +1,6 @@
 //! The central `tenant_pending_databases` table, for [`pending`](crate::pending).
 
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
 /// Create `tenant_pending_databases`: one row per pending database, made before the database
 /// and deleted after it's dropped or claimed.
@@ -12,7 +12,7 @@ use laravel::db::AnyTransaction;
 /// - `migrations`: the tenant migrations it was built with, one name per line, in order.
 ///
 /// Strings compare by bytes (`C` on PostgreSQL, `utf8mb4_bin` on MySQL; SQLite compares bytes).
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     let collation = match tx.driver() {
         laravel::db::Driver::Postgres => Some("C"),
         laravel::db::Driver::MySql | laravel::db::Driver::MariaDb => Some("utf8mb4_bin"),

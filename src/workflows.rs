@@ -167,6 +167,7 @@ use laravel::workflow::store::{
 };
 use laravel::workflow::{Resume, ResumeUrl, Resumed, RunId, StoreDefinition, Token};
 use laravel_workflow::context::Internals as _;
+use laravel_workflow::workflow::DriversInternals as _;
 use laravel_workflow::workflow::ErasedStore;
 use serde::Serialize;
 
@@ -487,6 +488,17 @@ fn scope_lost() -> bool {
         && laravel::context::get::<String>("tenant").is_some()
 }
 
+/// The time on the application's clock, which workflow runs keep their times by: a test that
+/// moves the clock moves it. Outside the application (a task spawned without its context), the
+/// system's, as the framework's own store falls back to.
+fn clock_now() -> Timestamp {
+    if laravel::context::Context::current().is_some() {
+        laravel::now().timestamp()
+    } else {
+        Timestamp::now()
+    }
+}
+
 fn visible(viewer: &Segment, run: &RunRecord) -> bool {
     match viewer {
         Segment::Tenant(_) => Segment::of_run(run) == *viewer,
@@ -575,9 +587,7 @@ impl TenantWorkflowStore {
         };
         let Some(entry) = Box::pin(tenancy::central(tenants.find(key))).await? else {
             let reason = format!("the tenant `{key}` no longer exists");
-            self.inner
-                .cancel(id, Some(reason), laravel_workflow::workflow::now())
-                .await?;
+            self.inner.cancel(id, Some(reason), clock_now()).await?;
             return Ok(Some(Claim::Ended));
         };
         if crate::config::with_config(|config| config.mode)? != Mode::Database {

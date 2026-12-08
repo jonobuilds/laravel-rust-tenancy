@@ -4,7 +4,8 @@
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
-| 0.2.0-beta.8 | `=0.2.0` |
+| 0.3.0-beta.1 | `=0.3.0` |
+| 0.2.0-beta.8 | `=0.2.0` (last release for 0.2) |
 | 0.2.0-beta.7 | `=0.2.0` |
 | 0.2.0-beta.6 | `=0.2.0` |
 | 0.2.0-beta.5 | `=0.2.0` |
@@ -22,6 +23,33 @@
 | 0.1.0-beta.3 | `=0.1.4` |
 | 0.1.0-beta.2 | `=0.1.4` |
 | 0.1.0-beta.1 | `=0.1.4` |
+
+## Upgrading to 0.3.0-beta.1
+
+It pins `laravel-rust` and `laravel-rust-workflow` `=0.3.0`, so upgrade the framework with it. Follow the framework's own upgrade guide (`docs/upgrade.md` in the `laravel-rust` 0.3.0 crate) for your application, then:
+
+```toml
+laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database-postgres"] }
+laravel-rust-tenancy = "0.3.0-beta.1"
+```
+
+If your application depends on `laravel-rust-workflow` itself, pin it `=0.3.0` too.
+
+**What to change:**
+
+- **Migrations, tenant migrations included,** take `&mut laravel::db::Transaction<'_>` (or `&laravel::db::Connection`) instead of `AnyTransaction<'_>`. Search `database/` and `src/` for `AnyTransaction`. `laravel::db::sqlx` is gone: if your `tenant_template` was built from `SQLx` connect options, build it from `laravel::config::database::PostgresOptions` (or `MySqlOptions`, `SqliteOptions`), or a URL.
+- **A CSRF token mismatch is `403` with `X-CSRF-Error: token-mismatch`**, not `419`. The package's `403`s, such as a session from another tenant, never carry that header. If your frontend refreshes its token on `419`, check the header instead, not the status alone: a `403` without it is a refusal, and retrying won't help.
+- **Through a transaction-mode pooler** (PgBouncer's `pool_mode = transaction`, Neon's `-pooler` host), add `statement_cache_capacity=0` to the central connection's and the template's URLs. Run `tenants:migrate` through a direct host or a session-mode pooler: see [Connection poolers](https://jonobuilds.github.io/laravel-rust-tenancy/database/postgresql#connection-poolers).
+
+**What behaves differently:**
+
+- **TLS trust on PostgreSQL.** Under 0.2, `SQLx` trusted Mozilla's roots, plus the `sslrootcert` file when one was named. Now, with `sslmode=verify-full` and no `sslrootcert`, the framework trusts Mozilla's roots and the system's certificate store, and an `sslrootcert` replaces both, so to trust the system bundle only, as with plaintext role passwords on Neon, set `sslrootcert=/etc/ssl/certs/ca-certificates.crt` (`/etc/ssl/cert.pem` on macOS): see [Laravel Cloud and Neon](https://jonobuilds.github.io/laravel-rust-tenancy/database/postgresql#laravel-cloud-and-neon).
+- **A tenant model held as a job field fails the job** on the worker (`TenantConnectionOutsideScope`), instead of loading the central row with the same key. Hold a `TenantRef<M>`. Jobs queued before the upgrade still reload centrally: drain the queue first if any hold tenant models.
+- **A template URL's `user` and `password` query parameters are dropped** from tenants' URLs, so with a role or MySQL user per tenant, each tenant logs in as its own account. If a template held them, tenant connections were logging in as that account until now: run `tenants:doctor` after the upgrade.
+- **Fallback routes run for `GET` and `HEAD` only**, in the framework. Other methods to an unknown path get a bare `404` with no session.
+- **SQLite templates:** the framework now ignores `immutable` and `vfs`; the package still refuses them at boot.
+- **A MySQL tenant account that doesn't exist is reported as refused**, as before under 0.2, so `tenants:db-users --rotate` says to use `--repair`. (Laravel Rust 0.3's MySQL driver can't speak the method MySQL 9.7 proposes for a missing account, and the package now reads that as a refusal.)
+- **`DEBUG` logs hold SQL text.** Laravel Rust 0.3's PostgreSQL driver logs every statement sent as text, and every statement it prepares, at `DEBUG` (target `tokio_postgres`), with its literals and bound parameters. The package keeps role passwords out of them; keep your own secrets out of literals, or keep `tokio_postgres` above `DEBUG` in production.
 
 ## Upgrading to 0.2.0-beta.8
 

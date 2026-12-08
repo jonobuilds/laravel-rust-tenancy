@@ -559,11 +559,11 @@ fn scoped_predicate(
 /// The SQL text of `table.column = 'key'`. Takes a [`TenantKey`](crate::TenantKey), so only a
 /// validated key can reach the literal.
 fn literal_predicate(table: &str, column: &str, key: &crate::TenantKey) -> laravel::db::Raw {
-    use laravel::db::sqlx::SqlSafeStr as _;
+    use laravel::db::SqlSafeStr as _;
 
     // `#[doc(hidden)]` in the framework: the only way to put runtime SQL text into a condition.
     laravel::db::Raw::__verbatim(
-        laravel::db::sqlx::AssertSqlSafe(format!("{table}.{column} = '{key}'")).into_sql_str(),
+        laravel::db::AssertSqlSafe(format!("{table}.{column} = '{key}'")).into_sql_str(),
     )
 }
 
