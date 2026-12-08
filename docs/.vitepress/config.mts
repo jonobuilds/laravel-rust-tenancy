@@ -1,4 +1,26 @@
+import { readFileSync } from 'node:fs'
 import { defineConfig } from 'vitepress'
+
+// The crate's version, from the [package] table of the repository's Cargo.toml, so the nav can't
+// fall behind a release. A missing file or line fails the build: no fallback label.
+function crateVersion(): string {
+  const path = new URL('../../Cargo.toml', import.meta.url)
+  let manifest: string
+  try {
+    manifest = readFileSync(path, 'utf8')
+  } catch (error) {
+    throw new Error(`docs: can't read the crate's version: ${path.pathname} is unreadable (${error})`)
+  }
+  // The [package] table runs from its header to the next table header.
+  const table = manifest.match(/^\[package\][ \t]*\r?\n([\s\S]*?)(?=^[ \t]*\[|(?![\s\S]))/m)
+  const version = table?.[1].match(/^version[ \t]*=[ \t]*"([^"]+)"[ \t]*(?:#.*)?\r?$/m)?.[1]
+  if (!version) {
+    throw new Error(`docs: can't read the crate's version: no version = "..." line in the [package] table of ${path.pathname}`)
+  }
+  return version
+}
+
+const version = crateVersion()
 
 const repo = 'https://github.com/jonobuilds/laravel-rust-tenancy'
 
@@ -28,7 +50,7 @@ export default defineConfig({
       { text: 'Reference', link: '/reference/configuration', activeMatch: '/reference/' },
       { text: 'Changelog', link: '/project/changelog' },
       {
-        text: '0.2.0-beta.7',
+        text: version,
         items: [
           { text: 'Upgrade guide', link: '/project/upgrade-guide' },
           { text: 'crates.io', link: 'https://crates.io/crates/laravel-rust-tenancy' },
