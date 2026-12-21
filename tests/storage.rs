@@ -12,9 +12,15 @@
 
 mod support;
 
+use std::sync::Mutex;
+
 use laravel::Application;
 use laravel::config::filesystems::LocalDisk;
-use laravel::stream::TryStreamExt as _;
+use laravel::http::client::Attachment;
+use laravel::http::{Request, UploadedFile};
+use laravel::storage::Bytes;
+use laravel::stream::{self, TryStreamExt as _};
+use laravel::testing::MakesHttpRequests as _;
 use laravel_rust_tenancy::storage::{self, TenantDisk};
 use laravel_rust_tenancy::{Mode, TenancyError, TenantKey, Tenants, tenancy};
 use support::{Team, database_url, url_or_unreachable};
@@ -61,13 +67,38 @@ fn single_app() -> Application {
             .filesystems
             .add_disk("files", LocalDisk::new(root.to_str().unwrap()));
         config.filesystems.add_disk(
+            "archive",
+            LocalDisk::new(root.join("archive").to_str().unwrap()),
+        );
+        config.filesystems.add_disk(
             "assets",
             LocalDisk::new(root.join("assets").to_str().unwrap())
                 .mount("/assets")
                 .public(),
         );
     })
+    .with_routing(|routing, _config| {
+        routing.routes(|route| {
+            route.post("/upload", upload);
+        });
+    })
     .create()
+}
+
+/// The upload of the last request to `/upload`: only a request can make one.
+static UPLOAD: Mutex<Option<UploadedFile>> = Mutex::new(None);
+
+#[derive(serde::Deserialize, laravel::validation::Validate)]
+#[validate(anyone)]
+struct Upload {
+    #[validate(required)]
+    file: UploadedFile,
+}
+
+async fn upload(request: Request) -> laravel::Result<&'static str> {
+    let file = request.validate::<Upload>().await?.file;
+    *UPLOAD.lock().unwrap() = Some(file);
+    Ok("kept")
 }
 
 fn is(error: &laravel::Error, expected: fn(&TenancyError) -> bool) -> bool {
@@ -223,6 +254,275 @@ async fn each_tenant_keeps_its_files_under_its_own_prefix(_app: Application) {
     central.delete_all().await.unwrap();
     assert!(!root().join(format!("tenants/{}", a.0)).exists());
     assert!(root().join(format!("tenants/{}/notes/1.txt", b.0)).exists());
+}
+
+/// The rest of the framework's disk methods, inside the prefix and refused outside it.
+#[laravel::test(app = single_app)]
+async fn every_disk_method_stays_inside_the_prefix(app: Application) {
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    struct Settings {
+        theme: String,
+    }
+
+    app.post("/upload")
+        .attach(
+            "file",
+            Attachment::from_data(b"%PDF-1.7 A's".to_vec(), "../../evil.pdf"),
+        )
+        .await
+        .assert_status(200);
+    let file = UPLOAD.lock().unwrap().take().expect("an upload");
+    let file = &file;
+
+    let (a, b) = (
+        Team(support::unique_key("sta")),
+        Team(support::unique_key("stb")),
+    );
+    let prefix = format!("tenants/{}", a.0);
+    let on_disk = |path: &str| root().join(&prefix).join(path);
+    let in_archive = |path: &str| root().join("archive").join(&prefix).join(path);
+
+    let a_disk = &Box::pin(tenancy::run(&a, async {
+        let disk = storage::disk("files").unwrap();
+        let archive = storage::disk("archive").unwrap();
+
+        // Writing: a stream, and an upload under a random or a chosen name. The paths returned
+        // are relative to the prefix, so they can be passed straight back.
+        let chunks =
+            ["{\"theme\":", "\"dark\"}"].map(|chunk| Ok::<_, laravel::Error>(Bytes::from(chunk)));
+        disk.write_stream("settings.json", stream::iter(chunks))
+            .await
+            .unwrap();
+        assert!(on_disk("settings.json").exists());
+        let random = disk.put_file("docs", file).await.unwrap();
+        assert!(
+            random.starts_with("docs/") && random.split('.').next_back() == Some("pdf"),
+            "{random}"
+        );
+        assert_eq!(disk.get(&random).await.unwrap(), "%PDF-1.7 A's");
+        assert!(on_disk(&random).exists());
+        let at_root = disk.put_file("", file).await.unwrap();
+        assert!(!at_root.contains('/'), "{at_root}");
+        assert!(on_disk(&at_root).exists());
+        assert_eq!(
+            disk.put_file_as("docs/", file, "contract.pdf")
+                .await
+                .unwrap(),
+            "docs/contract.pdf"
+        );
+        assert_eq!(
+            disk.put_file_as("", file, "2026/contract.pdf")
+                .await
+                .unwrap(),
+            "2026/contract.pdf"
+        );
+        assert!(on_disk("2026/contract.pdf").exists());
+
+        // Reading.
+        let settings: Settings = disk.json("settings.json").await.unwrap();
+        assert_eq!(settings.theme, "dark");
+        assert_eq!(
+            disk.get_with_limit("docs/contract.pdf", 12).await.unwrap(),
+            "%PDF-1.7 A's"
+        );
+        assert!(disk.get_with_limit("docs/contract.pdf", 11).await.is_err());
+        assert_eq!(
+            disk.mime_type("docs/contract.pdf")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("application/pdf")
+        );
+        assert!(disk.last_modified("settings.json").await.unwrap().is_some());
+
+        // Directories.
+        assert!(!disk.directory_exists("empty/inner").await.unwrap());
+        disk.make_directory("empty/inner").await.unwrap();
+        assert!(disk.directory_exists("empty/inner").await.unwrap());
+        assert!(on_disk("empty/inner").is_dir());
+        let mut directories: Vec<String> = disk
+            .all_directories("")
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        directories.sort();
+        assert_eq!(directories, ["2026", "docs", "empty", "empty/inner"]);
+        let inner: Vec<String> = disk
+            .all_directories("empty")
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(inner, ["empty/inner"]);
+
+        // The real path, for other programs: the framework's `Disk::path`.
+        assert_eq!(
+            disk.local_path("settings.json").unwrap(),
+            Some(on_disk("settings.json"))
+        );
+        assert_eq!(disk.local_path("").unwrap(), Some(root().join(&prefix)));
+
+        // To another disk, in the same tenant's prefix there.
+        disk.copy_to_disk(&archive, "settings.json").await.unwrap();
+        disk.copy_to_disk_as(&archive, "settings.json", "old/settings.json")
+            .await
+            .unwrap();
+        assert!(in_archive("settings.json").exists() && in_archive("old/settings.json").exists());
+        assert!(disk.exists("settings.json").await.unwrap());
+        disk.move_to_disk(&archive, "docs/contract.pdf")
+            .await
+            .unwrap();
+        assert!(in_archive("docs/contract.pdf").exists());
+        assert!(!disk.exists("docs/contract.pdf").await.unwrap());
+        disk.move_to_disk_as(&archive, "2026/contract.pdf", "old/contract.pdf")
+            .await
+            .unwrap();
+        assert!(in_archive("old/contract.pdf").exists());
+        assert!(!disk.exists("2026/contract.pdf").await.unwrap());
+
+        // Paths out of the prefix, in each argument that takes one.
+        for path in [
+            "../x",
+            "/etc/passwd",
+            "a/../../x",
+            "a//b",
+            "./a",
+            "a\\..\\x",
+            "a/\u{0}",
+        ] {
+            let refused = [
+                disk.json::<Settings>(path).await.err(),
+                disk.get_with_limit(path, 10).await.err(),
+                disk.write_stream(path, stream::iter([Ok::<_, laravel::Error>(Bytes::new())]))
+                    .await
+                    .err(),
+                disk.put_file(path, file).await.err(),
+                disk.put_file_as(path, file, "x").await.err(),
+                disk.put_file_as("docs", file, path).await.err(),
+                disk.put_file_as("", file, path).await.err(),
+                disk.mime_type(path).await.err(),
+                disk.last_modified(path).await.err(),
+                disk.directory_exists(path).await.err(),
+                disk.make_directory(path).await.err(),
+                disk.all_directories(path).err(),
+                disk.local_path(path).err(),
+                disk.copy_to_disk(&archive, path).await.err(),
+                disk.copy_to_disk_as(&archive, path, "x").await.err(),
+                disk.copy_to_disk_as(&archive, "settings.json", path)
+                    .await
+                    .err(),
+                disk.move_to_disk(&archive, path).await.err(),
+                disk.move_to_disk_as(&archive, path, "x").await.err(),
+                disk.move_to_disk_as(&archive, "settings.json", path)
+                    .await
+                    .err(),
+            ];
+            for (method, error) in refused.iter().enumerate() {
+                let error = error.as_ref().expect("refused");
+                assert!(outside(error), "{path:?}, {method}: {error:?}");
+            }
+        }
+        // The whole prefix isn't a file, or a directory to make.
+        assert!(outside(&disk.make_directory("").await.unwrap_err()));
+        assert!(outside(&disk.directory_exists("").await.unwrap_err()));
+        assert!(outside(
+            &disk.put_file_as("docs", file, "").await.unwrap_err()
+        ));
+        assert!(outside(&disk.copy_to_disk(&archive, "").await.unwrap_err()));
+        disk
+    }))
+    .await
+    .unwrap();
+
+    // Another tenant's scope, and none: refused by every method.
+    let wrong_scope = async |archive: &TenantDisk| {
+        let refused = [
+            a_disk.json::<Settings>("settings.json").await.err(),
+            a_disk.get_with_limit("settings.json", 100).await.err(),
+            a_disk
+                .write_stream("x", stream::iter([Ok::<_, laravel::Error>(Bytes::new())]))
+                .await
+                .err(),
+            a_disk.put_file("docs", file).await.err(),
+            a_disk.put_file("", file).await.err(),
+            a_disk.put_file_as("", file, "x").await.err(),
+            a_disk.mime_type("settings.json").await.err(),
+            a_disk.last_modified("settings.json").await.err(),
+            a_disk.directory_exists("empty").await.err(),
+            a_disk.make_directory("x").await.err(),
+            a_disk.all_directories("").err(),
+            a_disk.local_path("settings.json").err(),
+            a_disk.local_path("").err(),
+            a_disk.copy_to_disk(archive, "settings.json").await.err(),
+            a_disk
+                .copy_to_disk_as(archive, "settings.json", "x")
+                .await
+                .err(),
+            a_disk.move_to_disk(archive, "settings.json").await.err(),
+            a_disk
+                .move_to_disk_as(archive, "settings.json", "x")
+                .await
+                .err(),
+        ];
+        for (method, error) in refused.iter().enumerate() {
+            let error = error.as_ref().expect("refused");
+            assert!(mismatch(error), "{method}: {error:?}");
+        }
+    };
+    let key = |team: &Team| TenantKey::parse(&team.0).unwrap();
+    let a_archive = TenantDisk::for_tenant(&key(&a), "archive").unwrap();
+    Box::pin(wrong_scope(&a_archive)).await;
+    Box::pin(tenancy::run(&b, async {
+        // B's own disk is in scope, and still can't be given A's files.
+        Box::pin(wrong_scope(&storage::disk("archive").unwrap())).await;
+        Box::pin(wrong_scope(&a_archive)).await;
+        // Nor can B's files be sent into A's prefix.
+        let own = storage::disk("files").unwrap();
+        own.put("settings.json", "B's").await.unwrap();
+        for error in [
+            own.copy_to_disk(a_disk, "settings.json").await.unwrap_err(),
+            own.move_to_disk(&a_archive, "settings.json")
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(mismatch(&error), "{error:?}");
+        }
+    }))
+    .await
+    .unwrap();
+
+    // Central code holds both tenants' disks, and no scope tells them apart: a copy between them
+    // is refused, and one within a tenant isn't.
+    let a_files = TenantDisk::for_tenant(&key(&a), "files").unwrap();
+    let b_archive = TenantDisk::for_tenant(&key(&b), "archive").unwrap();
+    for error in [
+        a_files.copy_to_disk(&b_archive, "settings.json").await,
+        a_files
+            .copy_to_disk_as(&b_archive, "settings.json", "x")
+            .await,
+        a_files.move_to_disk(&b_archive, "settings.json").await,
+        a_files
+            .move_to_disk_as(&b_archive, "settings.json", "x")
+            .await,
+    ] {
+        let error = error.unwrap_err();
+        assert!(mismatch(&error), "{error:?}");
+    }
+    assert!(!root().join("archive/tenants").join(&b.0).exists());
+    a_files
+        .move_to_disk_as(&a_archive, "settings.json", "moved.json")
+        .await
+        .unwrap();
+    assert!(in_archive("moved.json").exists() && !on_disk("settings.json").exists());
+
+    for disk in [
+        &a_files,
+        &a_archive,
+        &TenantDisk::for_tenant(&key(&b), "files").unwrap(),
+    ] {
+        disk.delete_all().await.unwrap();
+    }
 }
 
 /// Deprovisioning deletes the tenant's prefix on the configured disks, and nothing else.

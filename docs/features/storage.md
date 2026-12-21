@@ -26,10 +26,72 @@ async fn upload_avatar(user_id: i64, png: Vec<u8>) -> laravel::Result<String> {
 }
 ```
 
-`storage::disk` returns a `TenantDisk`. It has the disk's everyday methods, each taking a path **relative to the tenant's prefix**: `put`, `get`, `read_stream`, `exists`, `missing`, `size`, `metadata`, `delete`, `copy`, `move_to`, `files`, `all_files`, `directories`, `delete_directory`, `delete_all`, `download`, and the URL helpers below. Listings return paths relative to the prefix too.
+`storage::disk` returns a `TenantDisk`. Its methods are the framework's, and each takes a path **relative to the tenant's prefix**:
+
+| To… | Methods |
+| --- | --- |
+| Write | `put`, `write_stream`, `put_file`, `put_file_as` |
+| Read | `get`, `get_with_limit`, `json`, `read_stream`, `download` |
+| Ask about a file | `exists`, `missing`, `size`, `mime_type`, `last_modified`, `metadata` |
+| Copy, move and delete | `copy`, `move_to`, `delete`, `delete_all`, and [to another disk](#between-disks) |
+| Work with directories | `files`, `all_files`, `directories`, `all_directories`, `make_directory`, `directory_exists`, `delete_directory` |
+| Link to a file | [`url`, `temporary_url`](#urls) |
+
+Paths they return, such as a listing's, are relative to the prefix too, so you can pass them straight back.
 
 - `storage::default_disk()` is the same for the default disk.
-- `storage::path("avatars/1.png")` gives the full path (`tenants/acme/avatars/1.png`), for code that talks to a disk directly.
+- `storage::path("avatars/1.png")` gives the full path on the disk (`tenants/acme/avatars/1.png`), for code that talks to a disk directly.
+
+## Storing an upload {#uploads}
+
+`put_file` stores an upload under a random name, and `put_file_as` under a name you choose. Both return the path to save:
+
+```rust no_run
+use laravel::http::UploadedFile;
+use laravel_rust_tenancy::storage;
+
+async fn store_avatar(avatar: &UploadedFile) -> laravel::Result<String> {
+    // avatars/7kQ2….png, in tenants/acme/
+    storage::disk("public")?.put_file("avatars", avatar).await
+}
+```
+
+::: warning Don't use the upload's own `store` and `store_as`.
+`avatar.store("avatars").disk("public")` writes to the disk itself, outside every tenant's directory. The file is then missing from the tenant's listings, and stays when you delete the tenant's files.
+:::
+
+## Copying between disks {#between-disks}
+
+`copy_to_disk` and `move_to_disk` take another `TenantDisk`, and keep the path. `copy_to_disk_as` and `move_to_disk_as` take a new one:
+
+```rust no_run
+use laravel_rust_tenancy::storage;
+
+async fn archive_report() -> laravel::Result<()> {
+    let local = storage::disk("local")?;
+    let archive = storage::disk("s3")?;
+    local.move_to_disk(&archive, "reports/2026-11.csv").await
+}
+```
+
+The file lands in the same tenant's directory on the other disk. Both disks must be the same tenant's, in central code as well, or the call fails with `TenantStorageMismatch`.
+
+## Giving a file to another program {#local-path}
+
+An image library or a command-line program needs a real file. On a local disk, `local_path` gives its absolute path. It's `None` on any other disk:
+
+```rust no_run
+use laravel_rust_tenancy::storage;
+
+fn import_file() -> laravel::Result<()> {
+    if let Some(path) = storage::disk("local")?.local_path("imports/orders.csv")? {
+        println!("reading {}", path.display());
+    }
+    Ok(())
+}
+```
+
+`local_path("")` is the tenant's directory. `TenantDisk::path` is something else: the path on the disk, with the prefix, as `storage::path` gives. The checks end where the path is handed over, so don't let the program take file names from a user.
 
 The prefix is `storage_prefix` (`tenants` by default; see [Configuration](/reference/configuration#tenancyconfig)) plus the tenant's validated key.
 
@@ -83,6 +145,7 @@ Deprovisioning is for database-per-tenant mode. In single-database mode, call `T
 - **Outside a tenant scope**, `storage::disk`, `storage::default_disk` and `storage::path` fail with `NoTenant`.
 - **A path that would leave the tenant's prefix** fails with `OutsideTenantStorage` before it reaches the disk: an empty or absolute path, `..` or `.` segments, empty segments (`a//b`), a backslash, or a control character.
 - **A disk used in the wrong scope** fails with `TenantStorageMismatch`: a `TenantDisk` made in `acme`'s scope and used in `globex`'s (a value kept in a static, or passed to a task), or used after its scope ended.
+- **A copy or move to another tenant's disk** fails with `TenantStorageMismatch` too, wherever it runs.
 
 ::: warning A symbolic link inside a tenant's directory is followed, even to another tenant's files.
 On a local disk, something with write access to the disk's directory (a shell, an archive extracted onto the disk, another program) can link one tenant's directory to another's. Use object storage, or a local disk that only the application can write to, and never extract uploaded archives onto it.
