@@ -33,15 +33,16 @@ use support::{
 /// Every request a provider was asked, by connection: `(connection, username)`.
 static ASKED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
-/// A provider for `connection` that records each request and returns the test user's password,
-/// which is empty on the test servers.
-fn provider(connection: String) -> PasswordProvider {
+/// A provider for `connection` that records each request and returns `password`, the test
+/// URL's (empty on a local server whose test user has none; CI's users have one).
+fn provider(connection: String, password: String) -> PasswordProvider {
     PasswordProvider::new(move |request: PasswordRequest| {
         ASKED
             .lock()
             .unwrap()
             .push((connection.clone(), request.username));
-        async { Ok(String::new()) }
+        let password = password.clone();
+        async move { Ok(password) }
     })
 }
 
@@ -71,13 +72,40 @@ fn app(test: &'static str, mode: Mode) -> Application {
         },
     )
     .with_config(move |config, _env| {
+        let password = url_password(&url_or_unreachable());
         for (name, label) in [("tenant_template", "template"), (CENTRAL, "central")] {
             if let Some(connection) = config.database.connections.get_mut(name) {
-                connection.password_provider = Some(provider(format!("{test}:{label}")));
+                connection.password_provider =
+                    Some(provider(format!("{test}:{label}"), password.clone()));
             }
         }
     })
     .create()
+}
+
+/// The password in the test URL, percent-decoded.
+fn url_password(url: &str) -> String {
+    let encoded = url::Url::parse(url)
+        .ok()
+        .and_then(|url| url.password().map(str::to_owned))
+        .unwrap_or_default();
+    let bytes = encoded.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let hex = (bytes[at] == b'%')
+            .then(|| bytes.get(at + 1..at + 3))
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok());
+        if let Some(byte) = hex {
+            decoded.push(byte);
+            at += 3;
+        } else {
+            decoded.push(bytes[at]);
+            at += 1;
+        }
+    }
+    String::from_utf8(decoded).expect("a UTF-8 password")
 }
 
 /// The user the test URL logs in as.
