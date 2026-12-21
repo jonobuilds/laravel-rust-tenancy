@@ -44,7 +44,12 @@ use laravel_rust_tenancy::cache::DATABASE_DRIVER;
 })
 ```
 
-The tables are the framework's: a central migration containing `laravel::cache::tables!();` creates them, as Laravel's starter kits already do. `tenancy:install` writes one when your migrations have none. `DatabaseStoreSettings` names another connection or other tables: see [Configuration](/reference/configuration#databasestoresettings). The connection must be a central one, configured in `config.database.connections`: the store refuses a tenant's connection or the tenant template. Expired rows stay until they're read or pruned, as with the framework's database store.
+The tables are the framework's: a central migration containing `laravel::cache::tables!();` creates them, as Laravel's starter kits already do. `tenancy:install` writes one when your migrations have none. `DatabaseStoreSettings` names another connection or other tables: see [Configuration](/reference/configuration#databasestoresettings). The connection must be a central one, configured in `config.database.connections`: the store refuses a tenant's connection or the tenant template. Expired rows stay until they're read or pruned. Unlike the framework's database store, this one doesn't prune itself in the background, so schedule Laravel's `cache:prune`, which removes every tenant's expired values and locks:
+
+```rust
+// In `with_schedule`:
+schedule.command("cache:prune").hourly().on_one_runner();
+```
 
 Keys are up to 255 characters, the length of the tables' `key` columns, counted with the tenant's segment and the cache prefix (`tenant:acme:laravel_cache_…`). A longer key or lock name is refused with an error before anything is written, on every driver. Without that, MySQL would cut it to fit, and two long keys sharing their first 255 characters would be one.
 
@@ -95,6 +100,14 @@ In database-per-tenant mode the default store must keep tenants apart, or the ap
 - a store whose driver you've listed in `tenant_cache_drivers`, for a driver of your own that returns a `TenantStore` (below).
 
 Set `allow_shared_default_cache = true` only if nothing tenant-specific uses the default store. Both settings are in [Configuration](/reference/configuration#tenancyconfig).
+
+## Throttling logins {#throttling-logins}
+
+`auth.attempt(..).throttle(limit)` counts failed logins in the default store, keyed by the login and the IP address. With a `TenantStore` default store each tenant has its own count.
+
+::: danger Without a `TenantStore` default store, login throttling is shared by every tenant.
+The same email on two tenants shares one count: failures on `acme` lock the address out of `globex`, and a successful login on `globex` clears `acme`'s count, so an attacker who has an account on any tenant can reset the throttle on another tenant's account. Single-database mode doesn't check the default store at boot, and `allow_shared_default_cache` turns the check off: make a `TenantStore` the default store before you throttle logins.
+:::
 
 ## Wrapping a store of your own {#wrapping-a-store-of-your-own}
 
@@ -153,10 +166,21 @@ Tenant keys can't contain `:`, so `tenant:{key}:` segments can't collide with ea
 
 ### Locks released outside the scope {#locks-released-outside-the-scope}
 
-`Lock::get` releases its lock even when its caller stops waiting, such as a request that times out. The framework does that release in a background task, which doesn't carry the package's scope. So `TenantStore` remembers the segment each lock owner took a lock under inside a tenant, until the lock is released or its duration passes. A release or refresh with that owner from a task with no scope uses it, and frees exactly that tenant's lock. A release from another tenant's scope uses that tenant's segment, so it can't free the lock even with the owner token. Before 0.2.0-beta.5, the background release used the central segment and the lock stayed held until its duration passed.
+Some locks taken inside a tenant are released where the package's scope isn't:
 
-The memory is per process. A lock restored with `restore_lock` in another process, such as a queued job, must be released inside the tenant's scope, as tenant jobs run.
+- `Lock::get` releases its lock even when its caller stops waiting, such as a request that times out. The framework does that release in a background task, which doesn't carry the package's scope.
+- A [unique job](/features/queued-jobs#unique-jobs)'s lock is taken when the job is dispatched, and released on the worker, another process, after the job finishes or fails for good, outside every job middleware.
+
+So when a lock is taken inside a tenant, `TenantStore` records which tenant took it, for the lock's random owner token and its name, in the wrapped store itself: a lock named `lock-owner:{hash}`, a SHA-256 of the owner and the name, whose owner is the tenant's key, beside the lock, lasting a minute longer than it. A release or refresh with that owner from outside any scope, in this process or another, reads the record and frees exactly that tenant's lock. Only `TenantStore` writes records, from inside the tenant: every key and lock name it writes for your code starts with `tenant:` or `central:`.
+
+- A release from another tenant's scope uses that tenant's segment, so it can't free the lock, even with the owner token.
+- One owner can't hold the same lock in two tenants, or in a tenant and centrally: the second take fails with `LockOwnerInAnotherTenant`, and the first tenant's record stays. That happens only when one `Lock` is reused across tenants; take a new lock for each.
+- A failed acquire keeps its record, since the store may have taken the lock before the error. A record of a lock its owner doesn't hold frees nothing.
+
+Records live where locks live (the `cache_locks` table for `tenancy-database`, the lock connection for `tenancy-redis`), so a `cache:clear` that keeps locks keeps them too. Each take of a lock inside a tenant reads the lock first: one another owner holds is refused there, with nothing written, so a contended `block` only reads. Otherwise the take writes its record before the lock, and the release deletes it. A record whose lock expires without a release, such as a `unique_for` lock or one whose holder crashed, expires a minute later; on `tenancy-database`, its row stays until `cache:prune` removes it, as an expired lock's does.
+
+Before 0.2.0-beta.5, the background release used the central segment and the lock stayed held until its duration passed. From 0.2.0-beta.5 to 0.3.0-beta.1, the record was kept in the process's memory, so a release from another process still used the central segment.
 
 ### Tests {#tests}
 
-Tests cover each framework feature through a `TenantStore` default store: `f6_framework_cache_entries_are_not_visible_across_tenants` (password-reset entries), `f6_two_tenants_hold_the_same_named_framework_lock`, `f6_the_rate_limiter_counts_per_tenant`, `f6_http_throttle_counts_per_tenant` and `f6_a_tenant_cannot_flush_the_shared_store`, in `tests/review.rs`; and `sound_tenant_store_segments_cannot_collide_or_share_locks` in `tests/review2.rs`. `tests/database_cache.rs` runs the same features through `tenancy-database` on each driver, and checks that a tenant's entry is a row in the central `cache` table. `a_cancelled_lock_get_frees_that_tenants_lock_on_every_store` cancels a `Lock::get` inside a tenant on the database, memory and Redis stores, and checks the tenant's lock is freed while another tenant's and central code's locks of the same name stay held. `keys_longer_than_the_column_are_refused` and `the_database_store_refuses_a_tenant_connection` cover the store's checks.
+Tests cover each framework feature through a `TenantStore` default store: `f6_framework_cache_entries_are_not_visible_across_tenants` (password-reset entries), `f6_two_tenants_hold_the_same_named_framework_lock`, `f6_the_rate_limiter_counts_per_tenant`, `f6_http_throttle_counts_per_tenant` and `f6_a_tenant_cannot_flush_the_shared_store`, in `tests/review.rs`; and `sound_tenant_store_segments_cannot_collide_or_share_locks` in `tests/review2.rs`. `tests/database_cache.rs` runs the same features through `tenancy-database` on each driver, and checks that a tenant's entry is a row in the central `cache` table. `a_cancelled_lock_get_frees_that_tenants_lock_on_every_store` cancels a `Lock::get` inside a tenant on the database, memory and Redis stores, and checks the tenant's lock is freed while another tenant's and central code's locks of the same name stay held. `tests/unique_jobs.rs` releases unique jobs' locks from a worker in a second application, as another process would; its Redis test runs when `TENANCY_TEST_REDIS_URL` is set. `tests/lock_records.rs` covers the records: another lock of the same owner, one owner in two tenants, a failed acquire that took the lock, and a stale record. `tests/login_throttle.rs` throttles logins on two tenants with a `TenantStore` and with a plain default store, in both modes. `tests/isolated_commands.rs` holds isolated commands' locks per tenant through `tenants:run`. `keys_longer_than_the_column_are_refused` and `the_database_store_refuses_a_tenant_connection` cover the store's checks.

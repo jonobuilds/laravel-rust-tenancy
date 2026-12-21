@@ -26,6 +26,10 @@ A few things are refused, so a tenant can never land on the wrong database:
 
 Before a new tenant connection is registered, the package connects once and checks that the server reports the tenant's database. A registered connection is checked again on an interval and after a failed query: see [Readiness is per process](/database/creating-and-removing-tenants#readiness-is-per-process).
 
+## Short-lived passwords {#short-lived-passwords}
+
+A password provider on the template connection, such as one that fetches Amazon RDS IAM tokens, is kept on every tenant connection that logs in as the template's user, and asked for a password with that user. A tenant connection that logs in as the tenant's own user or role ([a MySQL user per tenant](/database/mysql#a-mysql-user-per-tenant), [a PostgreSQL role per tenant](/database/postgresql)) drops it and uses the tenant's stored password, so the provider never sees another user. In single-database mode tenants use the central connection, and its provider.
+
 ## Sizing the pools {#connection-cache-size-bounds-idle-connections-not-open-connections}
 
 `TenancyConfig::connection_cache_size` (default 100) limits how many **idle** tenant connections stay registered. When the limit is exceeded, the least recently used idle connection is unregistered, and its pools close once nothing uses them.

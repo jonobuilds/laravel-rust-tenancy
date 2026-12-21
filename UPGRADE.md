@@ -4,7 +4,8 @@
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
-| 0.3.0-beta.1 | `=0.3.0` |
+| 0.4.0-beta.1 | `=0.4.0` |
+| 0.3.0-beta.1 | `=0.3.0` (last release for 0.3) |
 | 0.2.0-beta.8 | `=0.2.0` (last release for 0.2) |
 | 0.2.0-beta.7 | `=0.2.0` |
 | 0.2.0-beta.6 | `=0.2.0` |
@@ -23,6 +24,30 @@
 | 0.1.0-beta.3 | `=0.1.4` |
 | 0.1.0-beta.2 | `=0.1.4` |
 | 0.1.0-beta.1 | `=0.1.4` |
+
+## Upgrading to 0.4.0-beta.1
+
+It pins `laravel-rust` and `laravel-rust-workflow` `=0.4.0`, so upgrade the framework with it. Follow the framework's own upgrade guide (`docs/upgrade.md` in the `laravel-rust` 0.4.0 crate) for your application, then:
+
+```toml
+laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false, features = ["database-postgres"] }
+laravel-rust-tenancy = "0.4.0-beta.1"
+```
+
+If your application depends on `laravel-rust-workflow` itself, pin it `=0.4.0` too.
+
+**What to change:** nothing in the package's API changed. The framework's changes are your application's: `#[validate]` choices in brackets (`one_of(["draft", "published"])`), lowercase `laravel::str::Ulid` (lowercase stored keys on PostgreSQL and SQLite, as its guide says, tenant databases included: run that migration with `tenants:migrate`), a `RequestGuard` taking `&mut Request`, and renaming any model field or method called `load_where`.
+
+**What behaves differently:**
+
+- **Unique jobs** (`#[job(unique)]`, new in Laravel Rust 0.4) dispatched inside a tenant scope are unique per tenant. Every dispatcher and worker must share the default cache store, `tenancy-database` or `tenancy-redis`, as the framework requires. `queue:retry` takes a retried job's lock centrally: see [Retrying a unique job](https://jonobuilds.github.io/laravel-rust-tenancy/features/queued-jobs#retrying-a-unique-job).
+- **A lock taken inside a tenant writes a second, small lock** (`lock-owner:{hash}`) beside it in the store, so it can be released from another process. Expect two rows in `cache_locks` per tenant lock on `tenancy-database`. `tenancy-database` doesn't prune expired rows itself: schedule `cache:prune` hourly (see [Using the database](https://jonobuilds.github.io/laravel-rust-tenancy/features/cache#using-the-database)). Reusing one `Lock` in two tenants at once now fails with `LockOwnerInAnotherTenant`: take one per tenant.
+- **Eager loading a list that mixes two tenants' models is refused** (`TenantConnectionOutsideScope`). Under 0.3 the framework read the whole list from the first model's connection, which could give one tenant's models another's records. Load each tenant's models inside its own scope.
+- **Throttled logins** (`auth.attempt(..).throttle(limit)`, new in Laravel Rust 0.4) count per tenant only with a `TenantStore` default store. With a plain store, every tenant shares the count, and a success on one tenant clears another's: see [Throttling logins](https://jonobuilds.github.io/laravel-rust-tenancy/features/cache#throttling-logins). Single-database applications should check their default store before turning it on.
+- **`tenants:run` takes isolated commands' locks**, per tenant: a `#[command(isolated)]` command whose lock a tenant already holds is skipped for that tenant, and counts as a failure if its isolated exit code isn't 0.
+- **`context::on_finish` callbacks run as central code**, after the tenant scope: enter the tenant again inside them. See [Work that runs when the request ends](https://jonobuilds.github.io/laravel-rust-tenancy/features/running-commands#finish-callbacks).
+- **A password provider on the template connection** (new in Laravel Rust 0.4) is used by tenant connections that log in as the template's user, never by those with a tenant's own user or role. See [Short-lived passwords](https://jonobuilds.github.io/laravel-rust-tenancy/database/connections#short-lived-passwords).
+- **Remember-me cookies** from before the upgrade carry no expiry, so the framework signs those users in again when their sessions expire.
 
 ## Upgrading to 0.3.0-beta.1
 

@@ -86,6 +86,7 @@ Users of every tenant share one table, so without these layers Acme's user could
    ```
 
    - A password login (`find_for_login`) searches only the current tenant's users, through `for_tenant()`, by `TenantUser::LOGIN_COLUMN` (default `email`). The same email can exist in two tenants, and each user signs in to their own tenant only.
+   - A password reset (`find_by_email`, which Laravel Rust 0.4's `Passwords` broker calls) searches the same way, by `TenantUser::EMAIL_COLUMN` (default `email`), whatever column users log in by. Outside a tenant scope it finds no one.
    - A user ID from the session or a remember-me cookie (`find`) resolves only to a user of the current tenant.
    - Outside a tenant scope (central routes), it finds no one.
 
@@ -96,6 +97,8 @@ The order:
 ```text
 web group (StartSession) → InitializeTenancy → BindSessionToTenant → Authenticate / Authenticate::via::<G>() → EnsureUserBelongsToTenant → handler
 ```
+
+The guard fallbacks need the same order: `Authenticate::via::<G>().or::<G2>()`, `.or_session()` and `.optional()` go where `Authenticate` goes, before `EnsureUserBelongsToTenant`. With `.optional()` or an `Option<Authenticated<User>>` handler argument, another tenant's user is refused with a `403`, not treated as a guest.
 
 `TenantUsers` stops logins and lookups across tenants at the source. `EnsureUserBelongsToTenant` is the backstop, and it's the only layer that covers request guards the package doesn't control.
 
@@ -119,6 +122,7 @@ Laravel's `unique` rule checks the whole table. Scope it to the current tenant w
 
 - When updating, add `.ignore(project.id)`, or `.ignore_route::<Project>("project")`, as usual.
 - `exists` rules need the same `filter`, or a request could reference another tenant's row by ID.
+- Precognition (live validation) requests run the same rules inside the tenant's scope, so they need the same filters.
 
 ## Under the hood
 

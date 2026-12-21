@@ -123,6 +123,30 @@ A queued message is rendered when it's queued, so data read while building it co
 
 Queued *listeners* are different: they can declare `middleware(event)` returning `TenantAware`, and then run as the tenant.
 
+## Unique jobs {#unique-jobs}
+
+A unique job (`#[job(unique)]` or `#[job(unique_for = ..)]`) dispatched inside a tenant scope is unique **within that tenant**: while it waits or runs, the same job with the same `unique_id` is ignored when the same tenant dispatches it again, but not when another tenant or central code does. Once it finishes or fails for good, the next dispatch is queued.
+
+```rust
+#[job(name = "projects.reindex", unique)]
+impl ReindexProject {
+    fn unique_id(&self) -> i64 {
+        self.project_id
+    }
+
+    fn middleware(&self) -> TenantAware<Teams> {
+        TenantAware::new(&self.tenant, Teams)
+    }
+
+    async fn handle(self) -> laravel::Result<()> {
+        // ...
+        Ok(())
+    }
+}
+```
+
+As the framework requires, every dispatcher and worker must share the default cache store: `tenancy-database` or `tenancy-redis`, not `tenancy-memory`. `queue:retry` takes a retried job's lock centrally: see [Retrying a unique job](#retrying-a-unique-job).
+
 ## Debounced jobs {#debounced-jobs}
 
 Debounced jobs dispatched inside a tenant scope aren't debounced when the default cache store is a [tenant store](/features/cache), as database-per-tenant mode requires: every dispatch runs. Nothing crosses tenants. Dispatch debounced jobs from central code, or deduplicate in the job.
@@ -150,6 +174,16 @@ Under `laravel-rust` 0.2 the reload ran on the central connection: a central row
 ### Queued mail and notifications {#queued-mail-and-notifications}
 
 The framework's delivery jobs are `laravel.mail.deliver.v1` for mail, and one per notification channel for notifications. They carry no `JobTenant` and accept no job middleware, so on the worker they run with no tenant, on the central connection, and the package can't change that in this framework version (see [`UPSTREAM_ISSUE.md`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPSTREAM_ISSUE.md), issue 5). The listener case is tested in [`tests/suspicions.rs`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/tests/suspicions.rs) (`a_queued_listener_on_a_worker_runs_centrally_unless_it_uses_tenant_aware`).
+
+### Unique locks {#unique-locks}
+
+The framework takes a unique job's lock (`laravel:unique:…`) through the default store when the job is dispatched, inside the tenant's scope, so in the tenant's segment. The worker releases it after the job finishes or fails for good, outside every job middleware, so outside the tenant's scope, and in another process. `TenantStore` records which tenant took each lock in the shared store, under the lock's owner token, and the worker's release reads that record and frees the tenant's lock: see [Locks released outside the scope](/features/cache#locks-released-outside-the-scope).
+
+Until 0.4.0-beta.1 the package kept that record in the process's memory. Unique jobs are new in Laravel Rust 0.4, and with the record in memory, a worker in another process would release in the central segment and leave the tenant's lock held: for good with `unique` (whose lock has no expiry), until `unique_for` passed otherwise, with every later dispatch of that job by that tenant skipped without an error. Keeping the record in the shared store is what prevents that. `tests/unique_jobs.rs` covers `unique`, `unique_for`, a job that fails for good, two tenants dispatching the same job and unique ID, and `tenancy-redis`.
+
+### Retrying a unique job {#retrying-a-unique-job}
+
+`queue:retry` pushes the failed job's payload again from a console command, with no tenant scope, so the store takes the lock in the central segment. It can't tell the tenant there: the tenant travels in the job's data, which the store never sees. While the retried job waits, the tenant's own dispatches of it aren't held back, and another tenant's `queue:retry` of the same job and unique ID is refused ("another dispatch … holds its unique lock", and the job stays failed) until it finishes. The lock is released when the retried job finishes, as any central lock is. `known_limit_queue_retry_takes_a_tenants_unique_lock_centrally` in `tests/unique_jobs.rs` shows it.
 
 ### Debouncing {#debouncing}
 
