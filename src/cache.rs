@@ -335,13 +335,28 @@ pub struct TenantStore<S> {
     inner: S,
 }
 
-/// The name of the record of which tenant `owner`'s lock was taken under. It's a lock in the
-/// wrapped store whose owner is the tenant's key, so it lives where the lock lives (the
+/// The name of the record of which tenant `owner`'s lock `name` was taken under. It's a lock in
+/// the wrapped store whose owner is the tenant's key, so it lives where the lock lives (the
 /// `cache_locks` table, or the lock connection) and a `cache:clear` that keeps locks keeps it too.
 /// Segments start with `tenant:` or `central:`, so no tenant or central key or lock name can
 /// reach it.
-fn lock_record(owner: &str) -> String {
-    format!("lock-owner:{owner}")
+///
+/// One record per owner and lock name, so the same owner's other locks never touch it. The pair is
+/// hashed to a fixed length: a long lock name would otherwise push the record past the database
+/// store's 255-character keys.
+fn lock_record(owner: &str, name: &str) -> String {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(owner.len().to_le_bytes());
+    hasher.update(owner.as_bytes());
+    hasher.update(name.as_bytes());
+    let digest = hasher.finalize();
+    let mut record = String::from("lock-owner:");
+    for byte in digest {
+        let _ = write!(record, "{byte:02x}");
+    }
+    record
 }
 
 /// How much longer a lock's record lasts than the lock, so a lock never outlives its record.
@@ -374,18 +389,28 @@ impl<S: Store> TenantStore<S> {
             return Ok(format!("tenant:{tenant}:{name}"));
         }
         // Only this store writes records, always a valid tenant key.
-        let recorded = self.inner.lock_owner(&lock_record(owner)).await?;
+        let recorded = self.inner.lock_owner(&lock_record(owner, name)).await?;
         match recorded.filter(|tenant| crate::TenantKey::parse(tenant).is_ok()) {
             Some(tenant) => Ok(format!("tenant:{tenant}:{name}")),
             None => scope.map(|_| format!("central:{name}")),
         }
     }
 
-    /// Record that `owner`'s lock is `tenant`'s, for `ttl` and a margin. Returns whether this
-    /// call made the record, rather than finding it already there (the same lock taken again, as
-    /// `block` does).
-    async fn record(&self, owner: &str, tenant: &str, ttl: Duration) -> laravel::Result<bool> {
-        let record = lock_record(owner);
+    /// Record that `owner`'s lock `name` is `tenant`'s, for `ttl` and a margin. Returns whether
+    /// this call made the record, rather than finding it already there (the same lock taken
+    /// again, as `block` does).
+    ///
+    /// A record for another tenant is replaced only once that tenant no longer holds the lock: a
+    /// release outside the scope must still find a held lock's tenant. While it's held, the take
+    /// fails with an error, and the other tenant's record stays.
+    async fn record(
+        &self,
+        owner: &str,
+        name: &str,
+        tenant: &str,
+        ttl: Duration,
+    ) -> laravel::Result<bool> {
+        let record = lock_record(owner, name);
         let ttl = ttl.saturating_add(RECORD_MARGIN);
         if self.inner.acquire_lock(&record, tenant, ttl).await? {
             return Ok(true);
@@ -393,28 +418,49 @@ impl<S: Store> TenantStore<S> {
         if self.inner.refresh_lock(&record, tenant, ttl).await? {
             return Ok(false);
         }
-        // Recorded for another tenant: the same `Lock` taken in another tenant's scope. The
-        // latest take is the one a release outside the scope must free.
-        self.inner.force_release_lock(&record).await?;
+        self.forget_stale_record(owner, name).await?;
         if self.inner.acquire_lock(&record, tenant, ttl).await? {
             return Ok(true);
         }
-        Err(laravel::Error::msg(format!(
-            "the tenant of a cache lock taken as `{tenant}` couldn't be recorded"
-        )))
-    }
-
-    /// Remove `owner`'s record if it names `tenant`.
-    async fn forget_record_of(&self, owner: &str, tenant: &str) -> laravel::Result<bool> {
-        self.inner.release_lock(&lock_record(owner), tenant).await
-    }
-
-    /// Remove `owner`'s record, whatever segment it names.
-    async fn forget_record(&self, owner: &str) -> laravel::Result<()> {
-        let record = lock_record(owner);
-        if let Some(segmented) = self.inner.lock_owner(&record).await? {
-            self.inner.release_lock(&record, &segmented).await?;
+        Err(TenancyError::LockOwnerInAnotherTenant {
+            name: name.to_owned(),
         }
+        .into())
+    }
+
+    /// Remove `owner`'s record for `name` if it names `tenant`.
+    async fn forget_record_of(
+        &self,
+        owner: &str,
+        name: &str,
+        tenant: &str,
+    ) -> laravel::Result<bool> {
+        self.inner
+            .release_lock(&lock_record(owner, name), tenant)
+            .await
+    }
+
+    /// Remove `owner`'s record for `name` if the tenant it names no longer holds that lock for
+    /// `owner`. Fails while it does: the record is still that tenant's.
+    async fn forget_stale_record(&self, owner: &str, name: &str) -> laravel::Result<()> {
+        let record = lock_record(owner, name);
+        let Some(tenant) = self.inner.lock_owner(&record).await? else {
+            return Ok(());
+        };
+        let held = crate::TenantKey::parse(&tenant).is_ok()
+            && self
+                .inner
+                .lock_owner(&format!("tenant:{tenant}:{name}"))
+                .await?
+                .as_deref()
+                == Some(owner);
+        if held {
+            return Err(TenancyError::LockOwnerInAnotherTenant {
+                name: name.to_owned(),
+            }
+            .into());
+        }
+        self.inner.release_lock(&record, &tenant).await?;
         Ok(())
     }
 }
@@ -578,34 +624,36 @@ impl<S: Store> Store for TenantStore<S> {
         let (name, owner) = (name.to_owned(), owner.to_owned());
         async move {
             let Some(tenant) = scope? else {
-                let taken = self
+                // Outside a scope, this owner's lock is the central one, unless a tenant still
+                // holds it under this owner: then a release outside the scope would be ambiguous.
+                self.forget_stale_record(&owner, &name).await?;
+                return self
                     .inner
                     .acquire_lock(&format!("central:{name}"), &owner, ttl)
-                    .await?;
-                if taken {
-                    // Taken centrally: outside a scope, this owner's lock is the central one.
-                    self.forget_record(&owner).await?;
-                }
-                return Ok(taken);
+                    .await;
             };
             let segmented = format!("tenant:{tenant}:{name}");
+            // Read first: a name the store refuses fails here, before anything is written, and a
+            // lock another owner holds is answered without writing a record (`block` retries).
+            if self
+                .inner
+                .lock_owner(&segmented)
+                .await?
+                .is_some_and(|holder| holder != owner)
+            {
+                return Ok(false);
+            }
             // Recorded before the store answers: the framework releases a lock whose caller
             // stopped waiting during the acquire, or whose acquire failed, since the store may
             // have taken it.
-            let made = self.record(&owner, &tenant, ttl).await?;
+            let made = self.record(&owner, &name, &tenant, ttl).await?;
             let taken = self.inner.acquire_lock(&segmented, &owner, ttl).await;
-            let held = match &taken {
-                Ok(taken) => *taken,
-                // A failed acquire may still have taken the lock: keep the record if it did.
-                Err(_) => matches!(
-                    self.inner.lock_owner(&segmented).await,
-                    Ok(Some(holder)) if holder == owner
-                ),
-            };
-            if made && !held {
-                // This owner holds nothing there. A record left behind if this fails names a
-                // lock the owner doesn't hold, which no release can misuse.
-                let _ = self.forget_record_of(&owner, &tenant).await;
+            if made && matches!(taken, Ok(false)) {
+                // The store answered that this owner holds nothing there. After an error the
+                // record stays: the lock may have been taken, and a record of a lock the owner
+                // doesn't hold names only this owner's lock of this name, which no release can
+                // misuse.
+                let _ = self.forget_record_of(&owner, &name, &tenant).await;
             }
             taken
         }
@@ -624,7 +672,7 @@ impl<S: Store> Store for TenantStore<S> {
             if let Some(tenant) = segment_tenant(&segmented) {
                 // Frees the record only where it names this tenant, so not from another
                 // tenant's scope.
-                self.forget_record_of(&owner, tenant).await?;
+                self.forget_record_of(&owner, &name, tenant).await?;
             }
             Ok(released)
         }
@@ -650,7 +698,7 @@ impl<S: Store> Store for TenantStore<S> {
             let segmented = self.lock_segment(scope, &name, &owner).await?;
             let refreshed = self.inner.refresh_lock(&segmented, &owner, ttl).await?;
             if refreshed && let Some(tenant) = segment_tenant(&segmented) {
-                self.record(&owner, tenant, ttl).await?;
+                self.record(&owner, &name, tenant, ttl).await?;
             }
             Ok(refreshed)
         }

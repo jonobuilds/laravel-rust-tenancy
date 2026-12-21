@@ -394,6 +394,20 @@ pub enum TenancyError {
     #[error("a tenant can't flush the shared cache store; flush from central code")]
     TenantFlush,
 
+    /// A [`TenantStore`](crate::cache::TenantStore) lock was taken under an owner that already
+    /// holds a lock of the same name in another tenant, or centrally while a tenant holds it.
+    /// The store records which tenant each owner's lock belongs to, so a release outside the scope
+    /// frees the right one; one owner can't hold the same lock in two places. Take a new
+    /// [`Lock`](laravel::cache::Lock) for each tenant instead of reusing one.
+    #[error(
+        "the cache lock `{name}` is already held under this owner in another tenant; take a new \
+         lock for each tenant instead of reusing one"
+    )]
+    LockOwnerInAnotherTenant {
+        /// The lock's name, without the tenant's segment.
+        name: String,
+    },
+
     /// In single-database mode, inside a tenant scope, a write to a tenant table that the package
     /// can't recognise as tenant-checked was refused, or a statement it can't read at all (a read
     /// too, whatever it names). `table` is the first tenant table the statement names, or
@@ -988,6 +1002,7 @@ impl TenancyError {
             | Self::TenantConnectionWithoutTenant { .. }
             | Self::UncheckedTenantWrite { .. }
             | Self::TenantFlush
+            | Self::LockOwnerInAnotherTenant { .. }
             | Self::UnsegmentedResumeFromTenant
             | Self::ConnectionNameConflict { .. }
             | Self::EmptyDatabasePrefix

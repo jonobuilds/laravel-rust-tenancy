@@ -1357,12 +1357,14 @@ mod tests {
     use super::*;
 
     /// A provider that's never asked: these tests only check which configurations keep it.
+    #[cfg(feature = "postgres")]
     fn provider() -> laravel::config::database::PasswordProvider {
         laravel::config::database::PasswordProvider::new(|_request| async {
             Ok(String::from("token"))
         })
     }
 
+    #[cfg(feature = "postgres")]
     fn tenant_credentials() -> crate::tenant_users::Credentials {
         crate::tenant_users::Credentials {
             username: "tenancy_u_acme".to_owned(),

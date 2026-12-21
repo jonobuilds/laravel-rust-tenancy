@@ -124,8 +124,21 @@ fn keys(label: &str) -> [String; 2] {
 }
 
 fn app(label: &str, mode: Mode) -> Application {
+    app_with(label, mode, false)
+}
+
+/// With `plain`, the default cache store is Laravel's memory store, not a `TenantStore`.
+fn app_with(label: &str, mode: Mode, plain: bool) -> Application {
     let keys = keys(label).to_vec();
     database_builder(&unreachable_url(), move |config| config.mode = mode)
+        .with_config(move |config, _env| {
+            if plain {
+                config
+                    .cache
+                    .add_store("plain", laravel::config::cache::StoreConfig::Memory);
+                config.cache.default = "plain".into();
+            }
+        })
         .with_services(move |app| {
             app.instance(directory(keys));
             app.instance(TenantCommands::new().add::<Isolated>().add::<Isolatable>());
@@ -176,7 +189,11 @@ async fn a_held_lock_skips_only_its_tenant(app: &Application, [a, b]: &[String; 
     app.command("tenants:run probe:isolated")
         .await
         .assert_successful()
-        .assert_output_contains("The [probe:isolated] command is already running.");
+        .assert_output_contains("The [probe:isolated] command is already running.")
+        .assert_error_output_contains(&format!(
+            "Ran `probe:isolated` for 1 tenants, 0 failed. Skipped, already running: {a}."
+        ))
+        .assert_error_output_missing("isn't per tenant");
     release(held, Some(a)).await;
     assert_eq!(
         runs_for(&[a, b]),
@@ -295,4 +312,27 @@ fn single_central_app() -> Application {
 #[laravel::test(app = single_central_app)]
 async fn a_central_isolated_run_holds_the_central_lock_single_database(app: Application) {
     a_central_run_holds_the_central_lock(&app).await;
+}
+
+fn single_plain_app() -> Application {
+    app_with("single_plain", Mode::SingleDatabase, true)
+}
+
+/// Without a `TenantStore` default, which single-database mode allows, every tenant shares the
+/// lock: `tenants:run` warns, and a lock held centrally skips every tenant, reported as skipped.
+#[laravel::test(app = single_plain_app)]
+async fn known_limit_a_plain_default_store_shares_isolation_locks_single_database(
+    app: Application,
+) {
+    let [a, b] = keys("single_plain");
+    let held = hold("probe:isolated", None).await;
+    app.command("tenants:run probe:isolated")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("isn't per tenant")
+        .assert_error_output_contains(&format!(
+            "Ran `probe:isolated` for 0 tenants, 0 failed. Skipped, already running: {a}, {b}."
+        ));
+    release(held, None).await;
+    assert_eq!(runs_for(&[&a, &b]), Vec::new());
 }

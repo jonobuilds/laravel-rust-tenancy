@@ -62,10 +62,21 @@ use crate::{TenantEntry, TenantKey, Tenants};
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Runs a registered command with parsed arguments.
-type RunFn = for<'a> fn(clap::ArgMatches, &'a mut Console) -> BoxFuture<'a, laravel::Result<u8>>;
+type RunFn =
+    for<'a> fn(clap::ArgMatches, &'a mut Console) -> BoxFuture<'a, laravel::Result<Outcome>>;
+
+/// What running a command as one tenant did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    /// The command ran and exited with this status.
+    Ran(u8),
+    /// The command's isolation lock was held, so it didn't run; this is its isolated exit code.
+    Skipped(u8),
+}
 
 struct Registered {
     definition: fn() -> clap::Command,
+    isolated: fn(&clap::ArgMatches) -> bool,
     run: RunFn,
 }
 
@@ -99,6 +110,7 @@ impl TenantCommands {
             name,
             Registered {
                 definition: definition::<C>,
+                isolated: isolated::<C>,
                 run: |matches, console| Box::pin(run::<C>(matches, console)),
             },
         );
@@ -134,12 +146,15 @@ fn definition<C: Command>() -> clap::Command {
 /// `--isolated`. The lock has the framework's name, and is taken through the default cache store
 /// inside the tenant's scope, so with a `TenantStore` default each tenant has its own: one
 /// tenant's run doesn't skip another's, and a central run of the same command doesn't skip either.
-async fn run<C: Command>(matches: clap::ArgMatches, console: &mut Console) -> laravel::Result<u8> {
+async fn run<C: Command>(
+    matches: clap::ArgMatches,
+    console: &mut Console,
+) -> laravel::Result<Outcome> {
     let command = C::from_arg_matches(&matches)?;
     let Some(isolation) =
         C::ISOLATION.filter(|isolation| isolation.by_default || matches.contains_id("isolated"))
     else {
-        return Command::handle(command, console).await;
+        return Command::handle(command, console).await.map(Outcome::Ran);
     };
 
     let name = C::command().get_name().to_owned();
@@ -150,14 +165,21 @@ async fn run<C: Command>(matches: clap::ArgMatches, console: &mut Console) -> la
     }
     let lock = laravel::cache::lock(&key, command.isolation_lock_expires_at())?;
     if let Some(code) = lock.get(|| Command::handle(command, &mut *console)).await? {
-        return Ok(code);
+        return Ok(Outcome::Ran(code));
     }
 
     console.line(format!("The [{name}] command is already running."));
-    Ok(matches
-        .get_one::<u8>("isolated")
-        .copied()
-        .unwrap_or(isolation.exit_code))
+    Ok(Outcome::Skipped(
+        matches
+            .get_one::<u8>("isolated")
+            .copied()
+            .unwrap_or(isolation.exit_code),
+    ))
+}
+
+/// Whether `C` runs isolated with `matches`.
+fn isolated<C: Command>(matches: &clap::ArgMatches) -> bool {
+    C::ISOLATION.is_some_and(|isolation| isolation.by_default || matches.contains_id("isolated"))
 }
 
 /// Run one of the application's registered tenant commands in each selected tenant's scope.
@@ -223,11 +245,20 @@ impl RunForTenants {
             }
         };
 
+        if (registered.isolated)(&matches) && shared_isolation_locks()? {
+            console.warn(format!(
+                "The default cache store isn't per tenant, so every tenant shares `{}`'s isolation \
+                 lock: one tenant's run skips the others'. Make a `TenantStore` the default store.",
+                self.command
+            ));
+        }
+
         let mut run = Run {
             command: registered.run,
             matches,
             stop_on_failure: self.stop_on_failure,
             succeeded: 0,
+            skipped: Vec::new(),
             failed: Vec::new(),
         };
 
@@ -266,12 +297,20 @@ impl RunForTenants {
     }
 }
 
+/// Whether the default cache store would give every tenant the same isolation lock.
+fn shared_isolation_locks() -> laravel::Result<bool> {
+    let drivers = crate::config::with_config(|tenancy| tenancy.tenant_cache_drivers.clone())?;
+    Ok(crate::boot_check::shared_default_cache_store(&laravel::config(), &drivers).is_some())
+}
+
 /// One `tenants:run`'s progress.
 struct Run {
     command: RunFn,
     matches: clap::ArgMatches,
     stop_on_failure: bool,
     succeeded: usize,
+    /// Tenants whose isolation lock was held, with an isolated exit code of 0.
+    skipped: Vec<String>,
     failed: Vec<String>,
 }
 
@@ -280,26 +319,30 @@ impl Run {
     async fn one(&mut self, entry: &TenantEntry, console: &mut Console) -> bool {
         let key = entry.key().to_string();
         console.line(format!("{key}:"));
-        let mut code = 0;
+        let mut outcome = Outcome::Ran(0);
         let command = self.command;
         let matches = self.matches.clone();
         let result = entry
             .run(async {
-                code = command(matches, &mut *console).await?;
+                outcome = command(matches, &mut *console).await?;
                 Ok(())
             })
             .await;
-        match result {
-            Ok(()) if code == 0 => {
+        match (result, outcome) {
+            (Ok(()), Outcome::Ran(0)) => {
                 self.succeeded += 1;
                 true
             }
-            Ok(()) => {
+            (Ok(()), Outcome::Skipped(0)) => {
+                self.skipped.push(key);
+                true
+            }
+            (Ok(()), Outcome::Ran(code) | Outcome::Skipped(code)) => {
                 console.error(format!("{key}: exited with status {code}"));
                 self.failed.push(key);
                 !self.stop_on_failure
             }
-            Err(error) => {
+            (Err(error), _) => {
                 console.error(format!("{key}: failed: {error}"));
                 self.failed.push(key);
                 !self.stop_on_failure
@@ -308,15 +351,23 @@ impl Run {
     }
 
     fn finish(self, command: &str, console: &mut Console) -> u8 {
-        if self.succeeded == 0 && self.failed.is_empty() {
+        use std::fmt::Write as _;
+        if self.succeeded == 0 && self.skipped.is_empty() && self.failed.is_empty() {
             console.info("No tenants.");
             return 0;
         }
-        let message = format!(
+        let mut message = format!(
             "Ran `{command}` for {} tenants, {} failed.",
             self.succeeded,
             self.failed.len()
         );
+        if !self.skipped.is_empty() {
+            let _ = write!(
+                message,
+                " Skipped, already running: {}.",
+                self.skipped.join(", ")
+            );
+        }
         if self.failed.is_empty() {
             console.success(message);
             0
