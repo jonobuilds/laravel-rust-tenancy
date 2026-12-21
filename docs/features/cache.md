@@ -174,10 +174,21 @@ Some locks taken inside a tenant are released where the package's scope isn't:
 So when a lock is taken inside a tenant, `TenantStore` records which tenant took it, for the lock's random owner token and its name, in the wrapped store itself: a lock named `lock-owner:{hash}`, a SHA-256 of the owner and the name, whose owner is the tenant's key, beside the lock, lasting a minute longer than it. A release or refresh with that owner from outside any scope, in this process or another, reads the record and frees exactly that tenant's lock. Only `TenantStore` writes records, from inside the tenant: every key and lock name it writes for your code starts with `tenant:` or `central:`.
 
 - A release from another tenant's scope uses that tenant's segment, so it can't free the lock, even with the owner token.
-- One owner can't hold the same lock in two tenants, or in a tenant and centrally: the second take fails with `LockOwnerInAnotherTenant`, and the first tenant's record stays. That happens only when one `Lock` is reused across tenants; take a new lock for each.
+- One owner can't hold the same lock in two tenants, or in a tenant and centrally: the second take fails with `LockOwnerInAnotherTenant`, and the first tenant's record stays. See [When you see `LockOwnerInAnotherTenant`](#when-you-see-lockownerinanothertenant).
 - A failed acquire keeps its record, since the store may have taken the lock before the error. A record of a lock its owner doesn't hold frees nothing.
 
 Records live where locks live (the `cache_locks` table for `tenancy-database`, the lock connection for `tenancy-redis`), so a `cache:clear` that keeps locks keeps them too. Each take of a lock inside a tenant reads the lock first: one another owner holds is refused there, with nothing written, so a contended `block` only reads. Otherwise the take writes its record before the lock, and the release deletes it. A record whose lock expires without a release, such as a `unique_for` lock or one whose holder crashed, expires a minute later; on `tenancy-database`, its row stays until `cache:prune` removes it, as an expired lock's does.
+
+### When you see `LockOwnerInAnotherTenant` {#when-you-see-lockownerinanothertenant}
+
+Only your own lock code raises it, when one owner token is taken in two places:
+
+- one `Lock` value taken (`get`, `block`, `acquire`) inside one tenant's scope and then inside another's, or centrally, while the first still holds it;
+- `restore_lock(name, owner)` with another tenant's owner token, then taking that lock.
+
+Unique jobs never raise it, in either mode: each dispatch, each link of a chain and each `queue:retry` takes a new lock with a new random owner, and the worker only releases. `concurrent_dispatches_from_two_tenants_never_meet_another_tenants_lock_owner` in `tests/unique_jobs.rs` dispatches `unique` and `unique_for` jobs, a chain and a job the worker retries from two tenants at once, with the same unique IDs, and never sees it.
+
+To fix it, take a new lock for each tenant: call `laravel::cache::lock(name, ttl)` (or `TenantCache::lock`) inside each scope rather than passing one `Lock` between scopes. Nothing is lost when it's raised: the first tenant keeps its lock and its record, and the second take holds nothing.
 
 Before 0.2.0-beta.5, the background release used the central segment and the lock stayed held until its duration passed. From 0.2.0-beta.5 to 0.3.0-beta.1, the record was kept in the process's memory, so a release from another process still used the central segment.
 

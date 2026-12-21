@@ -145,7 +145,7 @@ impl ReindexProject {
 }
 ```
 
-As the framework requires, every dispatcher and worker must share the default cache store: `tenancy-database` or `tenancy-redis`, not `tenancy-memory`. `queue:retry` takes a retried job's lock centrally: see [Retrying a unique job](#retrying-a-unique-job).
+As the framework requires, every dispatcher and worker must share the default cache store: `tenancy-database` or `tenancy-redis`, not `tenancy-memory`. `queue:retry` takes a retried job's lock centrally: see [Retrying a unique job](#retrying-a-unique-job). So does a unique job after a chain's first link: see [Unique jobs in chains](#unique-jobs-in-chains).
 
 ## Debounced jobs {#debounced-jobs}
 
@@ -184,6 +184,20 @@ Until 0.4.0-beta.1 the package kept that record in the process's memory. Unique 
 ### Retrying a unique job {#retrying-a-unique-job}
 
 `queue:retry` pushes the failed job's payload again from a console command, with no tenant scope, so the store takes the lock in the central segment. It can't tell the tenant there: the tenant travels in the job's data, which the store never sees. While the retried job waits, the tenant's own dispatches of it aren't held back, and another tenant's `queue:retry` of the same job and unique ID is refused ("another dispatch … holds its unique lock", and the job stays failed) until it finishes. The lock is released when the retried job finishes, as any central lock is. `known_limit_queue_retry_takes_a_tenants_unique_lock_centrally` in `tests/unique_jobs.rs` shows it.
+
+### Unique jobs in chains {#unique-jobs-in-chains}
+
+A chain's first job is dispatched inside your tenant scope, so its unique lock is the tenant's. The worker pushes each later job after the job before it finished, outside `TenantAware`, so a unique job later in a chain takes its lock in the central segment. Two tenants' chains that reach the same unique job with the same unique ID while the other's waits share that one lock: the second tenant's job, and the rest of its chain, is dropped without an error, as the framework drops any duplicate unique dispatch. The lock is released when the job finishes, as any central lock is.
+
+Put the tenant's key in the unique ID of a unique job you chain after the first link, so each tenant's lock has its own name:
+
+```rust
+fn unique_id(&self) -> String {
+    format!("{}:{}", self.tenant_key, self.report_id)  // `tenant_key` set at dispatch from `tenancy::require_key()`
+}
+```
+
+`known_limit_a_unique_job_later_in_a_chain_takes_its_lock_centrally` in `tests/unique_jobs.rs` shows the limit and the workaround.
 
 ### Debouncing {#debouncing}
 

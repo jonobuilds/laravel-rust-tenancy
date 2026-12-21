@@ -566,3 +566,290 @@ async fn known_limit_queue_retry_takes_a_tenants_unique_lock_centrally(app: Appl
     })
     .await;
 }
+
+/// Fails on its first try for each tenant and label, then succeeds: the worker retries it.
+#[derive(laravel::queue::Queueable)]
+struct ReindexFlaky {
+    tenant: JobTenant,
+    id: i64,
+    label: String,
+}
+
+/// The `{tenant}:{label}` runs of [`ReindexFlaky`] that have failed once.
+static FAILED_ONCE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+#[job(name = "unique_tests.reindex_flaky", unique, tries = 2)]
+impl ReindexFlaky {
+    fn unique_id(&self) -> i64 {
+        self.id
+    }
+
+    fn middleware(&self) -> TenantAware<Finder> {
+        TenantAware::new(&self.tenant, teams())
+    }
+
+    async fn handle(self) -> laravel::Result<()> {
+        let run = format!("{}:{}", tenancy::require_key()?, self.label);
+        {
+            let mut failed = FAILED_ONCE.lock().unwrap();
+            if !failed.contains(&run) {
+                failed.push(run);
+                return Err(laravel::Error::msg("the index is busy"));
+            }
+        }
+        record(self.label).await
+    }
+}
+
+/// Not unique: a chain's tail in the concurrent test.
+#[derive(laravel::queue::Queueable)]
+struct Publish {
+    tenant: JobTenant,
+    label: String,
+}
+
+#[job(name = "unique_tests.publish")]
+impl Publish {
+    fn middleware(&self) -> TenantAware<Finder> {
+        TenantAware::new(&self.tenant, teams())
+    }
+
+    async fn handle(self) -> laravel::Result<()> {
+        record(self.label).await
+    }
+}
+
+/// `unique`, with the tenant's key in the unique ID: the workaround for a unique job after the
+/// first link of a chain.
+#[derive(laravel::queue::Queueable)]
+struct ReindexPerTenant {
+    tenant: JobTenant,
+    tenant_key: String,
+    id: i64,
+    label: String,
+}
+
+#[job(name = "unique_tests.reindex_per_tenant", unique)]
+impl ReindexPerTenant {
+    fn unique_id(&self) -> String {
+        format!("{}:{}", self.tenant_key, self.id)
+    }
+
+    fn middleware(&self) -> TenantAware<Finder> {
+        TenantAware::new(&self.tenant, teams())
+    }
+
+    async fn handle(self) -> laravel::Result<()> {
+        record(self.label).await
+    }
+}
+
+fn concurrent_app() -> Application {
+    build("concurrent", Store::Database)
+}
+
+/// `LockOwnerInAnotherTenant` comes only from one `Lock` (or one owner token) taken in two
+/// tenants. Ordinary dispatches never do that: each push of a unique job, including each link
+/// of a chain, takes a new lock with a new random owner, and the worker only releases. Two
+/// tenants dispatching the same jobs with the same unique IDs at the same moment, over several
+/// rounds, with `unique`, `unique_for`, a chain whose first job is unique and a job the worker
+/// retries, never see it, and each tenant gets exactly one of each job queued. (A unique job
+/// later in a chain is a known limit: see the next test.)
+#[laravel::test(app = concurrent_app)]
+async fn concurrent_dispatches_from_two_tenants_never_meet_another_tenants_lock_owner(
+    app: Application,
+) {
+    let Some(url) = database_url(
+        "concurrent_dispatches_from_two_tenants_never_meet_another_tenants_lock_owner",
+    ) else {
+        return;
+    };
+    with_database(&url, &central("concurrent"), async {
+        prepare(&app).await;
+        let worker = build("concurrent", Store::Database);
+        let keys = vec![process_key("uq_conc_a"), process_key("uq_conc_b")];
+        with_keys(&url, keys.clone(), |_| async {
+            for round in 0..3 {
+                // Four dispatches of each job per tenant, all in flight at once, interleaved.
+                let teams: Vec<Team> = keys.iter().map(|key| Team(key.clone())).collect();
+                let mut dispatches = Vec::new();
+                for copy in 0..4 {
+                    for team in &teams {
+                        let label = format!("r{round}c{copy}");
+                        dispatches.push(Box::pin(tenancy::run(team, async move {
+                            Reindex {
+                                tenant: tenant_job(),
+                                id: 7,
+                                label: format!("{label} unique"),
+                            }
+                            .dispatch()
+                            .await?;
+                            ReindexFor {
+                                tenant: tenant_job(),
+                                id: 7,
+                                label: format!("{label} unique_for"),
+                            }
+                            .dispatch()
+                            .await?;
+                            ReindexFlaky {
+                                tenant: tenant_job(),
+                                id: 7,
+                                label: format!("{label} retried"),
+                            }
+                            .dispatch()
+                            .await?;
+                            if copy == 0 {
+                                laravel::queue::chain((
+                                    ReindexFor {
+                                        tenant: tenant_job(),
+                                        id: 8,
+                                        label: format!("{label} chain head"),
+                                    },
+                                    Publish {
+                                        tenant: tenant_job(),
+                                        label: format!("{label} chain tail"),
+                                    },
+                                ))
+                                .await?;
+                            }
+                            Ok::<_, laravel::Error>(())
+                        })));
+                    }
+                }
+                for result in futures_util::future::join_all(dispatches).await {
+                    // `tenancy::run`'s error, then the dispatch's: neither may be
+                    // `LockOwnerInAnotherTenant`.
+                    result
+                        .and_then(|dispatched| dispatched)
+                        .unwrap_or_else(|error| panic!("round {round}: {error}"));
+                }
+                assert_eq!(
+                    queued().await,
+                    8,
+                    "round {round}: each tenant should have one of each job queued"
+                );
+
+                work(&worker).await;
+                for key in &keys {
+                    let mut ran: Vec<String> = ran_for(key)
+                        .into_iter()
+                        .filter(|run| run.contains(&format!(":r{round}c")))
+                        .map(|run| {
+                            run.split_once(' ')
+                                .map(|(_, kind)| kind.to_owned())
+                                .unwrap()
+                        })
+                        .collect();
+                    ran.sort();
+                    assert_eq!(
+                        ran,
+                        [
+                            "chain head",
+                            "chain tail",
+                            "retried",
+                            "unique",
+                            "unique_for"
+                        ],
+                        "round {round}, tenant {key}"
+                    );
+                }
+                assert_eq!(queued().await, 0);
+                assert_eq!(unique_locks().await, Vec::<String>::new(), "round {round}");
+                assert_eq!(lock_records().await, Vec::<String>::new(), "round {round}");
+            }
+        })
+        .await;
+    })
+    .await;
+}
+
+fn chain_tail_app() -> Application {
+    build("chain_tail", Store::Database)
+}
+
+/// Known limit: the worker pushes a chain's next job after the job before it finished, outside
+/// `TenantAware`, so a unique job after a chain's first link takes its lock in the central
+/// segment. Two tenants' chains that reach the same unique job with the same unique ID while the
+/// other's waits share that one lock, and the second tenant's job, with the rest of its chain,
+/// is dropped without an error, as the framework drops any duplicate unique dispatch. Putting the
+/// tenant's key in the unique ID keeps them apart.
+#[laravel::test(app = chain_tail_app)]
+async fn known_limit_a_unique_job_later_in_a_chain_takes_its_lock_centrally(app: Application) {
+    let Some(url) =
+        database_url("known_limit_a_unique_job_later_in_a_chain_takes_its_lock_centrally")
+    else {
+        return;
+    };
+    with_database(&url, &central("chain_tail"), async {
+        prepare(&app).await;
+        let worker = build("chain_tail", Store::Database);
+        let keys = vec![process_key("uq_chain_a"), process_key("uq_chain_b")];
+        with_keys(&url, keys.clone(), |_| async {
+            let (a, b) = (&keys[0], &keys[1]);
+            let chain = |label: &'static str| async move {
+                laravel::queue::chain((
+                    Publish {
+                        tenant: tenant_job(),
+                        label: format!("{label} head"),
+                    },
+                    Reindex {
+                        tenant: tenant_job(),
+                        id: 9,
+                        label: format!("{label} tail"),
+                    },
+                ))
+                .await
+                .unwrap();
+            };
+            as_tenant(a, chain("a")).await;
+            as_tenant(b, chain("b")).await;
+
+            // One `queue:work` runs both heads, then pushes both tails: a's tail takes the
+            // central lock, and b's is refused by it.
+            work(&worker).await;
+            assert_eq!(ran_for(a), [format!("{a}:a head"), format!("{a}:a tail")]);
+            assert_eq!(
+                ran_for(b),
+                [format!("{b}:b head")],
+                "b's unique chain tail ran: the known limit is gone, so update the docs"
+            );
+            assert_eq!(unique_locks().await, Vec::<String>::new());
+
+            // With the tenant's key in the unique ID, both tails run.
+            let chain = |label: &'static str| async move {
+                let key = tenancy::require_key().unwrap().clone();
+                laravel::queue::chain((
+                    Publish {
+                        tenant: tenant_job(),
+                        label: format!("{label} head 2"),
+                    },
+                    ReindexPerTenant {
+                        tenant: tenant_job(),
+                        tenant_key: key,
+                        id: 9,
+                        label: format!("{label} tail 2"),
+                    },
+                ))
+                .await
+                .unwrap();
+            };
+            as_tenant(a, chain("a")).await;
+            as_tenant(b, chain("b")).await;
+            work(&worker).await;
+            assert!(
+                ran_for(a).contains(&format!("{a}:a tail 2")),
+                "{:?}",
+                ran_for(a)
+            );
+            assert!(
+                ran_for(b).contains(&format!("{b}:b tail 2")),
+                "{:?}",
+                ran_for(b)
+            );
+            assert_eq!(unique_locks().await, Vec::<String>::new());
+            assert_eq!(lock_records().await, Vec::<String>::new());
+        })
+        .await;
+    })
+    .await;
+}
