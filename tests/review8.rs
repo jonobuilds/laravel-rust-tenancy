@@ -735,6 +735,53 @@ async fn r8_2_a_deprovision_that_fails_after_clearing_is_finished_by_running_it_
     .await;
 }
 
+/// R8-2 under load, made certain. Tenant SQLite databases are in WAL mode, and the last
+/// connection to close checkpoints the write-ahead log into the file. While another connection
+/// keeps the database open, the `dropping` marker the deprovision writes is only in the `-wal`
+/// sidecar. A drop that's refused must remove nothing, or the marker goes with the log and
+/// running the deprovision again finds no marker and refuses. (The full suite once failed
+/// `r8_2_a_deprovision_that_fails_after_clearing_is_finished_by_running_it_again` that way,
+/// when a pool's close lagged.)
+#[laravel::test(app = plain_app)]
+async fn r8_2_a_refused_drop_keeps_the_write_ahead_log_of_an_open_database(app: Application) {
+    let test = "r8_2_wal";
+    if driver() != TestDriver::Sqlite {
+        return skipped(test, "the drop is made to fail on SQLite only");
+    }
+    let Some(url) = support::database_url(test) else {
+        return;
+    };
+    let key = process_key("r82w");
+    let keys = [key.clone()];
+    with_central(&url, None, "plain", &app, &keys, || async {
+        tenants().await.provision(&place(&key, None)).await.unwrap();
+        // Another connection keeps the database open, so the log isn't checkpointed.
+        let held = support::direct_connection(&url, &tenant_database(&key));
+        let status = text(&held, "SELECT status FROM tenant_provisioning WHERE id = 1").await;
+        let blocker =
+            support::sqlite_dir().join(format!("{}.sqlite-journal", tenant_database(&key)));
+        *ON_CLEAR.lock().unwrap_or_else(PoisonError::into_inner) = Some(blocker.clone());
+        let first = tenants().await.deprovision(&placed(&key)).await;
+        let _ = std::fs::remove_dir_all(&blocker);
+        let again = tenants().await.deprovision(&placed(&key)).await;
+        held.close().await;
+        let gone = !exists_on(&url, &tenant_database(&key)).await;
+        if !gone {
+            let _ = run(
+                &app,
+                &format!("tenants:drop-database --tenant={key} --force"),
+            )
+            .await;
+        }
+
+        assert_eq!(status.as_deref(), Ok("ready"), "{status:?}");
+        assert!(first.is_err(), "the drop was meant to fail: {first:?}");
+        let again = again.expect("running the deprovision again finishes it");
+        assert!(again.dropped && gone, "{again:?}");
+    })
+    .await;
+}
+
 /// R8-1 (MySQL). A tenant provisioned before `mysql_tenant_users` was on, then given its own
 /// account by `tenants:db-users`, keeps the views, routines and triggers its migrations made
 /// with `DEFINER` the admin account. The tenant's account holds `ALL` on its database, so it can
