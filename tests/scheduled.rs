@@ -185,8 +185,39 @@ fn server_app() -> Application {
     scheduled_app(&url_or_unreachable(), server_keys(), true)
 }
 
-#[laravel::test(app = server_app)]
-async fn scheduled_tenant_work_reaches_each_tenants_database(app: Application) {
+/// The stack the next test's body runs on. Measured with lldb on Laravel Rust 0.4.0: a debug
+/// build needs a little over 2 MiB, almost all of it the framework's `schedule:run` futures, so 8
+/// MiB leaves ample headroom.
+const SCHEDULED_STACK: usize = 8 * 1024 * 1024;
+
+// Runs on a thread of its own with a larger stack, rather than `#[laravel::test]`'s 2 MiB test
+// thread, because framework 0.4's `schedule:run` overflows that in a debug build. See "Debug
+// builds of `schedule:run` need more than a 2 MiB stack" in docs/project/known-limits.md
+// (https://jonobuilds.github.io/laravel-rust-tenancy/project/known-limits). Only this test gets
+// the larger stack, so any other stack regression still fails the suite. Remove the thread, and
+// go back to `#[laravel::test(app = server_app)]`, once the framework's `schedule:run` futures
+// shrink and the test passes on a 2 MiB thread.
+#[test]
+fn scheduled_tenant_work_reaches_each_tenants_database() {
+    std::thread::Builder::new()
+        .name("scheduled_tenant_work_reaches_each_tenants_database".to_owned())
+        .stack_size(SCHEDULED_STACK)
+        .spawn(|| {
+            let app = server_app();
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("the test runtime couldn't be created")
+                .block_on(app.clone().scope(async || {
+                    scheduled_tenant_work_reaches_each_tenants_database_body(app).await;
+                }));
+        })
+        .expect("the test thread couldn't be started")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+async fn scheduled_tenant_work_reaches_each_tenants_database_body(app: Application) {
     let Some(url) = database_url("scheduled_tenant_work_reaches_each_tenants_database") else {
         return;
     };

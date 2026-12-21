@@ -60,7 +60,7 @@ struct TokenGuard;
 impl RequestGuard for TokenGuard {
     type User = User;
 
-    async fn user(&self, request: &Request) -> laravel::Result<Option<User>> {
+    async fn user(&self, request: &mut Request) -> laravel::Result<Option<User>> {
         let Some(token) = request
             .header("authorization")
             .and_then(|value| value.strip_prefix("Bearer "))

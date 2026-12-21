@@ -881,7 +881,7 @@ fn next_steps(plan: &Plan, project: &Project) -> String {
     if let Some(starter) = &project.starter {
         let _ = writeln!(
             out,
-            "\nThis looks like one of Laravel's starter kits{}, on laravel-rust 0.3.",
+            "\nThis looks like one of Laravel's starter kits{}, on laravel-rust 0.4.",
             if starter.package.is_empty() {
                 String::new()
             } else {

@@ -153,9 +153,9 @@ async fn channel_names_come_from_the_current_tenant(_app: Application) {
 async fn events_go_to_the_dispatching_tenants_channels(_app: Application) {
     let broadcasts = framework::fake();
     for key in ["acme", "globex"] {
-        tenancy::run(&Team(key.into()), async {
+        Box::pin(tenancy::run(&Team(key.into()), async {
             OrderShipped { order_id: 7 }.dispatch().await
-        })
+        }))
         .await
         .unwrap()
         .unwrap();
