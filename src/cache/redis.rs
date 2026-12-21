@@ -13,11 +13,15 @@ use laravel::cache::Store;
 use laravel::redis::client::{self, ExistenceCheck, Script, SetExpiry, SetOptions};
 use laravel::redis::{Commands, Connection, RedisManager};
 
-/// `lifetime` in whole milliseconds, at least 1, as Redis expiries need.
+/// `lifetime` in whole milliseconds, at least 1, as Redis expiries need, and at most
+/// `i64::MAX / 2`, as the framework's own Redis store caps it: Redis refuses an expiry that
+/// overflows a signed 64-bit time once added to now. `#[job(unique)]` takes its lock for
+/// `Duration::MAX`, which Redis refused before the cap.
 fn milliseconds(lifetime: Duration) -> u64 {
+    const LONGEST: u64 = i64::MAX.unsigned_abs() / 2;
     u64::try_from(lifetime.as_millis())
         .unwrap_or(u64::MAX)
-        .max(1)
+        .clamp(1, LONGEST)
 }
 
 use crate::TenancyError;
@@ -348,7 +352,14 @@ impl Store for RedisStore {
 
 #[cfg(test)]
 mod tests {
-    use super::glob_escape;
+    use super::{Duration, glob_escape, milliseconds};
+
+    #[test]
+    fn caps_lifetimes_redis_would_refuse() {
+        assert_eq!(milliseconds(Duration::ZERO), 1);
+        assert_eq!(milliseconds(Duration::from_secs(2)), 2000);
+        assert_eq!(milliseconds(Duration::MAX), i64::MAX.unsigned_abs() / 2);
+    }
 
     #[test]
     fn escapes_glob_metacharacters() {
