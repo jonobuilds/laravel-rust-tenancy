@@ -16,6 +16,7 @@ const REVIEWED: &[&str] = &[
     "type User",
     "fn find",
     "fn find_for_login",
+    "fn find_by_email",
     "fn update_password",
     "fn update_remember_token",
     "fn mark_email_as_verified",
