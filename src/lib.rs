@@ -66,6 +66,7 @@ pub mod jobs;
 mod key;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
 pub mod lifecycle;
+mod login;
 pub mod maintenance;
 pub mod middleware;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]

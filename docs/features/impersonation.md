@@ -148,9 +148,88 @@ async fn stop(session: Session) -> laravel::Result<&'static str> {
 On success, `consume` signs the user in with `Auth::<U>::login`, which gives the session a new ID; no remember-me cookie is set. The session records an `Impersonated` value (tenant, user ID, who started it, when) under `impersonation::SESSION_KEY`, which `impersonation::current` returns.
 
 - `impersonation::is_impersonating(&session)` says whether the session is impersonated. Check it before sensitive actions you want to keep from an impersonator, such as changing the user's password or email.
-- `impersonation::end(&session)` invalidates the session, signing the user out, and dispatches `ImpersonationEnded`. It doesn't call `Auth::logout`, which would rotate the user's remember token and sign them out of their own devices.
+- `impersonation::end(&session)` invalidates the session, signing the user out, and dispatches `ImpersonationEnded`.
+
+::: warning
+Don't end an impersonation with `Auth::logout`, such as by leaving your usual "Log out" button on the page. It gives the user a new remember token, which signs them out of their own devices, and it doesn't dispatch `ImpersonationEnded`. In a logout route that impersonated sessions can reach, check first:
+
+```rust no_run
+# use laravel::auth::{Auth, Authenticatable};
+# use laravel::http::Redirect;
+# use laravel::session::Session;
+# use laravel_rust_tenancy::impersonation;
+async fn log_out<U: Authenticatable>(auth: Auth<U>, session: Session) -> laravel::Result<Redirect> {
+    if impersonation::is_impersonating(&session) {
+        impersonation::end(&session).await?;
+    } else {
+        auth.logout().await?;
+    }
+    Ok(Redirect::to("/"))
+}
+```
+:::
 
 The session stays bound to its tenant by `BindSessionToTenant`, and in single-database mode `EnsureUserBelongsToTenant` keeps checking the user, as for any login.
+
+## Sign-in emails and last-login times {#login-events}
+
+An impersonation signs the user in through Laravel, so Laravel dispatches its `LoggedIn` and `UserAuthenticated` events, exactly as when users sign in themselves. A listener that emails "New sign-in to your account", or records when the user was last here, would run for your support staff too. The events carry only the user, so ask `login_origin` how they signed in:
+
+```rust no_run
+use laravel::Application;
+use laravel::auth::events::{LoggedIn, UserAuthenticated};
+use laravel::event::Event;
+use laravel_rust_tenancy::auth::{LoginOrigin, login_origin};
+# use laravel::auth::Authenticatable;
+# use laravel::hash::PasswordHash;
+# #[derive(Clone)] pub struct User { id: i64, email: String }
+# impl Authenticatable for User {
+#     type Id = i64;
+#     fn auth_id(&self) -> i64 { self.id }
+#     fn auth_password(&self) -> Option<&PasswordHash> { None }
+#     fn remember_token(&self) -> Option<&str> { None }
+# }
+# async fn send_sign_in_email(email: &str) -> laravel::Result<()> { Ok(()) }
+# async fn record_last_login(user: i64) -> laravel::Result<()> { Ok(()) }
+# async fn record_last_seen(user: i64) -> laravel::Result<()> { Ok(()) }
+
+let app = Application::configure()
+    .with_events(|events, _config| {
+        events.listen(async |event: Event<LoggedIn<User>>| {
+            match login_origin() {
+                // The user, with a password or a remember-me cookie.
+                LoginOrigin::Direct => {
+                    record_last_login(event.user.id).await?;
+                    send_sign_in_email(&event.user.email).await
+                }
+                // The user again, coming from the central domain, where they signed in.
+                LoginOrigin::Handoff => record_last_login(event.user.id).await,
+                // Somebody else.
+                _ => Ok(()),
+            }
+        });
+
+        // On every request that loads the user.
+        events.listen(async |event: Event<UserAuthenticated<User>>| {
+            if !login_origin().is_impersonation() {
+                record_last_seen(event.user.id).await?;
+            }
+            laravel::Result::<()>::Ok(())
+        });
+    })
+    .create();
+```
+
+| `login_origin()` | When |
+| --- | --- |
+| `Direct` | The user signed in themselves, or nobody is signed in. |
+| `Impersonation(by)` | The session is impersonated: during the sign-in, and on every request until `impersonation::end`. `by` is the `Impersonated` value. |
+| `Handoff` | A [login handoff](./login-handoff) signed the user in during this request. Their later requests are `Direct`. |
+| `Unknown` | The code isn't in a request, or the tenant's request has no session. |
+
+Call it in the listener itself, not in a job the listener dispatches: a job runs outside the request, so it gets `Unknown`. Pass the job what it needs to know.
+
+The session decides, not the credentials. If someone signs in with a password in a session that's still impersonated, that sign-in counts as part of the impersonation. End the impersonation before you show a login form.
 
 ## Keeping an audit trail {#events}
 
