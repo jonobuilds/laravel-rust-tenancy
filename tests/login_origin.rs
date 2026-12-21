@@ -15,21 +15,24 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 
 use laravel::Application;
 use laravel::auth::events::{LoggedIn, UserAuthenticated};
-use laravel::auth::{Auth, Authenticatable, RememberToken};
+use laravel::auth::{Auth, Authenticatable, RememberToken, UserProvider};
 use laravel::config::Env;
+use laravel::cookie::EncryptCookies;
 use laravel::event::Event;
 use laravel::hash::PasswordHash;
-use laravel::http::{Redirect, Request};
+use laravel::http::{Middleware, Next, Redirect, Request, Response};
 use laravel::model::{self, model};
 use laravel::routing::{Params, Router};
-use laravel::session::Session;
+use laravel::session::{Session, StartSession};
 use laravel::testing::{MakesConsoleRequests as _, MakesHttpRequests as _, TestResponse};
 use laravel_rust_tenancy::auth::{
     EnsureUserBelongsToTenant, LoginOrigin, TenantUser, TenantUsers, login_origin,
 };
 use laravel_rust_tenancy::handoff::{self, Handoff};
 use laravel_rust_tenancy::impersonation::{self, Impersonation};
-use laravel_rust_tenancy::middleware::{BindSessionToTenant, EnsureCentral, InitializeTenancy};
+use laravel_rust_tenancy::middleware::{
+    BindSessionToTenant, EnsureCentral, InitializeTenancy, InitializeTenancyFromOrigin,
+};
 use laravel_rust_tenancy::models::TenantModel as _;
 use laravel_rust_tenancy::resolvers::{SubdomainResolver, find_with};
 use laravel_rust_tenancy::{Mode, TenantKey, Tenants, belongs_to_tenant, tenancy};
@@ -189,9 +192,40 @@ async fn origin() -> String {
     describe(login_origin())
 }
 
+/// Loads the signed-in user, as a rate limiter or an activity log does.
+#[derive(Clone)]
+struct LoadsUser;
+
+impl Middleware for LoadsUser {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        request.user::<User>().await?;
+        Ok(next.run(request).await)
+    }
+}
+
 fn routes(route: &mut Router) {
     let teams = || find_with(|key: TenantKey| async move { Ok(Some(Team(key.into()))) });
     route.get("/undecided", origin);
+    route.get("/undecided/me", me);
+    // The user is loaded before the tenant is known.
+    route
+        .middleware(LoadsUser)
+        .middleware(InitializeTenancy::new(SubdomainResolver::new(), teams()))
+        .group(|route| {
+            route.get("/early/me", me);
+        });
+    // Each middleware that tells the package about the session, alone. `api_routes` has the last.
+    route.middleware(EnsureCentral).group(|route| {
+        route.get("/only-central", origin);
+    });
+    route
+        .middleware(InitializeTenancyFromOrigin::new(
+            SubdomainResolver::new(),
+            teams(),
+        ))
+        .group(|route| {
+            route.get("/only-from-origin", origin);
+        });
     route
         .middleware(EnsureCentral)
         .middleware(BindSessionToTenant)
@@ -220,13 +254,20 @@ fn routes(route: &mut Router) {
         });
 }
 
-/// Routes with no session.
+/// Routes with no session when the tenant is decided.
 fn api_routes(route: &mut Router) {
     let teams = find_with(|key: TenantKey| async move { Ok(Some(Team(key.into()))) });
     route
         .middleware(InitializeTenancy::new(SubdomainResolver::new(), teams))
         .group(|route| {
             route.get("/sessionless", origin);
+            route
+                .middleware(EncryptCookies::default())
+                .middleware(StartSession)
+                .middleware(BindSessionToTenant)
+                .group(|route| {
+                    route.get("/only-bound", origin);
+                });
         });
 }
 
@@ -235,6 +276,10 @@ fn central(label: &str) -> String {
 }
 
 fn app(mode: Mode, label: &'static str) -> Application {
+    app_with::<TenantUsers<model::Users<User>>>(mode, label)
+}
+
+fn app_with<P: UserProvider>(mode: Mode, label: &'static str) -> Application {
     let url = url_or_unreachable();
     database_builder_on(
         &url,
@@ -251,7 +296,7 @@ fn app(mode: Mode, label: &'static str) -> Application {
     ]))
     .with_migrations(impersonation::migrations())
     .with_auth(|auth, _config| {
-        auth.session::<TenantUsers<model::Users<User>>>();
+        auth.session::<P>();
     })
     .with_events(|events, _config| {
         events.listen(async |event: Event<LoggedIn<User>>| saw(&event.user, "logged in"));
@@ -457,10 +502,19 @@ async fn a_failed_login_leaves_no_trace(app: &Application, team: &Team, email: &
 async fn without_a_login(app: &Application, team: &Team) {
     let on = |host: &str, path: &str| app.get(format!("http://{host}{path}"));
     on("saas.test", "/central").await.assert_see("direct");
-    on("saas.test", "/undecided").await.assert_see("direct");
+    // No middleware of the package's has seen the session, which could be an impersonated one.
+    on("saas.test", "/undecided").await.assert_see("unknown");
+    on("saas.test", "/only-central").await.assert_see("direct");
+    on("saas.test", "/only-from-origin")
+        .header("origin", format!("http://{}.saas.test", team.0))
+        .await
+        .assert_see("direct");
     on(&format!("{}.saas.test", team.0), "/sessionless")
         .await
         .assert_see("unknown");
+    on(&format!("{}.saas.test", team.0), "/only-bound")
+        .await
+        .assert_see("direct");
     // Not in a request.
     assert_eq!(login_origin(), LoginOrigin::Unknown);
     assert!(!login_origin().is_direct());
@@ -518,6 +572,40 @@ async fn listeners_can_tell_in_single_database_mode(app: Application) {
         .await;
         Box::pin(a_failed_login_leaves_no_trace(&app, &team, "a@single.test")).await;
         without_a_login(&app, &team).await;
+    })
+    .await;
+}
+
+fn unscoped_app() -> Application {
+    app_with::<model::Users<User>>(Mode::SingleDatabase, "unscoped")
+}
+
+/// The framework's own user provider finds a user with no tenant in scope, so the event can come
+/// before the package has seen the session.
+#[laravel::test(app = unscoped_app)]
+async fn an_impersonation_the_package_has_not_seen_is_never_direct(app: Application) {
+    let Some(url) = database_url("an_impersonation_the_package_has_not_seen_is_never_direct")
+    else {
+        return;
+    };
+    with_database(&url, &central("unscoped"), async {
+        app.command("migrate").await.assert_successful();
+        execute(USERS).await;
+        let email = "a@unscoped.test";
+        insert_user(1, "acme", email).await;
+        let team = Team("acme".into());
+        let mut operator = Browser::new(&app, &team);
+        let token = Box::pin(impersonation_of::<User>(&team, "support:7")).await;
+        operator.visit(&format!("/impersonate/{token}"), 302).await;
+        seen(email);
+        for path in ["/undecided/me", "/early/me"] {
+            let page = operator.visit(path, 200).await;
+            assert!(
+                page.starts_with(&format!("{email}, marked: true")),
+                "{page}"
+            );
+            assert_eq!(seen(email), ["authenticated: unknown"], "{path}");
+        }
     })
     .await;
 }

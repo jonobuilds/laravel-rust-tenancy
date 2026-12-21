@@ -14,7 +14,6 @@ use laravel::session::Session;
 use laravel_workflow::context::Internals as _;
 
 use crate::impersonation::{Impersonated, SESSION_KEY};
-use crate::tenancy;
 
 /// How the request's user came to be signed in: see [`login_origin`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,7 +28,11 @@ pub enum LoginOrigin {
     /// domain and continue here. Their later requests are [`Direct`](Self::Direct).
     Handoff,
     /// The package can't tell: the code isn't running in a request (it's in a job or a command),
-    /// or the tenant's request has no session.
+    /// the request has no session, or none of the package's middleware has run yet. It learns of
+    /// the session from [`InitializeTenancy`](crate::middleware::InitializeTenancy),
+    /// [`InitializeTenancyFromOrigin`](crate::middleware::InitializeTenancyFromOrigin),
+    /// [`EnsureCentral`](crate::middleware::EnsureCentral) and
+    /// [`BindSessionToTenant`](crate::middleware::BindSessionToTenant).
     Unknown,
 }
 
@@ -79,7 +82,9 @@ impl LoginOrigin {
 /// ```
 ///
 /// Call it in the listener itself. A job the listener queues runs outside the request, where the
-/// answer is [`LoginOrigin::Unknown`].
+/// answer is [`LoginOrigin::Unknown`]. So is the answer on a route with none of the package's
+/// middleware: give the central routes that sign users in
+/// [`EnsureCentral`](crate::middleware::EnsureCentral).
 ///
 /// The session says who is impersonated until
 /// [`impersonation::end`](crate::impersonation::end), so a password login in a session that is
@@ -91,12 +96,8 @@ pub fn login_origin() -> LoginOrigin {
     };
     let state = request.state();
     let Some(session) = &state.session else {
-        // Only a tenant's session can be impersonated.
-        return if tenancy::current_key().is_some() {
-            LoginOrigin::Unknown
-        } else {
-            LoginOrigin::Direct
-        };
+        // It could be an impersonated one.
+        return LoginOrigin::Unknown;
     };
     if session.exists(SESSION_KEY) {
         return session

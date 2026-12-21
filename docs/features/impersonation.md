@@ -211,7 +211,7 @@ let app = Application::configure()
 
         // On every request that loads the user.
         events.listen(async |event: Event<UserAuthenticated<User>>| {
-            if !login_origin().is_impersonation() {
+            if matches!(login_origin(), LoginOrigin::Direct | LoginOrigin::Handoff) {
                 record_last_seen(event.user.id).await?;
             }
             laravel::Result::<()>::Ok(())
@@ -225,9 +225,13 @@ let app = Application::configure()
 | `Direct` | The user signed in themselves, or nobody is signed in. |
 | `Impersonation(by)` | The session is impersonated: during the sign-in, and on every request until `impersonation::end`. `by` is the `Impersonated` value. |
 | `Handoff` | A [login handoff](./login-handoff) signed the user in during this request. Their later requests are `Direct`. |
-| `Unknown` | The code isn't in a request, or the tenant's request has no session. |
+| `Unknown` | The code isn't in a request, the request has no session, or none of the package's middleware has run yet. |
 
-Call it in the listener itself, not in a job the listener dispatches: a job runs outside the request, so it gets `Unknown`. Pass the job what it needs to know.
+Treat `Unknown` as an impersonation, as this example does: it can be one.
+
+- **In a job**, it's always `Unknown`, since a job runs outside the request. Call `login_origin` in the listener, and pass the job what it needs to know.
+- **On a central route**, add `EnsureCentral` where users sign in. Without it, their own logins are `Unknown`, and they get no email.
+- **In a middleware before `InitializeTenancy`**, loading the user dispatches `UserAuthenticated` too early to tell. Put such a middleware after it.
 
 The session decides, not the credentials. If someone signs in with a password in a session that's still impersonated, that sign-in counts as part of the impersonation. End the impersonation before you show a login form.
 
