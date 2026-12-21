@@ -93,7 +93,61 @@ Central code isn't restricted. In single-database mode, also use `TenantUsers` f
 async fn show(TenantBound(project): TenantBound<Project>) -> String { project.name }
 ```
 
-Laravel's binding (a handler argument of type `Project`, or `Bound<Project>`) finds the row by key alone, so **in single-database mode it returns another tenant's row**. Take `TenantBound<Project>` instead. It responds 404 unless the row belongs to the current tenant.
+Laravel's binding (a handler argument of type `Project`, or `Bound<Project>`) finds the first row with the key, so **in single-database mode it returns another tenant's row**. Take `TenantBound<Project>` instead. It looks only among the current tenant's rows, and responds 404 when none has the key.
+
+The rest works as in Laravel. `/projects/{project:slug}` finds the project by its slug, which another tenant may use too. `/projects/{project:slug}/tasks/{task:slug}` finds the task among that project's tasks, and looks the project up inside the tenant as well:
+
+```rust
+async fn show(
+    TenantBound(project): TenantBound<Project>,
+    TenantBound(task): TenantBound<Task>,
+) -> String {
+    format!("{}: {}", project.name, task.title)
+}
+```
+
+Take **every** tenant model in the route as a `TenantBound`. A plain `Project` argument beside a `TenantBound<Task>` is still any tenant's.
+
+### Rules and policies {#rules-and-policies}
+
+A form's rules and its authorisation often need the route's model too. Load it from the request with `TenantBound::load`, which finds the row a `TenantBound` argument does:
+
+```rust
+impl ValidatesRequest for UpdateProject {
+    async fn authorize(request: &Request) -> laravel::Result<bool> {
+        let project = TenantBound::<Project>::load(request).await?;
+        request.authorize(ProjectPolicy::update, &project).await?;
+        Ok(true)
+    }
+
+    async fn rules(&self, request: &Request, rules: Rules) -> laravel::Result<Rules> {
+        let project = TenantBound::<Project>::load(request).await?;
+        let slug = Rule::unique(Project::slug).filter(Project::tenant_id.eq(project.tenant_id.clone()));
+        Ok(rules.field("slug", (Rule::required(), slug.ignore(project.id))))
+    }
+}
+```
+
+`TenantBound::<Project>::load_as(request, "source")` reads another parameter than the model's own.
+
+::: danger Don't authorise a tenant's model with `authorize(ProjectPolicy::update, route)`.
+`#[validate(authorize(…, route))]`, `request.bound()` and `request.model("project")` load the first row with the key, whichever tenant owns it, even when the handler takes a `TenantBound<Project>`. If Acme and Globex both have a project `website`, the policy can be asked about Globex's and its answer applied to Acme's. Load the project with `TenantBound::load`, as above.
+:::
+
+Check the tenant in the policy as well, so that a project loaded any other way is refused:
+
+```rust
+#[policy]
+impl ProjectPolicy {
+    pub fn update(user: &User, project: &Project) -> bool {
+        project.ensure_current_tenant().is_ok() && project.owner_id == user.id
+    }
+}
+```
+
+This is a second check, not a replacement for `TenantBound::load`: with `authorize(…, route)`, it would refuse Acme's owner whenever Globex's row is found first.
+
+A handler's arguments are read in order, and the form comes last. So with `TenantBound<Project>` before `Valid<UpdateProject>`, a request for another tenant's project gets its 404 before the form's authorisation or rules run. Precognition (live validation) requests read the arguments the same way.
 
 ## Keep users inside their tenant {#keep-users-inside-their-tenant}
 
@@ -146,7 +200,7 @@ CREATE UNIQUE INDEX projects_tenant_slug ON projects (tenant_id, slug);
 
 Laravel's `unique` rule checks the whole table. Scope it to the current tenant with `filter`, as above, and back it with a composite unique index.
 
-- When updating, add `.ignore(project.id)`, or `.ignore_route::<Project>("project")`, as usual.
+- When updating, add `.ignore(project.id)`, with the project [loaded inside the tenant](#rules-and-policies). Don't use `.ignore_route::<Project>("project")` or `ignore = route`: they skip the first row with the key, which can be another tenant's, and then the project's own slug counts as taken. A `filter` that reads `route::<Project>("project")` has the same gap.
 - `exists` rules need the same `filter`, or a request could reference another tenant's row by ID.
 - Precognition (live validation) requests run the same rules inside the tenant's scope, so they need the same filters.
 
