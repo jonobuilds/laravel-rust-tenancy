@@ -47,9 +47,44 @@ belongs_to_tenant!(Project, tenant_id);
 
 ### Reading {#reading}
 
-`Project::for_tenant()?` is a query of the current tenant's rows, and errors with `NoTenant` outside a tenant scope. Everything else reads **every tenant's** rows: `Project::query()`, `find`, `all`, `first_or_create`, relation methods such as `project.tasks()`, and eager loads with `with(..)`.
+`Project::for_tenant()?` is a query of the current tenant's rows, and errors with `NoTenant` outside a tenant scope. Everything else reads **every tenant's** rows: `Project::query()`, `find`, `all`, `first_or_create`, relation methods such as `project.tasks()`, and eager loads. Use `for_tenant()` wherever tenant data is read.
 
-Use `for_tenant()` wherever tenant data is read. For relations, add a tenant condition yourself, or use composite foreign keys `(tenant_id, project_id)` so that a child can't point at another tenant's parent.
+::: danger Don't filter a tenant column with `eq_if_some`.
+`eq_if_some(None)` adds no condition at all. Outside a tenant scope `current_key()` is `None`, so this reads every tenant's projects instead of failing:
+
+```rust
+Project::query().filter(Project::tenant_id.eq_if_some(tenancy::current_key())) // wrong
+Project::for_tenant()?                                                         // right
+```
+:::
+
+### Relations {#relations}
+
+`for_tenant()` filters the rows the query starts from, and not the related rows it loads. If a task of `globex` points at a project of `acme`, `acme` sees it. These all load or count related rows of every tenant:
+
+- `with`, `with_where`, `with_required` and `with_required_where` on a query;
+- `load` and `load_where` on a model or a list of models;
+- relation methods such as `project.tasks()`.
+
+Put the tenant in the condition. `with_where`, `with_required_where` and `load_where` take one:
+
+```rust
+let tenant = tenancy::current_key().ok_or_else(|| TenancyError::NoTenant.into_error())?;
+
+let projects = Project::for_tenant()?
+    .with_where(Project::tasks, Task::tenant_id.eq(tenant))
+    .get()
+    .await?;
+```
+
+**Linking has the same gap.** `attach_missing`, like `attach`, `sync` and `toggle`, writes whichever IDs you give it to the join table, without checking whose they are. Read them through the tenant first:
+
+```rust
+let labels = Label::for_tenant()?.filter(Label::id.is_in(input.label_ids)).get().await?;
+project.labels().attach_missing(labels.keys()).await?;
+```
+
+To have the database refuse a link between tenants, use composite foreign keys, such as `(tenant_id, project_id)`, so that a child can't point at another tenant's parent.
 
 ### Writing {#writing}
 
