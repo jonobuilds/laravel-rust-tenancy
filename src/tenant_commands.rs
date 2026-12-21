@@ -98,13 +98,8 @@ impl TenantCommands {
         self.commands.insert(
             name,
             Registered {
-                definition: C::command,
-                run: |matches, console| {
-                    Box::pin(async move {
-                        let command = C::from_arg_matches(&matches)?;
-                        Command::handle(command, console).await
-                    })
-                },
+                definition: definition::<C>,
+                run: |matches, console| Box::pin(run::<C>(matches, console)),
             },
         );
         self
@@ -114,6 +109,55 @@ impl TenantCommands {
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.commands.keys().map(String::as_str)
     }
+}
+
+/// `C`'s arguments, with `--isolated[=<CODE>]` for an `isolatable` or `isolated` command, as the
+/// framework's own registration adds it.
+fn definition<C: Command>() -> clap::Command {
+    let definition = C::command();
+    if C::ISOLATION.is_none() {
+        return definition;
+    }
+    definition.arg(
+        clap::Arg::new("isolated")
+            .long("isolated")
+            .help("Do not run the command if another instance of the command is already running")
+            .value_name("CODE")
+            .num_args(0..=1)
+            .require_equals(true)
+            .value_parser(clap::value_parser!(u8)),
+    )
+}
+
+/// Runs `C` with `matches`, inside the tenant's scope, holding its isolation lock as the
+/// framework's console does for an `isolated` command, or an `isolatable` one run with
+/// `--isolated`. The lock has the framework's name, and is taken through the default cache store
+/// inside the tenant's scope, so with a `TenantStore` default each tenant has its own: one
+/// tenant's run doesn't skip another's, and a central run of the same command doesn't skip either.
+async fn run<C: Command>(matches: clap::ArgMatches, console: &mut Console) -> laravel::Result<u8> {
+    let command = C::from_arg_matches(&matches)?;
+    let Some(isolation) =
+        C::ISOLATION.filter(|isolation| isolation.by_default || matches.contains_id("isolated"))
+    else {
+        return Command::handle(command, console).await;
+    };
+
+    let name = C::command().get_name().to_owned();
+    let mut key = format!("framework/command:{}:{name}", name.len());
+    if let Some(id) = command.isolatable_id() {
+        key.push(':');
+        key.push_str(&id);
+    }
+    let lock = laravel::cache::lock(&key, command.isolation_lock_expires_at())?;
+    if let Some(code) = lock.get(|| Command::handle(command, &mut *console)).await? {
+        return Ok(code);
+    }
+
+    console.line(format!("The [{name}] command is already running."));
+    Ok(matches
+        .get_one::<u8>("isolated")
+        .copied()
+        .unwrap_or(isolation.exit_code))
 }
 
 /// Run one of the application's registered tenant commands in each selected tenant's scope.
