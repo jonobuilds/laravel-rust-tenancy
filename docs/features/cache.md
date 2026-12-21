@@ -92,21 +92,21 @@ Every key starts with the store's prefix: the application's cache prefix, unless
 
 ## When the application refuses to boot {#when-the-application-refuses-to-boot}
 
-In database-per-tenant mode the default store must keep tenants apart, or the application refuses to boot with `SharedDefaultCacheStore`. These stores pass:
+In either mode the default store must keep tenants apart, or the application refuses to boot with `SharedDefaultCacheStore`. A shared default store would let tenants share login throttling (a successful login on one tenant resets another's count), isolated commands' locks, password-reset entries and rate limits. These stores pass:
 
 - a `tenancy-memory`, `tenancy-database` or `tenancy-redis` store;
 - `discard`;
 - a failover whose stores all pass;
 - a store whose driver you've listed in `tenant_cache_drivers`, for a driver of your own that returns a `TenantStore` (below).
 
-Set `allow_shared_default_cache = true` only if nothing tenant-specific uses the default store. Both settings are in [Configuration](/reference/configuration#tenancyconfig).
+Set `allow_shared_default_cache = true` only if nothing tenant-specific uses the default store. The application then boots and logs a warning, and `tenants:run` warns before an isolated command. Both settings are in [Configuration](/reference/configuration#tenancyconfig).
 
 ## Throttling logins {#throttling-logins}
 
 `auth.attempt(..).throttle(limit)` counts failed logins in the default store, keyed by the login and the IP address. With a `TenantStore` default store each tenant has its own count.
 
-::: danger Without a `TenantStore` default store, login throttling is shared by every tenant.
-The same email on two tenants shares one count: failures on `acme` lock the address out of `globex`, and a successful login on `globex` clears `acme`'s count, so an attacker who has an account on any tenant can reset the throttle on another tenant's account. Single-database mode doesn't check the default store at boot, and `allow_shared_default_cache` turns the check off: make a `TenantStore` the default store before you throttle logins.
+::: danger With `allow_shared_default_cache`, login throttling is shared by every tenant.
+The same email on two tenants shares one count: failures on `acme` lock the address out of `globex`, and a successful login on `globex` clears `acme`'s count, so an attacker who has an account on any tenant can reset the throttle on another tenant's account. Without the opt-out the application refuses to boot with a shared default store, in either mode.
 :::
 
 ## Wrapping a store of your own {#wrapping-a-store-of-your-own}

@@ -195,6 +195,7 @@ async fn download() -> String {
 
 fn signed_app() -> Application {
     Application::configure()
+        .with_config(|config, _env| support::tenant_cache_store(config))
         .replace_env(Env::from_iter([
             ("APP_ENV", "testing"),
             (

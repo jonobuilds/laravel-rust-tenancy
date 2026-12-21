@@ -143,6 +143,7 @@ fn server() -> &'static str {
 fn app() -> Application {
     let endpoint = format!("http://{}", server());
     Application::configure()
+        .with_config(|config, _env| support::tenant_cache_store(config))
         .replace_env(Env::from_iter([("APP_ENV", "testing")]))
         .with_providers(|providers| {
             providers.add(TenancyServiceProvider);

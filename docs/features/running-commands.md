@@ -292,7 +292,7 @@ The key without its connection is the dangerous half-state: the scope says `acme
 - **Tenants run one after another.** The framework's console is one terminal, and it doesn't let a package run a command with its output captured, so there is no concurrent mode. For concurrent work across tenants in your own code, use [`Tenants::run_each_concurrent`](#running-code-for-every-tenant).
 - **Only commands written in Rust and registered with `TenantCommands`.** It can't run an arbitrary command line or another program for a tenant.
 - **No ticks.** A command marked `with_ticks` runs without the application's ticks: they're started once per application, never from inside a tenant's scope.
-- **Skipped tenants.** A tenant whose isolation lock is held is listed in the summary as skipped, not counted as run. With a default cache store that isn't a `TenantStore`, which single-database mode allows, every tenant shares the lock, and `tenants:run` warns before it starts.
+- **Skipped tenants.** A tenant whose isolation lock is held is listed in the summary as skipped, not counted as run. With `allow_shared_default_cache` and a default store that isn't a `TenantStore`, every tenant shares the lock, and `tenants:run` warns before it starts.
 - **All three drivers and both modes.** Tested on PostgreSQL, MySQL and SQLite, in database-per-tenant and single-database mode.
 
 ### Running tenants at once

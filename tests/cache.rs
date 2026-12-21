@@ -13,10 +13,11 @@ use laravel_rust_tenancy::{Mode, TenancyError, tenancy};
 use support::{Team, database_builder, unreachable_url};
 
 fn app() -> Application {
-    // `TenantCache` over the plain `memory` store, so the test can read its raw keys. The
-    // default-cache boot check only applies in database-per-tenant mode.
+    // `TenantCache` over the plain `memory` store, so the test can read its raw keys: the
+    // default store is shared on purpose.
     database_builder(&unreachable_url(), |config| {
         config.mode = Mode::SingleDatabase;
+        config.allow_shared_default_cache = true;
     })
     .with_config(|config, _env| config.cache.default = "memory".into())
     .create()

@@ -16,11 +16,11 @@ use crate::{Mode, TenancyConfig, TenancyError};
 /// [`TenancyError::CentralConnectionsUnset`] while any database-backed session, cache, queue,
 /// failed-job, batch, feature flag or workflow driver has no explicit connection. Without one,
 /// that driver would follow the tenant connection inside tenant scopes. The error lists every
-/// missing setting. It also fails with [`TenancyError::SharedDefaultCacheStore`] while the
-/// default cache store doesn't keep tenants' keys apart, unless
-/// [`allow_shared_default_cache`](TenancyConfig::allow_shared_default_cache) is set. In either
-/// mode it fails with [`TenancyError::WorkflowStoreNotTenantAware`] while the default workflow
-/// store isn't a [`tenancy`](crate::workflows) store.
+/// missing setting. In either mode it fails with [`TenancyError::SharedDefaultCacheStore`] while
+/// the default cache store doesn't keep tenants' keys apart, unless
+/// [`allow_shared_default_cache`](TenancyConfig::allow_shared_default_cache) is set, and with
+/// [`TenancyError::WorkflowStoreNotTenantAware`] while the default workflow store isn't a
+/// [`tenancy`](crate::workflows) store.
 ///
 /// ```no_run
 /// use laravel::Application;
@@ -144,6 +144,7 @@ impl ServiceProvider for TenancyServiceProvider {
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
         check_central_connections(app)?;
+        check_default_cache_store(app)?;
         if app.config().get::<TenancyConfig>().is_some()
             && let Some(store) = crate::workflows::untenanted_default_store(app.config())
         {
@@ -260,10 +261,27 @@ fn check_central_connections(app: &Container) -> laravel::Result<()> {
     if !settings.is_empty() {
         return Err(TenancyError::CentralConnectionsUnset { settings }.into_error());
     }
-    if !tenancy.allow_shared_default_cache
-        && let Some(store) = shared_default_cache_store(config, &tenancy.tenant_cache_drivers)
-    {
+    Ok(())
+}
+
+/// In either mode, fail when the default cache store doesn't keep tenants' keys apart, unless the
+/// application opted out with `allow_shared_default_cache`: then warn, once, at boot.
+fn check_default_cache_store(app: &Container) -> laravel::Result<()> {
+    let config = app.config();
+    let Some(tenancy) = config.get::<TenancyConfig>() else {
+        return Ok(());
+    };
+    let Some(store) = shared_default_cache_store(config, &tenancy.tenant_cache_drivers) else {
+        return Ok(());
+    };
+    if !tenancy.allow_shared_default_cache {
         return Err(TenancyError::SharedDefaultCacheStore { store }.into_error());
     }
+    tracing::warn!(
+        target: "laravel_rust_tenancy",
+        "the default cache store `{store}` is shared by every tenant (`allow_shared_default_cache` \
+         is set): tenants share login throttling, so a successful login on one tenant resets \
+         another's count, and isolated commands' locks, password-reset entries and rate limits"
+    );
     Ok(())
 }

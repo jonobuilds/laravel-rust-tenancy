@@ -158,12 +158,17 @@ pub enum TenancyError {
     )]
     SignedUrlTenantIgnored,
 
-    /// In database-per-tenant mode, the default cache store doesn't keep tenants' keys apart.
+    /// The default cache store doesn't keep tenants' keys apart, in either mode.
     #[error(
-        "the default cache store `{store}` doesn't keep tenants' keys apart, so framework cache \
-         entries such as password resets would be shared between tenants: make the default a \
-         store with the `tenancy-memory` or `tenancy-redis` driver, list your own tenant-scoped \
-         driver in `tenant_cache_drivers`, or set `allow_shared_default_cache`"
+        "the default cache store `{store}` isn't a TenantStore, so every tenant shares it: login \
+         throttling counts per email across tenants, and a successful login on one tenant resets \
+         another tenant's count (a throttling bypass); isolated commands' locks, password-reset \
+         entries and rate limits are shared too. Make a TenantStore the default in \
+         `with_config`: `config.cache.add_store(\"tenant\", \
+         StoreConfig::custom(laravel_rust_tenancy::cache::DATABASE_DRIVER)); \
+         config.cache.default = \"tenant\".into();` (or `MEMORY_DRIVER`, `REDIS_DRIVER`, or your \
+         own tenant-scoped driver listed in `tenant_cache_drivers`). To share the store \
+         deliberately, set `allow_shared_default_cache = true` on the tenancy config"
     )]
     SharedDefaultCacheStore {
         /// The default store's name.

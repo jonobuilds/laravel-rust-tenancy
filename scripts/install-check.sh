@@ -6,9 +6,9 @@
 # usage: scripts/install-check.sh postgres|mysql|sqlite [single|users]
 #        scripts/install-check.sh postgres starter
 #
-# In database-per-tenant mode it also checks the default cache store is the persistent
-# `tenancy-database` one, with the central migration for its tables. `users` is database mode
-# with `--users`: each tenant's database gets the `users` table.
+# It also checks the default cache store is the persistent `tenancy-database` one, with the
+# central migration for its tables, in either mode. `users` is database mode with `--users`:
+# each tenant's database gets the `users` table.
 #
 # `starter` starts instead from Laravel's default Rust starter kit (github.com/laravel/rust,
 # branch 0.x, at STARTER_REF, a pinned commit by default): it adds the package beside the
@@ -197,13 +197,12 @@ rustfmt --edition 2024 --check src/tenancy.rs database/tenancy_migrations/*.rs \
     fail "the files it wrote aren't formatted"
 # shellcheck disable=SC2086
 if run tenancy:install $flags >/dev/null 2>&1; then fail "a second run succeeded"; fi
-if [ "$mode" != single ]; then
-    # Persistent and per tenant, with the migration for its tables; in-memory only for tests.
-    grep -qF 'laravel_rust_tenancy::cache::DATABASE_DRIVER' src/tenancy.rs ||
-        fail "the default cache store isn't tenancy-database"
-    ls database/tenancy_migrations/*_create_cache_table.rs >/dev/null 2>&1 ||
-        fail "no migration for the cache tables"
-fi
+# In either mode: persistent and per tenant, with the migration for its tables; in-memory only
+# for tests. The application refuses to boot with a shared default store.
+grep -qF 'laravel_rust_tenancy::cache::DATABASE_DRIVER' src/tenancy.rs ||
+    fail "the default cache store isn't tenancy-database"
+ls database/tenancy_migrations/*_create_cache_table.rs >/dev/null 2>&1 ||
+    fail "no migration for the cache tables"
 if [ "$mode" = users ]; then
     ls database/tenant_migrations/*_create_users_table.rs >/dev/null 2>&1 ||
         fail "--users wrote no tenant migration for users"

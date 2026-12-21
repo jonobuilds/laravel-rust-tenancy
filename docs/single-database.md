@@ -24,8 +24,15 @@ On PostgreSQL, **database-enforced isolation is planned, through row-level secur
 ## Turning it on {#turning-it-on}
 
 ```rust
+use laravel::config::cache::StoreConfig;
+
 config.section_mut::<TenancyConfig>().mode = Mode::SingleDatabase;  // `tenant_column` defaults to `tenant_id`
+// Every tenant's cache entries, locks and rate limits kept apart, in the central `cache` tables.
+config.cache.add_store("tenant", StoreConfig::custom(laravel_rust_tenancy::cache::DATABASE_DRIVER));
+config.cache.default = "tenant".into();
 ```
+
+The default cache store must be a `TenantStore`, as in database-per-tenant mode, or the application refuses to boot with `SharedDefaultCacheStore`: a shared store would let tenants share login throttling counts (a successful login on one tenant resets another's) and isolated commands' locks. The `tenancy-database` store needs the framework's `cache` tables (`laravel::cache::tables!()` in a central migration). See [Cache, locks and rate limits](/features/cache#tenantstore) for the other stores, and `allow_shared_default_cache` to share it deliberately.
 
 ## Scoping models {#models-reads-and-writes}
 

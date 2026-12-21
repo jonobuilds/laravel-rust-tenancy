@@ -100,8 +100,8 @@ There is also a hidden `tenant_temporary_tables` field. It isn't available: the 
 
 | Field | Default | What it does |
 |---|---|---|
-| `tenant_cache_drivers` | empty | Cache drivers the application registered that keep tenants' keys apart, such as its own driver that returns a `TenantStore`. The package's own `tenancy-memory`, `tenancy-database` and `tenancy-redis` drivers always count. Read by the default-cache boot check in database-per-tenant mode |
-| `allow_shared_default_cache` | `false` | Lets a database-per-tenant application boot with a default cache store that doesn't keep tenants' keys apart. Off, the application refuses to boot with `SharedDefaultCacheStore`, because framework features that cache through the default store (password resets, rate limiting, `remember`) would share entries between tenants whose user IDs repeat. Set it only when nothing tenant-specific uses the default store. See [Cache, locks and rate limits](/features/cache) |
+| `tenant_cache_drivers` | empty | Cache drivers the application registered that keep tenants' keys apart, such as its own driver that returns a `TenantStore`. The package's own `tenancy-memory`, `tenancy-database` and `tenancy-redis` drivers always count. Read by the default-cache boot check |
+| `allow_shared_default_cache` | `false` | Lets the application boot, in either mode, with a default cache store that doesn't keep tenants' keys apart. Off, the application refuses to boot with `SharedDefaultCacheStore`, because framework features that cache through the default store would be shared between tenants: login throttling (a success on one tenant resets another's count), isolated commands' locks, password resets, rate limiting and `remember`. On, it logs a warning at boot. Set it only when nothing tenant-specific uses the default store. See [Cache, locks and rate limits](/features/cache) |
 
 ### Storage {#storage}
 
@@ -157,4 +157,4 @@ config.cache.default = "tenant".into();
 
 ## Framework settings the boot check requires
 
-In database-per-tenant mode the application refuses to boot unless every database-backed framework driver is pinned to the central connection (`CentralConnectionsUnset`), and the default cache store keeps tenants apart (`SharedDefaultCacheStore`). See [Pinning central drivers](/database/pinning-central-drivers) and [Cache, locks and rate limits](/features/cache).
+In database-per-tenant mode the application refuses to boot unless every database-backed framework driver is pinned to the central connection (`CentralConnectionsUnset`). In either mode it refuses to boot unless the default cache store keeps tenants apart (`SharedDefaultCacheStore`). See [Pinning central drivers](/database/pinning-central-drivers) and [Cache, locks and rate limits](/features/cache).

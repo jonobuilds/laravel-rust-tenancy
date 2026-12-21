@@ -35,6 +35,7 @@ fn known(key: &TenantKey) -> bool {
 
 fn app_with(allow_mismatch: bool, domain: bool) -> Application {
     Application::configure()
+        .with_config(|config, _env| support::tenant_cache_store(config))
         .replace_env(Env::from_iter([("APP_ENV", "testing")]))
         .with_providers(|providers| {
             providers.add(TenancyServiceProvider);

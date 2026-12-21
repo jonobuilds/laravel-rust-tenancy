@@ -51,7 +51,7 @@ pub fn configure() -> ApplicationBuilder {
             }
             // The one driver setting that has no environment variable (see .env.example).
             config.queue.batches.connection = Some(central.clone());
-            // The default cache store must keep tenants apart in database-per-tenant mode.
+            // The default cache store must keep tenants apart, in either mode.
             config.cache.add_store(
                 "tenant",
                 StoreConfig::custom(laravel_rust_tenancy::cache::MEMORY_DRIVER),

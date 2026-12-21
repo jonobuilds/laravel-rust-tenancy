@@ -36,14 +36,25 @@ laravel-rust-tenancy = "0.4.0-beta.1"
 
 If your application depends on `laravel-rust-workflow` itself, pin it `=0.4.0` too.
 
-**What to change:** nothing in the package's API changed. The framework's changes are your application's: `#[validate]` choices in brackets (`one_of(["draft", "published"])`), lowercase `laravel::str::Ulid` (lowercase stored keys on PostgreSQL and SQLite, as its guide says, tenant databases included: run that migration with `tenants:migrate`), a `RequestGuard` taking `&mut Request`, and renaming any model field or method called `load_where`.
+**Single-database applications: make a `TenantStore` the default cache store.** Single-database mode now refuses to boot with `SharedDefaultCacheStore` when the default cache store isn't one, as database-per-tenant mode already did. A shared store lets tenants share login throttling counts, so a successful login on one tenant resets another tenant's count for the same email, and isolated commands' locks. In `with_config`, add:
+
+```rust
+use laravel::config::cache::StoreConfig;
+
+config.cache.add_store("tenant", StoreConfig::custom(laravel_rust_tenancy::cache::DATABASE_DRIVER));
+config.cache.default = "tenant".into();
+```
+
+`tenancy-database` keeps entries in the framework's `cache` and `cache_locks` tables on the central connection: add a central migration containing `laravel::cache::tables!();` if you have none, and schedule `cache:prune`. Use `REDIS_DRIVER` instead if your cache already runs on Redis, or `MEMORY_DRIVER` for a single process. To keep sharing the store deliberately, set `config.section_mut::<TenancyConfig>().allow_shared_default_cache = true;`: the application then boots with a warning. See [Cache, locks and rate limits](https://jonobuilds.github.io/laravel-rust-tenancy/features/cache#when-the-application-refuses-to-boot).
+
+**What to change otherwise:** nothing in the package's API changed. The framework's changes are your application's: `#[validate]` choices in brackets (`one_of(["draft", "published"])`), lowercase `laravel::str::Ulid` (lowercase stored keys on PostgreSQL and SQLite, as its guide says, tenant databases included: run that migration with `tenants:migrate`), a `RequestGuard` taking `&mut Request`, and renaming any model field or method called `load_where`.
 
 **What behaves differently:**
 
 - **Unique jobs** (`#[job(unique)]`, new in Laravel Rust 0.4) dispatched inside a tenant scope are unique per tenant. Every dispatcher and worker must share the default cache store, `tenancy-database` or `tenancy-redis`, as the framework requires. `queue:retry` takes a retried job's lock centrally: see [Retrying a unique job](https://jonobuilds.github.io/laravel-rust-tenancy/features/queued-jobs#retrying-a-unique-job).
 - **A lock taken inside a tenant writes a second, small lock** (`lock-owner:{hash}`) beside it in the store, so it can be released from another process. Expect two rows in `cache_locks` per tenant lock on `tenancy-database`. `tenancy-database` doesn't prune expired rows itself: schedule `cache:prune` hourly (see [Using the database](https://jonobuilds.github.io/laravel-rust-tenancy/features/cache#using-the-database)). Reusing one `Lock` in two tenants at once now fails with `LockOwnerInAnotherTenant`: take one per tenant.
 - **Eager loading a list that mixes two tenants' models is refused** (`TenantConnectionOutsideScope`). Under 0.3 the framework read the whole list from the first model's connection, which could give one tenant's models another's records. Load each tenant's models inside its own scope.
-- **Throttled logins** (`auth.attempt(..).throttle(limit)`, new in Laravel Rust 0.4) count per tenant only with a `TenantStore` default store. With a plain store, every tenant shares the count, and a success on one tenant clears another's: see [Throttling logins](https://jonobuilds.github.io/laravel-rust-tenancy/features/cache#throttling-logins). Single-database applications should check their default store before turning it on.
+- **Throttled logins** (`auth.attempt(..).throttle(limit)`, new in Laravel Rust 0.4) count per tenant only with a `TenantStore` default store. With a plain store, every tenant shares the count, and a success on one tenant clears another's: see [Throttling logins](https://jonobuilds.github.io/laravel-rust-tenancy/features/cache#throttling-logins). Single-database applications now need a `TenantStore` default store to boot (above).
 - **`tenants:run` takes isolated commands' locks**, per tenant: a `#[command(isolated)]` command whose lock a tenant already holds is skipped for that tenant, and counts as a failure if its isolated exit code isn't 0.
 - **`context::on_finish` callbacks run as central code**, after the tenant scope: enter the tenant again inside them. See [Work that runs when the request ends](https://jonobuilds.github.io/laravel-rust-tenancy/features/running-commands#finish-callbacks).
 - **A password provider on the template connection** (new in Laravel Rust 0.4) is used by tenant connections that log in as the template's user, never by those with a tenant's own user or role. See [Short-lived passwords](https://jonobuilds.github.io/laravel-rust-tenancy/database/connections#short-lived-passwords).

@@ -32,6 +32,7 @@ fn registered_tenants() -> Vec<String> {
 
 fn unpinned_app(mode: Mode) -> Application {
     Application::configure()
+        .with_config(|config, _env| support::tenant_cache_store(config))
         .replace_env(Env::from_iter([("APP_ENV", "testing")]))
         .with_providers(|providers| {
             providers.add(TenancyServiceProvider);

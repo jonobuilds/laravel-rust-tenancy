@@ -331,6 +331,7 @@ fn sqlite_app_with_template(directory: &Path, options: &str) -> Application {
     };
     let directory = directory.to_owned();
     Application::configure()
+        .with_config(|config, _env| support::tenant_cache_store(config))
         .replace_env(Env::from_iter([("APP_ENV", "testing")]))
         .with_providers(|providers| {
             providers.add(TenancyServiceProvider);
@@ -404,6 +405,7 @@ fn in_memory_template_app() -> Application {
     let directory = fresh_directory("in_memory");
     let central = format!("sqlite://{}/central.sqlite?mode=rwc", directory.display());
     Application::configure()
+        .with_config(|config, _env| support::tenant_cache_store(config))
         .replace_env(Env::from_iter([("APP_ENV", "testing")]))
         .with_providers(|providers| {
             providers.add(TenancyServiceProvider);
@@ -446,6 +448,7 @@ fn relative_directory_app() -> Application {
     let directory = fresh_directory("relative_central");
     let central = format!("sqlite://{}/central.sqlite?mode=rwc", directory.display());
     Application::configure()
+        .with_config(|config, _env| support::tenant_cache_store(config))
         .replace_env(Env::from_iter([("APP_ENV", "testing")]))
         .with_providers(|providers| {
             providers.add(TenancyServiceProvider);
@@ -488,6 +491,7 @@ fn mixed_app() -> Application {
     let directory = fresh_directory("mixed");
     let central = format!("sqlite://{}/central.sqlite?mode=rwc", directory.display());
     Application::configure()
+        .with_config(|config, _env| support::tenant_cache_store(config))
         .replace_env(Env::from_iter([("APP_ENV", "testing")]))
         .with_providers(|providers| {
             providers.add(TenancyServiceProvider);

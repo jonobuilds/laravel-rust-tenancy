@@ -130,24 +130,27 @@ fn app(label: &str, mode: Mode) -> Application {
 /// With `plain`, the default cache store is Laravel's memory store, not a `TenantStore`.
 fn app_with(label: &str, mode: Mode, plain: bool) -> Application {
     let keys = keys(label).to_vec();
-    database_builder(&unreachable_url(), move |config| config.mode = mode)
-        .with_config(move |config, _env| {
-            if plain {
-                config
-                    .cache
-                    .add_store("plain", laravel::config::cache::StoreConfig::Memory);
-                config.cache.default = "plain".into();
-            }
-        })
-        .with_services(move |app| {
-            app.instance(directory(keys));
-            app.instance(TenantCommands::new().add::<Isolated>().add::<Isolatable>());
-        })
-        .with_commands(|commands, _config| {
-            commands.add::<Isolated>();
-            commands.add::<Isolatable>();
-        })
-        .create()
+    database_builder(&unreachable_url(), move |config| {
+        config.mode = mode;
+        config.allow_shared_default_cache = plain;
+    })
+    .with_config(move |config, _env| {
+        if plain {
+            config
+                .cache
+                .add_store("plain", laravel::config::cache::StoreConfig::Memory);
+            config.cache.default = "plain".into();
+        }
+    })
+    .with_services(move |app| {
+        app.instance(directory(keys));
+        app.instance(TenantCommands::new().add::<Isolated>().add::<Isolatable>());
+    })
+    .with_commands(|commands, _config| {
+        commands.add::<Isolated>();
+        commands.add::<Isolatable>();
+    })
+    .create()
 }
 
 /// Holds `name`'s isolation lock in `tenant`'s segment, or the central one, until dropped and
@@ -318,8 +321,8 @@ fn single_plain_app() -> Application {
     app_with("single_plain", Mode::SingleDatabase, true)
 }
 
-/// Without a `TenantStore` default, which single-database mode allows, every tenant shares the
-/// lock: `tenants:run` warns, and a lock held centrally skips every tenant, reported as skipped.
+/// With `allow_shared_default_cache` and a plain default store, every tenant shares the lock:
+/// `tenants:run` warns, and a lock held centrally skips every tenant, reported as skipped.
 #[laravel::test(app = single_plain_app)]
 async fn known_limit_a_plain_default_store_shares_isolation_locks_single_database(
     app: Application,
