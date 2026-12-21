@@ -115,8 +115,24 @@ async fn framework_query_helpers_reach_every_tenant(_app: Application) {
             project.load_where(Project::tasks, open()).await.unwrap();
             assert_eq!(ids(&project.tasks), [10, 11]);
 
+            // Counts, too.
+            let counted = projects().with_count(Project::tasks).get().await.unwrap();
+            assert_eq!(counted[0].tasks.count(), 2);
+            let mut project = projects().first().await.unwrap().unwrap();
+            project.load_count(Project::tasks).await.unwrap();
+            assert_eq!(project.tasks.count(), 2);
+            let mut project = projects().first().await.unwrap().unwrap();
+            project.load_missing(Project::tasks).await.unwrap();
+            assert_eq!(ids(&project.tasks), [10, 11]);
+
             // With the tenant in the condition.
             let ours = || Task::tenant_id.eq("acme");
+            let counted = projects()
+                .with_count_where(Project::tasks, ours())
+                .get()
+                .await
+                .unwrap();
+            assert_eq!(counted[0].tasks.count(), 1);
             let loaded = projects()
                 .with_where(Project::tasks, ours())
                 .get()

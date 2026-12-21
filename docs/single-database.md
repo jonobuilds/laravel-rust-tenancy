@@ -62,11 +62,11 @@ Project::for_tenant()?                                                         /
 
 `for_tenant()` filters the rows the query starts from, and not the related rows it loads. If a task of `globex` points at a project of `acme`, `acme` sees it. These all load or count related rows of every tenant:
 
-- `with`, `with_where`, `with_required` and `with_required_where` on a query;
-- `load` and `load_where` on a model or a list of models;
+- `with`, `with_where`, `with_required`, `with_required_where` and `with_count` on a query;
+- `load`, `load_where`, `load_missing` and `load_count` on a model or a list of models;
 - relation methods such as `project.tasks()`.
 
-Put the tenant in the condition. `with_where`, `with_required_where` and `load_where` take one:
+Put the tenant in the condition. `with_where`, `with_required_where`, `with_count_where` and `load_where` take one:
 
 ```rust
 let tenant = tenancy::current_key().ok_or_else(|| TenancyError::NoTenant.into_error())?;
