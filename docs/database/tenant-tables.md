@@ -35,7 +35,7 @@ Writes inside a tenant scope, such as `Project::create()`, go to the tenant's da
 
 - **Jobs carry `TenantRef<M>`, not model fields.** See [Queued jobs](/features/queued-jobs).
 - **Validation** `unique` and `exists` rules run on the default connection, which is the tenant's inside the scope, so they need no tenant filter.
-- **Route model binding** (`Project` or `Bound<Project>` as a handler argument) runs inside `InitializeTenancy`, so on the tenant's connection, and finds only that tenant's rows. Single-database mode needs `TenantBound<M>` instead.
+- **Route model binding** (`Project` or `Bound<Project>` as a handler argument) runs inside `InitializeTenancy`, so on the tenant's connection, and finds only that tenant's rows. Single-database mode needs [`TenantBound<M>`](/single-database#route-model-binding) instead.
 
 ## Keeping tenant tables out of the central database {#tenant-tables-on-the-central-connection}
 

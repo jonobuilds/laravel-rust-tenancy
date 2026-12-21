@@ -55,7 +55,26 @@ Use `for_tenant()` wherever tenant data is read. For relations, add a tenant con
 
 **Single-model writes** (create, update, `delete`, `destroy`, `increment`, `update_or_create`) run the model hooks. A create fills `tenant_id`. Creating a row for another tenant, updating or deleting another tenant's row, and changing a row's `tenant_id` are all refused with `WrongTenant` (a 404). Outside a tenant scope, every one of these writes is refused.
 
-If your model has hooks of its own, call the tenant helper (`tenant_creating`, `tenant_updating`, `tenant_deleting`) **last**, so nothing in the hook can fail after it authorises the write.
+If your model has hooks of its own, declare it with `own_hooks` and implement `Hooks` yourself. Call the tenant helper (`tenant_creating`, `tenant_updating`, `tenant_deleting`) **last** in each, so nothing in the hook can fail after it authorises the write:
+
+```rust
+belongs_to_tenant!(Project, tenant_id, own_hooks);
+
+impl Hooks for Project {
+    async fn creating(draft: &mut Draft<Self>) -> laravel::Result<()> {
+        // Your own work first.
+        Self::tenant_creating(draft)
+    }
+
+    async fn updating(&mut self, changes: &Changes<Self>) -> laravel::Result<()> {
+        self.tenant_updating(changes)
+    }
+
+    async fn deleting(&self) -> laravel::Result<()> {
+        self.tenant_deleting()
+    }
+}
+```
 
 **Mass updates and deletes** are allowed through `for_tenant()`: `Project::for_tenant()?.filter(Project::slug.eq("roadmap")).update().name("Roadmap").await`. Anything else the query builder can write to a tenant table inside a tenant scope is refused, including `insert`, `insert_get_id`, `upsert` and `truncate`. Use the scoped helpers instead:
 

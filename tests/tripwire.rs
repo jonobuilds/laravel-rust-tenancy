@@ -1,5 +1,7 @@
-//! A tripwire for `TenantUsers`, which wraps the framework's `UserProvider` and must forward every
-//! method to the inner provider.
+//! Tripwires on the framework source that the package follows closely.
+//!
+//! `TenantUsers` wraps the framework's `UserProvider` and must forward every method to the inner
+//! provider.
 //!
 //! `UserProvider` has methods with default bodies, two of them `#[doc(hidden)]`. If the framework
 //! adds another defaulted method, `TenantUsers` still compiles but silently uses the default
@@ -7,6 +9,9 @@
 //! in the Cargo registry and compares its items with the snapshot below. When it fails, review
 //! `TenantUsers` in `src/auth.rs`, forward or deliberately handle each new item, then update the
 //! snapshot.
+//!
+//! `TenantBound` has a copy of the framework's rules for choosing the relationship that scopes a
+//! nested route. The framework's functions are private, so the copy can't call them.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -24,8 +29,8 @@ const REVIEWED: &[&str] = &[
     "fn __resolve",
 ];
 
-/// The source directory of the `laravel-rust-http` package this crate builds against.
-fn http_crate_source() -> PathBuf {
+/// The source directory of the framework `package` this crate builds against.
+fn crate_source(package: &str) -> PathBuf {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let output = Command::new(cargo)
         .args(["metadata", "--format-version", "1"])
@@ -39,9 +44,9 @@ fn http_crate_source() -> PathBuf {
         .as_array()
         .expect("a package list")
         .iter()
-        .find(|package| package["name"] == "laravel-rust-http")
-        .and_then(|package| package["manifest_path"].as_str())
-        .expect("laravel-rust-http is a dependency");
+        .find(|candidate| candidate["name"] == package)
+        .and_then(|found| found["manifest_path"].as_str())
+        .unwrap_or_else(|| panic!("{package} is a dependency"));
     PathBuf::from(manifest)
         .parent()
         .expect("a package directory")
@@ -87,7 +92,9 @@ fn user_provider_items(source: &str) -> Vec<String> {
 
 #[test]
 fn the_user_provider_trait_is_the_one_tenant_users_was_reviewed_against() {
-    let path = http_crate_source().join("auth").join("mod.rs");
+    let path = crate_source("laravel-rust-http")
+        .join("auth")
+        .join("mod.rs");
     let source = std::fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("reading {}: {error}", path.display()));
     let items = user_provider_items(&source);
@@ -117,4 +124,45 @@ fn tenant_users_implements_every_reviewed_method() {
             "TenantUsers doesn't implement `{item}`: forward it to the inner provider"
         );
     }
+}
+
+/// The body of the function that starts with `signature`, without comments or whitespace.
+fn function(source: &str, signature: &str) -> String {
+    let start = source
+        .find(signature)
+        .unwrap_or_else(|| panic!("no `{signature}`"));
+    let body = &source[start..];
+    let end = body.find("\n}").expect("the end of the function");
+    body[body.find('{').expect("the function's body")..end]
+        .lines()
+        .map(|line| line.split("// ").next().unwrap_or_default())
+        .collect::<String>()
+        .split_whitespace()
+        .collect()
+}
+
+/// `relationship` and `bound_model` in `src/binding.rs`, written as the framework writes them.
+fn as_the_framework_writes_it(body: &str) -> String {
+    body.replace("field_parents", "named")
+        .replace("laravel::Error::msg(", "crate::error::fail(")
+        // How rustfmt wraps a line, at the two crates' widths, adds and removes these.
+        .replace(['{', '}', ','], "")
+}
+
+#[test]
+fn tenant_bound_chooses_relationships_as_the_framework_does() {
+    let path = crate_source("laravel-rust").join("model").join("route.rs");
+    let framework = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("reading {}: {error}", path.display()));
+    let package = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/binding.rs"))
+        .expect("src/binding.rs");
+
+    assert_eq!(
+        as_the_framework_writes_it(&function(&package, "fn relationship(")),
+        as_the_framework_writes_it(&function(&framework, "fn scope(")),
+        "\n\nThe framework's rules for scoping a nested route ({}) changed. Copy them into \
+         `relationship` in src/binding.rs, or `TenantBound` scopes a child through another \
+         relationship than a plain model does.\n",
+        path.display()
+    );
 }
