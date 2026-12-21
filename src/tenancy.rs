@@ -236,6 +236,10 @@ pub(crate) async fn run_as<T: Tenant, F: Future>(
     purpose: Purpose,
     future: F,
 ) -> laravel::Result<F::Output> {
+    // Boxed once here: below, the future is awaited in more than one branch and held across
+    // the connection check, so inline it would be stored several times over, and scopes nested
+    // inside each other would multiply that until a thread's stack overflows.
+    let future = Box::pin(future);
     let key = TenantKey::parse(tenant.tenant_key())?;
     // In database-per-tenant mode, inside the tenant's server: the default one, or the
     // registered server `Tenant::database_server` names.
@@ -365,6 +369,8 @@ fn central_connection() -> Option<String> {
 /// # }).unwrap();
 /// ```
 pub async fn central<F: Future>(future: F) -> F::Output {
+    // Boxed once, as in `run_as`: both branches below hold it.
+    let future = Box::pin(future);
     let mirror = Mirror::set(None);
     let scoped = SCOPE.scope(
         Scope::Central {
