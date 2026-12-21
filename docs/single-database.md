@@ -141,7 +141,36 @@ async fn show(
 }
 ```
 
-Take **every** tenant model in the route as a `TenantBound`. A plain `Project` argument beside a `TenantBound<Task>` is still any tenant's.
+Take **every** model in the route that belongs to a tenant as a `TenantBound`. A plain `Project` argument beside a `TenantBound<Task>` is still any tenant's.
+
+Declare each tenant model with `belongs_to_tenant!`, the parents too. The package can't tell that a model has a tenant column if you implement `BelongsToTenant` by hand, so a task under such a project is a 404 when another tenant's project has the same slug.
+
+### Models without a tenant column {#models-without-a-tenant-column}
+
+Some tables hold a tenant's rows without saying so: a comment belongs to a task, and the task has the `tenant_id`. Declare such a model with `tenant_child!`, and take it as a `TenantBound` as well:
+
+```rust
+#[model]
+pub struct Comment { pub id: i64, pub task_id: i64, pub slug: String }
+
+tenant_child!(Comment);
+
+// GET /tasks/{task:slug}/comments/{comment:slug}
+async fn show(
+    TenantBound(task): TenantBound<Task>,
+    TenantBound(comment): TenantBound<Comment>,
+) -> String {
+    format!("{}: {}", task.title, comment.slug)
+}
+```
+
+The comment is found among the comments of the tenant's own task. The route must name the task before it, and scope the comment to it, as Laravel does for a key such as `{comment:slug}` and for any route with `scope_bindings()`. Otherwise the request is a 500, because the comment could be any tenant's. Do the same for a central model that a route finds through a tenant's, such as the badges attached to a project.
+
+::: danger Don't take such a model as a plain argument.
+For a plain `Comment`, Laravel looks the task up again by its slug alone. If Globex has a task with the same slug, Acme gets **Globex's comment** beside its own task. When the handler also takes a `TenantBound`, the package refuses the request with a 500 that says what to change. A handler that takes only a plain `Comment` isn't checked.
+:::
+
+Outside route binding, read these rows through their parent: `task.comments().get()`, on a task you found with `for_tenant()` or a `TenantBound`.
 
 ### Rules and policies {#rules-and-policies}
 

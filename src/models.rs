@@ -58,7 +58,9 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::binding::TenantBound;
 #[doc(hidden)]
-pub use crate::binding::{__TenantRouteModel, __tenant_binding, __tenant_scope};
+pub use crate::binding::{
+    __TenantRoute, __TenantRouteModel, __tenant_binding, __tenant_route, __tenant_scope,
+};
 
 use crate::single_guard::WriteKind;
 use crate::{TenancyError, tenancy};
@@ -211,6 +213,57 @@ macro_rules! tenant_model {
     };
 }
 
+/// Let [`TenantBound`] find a model that has no tenant column, and belongs to a tenant through its
+/// parent, such as the lines of an order.
+///
+/// ```no_run
+/// use laravel::model::{HasMany, model};
+/// use laravel_rust_tenancy::models::TenantBound;
+///
+/// #[model(hooks)]
+/// pub struct Order {
+///     pub id: i64,
+///     pub tenant_id: String,
+///     pub number: String,
+///     #[has_many]
+///     pub lines: HasMany<Line>,
+/// }
+/// laravel_rust_tenancy::belongs_to_tenant!(Order, tenant_id);
+///
+/// #[model]
+/// pub struct Line { pub id: i64, pub order_id: i64, pub sku: String }
+/// laravel_rust_tenancy::tenant_child!(Line);
+///
+/// // GET /orders/{order:number}/lines/{line:sku}
+/// async fn show(_: TenantBound<Order>, TenantBound(line): TenantBound<Line>) -> String {
+///     line.sku
+/// }
+/// ```
+///
+/// `TenantBound<Line>` finds the line among the rows of the tenant's order. Without a tenant model
+/// before it that the binding is scoped to, it fails with a `500`, since the line could be any
+/// tenant's. The parent can be a `tenant_child!` too, as long as one above it has a tenant column.
+///
+/// Use it for a central model that a route finds through a tenant's, too, such as the badges
+/// attached to an order.
+///
+/// It only concerns route model binding. Nothing else scopes the model: read its rows through the
+/// tenant's parent, as in `order.lines()`.
+#[macro_export]
+macro_rules! tenant_child {
+    ($model:ty) => {
+        impl $crate::models::__TenantRouteModel for $model {
+            fn __ensure_current_tenant(&self) -> ::laravel::Result<()> {
+                ::core::result::Result::Ok(())
+            }
+        }
+
+        $crate::__private::inventory::submit! {
+            $crate::models::__tenant_binding::<$model>()
+        }
+    };
+}
+
 /// Implement [`BelongsToTenant`], [`TenantModel`] and the model's `Hooks` for a model with a
 /// tenant column. Declare the model `#[model(hooks)]`.
 ///
@@ -318,7 +371,15 @@ macro_rules! belongs_to_tenant {
             }
         }
 
-        impl $crate::models::__TenantRouteModel for $model {}
+        impl $crate::models::__TenantRouteModel for $model {
+            fn __ensure_current_tenant(&self) -> ::laravel::Result<()> {
+                <Self as $crate::models::BelongsToTenant>::ensure_current_tenant(self)
+            }
+        }
+
+        $crate::__private::inventory::submit! {
+            $crate::models::__tenant_route::<$model>()
+        }
 
         $crate::__private::inventory::submit! {
             $crate::models::__tenant_scope::<$model>()
