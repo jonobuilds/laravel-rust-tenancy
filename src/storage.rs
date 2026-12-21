@@ -74,15 +74,19 @@ fn require_key() -> laravel::Result<TenantKey> {
     tenancy::current_tenant_key()?.ok_or_else(|| TenancyError::NoTenant.into_error())
 }
 
-/// `{storage_prefix}/{key}/`.
+/// `{storage_prefix}/{key}/`, written as the framework writes a path, without empty or `.`
+/// segments: listings give the framework's paths, and the prefix is cut from them.
 fn prefix_of(key: &TenantKey) -> laravel::Result<String> {
-    let base = with_config(|config| config.storage_prefix.clone())?;
-    let base = base.trim_matches('/');
-    if base.is_empty() {
-        Ok(format!("{key}/"))
-    } else {
-        Ok(format!("{base}/{key}/"))
-    }
+    let mut prefix = String::new();
+    with_config(|config| {
+        for segment in config.storage_prefix.split('/') {
+            if !segment.is_empty() && segment != "." {
+                prefix.push_str(segment);
+                prefix.push('/');
+            }
+        }
+    })?;
+    Ok(format!("{prefix}{key}/"))
 }
 
 /// `relative` if it stays inside a tenant's prefix: not empty, relative, and made only of

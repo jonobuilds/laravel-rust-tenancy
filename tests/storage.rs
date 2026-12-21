@@ -553,3 +553,60 @@ async fn deprovision_can_delete_the_tenants_files(_app: Application) {
     })
     .await;
 }
+
+/// An application whose prefix isn't written as the framework writes paths.
+fn untidy_app(prefix: &'static str) -> Application {
+    let root = root();
+    support::database_builder(&support::unreachable_url(), move |config| {
+        config.mode = Mode::SingleDatabase;
+        config.storage_prefix = prefix.into();
+    })
+    .with_config(move |config, _env| {
+        config
+            .filesystems
+            .add_disk("files", LocalDisk::new(root.to_str().unwrap()));
+    })
+    .create()
+}
+
+/// What a disk lists can be passed straight back to it.
+async fn lists_relative_paths(key: &str) {
+    tenancy::run(&Team(key.into()), async {
+        let disk = storage::disk("files").unwrap();
+        disk.put("a/b.txt", "x").await.unwrap();
+        assert_eq!(
+            disk.path("a/b.txt").unwrap(),
+            format!("untidy/tenants/{key}/a/b.txt")
+        );
+        let listed: Vec<String> = disk
+            .all_directories("")
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(listed, ["a"]);
+        assert_eq!(files_of(&disk).await, ["a/b.txt"]);
+        assert_eq!(disk.get("a/b.txt").await.unwrap(), "x");
+        disk.delete_all().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+fn doubled_slash_app() -> Application {
+    untidy_app("/untidy//tenants/")
+}
+
+#[laravel::test(app = doubled_slash_app)]
+async fn listings_are_relative_when_the_prefix_doubles_a_slash(_app: Application) {
+    lists_relative_paths("doubled").await;
+}
+
+fn dotted_app() -> Application {
+    untidy_app("./untidy/./tenants")
+}
+
+#[laravel::test(app = dotted_app)]
+async fn listings_are_relative_when_the_prefix_has_a_dot(_app: Application) {
+    lists_relative_paths("dotted").await;
+}
