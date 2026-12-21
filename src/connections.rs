@@ -1108,6 +1108,11 @@ fn evict(state: &mut State, capacity: usize) -> Vec<String> {
 /// The template's configuration pointed at the tenant's database: the database swapped in a
 /// server URL or typed options, or for SQLite, the tenant's checked file. With `credentials`
 /// (per-tenant MySQL users), the user and password are swapped too.
+///
+/// The template's password provider (Laravel Rust 0.4's short-lived passwords, such as Amazon RDS
+/// IAM tokens) is kept when the tenant logs in as the template's user, and dropped with
+/// `credentials`: the tenant's own user logs in with its own stored password, which a provider
+/// would replace.
 fn tenant_config(
     mut template: ConnectionConfig,
     target: &Target,
@@ -1176,6 +1181,9 @@ fn tenant_config(
             ));
         }
     };
+    if credentials.is_some() {
+        template.password_provider = None;
+    }
 
     Ok(template)
 }
@@ -1228,6 +1236,9 @@ pub(crate) fn mysql_login_config(
 /// nothing else of the template's (no `init_sql`). Open it with
 /// [`session::dedicated`](crate::session::dedicated). For the admin account's statements inside
 /// a tenant database, and for checking a tenant role's password.
+///
+/// Without `credentials` it logs in as the template's role, so it keeps the template's password
+/// provider, if any; with them, the tenant role's own password is used.
 #[cfg(feature = "postgres")]
 pub(crate) fn postgres_login_config(
     database: &str,
@@ -1235,28 +1246,39 @@ pub(crate) fn postgres_login_config(
 ) -> laravel::Result<ConnectionConfig> {
     let config = with_config(Clone::clone)?;
     let template = crate::servers::template_config(&config)?;
-    match template.source {
+    postgres_login(template, database, credentials).map_err(|reason| unsupported(&config, reason))
+}
+
+/// [`postgres_login_config`] from the template's configuration.
+#[cfg(feature = "postgres")]
+fn postgres_login(
+    template: ConnectionConfig,
+    database: &str,
+    credentials: Option<&crate::tenant_users::Credentials>,
+) -> Result<ConnectionConfig, &'static str> {
+    let mut login = match template.source {
         Source::Url(url) if is_postgres_url(&url) => {
-            let url =
-                with_database(&url, database).map_err(|reason| unsupported(&config, reason))?;
-            let url = match credentials {
-                Some(credentials) => with_credentials(&url, credentials)
-                    .map_err(|reason| unsupported(&config, reason))?,
+            let url = with_database(&url, database)?;
+            ConnectionConfig::new(match credentials {
+                Some(credentials) => with_credentials(&url, credentials)?,
                 None => url,
-            };
-            Ok(ConnectionConfig::new(url))
+            })
         }
         Source::Postgres(options) => {
             let options = options.database(database);
-            Ok(ConnectionConfig::postgres(match credentials {
+            ConnectionConfig::postgres(match credentials {
                 Some(credentials) => options
                     .username(&credentials.username)
                     .password(&credentials.password),
                 None => options,
-            }))
+            })
         }
-        _ => Err(unsupported(&config, "it isn't a PostgreSQL connection")),
+        _ => return Err("it isn't a PostgreSQL connection"),
+    };
+    if credentials.is_none() {
+        login.password_provider = template.password_provider;
     }
+    Ok(login)
 }
 
 /// `url` with its user and password replaced by `credentials`'. The user name is letters, digits
@@ -1333,6 +1355,62 @@ fn unsupported(config: &TenancyConfig, reason: &str) -> laravel::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A provider that's never asked: these tests only check which configurations keep it.
+    #[cfg(feature = "postgres")]
+    fn provider() -> laravel::config::database::PasswordProvider {
+        laravel::config::database::PasswordProvider::new(|_request| async {
+            Ok(String::from("token"))
+        })
+    }
+
+    #[cfg(feature = "postgres")]
+    fn tenant_credentials() -> crate::tenant_users::Credentials {
+        crate::tenant_users::Credentials {
+            username: "tenancy_u_acme".to_owned(),
+            password: "secret".to_owned(),
+        }
+    }
+
+    /// A tenant connection keeps the template's short-lived-password provider when it logs in as
+    /// the template's user, and drops it when it logs in as its own: the provider would replace
+    /// the tenant user's stored password.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn a_tenant_connection_keeps_the_password_provider_only_as_the_templates_user() {
+        let config = TenancyConfig::default();
+        let target = Target::new(Driver::Postgres, "tenancy_acme", &config).unwrap();
+        let mut template = ConnectionConfig::new("postgres://app@db.internal/app");
+        template.password_provider = Some(provider());
+
+        let shared = tenant_config(template.clone(), &target, &config, None).unwrap();
+        assert!(shared.password_provider.is_some());
+
+        let own = tenant_config(template, &target, &config, Some(&tenant_credentials())).unwrap();
+        assert!(own.password_provider.is_none());
+        assert!(matches!(&own.source, Source::Url(url) if url.contains("tenancy_u_acme:secret@")));
+    }
+
+    /// The admin account's dedicated login inside a tenant database logs in as the template's
+    /// role, so it keeps the provider; a tenant role's login doesn't.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn a_dedicated_postgres_login_keeps_the_password_provider_only_as_the_templates_role() {
+        let mut template = ConnectionConfig::new("postgres://app@db.internal/app");
+        template.password_provider = Some(provider());
+        assert!(
+            postgres_login(template.clone(), "tenancy_acme", None)
+                .unwrap()
+                .password_provider
+                .is_some()
+        );
+        assert!(
+            postgres_login(template, "tenancy_acme", Some(&tenant_credentials()))
+                .unwrap()
+                .password_provider
+                .is_none()
+        );
+    }
 
     /// URL parts decode as Laravel Rust decodes them (`percent_decode_str`, lossy UTF-8).
     #[cfg(any(feature = "postgres", feature = "mysql"))]

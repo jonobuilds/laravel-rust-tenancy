@@ -102,7 +102,7 @@ A tenant request passes five stages. Each one can refuse it, and each is a backs
 Some mistakes would leak data on every request, so the package checks for them once, when the application starts, and **refuses to boot** until they're fixed. In database-per-tenant mode:
 
 - **Every database-backed framework driver must be pinned to the central connection.** Inside a tenant scope the tenant's connection is the default, and any driver that uses "the default connection" would follow it. Without pinning, sessions and queued jobs would be written into tenant databases. The error lists every missing setting at once (`CentralConnectionsUnset`). See [Pinning central drivers](/database/pinning-central-drivers).
-- **The default cache store must keep tenants apart** (`SharedDefaultCacheStore`). User IDs repeat across tenant databases, so framework features that cache by user ID, such as password resets, would otherwise share entries. See [Cache, locks and rate limits](/features/cache).
+- **The default cache store must keep tenants apart** (`SharedDefaultCacheStore`), in both modes. User IDs repeat across tenant databases, so framework features that cache by user ID, such as password resets, would otherwise share entries, and in either mode tenants would share login throttling counts and isolated commands' locks. See [Cache, locks and rate limits](/features/cache).
 - **The database prefix must not be empty** (`EmptyDatabasePrefix`). The prefix is what stops a tenant key from naming an arbitrary database, including the central one.
 
 ## 2. Resolving the tenant

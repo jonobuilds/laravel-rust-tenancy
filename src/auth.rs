@@ -54,6 +54,11 @@ pub trait TenantUser {
     /// The column [`TenantUsers`] finds users by when they log in. The default is `email`.
     const LOGIN_COLUMN: &'static str = "email";
 
+    /// The column [`TenantUsers`] finds users by for password resets. The default is `email`.
+    /// Set it when users log in by another column, such as a username, and their email address
+    /// is in a column not named `email`.
+    const EMAIL_COLUMN: &'static str = "email";
+
     /// The key of the tenant the user belongs to, or `None` for a central user, such as an
     /// operator who signs in only on central routes.
     fn user_tenant_key(&self) -> Option<&str>;
@@ -75,6 +80,8 @@ pub trait TenantUser {
 /// - `find_for_login(login)`, used for password logins, queries the current tenant's users
 ///   through [`TenantModel::for_tenant`], by [`TenantUser::LOGIN_COLUMN`]. Outside a tenant scope
 ///   it finds no one.
+/// - `find_by_email(email)`, used for password resets, does the same by
+///   [`TenantUser::EMAIL_COLUMN`], whatever column users log in by.
 ///
 /// ```no_run
 /// use laravel::model;
@@ -133,20 +140,15 @@ where
     }
 
     async fn find_for_login(&self, login: &str) -> laravel::Result<Option<Self::User>> {
-        if tenancy::checked_key()?.is_none() {
-            return Ok(None);
-        }
-        let column = laravel::db::col(format!(
-            "{}.{}",
-            <P::User as laravel::model::Model>::META.table,
-            <P::User as TenantUser>::LOGIN_COLUMN
-        ));
-        let user = <P::User as TenantModel>::for_tenant()?
-            .filter(column.eq(login.to_owned()))
-            .first()
-            .await?;
+        find_in_tenant::<P::User>(<P::User as TenantUser>::LOGIN_COLUMN, login).await
+    }
 
-        Ok(user.filter(TenantUser::belongs_to_current_tenant))
+    // Overridden, not left to the framework's default, which calls `find_for_login` only when
+    // users log in by `email` and fails otherwise. Not forwarded to the inner provider either:
+    // in single-database mode its query isn't limited to the tenant, so it could find another
+    // tenant's user with the same address first.
+    async fn find_by_email(&self, email: &str) -> laravel::Result<Option<Self::User>> {
+        find_in_tenant::<P::User>(<P::User as TenantUser>::EMAIL_COLUMN, email).await
     }
 
     fn update_password(
@@ -203,6 +205,28 @@ where
             inner: P::__resolve(container).await?,
         }))
     }
+}
+
+/// The current tenant's user whose `column` is `value`, through [`TenantModel::for_tenant`].
+/// Outside a tenant scope, no one.
+async fn find_in_tenant<U>(column: &str, value: &str) -> laravel::Result<Option<U>>
+where
+    U: TenantUser + TenantModel,
+{
+    if tenancy::checked_key()?.is_none() {
+        return Ok(None);
+    }
+    let column = laravel::db::col(format!(
+        "{}.{}",
+        <U as laravel::model::Model>::META.table,
+        column
+    ));
+    let user = U::for_tenant()?
+        .filter(column.eq(value.to_owned()))
+        .first()
+        .await?;
+
+    Ok(user.filter(TenantUser::belongs_to_current_tenant))
 }
 
 /// Before the inner provider updates `user`'s row (password, remember token, verification),

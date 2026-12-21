@@ -6,9 +6,9 @@
 # usage: scripts/install-check.sh postgres|mysql|sqlite [single|users]
 #        scripts/install-check.sh postgres starter
 #
-# In database-per-tenant mode it also checks the default cache store is the persistent
-# `tenancy-database` one, with the central migration for its tables. `users` is database mode
-# with `--users`: each tenant's database gets the `users` table.
+# It also checks the default cache store is the persistent `tenancy-database` one, with the
+# central migration for its tables, in either mode. `users` is database mode with `--users`:
+# each tenant's database gets the `users` table.
 #
 # `starter` starts instead from Laravel's default Rust starter kit (github.com/laravel/rust,
 # branch 0.x, at STARTER_REF, a pinned commit by default): it adds the package beside the
@@ -38,7 +38,7 @@ esac
 
 if [ "$mode" = starter ]; then
     [ "$driver" = postgres ] || fail "the starter mode is PostgreSQL only"
-    ref=${STARTER_REF:-fbfe5334914f8dcb3808d6ca4233a80dc5bbc2a2}
+    ref=${STARTER_REF:-7ea488936809e5f708c9a137fec987337a674cbc}
     git -C "$app" init -q
     git -C "$app" fetch -q --depth 1 https://github.com/laravel/rust "$ref"
     git -C "$app" checkout -q FETCH_HEAD
@@ -46,7 +46,7 @@ if [ "$mode" = starter ]; then
     # The starter's `.cargo/config.toml` puts the build directory under Cargo's home; keep it
     # with the rest of the build.
     export CARGO_BUILD_BUILD_DIR="${CARGO_TARGET_DIR:-$app/target}"
-    grep -q '^laravel-rust = { version = "0.3"' Cargo.toml || fail "the starter isn't on laravel-rust 0.3"
+    grep -q '^laravel-rust = { version = "0.4"' Cargo.toml || fail "the starter isn't on laravel-rust 0.4"
     cp "$repo/examples/saas/Cargo.lock" Cargo.lock
     # The one Cargo.toml line the documentation gives for a starter.
     sed -i.bak "/^laravel-rust = /a\\
@@ -160,7 +160,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database-$driver"] }
+laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false, features = ["database-$driver"] }
 laravel-rust-tenancy = { path = "$repo", default-features = false, features = ["$driver"] }
 
 [workspace]
@@ -197,13 +197,12 @@ rustfmt --edition 2024 --check src/tenancy.rs database/tenancy_migrations/*.rs \
     fail "the files it wrote aren't formatted"
 # shellcheck disable=SC2086
 if run tenancy:install $flags >/dev/null 2>&1; then fail "a second run succeeded"; fi
-if [ "$mode" != single ]; then
-    # Persistent and per tenant, with the migration for its tables; in-memory only for tests.
-    grep -qF 'laravel_rust_tenancy::cache::DATABASE_DRIVER' src/tenancy.rs ||
-        fail "the default cache store isn't tenancy-database"
-    ls database/tenancy_migrations/*_create_cache_table.rs >/dev/null 2>&1 ||
-        fail "no migration for the cache tables"
-fi
+# In either mode: persistent and per tenant, with the migration for its tables; in-memory only
+# for tests. The application refuses to boot with a shared default store.
+grep -qF 'laravel_rust_tenancy::cache::DATABASE_DRIVER' src/tenancy.rs ||
+    fail "the default cache store isn't tenancy-database"
+ls database/tenancy_migrations/*_create_cache_table.rs >/dev/null 2>&1 ||
+    fail "no migration for the cache tables"
 if [ "$mode" = users ]; then
     ls database/tenant_migrations/*_create_users_table.rs >/dev/null 2>&1 ||
         fail "--users wrote no tenant migration for users"

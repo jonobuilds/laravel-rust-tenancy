@@ -49,6 +49,29 @@ Laravel shares one context between every task of a request, so `laravel::context
 
 For logs and reported errors, the `tenant` [span](/features/logs-and-errors) carries the right key, even while several tenants run at once.
 
+### Work that runs when the request ends {#finish-callbacks}
+
+```rust
+use laravel::context;
+
+let team = tenancy::current::<Team>()?;
+context::on_finish(move || async move {
+    tenancy::run(&team, async {
+        // As Acme again.
+        Ok::<_, laravel::Error>(())
+    })
+    .await?
+});
+```
+
+Laravel's `context::on_finish` and `on_finish_for` run their callback when the request, job or command finishes, **after** the tenant scope has ended. Without the `tenancy::run` above, the callback runs as central code: in database-per-tenant mode its queries go to the central database. Capture the tenant when you register the callback and enter it again, as above.
+
+### Transactions around a tenant scope {#transactions-around-a-tenant-scope}
+
+`db::in_transaction()` asks about the default connection, which inside a tenant scope is the tenant's. In database-per-tenant mode, a central transaction open around `tenancy::run` isn't the tenant's: the tenant's queries don't join it, and its rollback keeps them. In single-database mode the tenant uses the central connection, so they join it and roll back with it.
+
+`db::observe_transaction()` and `db::after_commit` follow the innermost transaction on **any** connection, as Laravel documents. Inside a tenant scope nested in a central transaction, that's the central transaction, even in database-per-tenant mode: an `after_commit` callback registered there is dropped if the central transaction rolls back, though the tenant's own writes were kept. Open the tenant's transaction inside the scope when the callback is about the tenant's writes.
+
 ## Streamed responses {#streamed-responses}
 
 ```rust
@@ -200,6 +223,7 @@ impl SendDigest {
 - **Tenants.** Without `--tenant`, every tenant the `Tenants` finder enumerates, in key order, `--chunk` at a time (default 100). With `--tenant` (repeat it for several), those tenants in the order given. Every key is checked before any tenant runs, so an invalid key runs nothing. A key the finder doesn't know is reported as failed, and the others still run.
 - **Arguments.** Everything after `--` is the command's own arguments, parsed once against the command's definition before any tenant runs. Bad arguments exit with status 2 and run nothing.
 - **One tenant at a time, in this process.** Each tenant's output follows a `key:` line.
+- **Isolated commands.** A command marked `#[command(isolated)]`, or `#[command(isolatable)]` and given `-- --isolated`, takes its isolation lock in the tenant's cache segment, so each tenant runs it once at a time and a tenant whose lock is held is skipped with Laravel's "already running" line and the command's isolated exit code. Run centrally, the lock is central. It needs a [`TenantStore`](/features/cache#tenantstore) as the default store, as locks always do.
 - **Failures.** A tenant fails when its scope can't be entered (a tenant that isn't ready, or whose database doesn't carry its stored identity: the command doesn't run for it), when the command returns an error, or when it exits with a non-zero status. `tenants:run` carries on with the next tenant, unless `--stop-on-failure` is given. It then prints a summary, such as ``Ran `digest:send` for 8 tenants, 1 failed. Failed: globex``, and exits with status 1 if any tenant failed.
 
 It runs only commands written in Rust and registered with `TenantCommands`, one tenant after another: see [its limits](#limits).
@@ -267,6 +291,8 @@ The key without its connection is the dangerous half-state: the scope says `acme
 
 - **Tenants run one after another.** The framework's console is one terminal, and it doesn't let a package run a command with its output captured, so there is no concurrent mode. For concurrent work across tenants in your own code, use [`Tenants::run_each_concurrent`](#running-code-for-every-tenant).
 - **Only commands written in Rust and registered with `TenantCommands`.** It can't run an arbitrary command line or another program for a tenant.
+- **No ticks.** A command marked `with_ticks` runs without the application's ticks: they're started once per application, never from inside a tenant's scope.
+- **Skipped tenants.** A tenant whose isolation lock is held is listed in the summary as skipped, not counted as run. With `allow_shared_default_cache` and a default store that isn't a `TenantStore`, every tenant shares the lock, and `tenants:run` warns before it starts.
 - **All three drivers and both modes.** Tested on PostgreSQL, MySQL and SQLite, in database-per-tenant and single-database mode.
 
 ### Running tenants at once

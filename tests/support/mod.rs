@@ -211,6 +211,16 @@ pub fn unique_key(label: &str) -> String {
 }
 
 /// Point every database-backed framework driver at the connection `name`.
+/// Makes the package's in-memory `TenantStore` (`tenancy-memory`) the default cache store, as the
+/// boot check requires in either mode.
+pub fn tenant_cache_store(config: &mut Config) {
+    config.cache.add_store(
+        "tenant",
+        cache::StoreConfig::custom(laravel_rust_tenancy::cache::MEMORY_DRIVER),
+    );
+    config.cache.default = "tenant".into();
+}
+
 pub fn pin_central(config: &mut Config, name: &str) {
     let name = Some(name.to_owned());
     config.session.connection.clone_from(&name);

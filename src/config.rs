@@ -92,15 +92,17 @@ pub struct TenancyConfig {
     pub not_ready_status: laravel::http::StatusCode,
     /// Cache drivers the application registered that keep tenants' keys apart, such as its own
     /// driver that returns a [`TenantStore`](crate::cache::TenantStore). The package's own
-    /// `tenancy-memory` and `tenancy-redis` drivers always count. Read by the default-cache boot
-    /// check in database-per-tenant mode.
+    /// `tenancy-memory`, `tenancy-database` and `tenancy-redis` drivers always count. Read by
+    /// the default-cache boot check.
     pub tenant_cache_drivers: Vec<String>,
-    /// Lets a database-per-tenant application boot with a default cache store that doesn't keep
+    /// Lets the application boot, in either mode, with a default cache store that doesn't keep
     /// tenants' keys apart. The default is `false`: the application refuses to boot with
     /// [`TenancyError::SharedDefaultCacheStore`](crate::TenancyError::SharedDefaultCacheStore),
-    /// because framework features that cache through the default store (password resets, rate
-    /// limiting, `remember`) would share entries between tenants whose user IDs repeat. Set it
-    /// only when nothing tenant-specific uses the default store.
+    /// because framework features that cache through the default store would be shared between
+    /// tenants: login throttling (a successful login on one tenant resets another's count),
+    /// isolated commands' locks, password resets, rate limiting and `remember`. With it set, the
+    /// application logs a warning at boot and `tenants:run` warns before an isolated command.
+    /// Set it only when nothing tenant-specific uses the default store.
     pub allow_shared_default_cache: bool,
     /// In database-per-tenant mode, how long a registered tenant connection is trusted before
     /// the package checks again, at the next scope entry, that its database is still the one it

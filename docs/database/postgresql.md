@@ -12,8 +12,8 @@ The `postgres` feature is on by default, so the package's dependency line needs 
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.3.0-beta.1"
+laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false, features = ["database-postgres"] }
+laravel-rust-tenancy = "0.4.0-beta.1"
 ```
 
 If you turn the package's default features off, add `features = ["postgres"]`.

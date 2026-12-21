@@ -373,8 +373,15 @@ impl SqliteDatabaseManager {
             )));
         }
 
+        // Every file checked before any is removed, so a refused drop removes nothing. While
+        // another connection has the database open, its write-ahead log holds what the file
+        // doesn't yet (such as the `dropping` marker): removing the log and then refusing would
+        // lose that, and the next attempt would find no marker.
+        for suffix in SIDECARS {
+            checked_file(&self.directory, &file_name(database, suffix))?;
+        }
         // Sidecars first, so a crash never leaves a write-ahead log for a later database of the
-        // same name to replay. Each one is checked like the database itself.
+        // same name to replay. Each one is checked again as it's removed.
         for suffix in SIDECARS {
             remove_if_present(&self.directory, &file_name(database, suffix))?;
         }

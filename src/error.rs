@@ -158,12 +158,17 @@ pub enum TenancyError {
     )]
     SignedUrlTenantIgnored,
 
-    /// In database-per-tenant mode, the default cache store doesn't keep tenants' keys apart.
+    /// The default cache store doesn't keep tenants' keys apart, in either mode.
     #[error(
-        "the default cache store `{store}` doesn't keep tenants' keys apart, so framework cache \
-         entries such as password resets would be shared between tenants: make the default a \
-         store with the `tenancy-memory` or `tenancy-redis` driver, list your own tenant-scoped \
-         driver in `tenant_cache_drivers`, or set `allow_shared_default_cache`"
+        "the default cache store `{store}` isn't a TenantStore, so every tenant shares it: login \
+         throttling counts per email across tenants, and a successful login on one tenant resets \
+         another tenant's count (a throttling bypass); isolated commands' locks, password-reset \
+         entries and rate limits are shared too. Make a TenantStore the default in \
+         `with_config`: `config.cache.add_store(\"tenant\", \
+         StoreConfig::custom(laravel_rust_tenancy::cache::DATABASE_DRIVER)); \
+         config.cache.default = \"tenant\".into();` (or `MEMORY_DRIVER`, `REDIS_DRIVER`, or your \
+         own tenant-scoped driver listed in `tenant_cache_drivers`). To share the store \
+         deliberately, set `allow_shared_default_cache = true` on the tenancy config"
     )]
     SharedDefaultCacheStore {
         /// The default store's name.
@@ -393,6 +398,20 @@ pub enum TenancyError {
     /// every tenant's entries.
     #[error("a tenant can't flush the shared cache store; flush from central code")]
     TenantFlush,
+
+    /// A [`TenantStore`](crate::cache::TenantStore) lock was taken under an owner that already
+    /// holds a lock of the same name in another tenant, or centrally while a tenant holds it.
+    /// The store records which tenant each owner's lock belongs to, so a release outside the scope
+    /// frees the right one; one owner can't hold the same lock in two places. Take a new
+    /// [`Lock`](laravel::cache::Lock) for each tenant instead of reusing one.
+    #[error(
+        "the cache lock `{name}` is already held under this owner in another tenant; take a new \
+         lock for each tenant instead of reusing one"
+    )]
+    LockOwnerInAnotherTenant {
+        /// The lock's name, without the tenant's segment.
+        name: String,
+    },
 
     /// In single-database mode, inside a tenant scope, a write to a tenant table that the package
     /// can't recognise as tenant-checked was refused, or a statement it can't read at all (a read
@@ -988,6 +1007,7 @@ impl TenancyError {
             | Self::TenantConnectionWithoutTenant { .. }
             | Self::UncheckedTenantWrite { .. }
             | Self::TenantFlush
+            | Self::LockOwnerInAnotherTenant { .. }
             | Self::UnsegmentedResumeFromTenant
             | Self::ConnectionNameConflict { .. }
             | Self::EmptyDatabasePrefix

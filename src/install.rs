@@ -99,7 +99,7 @@ struct Plan {
     driver: Driver,
     /// When the files are written, as `%Y_%m_%d_%H%M%S`, for the migrations' names.
     stamp: String,
-    /// The default cache store, in database-per-tenant mode.
+    /// The default cache store, in either mode.
     cache: CacheStore,
     /// Write the central migration for the framework's `cache` and `cache_locks` tables: the
     /// `tenancy-database` store needs them, and the application has no migration for them.
@@ -239,9 +239,8 @@ impl Install {
         } else {
             CacheStore::Database
         };
-        let cache_tables = database
-            && cache == CacheStore::Database
-            && !has_cache_table_migration(&config.app.base_path);
+        let cache_tables =
+            cache == CacheStore::Database && !has_cache_table_migration(&config.app.base_path);
         if driver == Driver::MariaDb {
             return Err(laravel::Error::msg(
                 "the default connection is MariaDB, which the package doesn't support",
@@ -440,12 +439,10 @@ fn tenancy_module(plan: &Plan) -> String {
 
 "
     );
-    if *database {
-        if plan.cache == CacheStore::Database {
-            out.push_str("use laravel::config::app::Environment;\n");
-        }
-        out.push_str("use laravel::config::cache::StoreConfig;\n");
+    if plan.cache == CacheStore::Database {
+        out.push_str("use laravel::config::app::Environment;\n");
     }
+    out.push_str("use laravel::config::cache::StoreConfig;\n");
     out.push_str(
         "use laravel::foundation::ApplicationBuilder;\nuse laravel::model::model;\nuse laravel_rust_tenancy::migrations::TenantMigrations;\n",
     );
@@ -557,7 +554,8 @@ pub fn configure(app: ApplicationBuilder) -> ApplicationBuilder {{
         config.queue.batches.connection = Some(central.clone());
 "#,
         );
-        out.push_str(match plan.cache {
+    }
+    out.push_str(match plan.cache {
             CacheStore::Database => r#"        // The default cache store keeps each tenant's entries apart, and keeps them: password
         // reset tokens, rate limits and locks are rows in the central `cache` tables, so they
         // survive a restart and every server shares them. Tests use the in-memory store.
@@ -580,8 +578,7 @@ pub fn configure(app: ApplicationBuilder) -> ApplicationBuilder {{
         config.cache.default = "tenant".into();
 
 "#,
-        });
-    }
+    });
     // `sqlite_directory` must be absolute: the application's base path, read before the
     // tenancy section is borrowed.
     let base_path = if *database && plan.driver == Driver::Sqlite {
@@ -881,7 +878,7 @@ fn next_steps(plan: &Plan, project: &Project) -> String {
     if let Some(starter) = &project.starter {
         let _ = writeln!(
             out,
-            "\nThis looks like one of Laravel's starter kits{}, on laravel-rust 0.3.",
+            "\nThis looks like one of Laravel's starter kits{}, on laravel-rust 0.4.",
             if starter.package.is_empty() {
                 String::new()
             } else {

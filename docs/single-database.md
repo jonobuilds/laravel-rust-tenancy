@@ -24,8 +24,15 @@ On PostgreSQL, **database-enforced isolation is planned, through row-level secur
 ## Turning it on {#turning-it-on}
 
 ```rust
+use laravel::config::cache::StoreConfig;
+
 config.section_mut::<TenancyConfig>().mode = Mode::SingleDatabase;  // `tenant_column` defaults to `tenant_id`
+// Every tenant's cache entries, locks and rate limits kept apart, in the central `cache` tables.
+config.cache.add_store("tenant", StoreConfig::custom(laravel_rust_tenancy::cache::DATABASE_DRIVER));
+config.cache.default = "tenant".into();
 ```
+
+The default cache store must be a `TenantStore`, as in database-per-tenant mode, or the application refuses to boot with `SharedDefaultCacheStore`: a shared store would let tenants share login throttling counts (a successful login on one tenant resets another's) and isolated commands' locks. The `tenancy-database` store needs the framework's `cache` tables (`laravel::cache::tables!()` in a central migration). See [Cache, locks and rate limits](/features/cache#tenantstore) for the other stores, and `allow_shared_default_cache` to share it deliberately.
 
 ## Scoping models {#models-reads-and-writes}
 
@@ -86,6 +93,7 @@ Users of every tenant share one table, so without these layers Acme's user could
    ```
 
    - A password login (`find_for_login`) searches only the current tenant's users, through `for_tenant()`, by `TenantUser::LOGIN_COLUMN` (default `email`). The same email can exist in two tenants, and each user signs in to their own tenant only.
+   - A password reset (`find_by_email`, which Laravel Rust 0.4's `Passwords` broker calls) searches the same way, by `TenantUser::EMAIL_COLUMN` (default `email`), whatever column users log in by. Outside a tenant scope it finds no one.
    - A user ID from the session or a remember-me cookie (`find`) resolves only to a user of the current tenant.
    - Outside a tenant scope (central routes), it finds no one.
 
@@ -96,6 +104,8 @@ The order:
 ```text
 web group (StartSession) → InitializeTenancy → BindSessionToTenant → Authenticate / Authenticate::via::<G>() → EnsureUserBelongsToTenant → handler
 ```
+
+The guard fallbacks need the same order: `Authenticate::via::<G>().or::<G2>()`, `.or_session()` and `.optional()` go where `Authenticate` goes, before `EnsureUserBelongsToTenant`. With `.optional()` or an `Option<Authenticated<User>>` handler argument, another tenant's user is refused with a `403`, not treated as a guest.
 
 `TenantUsers` stops logins and lookups across tenants at the source. `EnsureUserBelongsToTenant` is the backstop, and it's the only layer that covers request guards the package doesn't control.
 
@@ -119,6 +129,7 @@ Laravel's `unique` rule checks the whole table. Scope it to the current tenant w
 
 - When updating, add `.ignore(project.id)`, or `.ignore_route::<Project>("project")`, as usual.
 - `exists` rules need the same `filter`, or a request could reference another tenant's row by ID.
+- Precognition (live validation) requests run the same rules inside the tenant's scope, so they need the same filters.
 
 ## Under the hood
 

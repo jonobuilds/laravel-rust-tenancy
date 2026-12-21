@@ -207,8 +207,16 @@ async fn install_takes_names_and_refuses_bad_ones(app: Application) {
     .assert_output_missing("DB_CACHE_CONNECTION")
     .assert_output_contains("tenant_id` column");
     let files = written(&base);
+    let table = files
+        .iter()
+        .find(|file| file.ends_with("_create_store_fronts_table.rs"))
+        .unwrap_or_else(|| panic!("no store_fronts migration in {files:?}"));
+    // Single-database mode refuses a shared default cache store too: the tenant store and the
+    // central migration for its tables.
     assert!(
-        files[0].ends_with("_create_store_fronts_table.rs"),
+        files
+            .iter()
+            .any(|file| file.ends_with("_create_cache_table.rs")),
         "{files:?}"
     );
     let module = read(&base, "src/tenancy.rs");
@@ -219,21 +227,18 @@ async fn install_takes_names_and_refuses_bad_ones(app: Application) {
         "pub StoreFronts, StoreFront, handle\n",
         "tenancy.mode = Mode::SingleDatabase;",
         ".unwrap_or_else(|| \"shop.test,admin.shop.test\".into())",
+        "StoreConfig::custom(laravel_rust_tenancy::cache::DATABASE_DRIVER)",
+        "config.cache.default = \"tenant\".into();",
     ] {
         assert!(
             module.contains(expected),
             "missing {expected:?} in:\n{module}"
         );
     }
-    for unexpected in [
-        "database_identity",
-        "tenant_template",
-        "database_prefix",
-        "StoreConfig",
-    ] {
+    for unexpected in ["database_identity", "tenant_template", "database_prefix"] {
         assert!(!module.contains(unexpected), "{unexpected:?} in:\n{module}");
     }
-    assert!(!read(&base, &files[0]).contains("database_identity"));
+    assert!(!read(&base, table).contains("database_identity"));
 }
 
 fn starter_app() -> Application {

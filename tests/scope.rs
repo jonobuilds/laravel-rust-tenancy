@@ -36,6 +36,15 @@ impl Tenant for OtherTenant {
 /// Single-database mode, so scopes don't need a database connection.
 fn create() -> Application {
     Application::configure()
+        .with_config(|config, _env| {
+            config.cache.add_store(
+                "tenant",
+                laravel::config::cache::StoreConfig::custom(
+                    laravel_rust_tenancy::cache::MEMORY_DRIVER,
+                ),
+            );
+            config.cache.default = "tenant".into();
+        })
         .with_providers(|providers| {
             providers.add(TenancyServiceProvider);
         })

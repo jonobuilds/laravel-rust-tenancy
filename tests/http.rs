@@ -67,6 +67,15 @@ fn app_with(
     routes: impl FnOnce(&mut Router) + 'static,
 ) -> Application {
     Application::configure()
+        .with_config(|config, _env| {
+            config.cache.add_store(
+                "tenant",
+                laravel::config::cache::StoreConfig::custom(
+                    laravel_rust_tenancy::cache::MEMORY_DRIVER,
+                ),
+            );
+            config.cache.default = "tenant".into();
+        })
         .replace_env(testing_env())
         .with_providers(|providers| {
             providers.add(TenancyServiceProvider);

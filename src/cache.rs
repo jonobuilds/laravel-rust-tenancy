@@ -10,9 +10,7 @@
 //! by a tenant-qualified key with `Throttle::per_minute(n).by(..)`, because in
 //! database-per-tenant mode user IDs repeat across tenants.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use laravel::cache::{Lock, Repository, Store};
 use laravel::rate_limit::{Limit, Quota, TooManyAttempts};
@@ -326,102 +324,153 @@ impl TenantCache {
 /// stores, so those can't be wrapped (see `UPSTREAM_ISSUE.md`). Use [`TenantCache`] with them.
 ///
 /// A lock taken inside a tenant stays that tenant's when it's released or refreshed outside the
-/// scope: the store remembers the segment each lock owner took it under. The framework releases
-/// a lock whose `get` caller stops waiting (a request that times out) in a background task
-/// without the package's scope, and that release still frees exactly that tenant's lock. A
-/// release from another tenant's scope uses that tenant's segment, so it can't free the lock.
+/// scope, in this process or another: when it's taken, the store records the tenant in the
+/// wrapped store itself, beside the lock. The framework releases a unique job's lock on the
+/// worker after the job finishes or fails for good, outside every job middleware, and a lock
+/// whose `get` caller stops waiting (a request that times out) in a background task without the
+/// package's scope. Both still free exactly that tenant's lock. A release from another tenant's
+/// scope uses that tenant's segment, so it can't free the lock.
 #[derive(Debug, Clone, Default)]
 pub struct TenantStore<S> {
     inner: S,
-    held: HeldLocks,
 }
 
-/// The segment each lock was taken under inside a tenant, by lock key and owner, until it's
-/// released or its duration passes.
-#[derive(Debug, Clone, Default)]
-struct HeldLocks(Arc<Mutex<HeldMap>>);
-
-/// (lock key, owner) to (segmented key, when the lock's duration passes).
-type HeldMap = HashMap<(String, String), (String, Instant)>;
-
-impl HeldLocks {
-    fn entries(&self) -> std::sync::MutexGuard<'_, HeldMap> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+/// The name of the record of which tenant `owner`'s lock `name` was taken under. It's a lock in
+/// the wrapped store whose owner is the tenant's key, so it lives where the lock lives (the
+/// `cache_locks` table, or the lock connection) and a `cache:clear` that keeps locks keeps it too.
+/// Segments start with `tenant:` or `central:`, so no tenant or central key or lock name can
+/// reach it.
+///
+/// One record per owner and lock name, so the same owner's other locks never touch it. The pair is
+/// hashed to a fixed length: a long lock name would otherwise push the record past the database
+/// store's 255-character keys.
+fn lock_record(owner: &str, name: &str) -> String {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(owner.len().to_le_bytes());
+    hasher.update(owner.as_bytes());
+    hasher.update(name.as_bytes());
+    let digest = hasher.finalize();
+    let mut record = String::from("lock-owner:");
+    for byte in digest {
+        let _ = write!(record, "{byte:02x}");
     }
-
-    /// Remember `segmented` for `name` and `owner` until `ttl` passes, and return what it replaced.
-    fn remember(
-        &self,
-        name: &str,
-        owner: &str,
-        segmented: &str,
-        ttl: Duration,
-    ) -> Option<(String, Instant)> {
-        let now = Instant::now();
-        let until = now
-            .checked_add(ttl)
-            .or_else(|| now.checked_add(Duration::from_secs(u64::from(u32::MAX))))
-            .unwrap_or(now);
-        let mut entries = self.entries();
-        entries.retain(|_, (_, expires)| *expires > now);
-        entries.insert(
-            (name.to_owned(), owner.to_owned()),
-            (segmented.to_owned(), until),
-        )
-    }
-
-    /// Put back what [`remember`](Self::remember) replaced, after a lock that wasn't taken.
-    fn restore(&self, name: &str, owner: &str, previous: Option<(String, Instant)>) {
-        let key = (name.to_owned(), owner.to_owned());
-        let mut entries = self.entries();
-        match previous {
-            Some(previous) => entries.insert(key, previous),
-            None => entries.remove(&key),
-        };
-    }
-
-    /// The segment `owner` took the lock `name` under inside a tenant, if it's still held.
-    fn segment_of(&self, name: &str, owner: &str) -> Option<String> {
-        let entries = self.entries();
-        entries
-            .get(&(name.to_owned(), owner.to_owned()))
-            .filter(|(_, expires)| *expires > Instant::now())
-            .map(|(segmented, _)| segmented.clone())
-    }
-
-    fn forget(&self, name: &str, owner: &str) {
-        self.entries().remove(&(name.to_owned(), owner.to_owned()));
-    }
+    record
 }
+
+/// How much longer a lock's record lasts than the lock, so a lock never outlives its record.
+const RECORD_MARGIN: Duration = Duration::from_secs(60);
 
 impl<S: Store> TenantStore<S> {
     /// The driver name the package registers for `TenantStore<MemoryStore>`.
     pub const MEMORY_DRIVER: &'static str = MEMORY_DRIVER;
 
     /// Wrap `inner`.
-    pub fn new(inner: S) -> Self {
-        Self {
-            inner,
-            held: HeldLocks::default(),
+    pub const fn new(inner: S) -> Self {
+        Self { inner }
+    }
+
+    /// The segmented lock name for `owner`'s lock `name`, given the scope it's used in. Inside a
+    /// tenant, that tenant's. Outside one, the segment recorded when the lock was taken in a
+    /// tenant, if it's still held, and otherwise the central segment.
+    ///
+    /// The worker that releases a unique job's lock and the framework's background release run
+    /// outside the package's scope, the second on the tenant's connection, which the scope check
+    /// refuses. A record was checked when the lock was taken and names one tenant's lock for one
+    /// owner, so it's used without the check.
+    async fn lock_segment(
+        &self,
+        scope: laravel::Result<Option<String>>,
+        name: &str,
+        owner: &str,
+    ) -> laravel::Result<String> {
+        if let Ok(Some(tenant)) = &scope {
+            return Ok(format!("tenant:{tenant}:{name}"));
+        }
+        // Only this store writes records, always a valid tenant key.
+        let recorded = self.inner.lock_owner(&lock_record(owner, name)).await?;
+        match recorded.filter(|tenant| crate::TenantKey::parse(tenant).is_ok()) {
+            Some(tenant) => Ok(format!("tenant:{tenant}:{name}")),
+            None => scope.map(|_| format!("central:{name}")),
         }
     }
 
-    /// The segmented lock key for `owner`'s lock `name`. Inside a tenant, that tenant's. Outside
-    /// one, the segment the lock was taken under in a tenant, if this store saw it taken there
-    /// and it's still held, and otherwise the central segment.
+    /// Record that `owner`'s lock `name` is `tenant`'s, for `ttl` and a margin. Returns whether
+    /// this call made the record, rather than finding it already there (the same lock taken
+    /// again, as `block` does).
     ///
-    /// The framework's background release keeps the tenant's connection but not the package's
-    /// scope, which the scope check refuses. A remembered segment was checked when the lock was
-    /// taken and names one tenant's lock for one owner, so it's used without the check.
-    fn lock_segment(&self, name: &str, owner: &str) -> laravel::Result<String> {
-        match tenancy::checked_key() {
-            Ok(Some(tenant)) => Ok(format!("tenant:{tenant}:{name}")),
-            scope => match self.held.segment_of(name, owner) {
-                Some(segmented) => Ok(segmented),
-                None => scope.map(|_| format!("central:{name}")),
-            },
+    /// A record for another tenant is replaced only once that tenant no longer holds the lock: a
+    /// release outside the scope must still find a held lock's tenant. While it's held, the take
+    /// fails with an error, and the other tenant's record stays.
+    async fn record(
+        &self,
+        owner: &str,
+        name: &str,
+        tenant: &str,
+        ttl: Duration,
+    ) -> laravel::Result<bool> {
+        let record = lock_record(owner, name);
+        let ttl = ttl.saturating_add(RECORD_MARGIN);
+        if self.inner.acquire_lock(&record, tenant, ttl).await? {
+            return Ok(true);
         }
+        if self.inner.refresh_lock(&record, tenant, ttl).await? {
+            return Ok(false);
+        }
+        self.forget_stale_record(owner, name).await?;
+        if self.inner.acquire_lock(&record, tenant, ttl).await? {
+            return Ok(true);
+        }
+        Err(TenancyError::LockOwnerInAnotherTenant {
+            name: name.to_owned(),
+        }
+        .into())
     }
+
+    /// Remove `owner`'s record for `name` if it names `tenant`.
+    async fn forget_record_of(
+        &self,
+        owner: &str,
+        name: &str,
+        tenant: &str,
+    ) -> laravel::Result<bool> {
+        self.inner
+            .release_lock(&lock_record(owner, name), tenant)
+            .await
+    }
+
+    /// Remove `owner`'s record for `name` if the tenant it names no longer holds that lock for
+    /// `owner`. Fails while it does: the record is still that tenant's.
+    async fn forget_stale_record(&self, owner: &str, name: &str) -> laravel::Result<()> {
+        let record = lock_record(owner, name);
+        let Some(tenant) = self.inner.lock_owner(&record).await? else {
+            return Ok(());
+        };
+        let held = crate::TenantKey::parse(&tenant).is_ok()
+            && self
+                .inner
+                .lock_owner(&format!("tenant:{tenant}:{name}"))
+                .await?
+                .as_deref()
+                == Some(owner);
+        if held {
+            return Err(TenancyError::LockOwnerInAnotherTenant {
+                name: name.to_owned(),
+            }
+            .into());
+        }
+        self.inner.release_lock(&record, &tenant).await?;
+        Ok(())
+    }
+}
+
+/// The tenant whose segment `segmented` is in, or `None` for the central segment.
+fn segment_tenant(segmented: &str) -> Option<&str> {
+    segmented
+        .strip_prefix("tenant:")
+        .and_then(|rest| rest.split_once(':'))
+        .map(|(tenant, _)| tenant)
 }
 
 /// `key` under the current tenant's segment, or the central segment for central code. Fails
@@ -571,29 +620,40 @@ impl<S: Store> Store for TenantStore<S> {
         owner: &str,
         ttl: Duration,
     ) -> impl Future<Output = laravel::Result<bool>> + Send {
-        // Remembered before the store answers: the framework releases a lock whose caller
-        // stopped waiting during the acquire, or whose acquire failed, since the store may have
-        // taken it.
-        let taken_as = tenancy::checked_key().map(|tenant| match tenant {
-            Some(tenant) => {
-                let segmented = format!("tenant:{tenant}:{name}");
-                let previous = self.held.remember(name, owner, &segmented, ttl);
-                (segmented, Some(previous))
-            }
-            None => (format!("central:{name}"), None),
-        });
+        let scope = tenancy::checked_key();
         let (name, owner) = (name.to_owned(), owner.to_owned());
         async move {
-            let (segmented, remembered) = taken_as?;
+            let Some(tenant) = scope? else {
+                // Outside a scope, this owner's lock is the central one, unless a tenant still
+                // holds it under this owner: then a release outside the scope would be ambiguous.
+                self.forget_stale_record(&owner, &name).await?;
+                return self
+                    .inner
+                    .acquire_lock(&format!("central:{name}"), &owner, ttl)
+                    .await;
+            };
+            let segmented = format!("tenant:{tenant}:{name}");
+            // Read first: a name the store refuses fails here, before anything is written, and a
+            // lock another owner holds is answered without writing a record (`block` retries).
+            if self
+                .inner
+                .lock_owner(&segmented)
+                .await?
+                .is_some_and(|holder| holder != owner)
+            {
+                return Ok(false);
+            }
+            // Recorded before the store answers: the framework releases a lock whose caller
+            // stopped waiting during the acquire, or whose acquire failed, since the store may
+            // have taken it.
+            let made = self.record(&owner, &name, &tenant, ttl).await?;
             let taken = self.inner.acquire_lock(&segmented, &owner, ttl).await;
-            match remembered {
-                // Not taken: what was remembered before stands.
-                Some(previous) if matches!(taken, Ok(false)) => {
-                    self.held.restore(&name, &owner, previous);
-                }
-                // Taken centrally: outside a scope, this owner's lock is the central one.
-                None if matches!(taken, Ok(true)) => self.held.forget(&name, &owner),
-                _ => {}
+            if made && matches!(taken, Ok(false)) {
+                // The store answered that this owner holds nothing there. After an error the
+                // record stays: the lock may have been taken, and a record of a lock the owner
+                // doesn't hold names only this owner's lock of this name, which no release can
+                // misuse.
+                let _ = self.forget_record_of(&owner, &name, &tenant).await;
             }
             taken
         }
@@ -604,13 +664,15 @@ impl<S: Store> Store for TenantStore<S> {
         name: &str,
         owner: &str,
     ) -> impl Future<Output = laravel::Result<bool>> + Send {
-        let segmented = self.lock_segment(name, owner);
+        let scope = tenancy::checked_key();
         let (name, owner) = (name.to_owned(), owner.to_owned());
         async move {
-            let segmented = segmented?;
+            let segmented = self.lock_segment(scope, &name, &owner).await?;
             let released = self.inner.release_lock(&segmented, &owner).await?;
-            if self.held.segment_of(&name, &owner).as_deref() == Some(segmented.as_str()) {
-                self.held.forget(&name, &owner);
+            if let Some(tenant) = segment_tenant(&segmented) {
+                // Frees the record only where it names this tenant, so not from another
+                // tenant's scope.
+                self.forget_record_of(&owner, &name, tenant).await?;
             }
             Ok(released)
         }
@@ -630,13 +692,13 @@ impl<S: Store> Store for TenantStore<S> {
         owner: &str,
         ttl: Duration,
     ) -> impl Future<Output = laravel::Result<bool>> + Send {
-        let segmented = self.lock_segment(name, owner);
+        let scope = tenancy::checked_key();
         let (name, owner) = (name.to_owned(), owner.to_owned());
         async move {
-            let segmented = segmented?;
+            let segmented = self.lock_segment(scope, &name, &owner).await?;
             let refreshed = self.inner.refresh_lock(&segmented, &owner, ttl).await?;
-            if refreshed && segmented.starts_with("tenant:") {
-                self.held.remember(&name, &owner, &segmented, ttl);
+            if refreshed && let Some(tenant) = segment_tenant(&segmented) {
+                self.record(&owner, &name, tenant, ttl).await?;
             }
             Ok(refreshed)
         }

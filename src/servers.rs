@@ -1016,7 +1016,9 @@ pub(crate) fn refuse_plaintext_passwords(
     Ok(())
 }
 
-/// `template` with host, port, the admin account and TLS swapped for `server`'s.
+/// `template` with host, port, the admin account and TLS swapped for `server`'s. A password
+/// provider on the template is dropped: it's for the template's own server and user, and the
+/// framework would send its answer in place of the server's stored password, to another host.
 fn pointed_at(
     mut template: ConnectionConfig,
     server: &Server,
@@ -1029,6 +1031,7 @@ fn pointed_at(
         )));
     }
     let tls = server.requires_tls();
+    template.password_provider = None;
     template.source = match template.source {
         Source::Url(url) => Source::Url(url_pointed_at(&url, server, tls)?),
         #[cfg(feature = "postgres")]
@@ -1160,6 +1163,23 @@ mod tests {
         refuse_plaintext_passwords(&server("db.example.com", false), &plaintext).unwrap();
         refuse_plaintext_passwords(&server("127.0.0.1", true), &plaintext).unwrap();
         refuse_plaintext_passwords(&accounts, &TenancyConfig::default()).unwrap();
+    }
+
+    /// A registered server logs in with its own stored password, never the template's password
+    /// provider, which is for the template's server and user.
+    #[test]
+    fn a_registered_server_drops_the_templates_password_provider() {
+        let mut template = ConnectionConfig::new("postgres://app@127.0.0.1:5432/tenants");
+        template.password_provider = Some(laravel::config::database::PasswordProvider::new(
+            |_request| async { Ok(String::from("token")) },
+        ));
+        let pointed = pointed_at(
+            template,
+            &server("db.example.com", false),
+            &TenancyConfig::default(),
+        )
+        .unwrap();
+        assert!(pointed.password_provider.is_none());
     }
 
     #[test]
