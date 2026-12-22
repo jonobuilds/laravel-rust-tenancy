@@ -13,7 +13,7 @@ Put the two lines for your framework version in `Cargo.toml`:
 ```toml
 # laravel-rust 0.4
 laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.4.0-beta.1"
+laravel-rust-tenancy = "0.4.0-beta.2"
 
 # laravel-rust 0.3 (no further releases)
 laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database-postgres"] }
@@ -28,7 +28,7 @@ laravel = { package = "laravel-rust", version = "=0.1.6", default-features = fal
 laravel-rust-tenancy = "0.1.0-beta.10"
 ```
 
-Cargo reads `"0.4.0-beta.1"` as `^0.4.0-beta.1`: later 0.4 releases, never 0.5. `"0.3.0-beta.1"` never resolves to a 0.4 release, `"0.2.0-beta.8"` to a 0.3 one, nor `"0.1.0-beta.10"` to a 0.2 one. Each package release still pins one exact framework version, so keep the two lines together.
+Cargo reads `"0.4.0-beta.2"` as `^0.4.0-beta.2`: later 0.4 releases, never 0.5. `"0.3.0-beta.1"` never resolves to a 0.4 release, `"0.2.0-beta.8"` to a 0.3 one, nor `"0.1.0-beta.10"` to a 0.2 one. Each package release still pins one exact framework version, so keep the two lines together.
 
 The package relies on a few hidden framework APIs, and on framework behaviour that can change in a patch release while Laravel Rust is in beta, so a framework version it hasn't been checked against isn't allowed to build.
 
@@ -38,8 +38,8 @@ Which package line suits each of Laravel's Rust starter kits today (21st Decembe
 
 | Starter | Its framework | Use |
 |---|---|---|
-| `laravel/rust`, branch `0.x` (`laravel new --rust`), tagged `v0.4.0` | 0.4 | **0.4** (`0.4.0-beta.1`): `cargo add laravel-rust-tenancy` |
-| `laravel/cloud-starter-laravel-rust` | 0.4 | **0.4** (`0.4.0-beta.1`): `cargo add laravel-rust-tenancy` |
+| `laravel/rust`, branch `0.x` (`laravel new --rust`), tagged `v0.4.0` | 0.4 | **0.4** (`0.4.0-beta.2`): `cargo add laravel-rust-tenancy` |
+| `laravel/cloud-starter-laravel-rust` | 0.4 | **0.4** (`0.4.0-beta.2`): `cargo add laravel-rust-tenancy` |
 | `laravel/laravel-rust-flux-react` | 0.1 | **0.4**, after moving the starter to framework 0.4 (three edits) |
 
 On a 0.1 starter, `cargo add laravel-rust-tenancy` picks the 0.4 line, and the first build that uses it fails with "there are multiple different versions of crate `laravel`". The three edits are `version = "0.4"` on the starter's `laravel-rust` line, the module-level `laravel::db::migrations!(fn migrations = "database/migrations")`, and `Transaction` for `AnyTransaction` in the starter's migrations: see [Starting from a Laravel starter kit](/guide/starter-kits#moving-a-starter-to-framework-0-4).
@@ -50,6 +50,7 @@ On a 0.1 starter, `cargo add laravel-rust-tenancy` picks the 0.4 line, and the f
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.4.0-beta.2 | 0.4.0 |
 | 0.4.0-beta.1 | 0.4.0 |
 | 0.3.0-beta.1 | 0.3.0 (last release for 0.3) |
 | 0.2.0-beta.8 | 0.2.0 (last release for 0.2) |
@@ -85,7 +86,7 @@ Checked against `laravel-rust` 0.1.2 on 1st December 2026, and again against 0.1
 
 | API | Status | Framework | Used in the package | Why |
 |---|---|---|---|---|
-| `laravel::db::Raw::__verbatim(SqlStr)` | `#[doc(hidden)]` | `laravel-rust-database-0.4.0/src/db/builder/expr.rs:1603` | `src/models.rs:567` (`literal_predicate`, called by `scoped_predicate` for `for_tenant()`); `src/resolvers.rs:499` (`__byte_ordered`, which the finder `tenant_finder!` generates calls to) | The only way to put runtime SQL text into a builder condition. The single-database guard can't see bound values, so `for_tenant()` writes the tenant key as a literal; the key is re-validated as a `TenantKey` immediately before. The finder macro's `chunk` orders and compares keys by their bytes (`COLLATE "C"`, `CAST(… AS BINARY)`), which the builder has no method for; the column is an identifier from the macro, not runtime input (R4-14) |
+| `laravel::db::Raw::__verbatim(SqlStr)` | `#[doc(hidden)]` | `laravel-rust-database-0.4.0/src/db/builder/expr.rs:1603` | `src/models.rs:628` (`literal_predicate`, called by `scoped_predicate` for `for_tenant()`); `src/resolvers.rs:499` (`__byte_ordered`, which the finder `tenant_finder!` generates calls to) | The only way to put runtime SQL text into a builder condition. The single-database guard can't see bound values, so `for_tenant()` writes the tenant key as a literal; the key is re-validated as a `TenantKey` immediately before. The finder macro's `chunk` orders and compares keys by their bytes (`COLLATE "C"`, `CAST(… AS BINARY)`), which the builder has no method for; the column is an identifier from the macro, not runtime input (R4-14) |
 | `UserProvider::__id_column()` | `#[doc(hidden)]` trait method with a default | `laravel-rust-http-0.4.0/src/auth/mod.rs:464` | `src/auth.rs:202` (`TenantUsers<P>` forwards it) | `model::Users` overrides it to return the model's key column. Without forwarding, `TenantUsers<model::Users>` would report `id` |
 | `UserProvider::__resolve(Container)` | `#[doc(hidden)]` trait method with a default | `laravel-rust-http-0.4.0/src/auth/mod.rs:471` | `src/auth.rs:208` (`TenantUsers<P>` forwards it) | `model::Users` builds itself rather than coming from the container. Without forwarding, resolving `TenantUsers<model::Users>` fails |
 | `laravel::axum` (re-export of the `axum` crate) | Public, but the re-export has no documentation | `laravel-rust-0.4.0/src/lib.rs:142` | `src/binding.rs:32-34` (`TenantBound<M>` implements `FromRequestParts`, and gives the framework a `Request` made from its parts), `src/auth.rs:34` (the `Auth` extractor, to log a mismatched user out), `src/impersonation.rs:58` and `src/handoff.rs:64` (the `Auth` extractor, to sign the user in) | The framework's route-model binding and `Auth` extractor are `axum` extractors; there's no framework-level trait to implement instead |
