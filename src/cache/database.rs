@@ -5,6 +5,11 @@
 //! tables that `laravel::cache::tables!()` creates, written against the public query builder. It
 //! always names its connection, so inside a tenant scope, where the default connection is the
 //! tenant's, it still reads and writes the central tables.
+//!
+//! It differs from the framework's store where a write's row count is the answer: taking a lock,
+//! adding a value, and counting. Laravel Rust sends a statement once more after a lost
+//! connection, and if the first run had committed, the second changes nothing, so our own lock
+//! would be reported as someone else's until it expired. Those writes run [`once`] instead.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -150,6 +155,12 @@ impl DatabaseStore {
         })
     }
 
+    /// The lock table for a write [`once`] runs: on the plain connection, which joins the
+    /// transaction `once` opens.
+    fn locks_in_transaction(&self) -> laravel::Result<Builder> {
+        Ok(self.connection()?.table(self.lock_table.as_str()))
+    }
+
     fn values(&self) -> laravel::Result<Builder> {
         Ok(self.connection()?.table(self.table.as_str()))
     }
@@ -180,8 +191,7 @@ impl Store for DatabaseStore {
         let row = values
             .clone()
             .select(["value", "expiration"])
-            .into_query()
-            .select_one_as::<(String, Timestamp)>()
+            .first::<(String, Timestamp)>()
             .await?;
         let Some((value, expiration)) = row else {
             return Ok(None);
@@ -206,11 +216,19 @@ impl Store for DatabaseStore {
             .filter(col("key").eq(key) & col("expiration").le(now()))
             .delete()
             .await?;
-        let inserted = values
-            .insert_or_ignore(
-                values! { key: key, value: value, expiration: self.value_expiration(ttl)? },
-            )
-            .await?;
+        let expiration = self.value_expiration(ttl)?;
+        let row = values! { key: key, value: value.as_str(), expiration: expiration };
+        let ours = values
+            .clone()
+            .filter(col("key").eq(key) & col("value").eq(value.as_str()))
+            .filter(col("expiration").eq(expiration))
+            .use_write_connection();
+        let inserted = once(
+            &self.connection()?,
+            || values.clone().insert_or_ignore(row.clone()),
+            || async { ours.clone().exists().await.map(Some) },
+        )
+        .await?;
         Ok(inserted > 0)
     }
 
@@ -235,11 +253,27 @@ impl Store for DatabaseStore {
                 return Ok(Some(value));
             }
             // Only if no one changed it since the read; otherwise read again.
-            let updated = values
-                .clone()
-                .filter(col("value").eq(current))
-                .update(values! { value: value.to_string() })
-                .await?;
+            let new = value.to_string();
+            let updated = once(
+                &self.connection()?,
+                || {
+                    values
+                        .clone()
+                        .filter(col("value").eq(current.as_str()))
+                        .update(values! { value: new.as_str() })
+                },
+                || async {
+                    let now: Option<String> =
+                        values.clone().use_write_connection().value("value").await?;
+                    Ok(match now {
+                        Some(now) if now == new => Some(true),
+                        Some(now) if now == current => Some(false),
+                        // Others have counted since, so it can't be told.
+                        _ => None,
+                    })
+                },
+            )
+            .await?;
             if updated > 0 {
                 return Ok(Some(value));
             }
@@ -278,6 +312,9 @@ impl Store for DatabaseStore {
         let Some(current) = current else {
             return self.add(key, new, ttl).await;
         };
+        // Not `once`: this runs for every rate-limited request, and its callers read the value and
+        // try again when it's refused. After a lost reply the rate limiter counts an attempt
+        // twice, so it can refuse early but never late.
         let swapped = self
             .values()?
             .filter(col("key").eq(key) & col("value").eq(current) & col("expiration").gt(now()))
@@ -307,8 +344,7 @@ impl Store for DatabaseStore {
             .values()?
             .select(["key", "value", "expiration"])
             .filter(col("key").is_in(keys))
-            .into_query()
-            .select_as::<(String, String, Timestamp)>()
+            .get::<(String, String, Timestamp)>()
             .await?;
         let now = now();
         let found: HashMap<String, String> = rows
@@ -353,17 +389,28 @@ impl Store for DatabaseStore {
 
     async fn acquire_lock(&self, name: &str, owner: &str, ttl: Duration) -> laravel::Result<bool> {
         let name = checked(name)?;
-        let locks = self.locks()?;
+        let connection = self.lock_connection()?;
         let expiration = self.lock_expiration(ttl)?;
-        let inserted = locks
-            .insert_or_ignore(values! { key: name, owner: owner, expiration: expiration })
-            .await?;
-        Ok(inserted > 0
-            || locks
+        let ours = self
+            .locks()?
+            .filter(col("key").eq(name) & col("owner").eq(owner))
+            .filter(col("expiration").eq(expiration))
+            .use_write_connection();
+        let is_ours = || async { ours.clone().exists().await.map(Some) };
+
+        let locks = self.locks_in_transaction()?;
+        let row = values! { key: name, owner: owner, expiration: expiration };
+        let insert = || locks.clone().insert_or_ignore(row.clone());
+        if once(&connection, insert, is_ours).await? > 0 {
+            return Ok(true);
+        }
+        let take_over = || {
+            locks
+                .clone()
                 .filter(col("key").eq(name) & col("expiration").le(now()))
                 .update(values! { owner: owner, expiration: expiration })
-                .await?
-                > 0)
+        };
+        Ok(once(&connection, take_over, is_ours).await? > 0)
     }
 
     async fn release_lock(&self, name: &str, owner: &str) -> laravel::Result<bool> {
@@ -399,6 +446,62 @@ impl Store for DatabaseStore {
             .use_write_connection()
             .value("owner")
             .await
+    }
+}
+
+/// Run `write`, one statement whose row count is its answer, so that it never runs twice.
+///
+/// The framework repeats a statement after a lost connection, except in a transaction. So the
+/// statement gets a transaction of its own on `connection`, and a lost connection means one of
+/// two things:
+///
+/// - before `write` answered: the server rolled it back, so it's safe to start again;
+/// - after, while committing: it may have committed. `landed` reads the row back: `Some(true)`
+///   if it did, `Some(false)` if it didn't (so start again), `None` if that can't be told, which
+///   returns the lost connection as the error.
+///
+/// Because the count is known before the commit, a write that changed nothing is never taken for
+/// one that did: a second acquire by a lock's own owner still fails.
+///
+/// It runs `write` as it is in a transaction the caller already has open, which the framework
+/// doesn't repeat, and on SQLite, which has no connection to lose.
+async fn once<W, L>(
+    connection: &Connection,
+    write: impl Fn() -> W,
+    landed: impl Fn() -> L,
+) -> laravel::Result<u64>
+where
+    W: Future<Output = laravel::Result<u64>>,
+    L: Future<Output = laravel::Result<Option<bool>>>,
+{
+    if connection.driver() == Driver::Sqlite || connection.in_transaction() {
+        return write().await;
+    }
+    let mut retried = false;
+    loop {
+        let mut changed = None;
+        let ended = Box::pin(connection.transaction(async |_tx| {
+            changed = Some(write().await?);
+            Ok(())
+        }))
+        .await;
+        let Err(error) = ended else {
+            return Ok(changed.unwrap_or_default());
+        };
+        if !laravel::db::is_lost_connection(&error) {
+            return Err(error);
+        }
+        let landed = match changed {
+            // Nothing to commit.
+            Some(0) => return Ok(0),
+            Some(_) => landed().await?,
+            None => Some(false),
+        };
+        match landed {
+            Some(true) => return Ok(changed.unwrap_or_default()),
+            Some(false) if !retried => retried = true,
+            _ => return Err(error),
+        }
     }
 }
 

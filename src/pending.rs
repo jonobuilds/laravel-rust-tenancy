@@ -519,7 +519,7 @@ async fn build_one(
     );
     let identity = crate::provisioning::new_identity();
     let central = central()?;
-    central
+    let recorded = central
         .query(sql(
             central.driver(),
             "INSERT INTO tenant_pending_databases (name, identity, state, migrations, created_at) \
@@ -529,14 +529,31 @@ async fn build_one(
         .bind(identity.as_str())
         .bind(registered.join("\n"))
         .statement()
-        .await
-        .map_err(missing_table)?;
-    if let Err(error) = manager.create(&name).await {
-        // A database left open keeps its row, so `tenants:pending-clear` finds and drops it.
-        if !crate::database::left_open(&error) {
-            let _ = delete_row(&name).await;
+        .await;
+    if let Err(error) = recorded {
+        // The framework repeats an insert whose reply was lost: a row with this identity, made
+        // a moment ago, is this run's.
+        let ours = laravel::db::is_unique_violation(&error)
+            && rows()
+                .await?
+                .iter()
+                .any(|row| row.name == name && row.identity == identity);
+        if !ours {
+            return Err(missing_table(error));
         }
-        return Err(error);
+    }
+    match manager.create(&name).await {
+        Ok(()) => {}
+        // The connection was lost and the database exists: this run made it, since the name is
+        // random and its row is this run's.
+        Err(error) if crate::database::maybe_created(&error) => {}
+        Err(error) => {
+            // A database left open keeps its row, so `tenants:pending-clear` finds and drops it.
+            if !crate::database::left_open(&error) {
+                let _ = delete_row(&name).await;
+            }
+            return Err(error);
+        }
     }
     let built = Box::pin(build_in(config, &name, &identity)).await;
     match built {
@@ -626,6 +643,13 @@ async fn discard(manager: &AnyDatabaseManager, name: &str, reason: String) {
     let _ = Box::pin(crate::tenancy::central(event.dispatch())).await;
 }
 
+/// Whether the pending database `name` is being claimed by the tenant `key`.
+async fn taken_by(key: &str, name: &str) -> laravel::Result<bool> {
+    Ok(rows().await?.iter().any(|row| {
+        row.name == name && row.state == "claiming" && row.claimed_by.as_deref() == Some(key)
+    }))
+}
+
 /// Take the oldest available row for `key`: `None` when there's none left.
 async fn take(key: &str) -> laravel::Result<Option<Row>> {
     let central = central()?;
@@ -651,7 +675,10 @@ async fn take(key: &str) -> laravel::Result<Option<Row>> {
                 .bind(row.name.as_str())
                 .update()
                 .await?;
-            if taken == 1 {
+            // The framework repeats an update whose reply was lost, and the second run finds the
+            // row taken. The caller holds the tenant's claim lock and the row was free a moment
+            // ago, so a claim by this tenant is this one.
+            if taken == 1 || taken_by(key, &row.name).await? {
                 return Ok(Some(row));
             }
         }
@@ -822,7 +849,7 @@ async fn claim(
         let put_back = || async {
             if tracked {
                 let _ = tenants
-                    .swap_identity(key, Some(&identity), expected.clone())
+                    .restore_identity(key, &identity, expected.clone())
                     .await;
             }
         };
@@ -890,7 +917,7 @@ async fn claim(
             let dropped = manager.drop(target).await;
             let restored = if tracked {
                 tenants
-                    .swap_identity(key, Some(&identity), expected.clone())
+                    .restore_identity(key, &identity, expected.clone())
                     .await
             } else {
                 Ok(())

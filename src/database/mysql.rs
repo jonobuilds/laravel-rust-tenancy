@@ -1,6 +1,5 @@
 //! Tenant databases on a MySQL server.
 
-use laravel::db::AssertSqlSafe;
 use laravel::db::{Connection, Driver};
 
 use super::{TenantDatabaseManager, check_database_name, check_prefix};
@@ -161,20 +160,26 @@ impl TenantDatabaseManager for MySqlDatabaseManager {
     async fn create(&self, database: &str) -> laravel::Result<()> {
         self.check("create", database)?;
         // The name is ASCII letters, digits, `_` and `-`, so backtick quoting can't be escaped.
-        self.admin
-            .query(AssertSqlSafe(format!("CREATE DATABASE `{database}`")))
-            .unprepared()
-            .await?;
-        Ok(())
+        let (made, again) =
+            crate::session::send(&self.admin, format!("CREATE DATABASE `{database}`")).await;
+        match made {
+            // 1007: it exists, but whether the first try made it can't be told.
+            Err(error) if again && crate::session::mysql_errno(&error) == Some(1007) => {
+                Err(super::maybe_created_error(database))
+            }
+            made => made,
+        }
     }
 
     async fn drop(&self, database: &str) -> laravel::Result<()> {
         self.check("drop", database)?;
-        self.admin
-            .query(AssertSqlSafe(format!("DROP DATABASE `{database}`")))
-            .unprepared()
-            .await?;
-        Ok(())
+        let (dropped, again) =
+            crate::session::send(&self.admin, format!("DROP DATABASE `{database}`")).await;
+        match dropped {
+            // 1008, gone after a lost connection: the first try dropped it.
+            Err(error) if again && crate::session::mysql_errno(&error) == Some(1008) => Ok(()),
+            dropped => dropped,
+        }
     }
 
     async fn exists(&self, database: &str) -> laravel::Result<bool> {

@@ -996,6 +996,9 @@ pub(crate) struct LoginFailure {
     /// The server answered that the password is wrong (`28P01`, `invalid_password`): the only
     /// answer that means the stored password no longer works.
     rejected: bool,
+    /// The server answered. Otherwise nothing is known of the role.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    answered: bool,
     /// The server's reason, which names the role but never the password, or why the server
     /// couldn't be asked.
     reason: String,
@@ -1008,15 +1011,26 @@ impl std::fmt::Display for LoginFailure {
 }
 
 /// Log in to `database` as `role` with `password` on a new connection of its own, outside every
-/// pool, and close it.
+/// pool, and close it. A login the server didn't answer is tried once more: the framework doesn't
+/// repeat one, and a failure undoes the change being checked.
 #[cfg(feature = "postgres")]
 async fn logs_in(database: &str, role: &str, password: &str) -> Result<(), LoginFailure> {
+    match try_login(database, role, password).await {
+        Err(failure) if !failure.answered => try_login(database, role, password).await,
+        tried => tried,
+    }
+}
+
+/// One try of [`logs_in`].
+#[cfg(feature = "postgres")]
+async fn try_login(database: &str, role: &str, password: &str) -> Result<(), LoginFailure> {
     let credentials = Credentials {
         username: role.to_owned(),
         password: password.to_owned(),
     };
     let failed = |error: &laravel::Error| LoginFailure {
         rejected: false,
+        answered: true,
         reason: error.to_string(),
     };
     let config = crate::connections::postgres_login_config(database, Some(&credentials))
@@ -1030,10 +1044,12 @@ async fn logs_in(database: &str, role: &str, password: &str) -> Result<(), Login
         Err(error) => Err(match crate::session::server_error(&error) {
             Some(server) => LoginFailure {
                 rejected: server.code.as_deref() == Some("28P01"),
+                answered: true,
                 reason: server.message.clone(),
             },
             None => LoginFailure {
                 rejected: false,
+                answered: false,
                 reason: format!(
                     "the server couldn't be reached ({})",
                     crate::session::message(&error)
@@ -1048,6 +1064,7 @@ async fn logs_in(database: &str, role: &str, password: &str) -> Result<(), Login
 async fn logs_in(_database: &str, _role: &str, _password: &str) -> Result<(), LoginFailure> {
     Err(LoginFailure {
         rejected: false,
+        answered: true,
         reason: "the package was built without the `postgres` feature".to_owned(),
     })
 }

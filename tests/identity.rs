@@ -30,6 +30,17 @@ static ROWS: LazyLock<Mutex<HashMap<String, Option<String>>>> = LazyLock::new(Mu
 /// Keys whose identity can't be stored, as when the central database is down.
 static STORE_FAILS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
 
+/// Keys whose next write is stored but reported as a conflict, as when its reply is lost and the
+/// framework sends it again.
+static REPLY_LOST: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+
+fn lose_reply(key: &str) {
+    REPLY_LOST
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(key.to_owned());
+}
+
 fn store_fails(key: &str, fails: bool) {
     let mut keys = STORE_FAILS.lock().unwrap_or_else(PoisonError::into_inner);
     if fails {
@@ -100,7 +111,15 @@ impl TenantFinder for Shops {
         Ok(match rows.get_mut(key.as_str()) {
             Some(row) if row.as_deref() == expected => {
                 *row = identity;
-                IdentityWrite::Written
+                let lost = REPLY_LOST
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(key.as_str());
+                if lost {
+                    IdentityWrite::Conflict
+                } else {
+                    IdentityWrite::Written
+                }
             }
             _ => IdentityWrite::Conflict,
         })
@@ -318,6 +337,55 @@ async fn a_store_that_fails_stops_the_lifecycle(_app: Application) {
             key,
             "nothing was dropped"
         );
+    })
+    .await;
+    rows().remove(&key);
+}
+
+/// A stored identity reported as a conflict, because the write ran twice, is this run's own.
+/// Another run's stays a conflict, and so does a row found cleared: who cleared it can't be told.
+#[laravel::test(app = app)]
+async fn an_identity_whose_reply_was_lost_is_our_own(_app: Application) {
+    let Some(url) = database_url("an_identity_whose_reply_was_lost_is_our_own") else {
+        return;
+    };
+    let key = support::unique_key("idlost");
+    rows().insert(key.clone(), None);
+    with_cleanup(&url, std::slice::from_ref(&key), async {
+        let conflict = |error: &laravel::Error| {
+            is(error, |error| {
+                matches!(error, TenancyError::IdentityConflict { .. })
+            })
+        };
+        lose_reply(&key);
+        let report = tenants().await.provision(&load(&key)).await.unwrap();
+        assert_eq!(rows()[&key], report.identity);
+        assert_eq!(enter(&load(&key)).await.unwrap(), key);
+
+        // Cleared, with the reply lost: refused before anything is dropped, and run again it
+        // finishes.
+        lose_reply(&key);
+        let error = tenants().await.deprovision(&load(&key)).await.unwrap_err();
+        assert!(conflict(&error), "{error:?}");
+        assert_eq!(rows()[&key], None);
+        assert!(database_exists(&key).await);
+        assert!(
+            tenants()
+                .await
+                .deprovision(&load(&key))
+                .await
+                .unwrap()
+                .dropped
+        );
+
+        // Another run's identity on the row.
+        let stale = load(&key);
+        let theirs = Some("0123456789abcdef0123456789abcdef".to_owned());
+        rows().insert(key.clone(), theirs.clone());
+        let error = tenants().await.provision(&stale).await.unwrap_err();
+        assert!(conflict(&error), "{error:?}");
+        assert_eq!(rows()[&key], theirs, "another run's identity was replaced");
+        assert!(!database_exists(&key).await);
     })
     .await;
     rows().remove(&key);

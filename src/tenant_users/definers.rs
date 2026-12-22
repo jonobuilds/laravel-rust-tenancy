@@ -233,13 +233,15 @@ async fn again(
             .map(drop)
     };
     let name = quote(&object.name);
+    // `IF EXISTS`: the framework repeats a statement whose reply was lost, and a second plain
+    // `DROP` would fail before the object is made again.
     match object.kind {
         "view" => run(create.to_owned()).await?,
         "trigger" => {
             let table = quote(table.unwrap_or_default());
             run(format!("LOCK TABLES {table} WRITE")).await?;
             let made = async {
-                run(format!("DROP TRIGGER {name}")).await?;
+                run(format!("DROP TRIGGER IF EXISTS {name}")).await?;
                 run(create.to_owned()).await
             }
             .await;
@@ -248,7 +250,7 @@ async fn again(
         }
         kind => {
             let drop = kind.to_ascii_uppercase();
-            run(format!("DROP {drop} {name}")).await?;
+            run(format!("DROP {drop} IF EXISTS {name}")).await?;
             run(create.to_owned()).await?;
         }
     }

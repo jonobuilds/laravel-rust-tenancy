@@ -16,8 +16,14 @@
 //!   pins its connection and fails rather than move.
 //! - **No statement cache.** `statement_cache_capacity` is 0, so nothing is prepared under a
 //!   name and kept: the framework's retry of a statement whose cached plan went stale (PostgreSQL
-//!   `0A000`, `26000`) applies only to cached statements, so none of these is ever sent twice, and
-//!   on MySQL no prepared statement is executed again (see `tenant_users`).
+//!   `0A000`, `26000`) applies only to cached statements, and on MySQL no prepared statement is
+//!   executed again (see `tenant_users`).
+//!
+//! A statement can still run twice. After a lost connection the framework sends it once more, on
+//! a new session, unless it's in a transaction, and the first may have run with only its reply
+//! lost. Most of the package's statements don't mind (`GRANT`, `DROP … IF EXISTS`, `SET x = y`).
+//! The ones that do run in a transaction, or go through [`send`] or [`rows_once`], which never let
+//! a repeat pass unnoticed. `tests/lost_lifecycle.rs` loses the reply of every statement in turn.
 //!
 //! Close a connection with [`Connection::close`](laravel::db::Connection::close) when done.
 
@@ -197,6 +203,42 @@ fn url_without_statement_cache(url: &str) -> laravel::Result<String> {
         .extend_pairs(kept)
         .append_pair("statement_cache_capacity", "0");
     Ok(parsed.into())
+}
+
+/// Run `sql`, one statement without parameters, exactly once, and return its rows: after a lost
+/// connection it isn't sent again, unlike every other query outside a transaction. Laravel Rust
+/// doesn't repeat a cursor, since it may have returned rows already.
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+pub(crate) async fn rows_once(
+    connection: &Connection,
+    sql: String,
+) -> laravel::Result<Vec<laravel::db::Row>> {
+    use futures_util::TryStreamExt as _;
+    connection
+        .query(laravel::db::AssertSqlSafe(sql))
+        .use_write_connection()
+        .cursor()
+        .try_collect()
+        .await
+}
+
+/// Run `sql`, one statement without parameters that can't be in a transaction (`CREATE
+/// DATABASE`). After a lost connection it's sent once more, as the framework does, but the
+/// returned flag says so: "it already exists" is then no proof that something else made it.
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+pub(crate) async fn send(connection: &Connection, sql: String) -> (laravel::Result<()>, bool) {
+    match rows_once(connection, sql.clone()).await {
+        Err(error) if laravel::db::is_lost_connection(&error) => {
+            // The other pooled connections were probably lost with it.
+            connection.disconnect();
+            let again = connection
+                .query(laravel::db::AssertSqlSafe(sql))
+                .unprepared()
+                .await;
+            (again.map(drop), true)
+        }
+        sent => (sent.map(drop), false),
+    }
 }
 
 /// The database server's error behind `error`, if the server answered with one.

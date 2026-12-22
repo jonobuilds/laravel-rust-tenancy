@@ -301,8 +301,11 @@ impl Admin {
 
     /// Run `sql`, a `CREATE USER` or `ALTER USER` with `IDENTIFIED BY RANDOM PASSWORD`, as text,
     /// and return the password the server generated. The statement's text holds no secret.
+    ///
+    /// Never sent twice, even after a lost connection: a second `RETAIN CURRENT PASSWORD` would
+    /// retain the first one's password, which nobody knows, and discard the one in use.
     async fn generated(&mut self, sql: String) -> laravel::Result<String> {
-        let rows = self.0.query(AssertSqlSafe(sql)).select().await?;
+        let rows = crate::session::rows_once(&self.0, sql).await?;
         let password = rows
             .first()
             .and_then(|row| row.try_get::<String>("generated password").ok())
@@ -390,6 +393,9 @@ struct LoginFailure {
     /// speak, as MySQL does for an account that doesn't exist. The only answers that mean the
     /// stored password no longer works.
     rejected: bool,
+    /// The server answered. Otherwise nothing is known of the account.
+    #[cfg_attr(not(feature = "mysql"), allow(dead_code))]
+    answered: bool,
     /// The server's reason, which names the user but never the password.
     reason: String,
 }
@@ -401,15 +407,26 @@ impl std::fmt::Display for LoginFailure {
 }
 
 /// Log in to `database` as `username` with `password` on a new connection of its own, outside
-/// every pool, and close it.
+/// every pool, and close it. A login the server didn't answer is tried once more: the framework
+/// doesn't repeat one, and what follows from a failure is locking the account.
 #[cfg(feature = "mysql")]
 async fn logs_in(database: &str, username: &str, password: &str) -> Result<(), LoginFailure> {
+    match try_login(database, username, password).await {
+        Err(failure) if !failure.answered => try_login(database, username, password).await,
+        tried => tried,
+    }
+}
+
+/// One try of [`logs_in`].
+#[cfg(feature = "mysql")]
+async fn try_login(database: &str, username: &str, password: &str) -> Result<(), LoginFailure> {
     let credentials = Credentials {
         username: username.to_owned(),
         password: password.to_owned(),
     };
     let failed = |error: &laravel::Error| LoginFailure {
         rejected: false,
+        answered: true,
         reason: error.to_string(),
     };
     let config =
@@ -423,6 +440,7 @@ async fn logs_in(database: &str, username: &str, password: &str) -> Result<(), L
         Err(error) => Err(match crate::session::server_error(&error) {
             Some(server) => LoginFailure {
                 rejected: matches!(server.mysql_errno, Some(1045 | 3118 | 1862)),
+                answered: true,
                 reason: server.message.clone(),
             },
             // The server answered, with an authentication method the driver doesn't speak:
@@ -430,12 +448,14 @@ async fn logs_in(database: &str, username: &str, password: &str) -> Result<(), L
             // where `SQLx` saw error 1045. Either way the stored credential doesn't log in.
             None if unsupported_authentication(&error) => LoginFailure {
                 rejected: true,
+                answered: true,
                 reason: "the server asked for `sha256_password`, which the client doesn't \
                          support and MySQL asks for when the account may not exist"
                     .to_owned(),
             },
             None => LoginFailure {
                 rejected: false,
+                answered: false,
                 reason: "the server couldn't be reached".to_owned(),
             },
         }),
@@ -477,6 +497,7 @@ fn unsupported_authentication(error: &laravel::Error) -> bool {
 async fn logs_in(_database: &str, _username: &str, _password: &str) -> Result<(), LoginFailure> {
     Err(LoginFailure {
         rejected: false,
+        answered: true,
         reason: "the package was built without the `mysql` feature".to_owned(),
     })
 }
@@ -859,6 +880,19 @@ async fn rotate_locked(
     .await;
     let password = match changed {
         Ok(password) => password,
+        // The server may have set a password whose text was lost with its reply. Left there, the
+        // next rotation would retain it and discard the stored one.
+        Err(error) if retain && laravel::db::is_lost_connection(&error) => {
+            let state = restore_stored(&mut admin, &account, &database, &credentials).await;
+            admin.close().await;
+            return Err(TenancyError::MySqlTenantUsers {
+                reason: format!(
+                    "the connection was lost while tenant `{key}`'s database password was \
+                     changed ({error}); {state}"
+                ),
+            }
+            .into_error());
+        }
         Err(error) => {
             let state = secure(&mut admin, &account, &database, &username).await;
             admin.close().await;

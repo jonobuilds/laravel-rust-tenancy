@@ -240,7 +240,7 @@ impl TenantMigrations {
             lock.check(Some(name)).await?;
             starting(name);
             let result = match dialect {
-                Dialect::MySql => run_recorded(connection, name, step, batch).await,
+                Dialect::MySql => run_recorded(connection, lock, name, step, batch).await,
                 Dialect::Postgres | Dialect::Sqlite => {
                     let insert = dialect.insert();
                     connection
@@ -310,16 +310,38 @@ impl TenantMigrations {
 /// undo a half-done migration; the `running` row is what says so afterwards.
 async fn run_recorded(
     connection: &Connection,
+    lock: &mut lock::Lock,
     name: &'static str,
     step: MigrationFn,
     batch: i32,
 ) -> laravel::Result<()> {
-    connection
+    let started = connection
         .query("INSERT INTO tenant_migrations (migration, batch, status) VALUES (?, ?, 'running')")
         .bind(name)
         .bind(batch)
         .statement()
-        .await?;
+        .await;
+    if let Err(error) = started {
+        // The framework repeats an insert whose reply was lost, and the second finds the first's
+        // row. Only the lock's holder writes one, it was held just before, and a lost lock is
+        // never taken again: while it's held, a row in this batch is this run's own, and `step`
+        // hasn't started.
+        let own = laravel::db::is_unique_violation(&error)
+            && connection
+                .query(
+                    "SELECT COUNT(*) FROM tenant_migrations \
+                     WHERE migration = ? AND batch = ? AND status = 'running'",
+                )
+                .bind(name)
+                .bind(batch)
+                .scalar::<i64>()
+                .await?
+                == Some(1);
+        if !own {
+            return Err(error);
+        }
+        lock.check(Some(name)).await?;
+    }
     let result = connection
         .transaction(async |tx| {
             step(tx).await?;
@@ -333,9 +355,13 @@ async fn run_recorded(
     match result {
         Ok(()) => Ok(()),
         Err(error) => {
-            // Best effort: the row already says `running`, which is reported the same way.
+            // Best effort: the row already says `running`, which is reported the same way. One
+            // that says `applied` was committed, with only the commit's reply lost.
             let _ = connection
-                .query("UPDATE tenant_migrations SET status = 'failed' WHERE migration = ?")
+                .query(
+                    "UPDATE tenant_migrations SET status = 'failed' \
+                     WHERE migration = ? AND status = 'running'",
+                )
                 .bind(name)
                 .statement()
                 .await;
@@ -663,11 +689,13 @@ pub(crate) mod lock {
                 }
                 #[cfg(feature = "mysql")]
                 Self::MySql(connection) => {
+                    // NULL when nothing holds it: the reply was lost, and the framework asked
+                    // again after the session that held it ended.
                     let unlocked = connection
                         .query(laravel::db::AssertSqlSafe(format!(
                             "SELECT RELEASE_LOCK({MYSQL_LOCK_NAME})"
                         )))
-                        .scalar::<i64>()
+                        .scalar::<Option<i64>>()
                         .await;
                     connection.close().await;
                     unlocked?;
@@ -697,67 +725,120 @@ pub(crate) mod lock {
     async fn postgres(connection: &Connection) -> laravel::Result<Lock> {
         let roles = crate::config::with_config(crate::postgres_roles::enabled).unwrap_or(false);
         let held = session_for(connection)?;
-        let found = held
-            .query("SELECT pg_catalog.pg_backend_pid()::text || '|' || current_database()::text")
-            .scalar::<String>()
-            .await;
-        let found = match found {
-            Ok(found) => found.unwrap_or_default(),
-            Err(error) => {
-                held.close().await;
-                return Err(error);
-            }
-        };
-        let (pid, database) = found.split_once('|').unwrap_or(("0", ""));
-        let pid: i32 = pid.parse().unwrap_or_default();
-        let database = database.to_owned();
         if roles && let Err(error) = postgres_table(&held).await {
             held.close().await;
             return Err(error);
         }
         let timeout = crate::tenant_lock::timeout();
-        let wait = format!("{}", timeout.as_millis().max(1));
+        let started = std::time::Instant::now();
+        let mut lost = false;
+        let (database, blocking, error) = loop {
+            // What's left of the wait, when a session was lost part-way through it.
+            let left = timeout.saturating_sub(started.elapsed());
+            let mut database = String::new();
+            let (locked, blocking) = postgres_wait(&held, roles, left, &mut database).await;
+            match locked {
+                Ok(Some(transaction)) => {
+                    return Ok(Lock::PostgresTable(held, Box::new(transaction)));
+                }
+                Ok(None) => return Ok(Lock::Postgres(held)),
+                // The lock, if it was granted, went with its session.
+                Err(error) if laravel::db::is_lost_connection(&error) && !lost => {
+                    lost = true;
+                    held.disconnect();
+                }
+                Err(error) => break (database, blocking, error),
+            }
+        };
+        held.close().await;
+        if is_lock_timeout(&error) {
+            Err(timed_out(
+                &database,
+                timeout,
+                &blocking.unwrap_or_else(|| crate::tenant_lock::UNNAMED.to_owned()),
+            ))
+        } else {
+            Err(error)
+        }
+    }
+
+    /// Wait up to `timeout` for the lock on the session `held`: the transaction that holds the
+    /// table with `roles`, or `None` when the session itself holds the advisory lock. Also
+    /// returns the sessions that were in the way, if it waited long enough to ask, and sets
+    /// `database` to the database's name.
+    ///
+    /// Everything runs in one transaction, which stays on one session and which the framework
+    /// never repeats. Outside one, a wait whose connection was lost would be sent again on a new
+    /// session, without its `lock_timeout`, and never end.
+    #[cfg(feature = "postgres")]
+    async fn postgres_wait(
+        held: &Connection,
+        roles: bool,
+        timeout: Duration,
+        database: &mut String,
+    ) -> (
+        laravel::Result<Option<laravel::db::Transaction<'static>>>,
+        Option<String>,
+    ) {
+        let begun = async {
+            let mut transaction = held.begin().await?;
+            let found = transaction
+                .query(
+                    "SELECT pg_catalog.pg_backend_pid()::text || '|' || current_database()::text",
+                )
+                .scalar::<String>()
+                .await?
+                .unwrap_or_default();
+            Ok::<_, laravel::Error>((transaction, found))
+        }
+        .await;
+        let (mut transaction, found) = match begun {
+            Ok(begun) => begun,
+            Err(error) => return (Err(error), None),
+        };
+        let (pid, name) = found.split_once('|').unwrap_or(("0", ""));
+        let pid: i32 = pid.parse().unwrap_or_default();
+        name.clone_into(database);
+
+        let wait = timeout.as_millis().max(1);
         let lock = async {
-            if roles {
-                let mut transaction = held.begin().await?;
-                let locked = transaction
+            let locked = if roles {
+                transaction
                     .query(laravel::db::AssertSqlSafe(format!(
                         "SET LOCAL lock_timeout = {wait}; \
                          SET LOCAL idle_in_transaction_session_timeout = 0; \
                          LOCK TABLE {POSTGRES_TABLE} IN EXCLUSIVE MODE"
                     )))
                     .unprepared()
-                    .await;
-                match locked {
-                    Ok(_) => Ok(Some(transaction)),
-                    Err(error) => {
-                        let _ = transaction.rollback().await;
-                        Err(error)
-                    }
-                }
+                    .await
             } else {
-                held.query(laravel::db::AssertSqlSafe(format!(
-                    "SET lock_timeout = {wait}"
-                )))
-                .unprepared()
-                .await?;
-                // The session sits idle while the migrations run on another; PostgreSQL 14 and
-                // later would end it after `idle_session_timeout`. Older servers lack the
-                // setting, and end no idle session.
-                let _ = held
-                    .query("SET idle_session_timeout = 0")
+                // `pg_advisory_lock` holds for the session, past the commit; `lock_timeout` goes
+                // with the transaction. The session then sits idle while the migrations run on
+                // another; PostgreSQL 14 and later would end it after `idle_session_timeout`.
+                // Older servers lack the setting, and end no idle session.
+                transaction
+                    .query(laravel::db::AssertSqlSafe(format!(
+                        "SET LOCAL lock_timeout = {wait}; \
+                         SELECT set_config('idle_session_timeout', '0', false) \
+                         WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_settings \
+                         WHERE name = 'idle_session_timeout'); \
+                         SELECT pg_advisory_lock({})",
+                        super::LOCK_KEY
+                    )))
                     .unprepared()
-                    .await;
-                held.query("SELECT pg_advisory_lock($1::bigint)")
-                    .bind(super::LOCK_KEY)
-                    .statement()
-                    .await?;
-                held.query("SET lock_timeout = 0").unprepared().await?;
-                Ok(None)
+                    .await
+            };
+            match locked {
+                Ok(_) if roles => Ok(Some(transaction)),
+                Ok(_) => transaction.commit().await.map(|()| None),
+                Err(error) => {
+                    let _ = transaction.rollback().await;
+                    Err(error)
+                }
             }
         };
-        let (locked, blocking) = crate::tenant_lock::naming(lock, timeout, || async {
-            match crate::tenant_lock::probe(&held) {
+        crate::tenant_lock::naming(lock, timeout, || async {
+            match crate::tenant_lock::probe(held) {
                 Ok(probe) => {
                     let blocking = crate::tenant_lock::postgres_blockers(&probe, pid).await;
                     probe.close().await;
@@ -766,23 +847,7 @@ pub(crate) mod lock {
                 Err(error) => format!("{} ({error})", crate::tenant_lock::UNNAMED),
             }
         })
-        .await;
-        match locked {
-            Ok(Some(transaction)) => Ok(Lock::PostgresTable(held, Box::new(transaction))),
-            Ok(None) => Ok(Lock::Postgres(held)),
-            Err(error) => {
-                held.close().await;
-                if is_lock_timeout(&error) {
-                    Err(timed_out(
-                        &database,
-                        timeout,
-                        &blocking.unwrap_or_else(|| crate::tenant_lock::UNNAMED.to_owned()),
-                    ))
-                } else {
-                    Err(error)
-                }
-            }
-        }
+        .await
     }
 
     /// Make [`POSTGRES_TABLE`] if it's missing, closed to everyone but the admin account in the

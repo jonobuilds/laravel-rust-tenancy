@@ -213,13 +213,21 @@ impl PostgresDatabaseManager {
                  renamed to a tenant database"
             )));
         }
-        self.admin
-            .query(AssertSqlSafe(format!(
-                "ALTER DATABASE \"{from}\" RENAME TO \"{to}\""
-            )))
-            .unprepared()
-            .await?;
-        Ok(())
+        self.rename(from, to).await
+    }
+
+    /// Rename `from`, a name only this process uses, to `to`. When the connection is lost and
+    /// `from` is then gone while `to` exists, the rename had run.
+    async fn rename(&self, from: &str, to: &str) -> laravel::Result<()> {
+        let (renamed, again) = crate::session::send(
+            &self.admin,
+            format!("ALTER DATABASE \"{from}\" RENAME TO \"{to}\""),
+        )
+        .await;
+        match renamed {
+            Err(error) if again && is_missing(&error) && self.exists(to).await? => Ok(()),
+            renamed => renamed,
+        }
     }
 
     /// Rename the pending database `from` to the tenant database `to`, atomically. Fails with
@@ -233,15 +241,8 @@ impl PostgresDatabaseManager {
             self.pending_prefix.as_deref(),
             Driver::Postgres,
         )?;
-        let renamed = self
-            .admin
-            .query(AssertSqlSafe(format!(
-                "ALTER DATABASE \"{from}\" RENAME TO \"{to}\""
-            )))
-            .unprepared()
-            .await;
-        match renamed {
-            Ok(_) => Ok(()),
+        match self.rename(from, to).await {
+            Ok(()) => Ok(()),
             Err(error) if sqlstate(&error).as_deref() == Some("42P04") => {
                 Err(TenancyError::DatabaseExists {
                     database: to.to_owned(),
@@ -315,20 +316,47 @@ pub(crate) fn left_open(error: &laravel::Error) -> bool {
     error.downcast_ref::<LeftOpen>().is_some()
 }
 
+/// The database doesn't exist (`3D000`).
+fn is_missing(error: &laravel::Error) -> bool {
+    sqlstate(error).as_deref() == Some("3D000")
+}
+
+/// The database exists (`42P04`), or another session was creating it at the same moment (a
+/// unique violation in the catalog).
+fn is_duplicate(error: &laravel::Error) -> bool {
+    sqlstate(error).as_deref() == Some("42P04") || laravel::db::is_unique_violation(error)
+}
+
 impl TenantDatabaseManager for PostgresDatabaseManager {
     async fn create(&self, database: &str) -> laravel::Result<()> {
         self.check("create", database)?;
         // The name is validated as ASCII letters, digits, `_` and `-`, so quoting it can't be
         // escaped.
-        self.admin
-            .query(AssertSqlSafe(format!("CREATE DATABASE \"{database}\"")))
-            .unprepared()
-            .await?;
+        let (made, again) =
+            crate::session::send(&self.admin, format!("CREATE DATABASE \"{database}\"")).await;
+        // It exists, but whether the first try made it can't be told.
+        let maybe = match made {
+            Ok(()) => false,
+            Err(error) if again && is_duplicate(&error) => true,
+            Err(error) => return Err(error),
+        };
         // Closed at once: PostgreSQL lets every role connect to a new database (`PUBLIC` holds
         // `CONNECT` and `TEMPORARY`), and nothing below may leave it open. Its owner keeps both;
         // the template connection's role, which tenant connections use without per-tenant roles,
         // gets them back.
         if let Err(error) = self.close_new(database).await {
+            if maybe {
+                return Err(laravel::Error::new(
+                    500,
+                    LeftOpen(format!(
+                        "the connection was lost while the database {database} was created. It \
+                         exists, but whether this call made it can't be told, so it wasn't \
+                         dropped, and it couldn't be closed to PUBLIC ({error}): every role may \
+                         connect to it until `REVOKE CONNECT, TEMPORARY ON DATABASE \
+                         \"{database}\" FROM PUBLIC`"
+                    )),
+                ));
+            }
             return Err(match self.drop(database).await {
                 Ok(()) => error.context(format!(
                     "the new database {database} couldn't be closed to PUBLIC, so it was \
@@ -344,6 +372,9 @@ impl TenantDatabaseManager for PostgresDatabaseManager {
                 ),
             });
         }
+        if maybe {
+            return Err(super::maybe_created_error(database));
+        }
         Ok(())
     }
 
@@ -351,11 +382,11 @@ impl TenantDatabaseManager for PostgresDatabaseManager {
         self.check("drop", database)?;
         let sql = format!("DROP DATABASE \"{database}\" WITH (FORCE)");
         retry_while_in_use(DROP_BACKOFF, || async {
-            self.admin
-                .query(AssertSqlSafe(sql.clone()))
-                .unprepared()
-                .await
-                .map(|_| ())
+            match crate::session::send(&self.admin, sql.clone()).await {
+                // Gone after a lost connection: the first try dropped it.
+                (Err(error), true) if is_missing(&error) => Ok(()),
+                (dropped, _) => dropped,
+            }
         })
         .await
     }

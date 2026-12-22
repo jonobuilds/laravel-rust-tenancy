@@ -119,6 +119,47 @@ pub(crate) fn left_open(error: &laravel::Error) -> bool {
         false
     }
 }
+
+/// A database that `create` may have made: the connection was lost while it was created, and it
+/// exists now. On PostgreSQL it's closed to `PUBLIC`, as a new one is.
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+#[derive(Debug)]
+struct MaybeCreated(String);
+
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+impl std::fmt::Display for MaybeCreated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the connection was lost while the database `{}` was created, and it exists now: \
+             whether this call made it can't be told",
+            self.0
+        )
+    }
+}
+
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+impl std::error::Error for MaybeCreated {}
+
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+fn maybe_created_error(database: &str) -> laravel::Error {
+    laravel::Error::new(500, MaybeCreated(database.to_owned()))
+}
+
+/// Whether `error` is from a `create` that may have made the database: the caller may know who
+/// else could have.
+pub(crate) fn maybe_created(error: &laravel::Error) -> bool {
+    #[cfg(any(feature = "postgres", feature = "mysql"))]
+    {
+        error.downcast_ref::<MaybeCreated>().is_some()
+    }
+    #[cfg(not(any(feature = "postgres", feature = "mysql")))]
+    {
+        let _ = error;
+        false
+    }
+}
+
 #[cfg(feature = "sqlite")]
 pub(crate) mod sqlite;
 

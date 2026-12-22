@@ -365,8 +365,32 @@ pub(crate) async fn write_new_marker(
     } else {
         "INSERT INTO tenant_provisioning (id, status, identity) VALUES (1, 'provisioning', ?)"
     };
-    connection.query(sql).bind(identity).statement().await?;
-    Ok(())
+    let inserted = connection.query(sql).bind(identity).statement().await;
+    accept_own_marker(connection, inserted, &Readiness::Provisioning, identity).await
+}
+
+/// `inserted`, the result of inserting a marker with `identity`, taking a unique violation as
+/// success when the marker there says `readiness` with exactly `identity`. The framework repeats
+/// an insert whose reply was lost, and an identity is random and made for one run, so that marker
+/// is this run's own.
+async fn accept_own_marker<T>(
+    connection: &Connection,
+    inserted: laravel::Result<T>,
+    readiness: &Readiness,
+    identity: &str,
+) -> laravel::Result<()> {
+    match inserted {
+        Ok(_) => Ok(()),
+        Err(error) if laravel::db::is_unique_violation(&error) => {
+            let found = Box::pin(marker(connection)).await?;
+            if found.readiness == *readiness && found.identity.as_deref() == Some(identity) {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Mark the database `connection` reaches as provisioned, so requests may use it.
@@ -462,13 +486,14 @@ pub(crate) async fn write_pending_marker(
     } else {
         "INSERT INTO tenant_provisioning (id, status, identity) VALUES (1, 'pending', ?)"
     };
-    connection.query(sql).bind(identity).statement().await?;
-    Ok(())
+    let inserted = connection.query(sql).bind(identity).statement().await;
+    accept_own_marker(connection, inserted, &Readiness::Pending, identity).await
 }
 
 /// Turn a pending database's marker into a tenant's: `provisioning`, with `identity`, only if it
 /// still says `pending` with exactly `pending_identity` (compared by bytes). Returns whether it
-/// did.
+/// says so now: the framework repeats an update whose reply was lost, and the second run no
+/// longer finds `pending`, but `identity` is random and only this claim writes it.
 pub(crate) async fn claim_marker(
     connection: &Connection,
     pending_identity: &str,
@@ -487,7 +512,11 @@ pub(crate) async fn claim_marker(
         .bind(pending_identity)
         .update()
         .await?;
-    Ok(changed == 1)
+    if changed == 1 {
+        return Ok(true);
+    }
+    let now = Box::pin(marker(connection)).await?;
+    Ok(now.readiness == Readiness::Provisioning && now.identity.as_deref() == Some(identity))
 }
 
 /// What [`Tenants::provision`](crate::Tenants::provision) did.
@@ -700,13 +729,34 @@ impl Owner {
         }
     }
 
+    /// Whether this run made the database, which didn't exist just before and does now, when the
+    /// server's answer to creating it was lost. The row holds `identity` since before the create,
+    /// by compare-and-set, so no other run for this tenant got that far; and a database with a
+    /// marker is something else's.
+    async fn made(&self, identity: &str) -> bool {
+        if self.tenants.is_none()
+            || !self.stored.is_tracked()
+            || self.verify(identity).await.is_err()
+        {
+            return false;
+        }
+        let Ok(connection) = crate::connections::pending_connection(&self.database) else {
+            return false;
+        };
+        let found = Box::pin(marker(&connection)).await;
+        connection.close().await;
+        found.is_ok_and(|found| {
+            found.readiness == Readiness::Unprovisioned && found.identity.is_none()
+        })
+    }
+
     /// Put back what the row stored before this run, which stored `wrote`: by compare-and-set,
     /// so a row another run has changed since is left alone.
     async fn restore(&self, wrote: &str) -> laravel::Result<()> {
         match &self.tenants {
             Some(tenants) if self.stored.is_tracked() => {
                 tenants
-                    .swap_identity(&self.key, Some(wrote), self.expected().map(str::to_owned))
+                    .restore_identity(&self.key, wrote, self.expected().map(str::to_owned))
                     .await
             }
             _ => Ok(()),
@@ -728,6 +778,10 @@ impl Owner {
 /// something else creates first, after this run stored its identity, is refused for a tracked
 /// tenant (and the row put back, as it doesn't carry this run's identity); an untracked tenant
 /// continues it.
+///
+/// When the connection is lost during the create and the database exists afterwards, the server
+/// doesn't say who made it. For a tracked tenant it was this run ([`Owner::made`]); for an
+/// untracked one it's treated as something else's.
 async fn prepare_database(
     database: &str,
     steps: Steps,
@@ -756,6 +810,9 @@ async fn prepare_database(
     owner.store(&identity).await?;
     match manager.create(database).await {
         Ok(()) => Ok(Some(identity)),
+        Err(error) if crate::database::maybe_created(&error) && owner.made(&identity).await => {
+            Ok(Some(identity))
+        }
         Err(error) => {
             let _ = owner.restore(&identity).await;
             if crate::database::left_open(&error) {
@@ -764,7 +821,15 @@ async fn prepare_database(
             if manager.exists(database).await.unwrap_or(false) {
                 // Created by something else: it doesn't carry this run's identity.
                 if steps.existing == Existing::Refuse || owner.stored.is_tracked() {
-                    Err(exists())
+                    Err(if crate::database::maybe_created(&error) {
+                        exists().context(format!(
+                            "{error}. If nothing else did, `tenants:create-database --migrate \
+                             --tenant={}` continues it",
+                            owner.key
+                        ))
+                    } else {
+                        exists()
+                    })
                 } else {
                     Ok(None)
                 }
@@ -973,9 +1038,10 @@ async fn provision_keeping_in(
             }
             .await;
             // A database this run created and failed: marked `dropping` before the lock goes, so
-            // no other run continues it before `conclude` drops it.
-            if outcome.is_err() && fresh.is_some() {
-                let _ = write_dropping(&connection).await;
+            // no other run continues it before `conclude` drops it. Only while it's this run's:
+            // an untracked tenant's may have been continued by another run already.
+            if let (Err(_), Some(identity)) = (&outcome, &fresh) {
+                let _ = write_own_dropping(&connection, identity).await;
             }
             let released = lock.release().await;
             outcome?;
@@ -1932,6 +1998,34 @@ async fn write_dropping(connection: &Connection) -> laravel::Result<()> {
             "the database's marker didn't take `dropping`, so nothing was cleared or dropped",
         ));
     }
+    Ok(())
+}
+
+/// Write `dropping` to the marker of a database this run created with `identity`: a marker that
+/// carries `identity`, or a new one with it when the run failed before writing any. A marker with
+/// another identity, or none, is another run's, and is left as it is.
+async fn write_own_dropping(connection: &Connection, identity: &str) -> laravel::Result<()> {
+    create_table(connection).await?;
+    let sql = match connection.driver() {
+        Driver::Postgres => {
+            "INSERT INTO public.tenant_provisioning (id, status, identity) \
+             VALUES (1, 'dropping', $1) \
+             ON CONFLICT (id) DO UPDATE SET status = 'dropping', updated_at = now() \
+             WHERE public.tenant_provisioning.identity COLLATE \"C\" = excluded.identity"
+        }
+        Driver::MySql | Driver::MariaDb => {
+            "INSERT INTO tenant_provisioning (id, status, identity) VALUES (1, 'dropping', ?) \
+             ON DUPLICATE KEY UPDATE \
+             updated_at = IF(identity = VALUES(identity), CURRENT_TIMESTAMP, updated_at), \
+             status = IF(identity = VALUES(identity), 'dropping', status)"
+        }
+        Driver::Sqlite => {
+            "INSERT INTO tenant_provisioning (id, status, identity) VALUES (1, 'dropping', ?) \
+             ON CONFLICT (id) DO UPDATE SET status = 'dropping', updated_at = CURRENT_TIMESTAMP \
+             WHERE tenant_provisioning.identity = excluded.identity"
+        }
+    };
+    connection.query(sql).bind(identity).statement().await?;
     Ok(())
 }
 
