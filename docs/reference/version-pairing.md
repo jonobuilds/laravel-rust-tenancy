@@ -13,7 +13,7 @@ Put the two lines for your framework version in `Cargo.toml`:
 ```toml
 # laravel-rust 0.4
 laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.4.0-beta.1"
+laravel-rust-tenancy = "0.4.0-beta.2"
 
 # laravel-rust 0.3 (no further releases)
 laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database-postgres"] }
@@ -28,7 +28,7 @@ laravel = { package = "laravel-rust", version = "=0.1.6", default-features = fal
 laravel-rust-tenancy = "0.1.0-beta.10"
 ```
 
-Cargo reads `"0.4.0-beta.1"` as `^0.4.0-beta.1`: later 0.4 releases, never 0.5. `"0.3.0-beta.1"` never resolves to a 0.4 release, `"0.2.0-beta.8"` to a 0.3 one, nor `"0.1.0-beta.10"` to a 0.2 one. Each package release still pins one exact framework version, so keep the two lines together.
+Cargo reads `"0.4.0-beta.2"` as `^0.4.0-beta.2`: later 0.4 releases, never 0.5. `"0.3.0-beta.1"` never resolves to a 0.4 release, `"0.2.0-beta.8"` to a 0.3 one, nor `"0.1.0-beta.10"` to a 0.2 one. Each package release still pins one exact framework version, so keep the two lines together.
 
 The package relies on a few hidden framework APIs, and on framework behaviour that can change in a patch release while Laravel Rust is in beta, so a framework version it hasn't been checked against isn't allowed to build.
 
@@ -38,8 +38,8 @@ Which package line suits each of Laravel's Rust starter kits today (21st Decembe
 
 | Starter | Its framework | Use |
 |---|---|---|
-| `laravel/rust`, branch `0.x` (`laravel new --rust`), tagged `v0.4.0` | 0.4 | **0.4** (`0.4.0-beta.1`): `cargo add laravel-rust-tenancy` |
-| `laravel/cloud-starter-laravel-rust` | 0.4 | **0.4** (`0.4.0-beta.1`): `cargo add laravel-rust-tenancy` |
+| `laravel/rust`, branch `0.x` (`laravel new --rust`), tagged `v0.4.0` | 0.4 | **0.4** (`0.4.0-beta.2`): `cargo add laravel-rust-tenancy` |
+| `laravel/cloud-starter-laravel-rust` | 0.4 | **0.4** (`0.4.0-beta.2`): `cargo add laravel-rust-tenancy` |
 | `laravel/laravel-rust-flux-react` | 0.1 | **0.4**, after moving the starter to framework 0.4 (three edits) |
 
 On a 0.1 starter, `cargo add laravel-rust-tenancy` picks the 0.4 line, and the first build that uses it fails with "there are multiple different versions of crate `laravel`". The three edits are `version = "0.4"` on the starter's `laravel-rust` line, the module-level `laravel::db::migrations!(fn migrations = "database/migrations")`, and `Transaction` for `AnyTransaction` in the starter's migrations: see [Starting from a Laravel starter kit](/guide/starter-kits#moving-a-starter-to-framework-0-4).
@@ -50,6 +50,7 @@ On a 0.1 starter, `cargo add laravel-rust-tenancy` picks the 0.4 line, and the f
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.4.0-beta.2 | 0.4.0 |
 | 0.4.0-beta.1 | 0.4.0 |
 | 0.3.0-beta.1 | 0.3.0 (last release for 0.3) |
 | 0.2.0-beta.8 | 0.2.0 (last release for 0.2) |
@@ -85,13 +86,15 @@ Checked against `laravel-rust` 0.1.2 on 1st December 2026, and again against 0.1
 
 | API | Status | Framework | Used in the package | Why |
 |---|---|---|---|---|
-| `laravel::db::Raw::__verbatim(SqlStr)` | `#[doc(hidden)]` | `laravel-rust-database-0.4.0/src/db/builder/expr.rs:1603` | `src/models.rs:565` (`literal_predicate`, called by `scoped_predicate` for `for_tenant()`); `src/resolvers.rs:499` (`__byte_ordered`, which the finder `tenant_finder!` generates calls to) | The only way to put runtime SQL text into a builder condition. The single-database guard can't see bound values, so `for_tenant()` writes the tenant key as a literal; the key is re-validated as a `TenantKey` immediately before. The finder macro's `chunk` orders and compares keys by their bytes (`COLLATE "C"`, `CAST(… AS BINARY)`), which the builder has no method for; the column is an identifier from the macro, not runtime input (R4-14) |
-| `UserProvider::__id_column()` | `#[doc(hidden)]` trait method with a default | `laravel-rust-http-0.4.0/src/auth/mod.rs:464` | `src/auth.rs:197` (`TenantUsers<P>` forwards it) | `model::Users` overrides it to return the model's key column. Without forwarding, `TenantUsers<model::Users>` would report `id` |
-| `UserProvider::__resolve(Container)` | `#[doc(hidden)]` trait method with a default | `laravel-rust-http-0.4.0/src/auth/mod.rs:471` | `src/auth.rs:203` (`TenantUsers<P>` forwards it) | `model::Users` builds itself rather than coming from the container. Without forwarding, resolving `TenantUsers<model::Users>` fails |
-| `laravel::axum` (re-export of the `axum` crate) | Public, but the re-export has no documentation | `laravel-rust-0.4.0/src/lib.rs:142` | `src/models.rs:54-55` (`TenantBound<M>` implements `FromRequestParts`), `src/auth.rs:31` (the `Auth` extractor, to log a mismatched user out), `src/impersonation.rs:58` (the `Auth` extractor, to sign the impersonated user in) | The framework's route-model binding and `Auth` extractor are `axum` extractors; there's no framework-level trait to implement instead |
+| `laravel::db::Raw::__verbatim(SqlStr)` | `#[doc(hidden)]` | `laravel-rust-database-0.4.0/src/db/builder/expr.rs:1603` | `src/models.rs:628` (`literal_predicate`, called by `scoped_predicate` for `for_tenant()`); `src/resolvers.rs:499` (`__byte_ordered`, which the finder `tenant_finder!` generates calls to) | The only way to put runtime SQL text into a builder condition. The single-database guard can't see bound values, so `for_tenant()` writes the tenant key as a literal; the key is re-validated as a `TenantKey` immediately before. The finder macro's `chunk` orders and compares keys by their bytes (`COLLATE "C"`, `CAST(… AS BINARY)`), which the builder has no method for; the column is an identifier from the macro, not runtime input (R4-14) |
+| `UserProvider::__id_column()` | `#[doc(hidden)]` trait method with a default | `laravel-rust-http-0.4.0/src/auth/mod.rs:464` | `src/auth.rs:202` (`TenantUsers<P>` forwards it) | `model::Users` overrides it to return the model's key column. Without forwarding, `TenantUsers<model::Users>` would report `id` |
+| `UserProvider::__resolve(Container)` | `#[doc(hidden)]` trait method with a default | `laravel-rust-http-0.4.0/src/auth/mod.rs:471` | `src/auth.rs:208` (`TenantUsers<P>` forwards it) | `model::Users` builds itself rather than coming from the container. Without forwarding, resolving `TenantUsers<model::Users>` fails |
+| `laravel::axum` (re-export of the `axum` crate) | Public, but the re-export has no documentation | `laravel-rust-0.4.0/src/lib.rs:142` | `src/binding.rs:32-34` (`TenantBound<M>` implements `FromRequestParts`, and gives the framework a `Request` made from its parts), `src/auth.rs:34` (the `Auth` extractor, to log a mismatched user out), `src/impersonation.rs:58` and `src/handoff.rs:64` (the `Auth` extractor, to sign the user in) | The framework's route-model binding and `Auth` extractor are `axum` extractors; there's no framework-level trait to implement instead |
+| `laravel::model::{__RouteBinding, __RouteScope, __Side}` | `#[doc(hidden)]`, collected with `inventory` | `laravel-rust-0.4.0/src/model/route.rs:38` (`__RouteScope`), `:70` (`__RouteBinding`), `:89` (read when a nested route is bound), `:155` (`scope`, the rules for choosing a relationship) | `src/binding.rs` (`__tenant_binding`, which `belongs_to_tenant!` submits for `TenantBound<M>`; `__tenant_scope`, a relationship from every tenant model to the marker type `CurrentTenant`; `relationship`, a copy of the framework's private `scope`; `plain_children`, which reads the framework's own bindings to refuse a plain child of a tenant model) | The framework recognises a bound parent by its extractor's `TypeId`: `M`, `Bound<M>` and `Result`s of them. Without a binding of its own, a `TenantBound<Parent>` was missed, and a `{child:key}` below it was looked up in every parent (0.4.0-beta.2). There is no public way to register an extractor. The scope puts the tenant's condition in the framework's own lookup, which has no public way to add one |
+| `laravel::routing::{RouteModel::__find_in_route, __Parameter}` | `#[doc(hidden)]` trait method and type; `RouteModel` is public | `laravel-rust-http-0.4.0/src/routing/model.rs:66` (`__find_in_route`), `:99` (`__Parameter`) | `src/binding.rs` (`Located`, a `RouteModel` that returns the parameter and its parents instead of a row; `Located::find`, which calls the model's own `__find_in_route` with the tenant added to the parents; `Place`, the same for any of the route's parameters) | `TenantBound` must find the row by the route's own key, inside its parents and the tenant, in one query. `Bound<M>` finds the first row with that key in any tenant, so a tenant's own row was a `404` when another tenant's came first (0.4.0-beta.2) |
 | `laravel_workflow::workflow::Factories` and the crate itself | `Factories` is `#[doc(hidden)]`; `ErasedStore`, `Manager`, `Drivers` and `DriversInternals::register` are public in `laravel-rust-workflow` but not re-exported by `laravel` | `laravel-rust-workflow-0.4.0/src/workflow.rs:36-39` (`Factories`, `Drivers`, `DriversInternals`, `ErasedStore`), `:524` and `:568` (`Manager`, `Manager::store`) | `src/workflows.rs:170-171`, `:882-889`, `:1202` (the `tenancy` store builds the framework's `database` or `memory` store through `Manager` and wraps the `Arc<dyn ErasedStore>`). 0.3 made `now()` private: a cancellation is timestamped with `laravel::now()` in a context, else the system clock | The framework's `DatabaseStore` and `MemoryStore` can't be constructed through `laravel`, and the wrapper must call the store it wraps. The package depends on `laravel-rust-workflow` directly, pinned to the same version as `laravel-rust`; the re-pin scripts move both pins together |
 
-**Tripwire:** `tests/tripwire.rs` reads `UserProvider` from the framework source this crate builds against (found with `cargo metadata`) and compares its items with a reviewed snapshot. It fails, with instructions to review `TenantUsers`, when the framework adds, removes or renames an item, which catches a new defaulted method that `TenantUsers` would otherwise silently not forward.
+**Tripwire:** `tests/tripwire.rs` reads `UserProvider` from the framework source this crate builds against (found with `cargo metadata`) and compares its items with a reviewed snapshot. It fails, with instructions to review `TenantUsers`, when the framework adds, removes or renames an item, which catches a new defaulted method that `TenantUsers` would otherwise silently not forward. It also compares `scope` in the framework's `model/route.rs` with its copy, `relationship` in `src/binding.rs`, and fails when the framework changes its rules for choosing a nested route's relationship.
 
 The full list of what was checked, including the framework behaviour the package relies on, is in [NOTES.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/NOTES.md#hidden-and-undocumented-framework-apis-relied-on).
 

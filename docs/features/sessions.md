@@ -59,6 +59,20 @@ In database-per-tenant mode it doesn't need to, because each tenant's users live
 
 In single-database mode, add the two layers in [Keep users inside their tenant](/single-database#keep-users-inside-their-tenant).
 
+## Logging out {#logging-out}
+
+`Auth::logout` does more than end the session. It also gives the user a new remember token, which signs them out of every other device that remembers them. That's right for "log me out everywhere", and wrong in two cases:
+
+- **An impersonated session.** Support staff would sign the customer out of the customer's own devices. End it with [`impersonation::end`](./impersonation#the-impersonated-session).
+- **A shared device**, such as a till or a reception tablet, where people sign in and out all day. Use `Auth::logout_current_device`, which ends the session and removes this device's remember-me cookie, and leaves the user's other devices alone.
+
+```rust
+async fn leave_till(auth: Auth<User>) -> laravel::Result<Redirect> {
+    auth.logout_current_device().await?;
+    Ok(Redirect::to("/till"))
+}
+```
+
 ## Storing sessions in the database {#storing-sessions-in-the-database}
 
 Database sessions must be stored on the central connection, or they're written into whichever tenant's database is active. See [Pinning central drivers](/database/pinning-central-drivers).

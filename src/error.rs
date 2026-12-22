@@ -658,7 +658,8 @@ pub enum TenancyError {
     },
 
     /// A [`TenantDisk`](crate::storage::TenantDisk) was used in another tenant's scope, or one
-    /// made from the current scope was used outside it.
+    /// made from the current scope was used outside it. Also a copy or move from one tenant's disk
+    /// to another tenant's, where `current` is the tenant the file belongs to.
     #[error("tenant `{disk}`'s storage was used {}", match current { Some(key) => format!("in tenant `{key}`'s scope"), None => "outside its scope".to_owned() })]
     TenantStorageMismatch {
         /// The tenant the disk is for.

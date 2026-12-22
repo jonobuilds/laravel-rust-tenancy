@@ -102,6 +102,7 @@ impl<R: TenantResolver, F: TenantFinder> InitializeTenancy<R, F> {
 
 impl<R: TenantResolver, F: TenantFinder> Middleware for InitializeTenancy<R, F> {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        crate::login::remember_session_of(&request);
         if let Some(tenant) = self.find(&request).await? {
             // A tenant in maintenance is refused inside its scope, before the rest of the stack.
             return tenancy::run(&tenant, async {
@@ -218,6 +219,7 @@ impl<H: HostLookup, F: TenantFinder> InitializeTenancyFromOrigin<H, F> {
 
 impl<H: HostLookup, F: TenantFinder> Middleware for InitializeTenancyFromOrigin<H, F> {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        crate::login::remember_session_of(&request);
         let origin = crate::resolvers::origin_host(&request)?;
         let key = match origin {
             Some(host) => self.key_for(&host).await?,
@@ -319,6 +321,7 @@ impl Middleware for EnsureCentral {
             return Err(TenancyError::WrongDomain.into_error());
         }
 
+        crate::login::remember_session_of(&request);
         Ok(tenancy::central(next.run(request)).await)
     }
 }
@@ -391,6 +394,7 @@ impl Middleware for BindSessionToTenant {
             return Err(TenancyError::NoTenancyDecision.into_error());
         }
         let session = request.session()?.clone();
+        crate::login::remember_session(&session);
         let current = tenancy::current_key();
 
         if session.exists(Self::SESSION_KEY) {

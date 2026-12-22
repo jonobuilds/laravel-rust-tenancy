@@ -67,9 +67,8 @@ use laravel::time::Timestamp;
 
 use crate::Tenant;
 use crate::auth::TenantUser;
-use crate::impersonation::{
-    Impersonation, ImpersonationToken, Purpose, Redeemed, SESSION_KEY, redeem,
-};
+use crate::impersonation::{Impersonation, ImpersonationToken, Purpose, Redeemed, redeem};
+use crate::login::MarkedLogin;
 use crate::tenancy;
 
 /// What [`Handoff::create`] records as who started a handoff.
@@ -153,8 +152,12 @@ pub struct HandoffCompleted {
 /// **impersonation** token, and `impersonation::consume` refuses a handoff token, both before the
 /// token is marked used.
 ///
-/// Then it signs the user in with `Auth::<U>::login`, which gives the session a new ID, removes
-/// any impersonation the session recorded, and redirects to the stored path.
+/// Then it removes any impersonation the session recorded, signs the user in with
+/// `Auth::<U>::login`, which gives the session a new ID, and redirects to the stored path. If the
+/// login fails, the session keeps the impersonation.
+///
+/// The login dispatches the framework's `LoggedIn` and `UserAuthenticated` events, as a user's own
+/// does. Their listeners can tell with [`login_origin`](crate::auth::login_origin).
 ///
 /// # Errors
 ///
@@ -187,9 +190,10 @@ where
     let session = request.session()?.clone();
     let (mut parts, _body) = request.into_http().into_parts();
     let auth = Auth::<U>::from_request_parts(&mut parts, &()).await?;
+    // Before the login, which dispatches the framework's events; taken back if it fails.
+    let login = MarkedLogin::handoff(&session);
     auth.login(&user).await?;
-    // Signed in as themselves: an impersonation this session recorded no longer applies.
-    session.forget(SESSION_KEY);
+    drop(login);
 
     Ok(Redirect::to(record.redirect_path))
 }

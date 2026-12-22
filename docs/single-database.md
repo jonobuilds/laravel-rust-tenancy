@@ -47,15 +47,69 @@ belongs_to_tenant!(Project, tenant_id);
 
 ### Reading {#reading}
 
-`Project::for_tenant()?` is a query of the current tenant's rows, and errors with `NoTenant` outside a tenant scope. Everything else reads **every tenant's** rows: `Project::query()`, `find`, `all`, `first_or_create`, relation methods such as `project.tasks()`, and eager loads with `with(..)`.
+`Project::for_tenant()?` is a query of the current tenant's rows, and errors with `NoTenant` outside a tenant scope. Everything else reads **every tenant's** rows: `Project::query()`, `find`, `all`, `first_or_create`, relation methods such as `project.tasks()`, and eager loads. Use `for_tenant()` wherever tenant data is read.
 
-Use `for_tenant()` wherever tenant data is read. For relations, add a tenant condition yourself, or use composite foreign keys `(tenant_id, project_id)` so that a child can't point at another tenant's parent.
+::: danger Don't filter a tenant column with `eq_if_some`.
+`eq_if_some(None)` adds no condition at all. Outside a tenant scope `current_key()` is `None`, so this reads every tenant's projects instead of failing:
+
+```rust
+Project::query().filter(Project::tenant_id.eq_if_some(tenancy::current_key())) // wrong
+Project::for_tenant()?                                                         // right
+```
+:::
+
+### Relations {#relations}
+
+`for_tenant()` filters the rows the query starts from, and not the related rows it loads. If a task of `globex` points at a project of `acme`, `acme` sees it. These all load or count related rows of every tenant:
+
+- `with`, `with_where`, `with_required`, `with_required_where` and `with_count` on a query;
+- `load`, `load_where`, `load_missing` and `load_count` on a model or a list of models;
+- relation methods such as `project.tasks()`.
+
+Put the tenant in the condition. `with_where`, `with_required_where`, `with_count_where` and `load_where` take one:
+
+```rust
+let tenant = tenancy::current_key().ok_or_else(|| TenancyError::NoTenant.into_error())?;
+
+let projects = Project::for_tenant()?
+    .with_where(Project::tasks, Task::tenant_id.eq(tenant))
+    .get()
+    .await?;
+```
+
+**Linking has the same gap.** `attach_missing`, like `attach`, `sync` and `toggle`, writes whichever IDs you give it to the join table, without checking whose they are. Read them through the tenant first:
+
+```rust
+let labels = Label::for_tenant()?.filter(Label::id.is_in(input.label_ids)).get().await?;
+project.labels().attach_missing(labels.keys()).await?;
+```
+
+To have the database refuse a link between tenants, use composite foreign keys, such as `(tenant_id, project_id)`, so that a child can't point at another tenant's parent.
 
 ### Writing {#writing}
 
 **Single-model writes** (create, update, `delete`, `destroy`, `increment`, `update_or_create`) run the model hooks. A create fills `tenant_id`. Creating a row for another tenant, updating or deleting another tenant's row, and changing a row's `tenant_id` are all refused with `WrongTenant` (a 404). Outside a tenant scope, every one of these writes is refused.
 
-If your model has hooks of its own, call the tenant helper (`tenant_creating`, `tenant_updating`, `tenant_deleting`) **last**, so nothing in the hook can fail after it authorises the write.
+If your model has hooks of its own, declare it with `own_hooks` and implement `Hooks` yourself. Call the tenant helper (`tenant_creating`, `tenant_updating`, `tenant_deleting`) **last** in each, so nothing in the hook can fail after it authorises the write:
+
+```rust
+belongs_to_tenant!(Project, tenant_id, own_hooks);
+
+impl Hooks for Project {
+    async fn creating(draft: &mut Draft<Self>) -> laravel::Result<()> {
+        // Your own work first.
+        Self::tenant_creating(draft)
+    }
+
+    async fn updating(&mut self, changes: &Changes<Self>) -> laravel::Result<()> {
+        self.tenant_updating(changes)
+    }
+
+    async fn deleting(&self) -> laravel::Result<()> {
+        self.tenant_deleting()
+    }
+}
+```
 
 **Mass updates and deletes** are allowed through `for_tenant()`: `Project::for_tenant()?.filter(Project::slug.eq("roadmap")).update().name("Roadmap").await`. Anything else the query builder can write to a tenant table inside a tenant scope is refused, including `insert`, `insert_get_id`, `upsert` and `truncate`. Use the scoped helpers instead:
 
@@ -74,7 +128,90 @@ Central code isn't restricted. In single-database mode, also use `TenantUsers` f
 async fn show(TenantBound(project): TenantBound<Project>) -> String { project.name }
 ```
 
-Laravel's binding (a handler argument of type `Project`, or `Bound<Project>`) finds the row by key alone, so **in single-database mode it returns another tenant's row**. Take `TenantBound<Project>` instead. It responds 404 unless the row belongs to the current tenant.
+Laravel's binding (a handler argument of type `Project`, or `Bound<Project>`) finds the first row with the key, so **in single-database mode it returns another tenant's row**. Take `TenantBound<Project>` instead. It looks only among the current tenant's rows, and responds 404 when none has the key.
+
+The rest works as in Laravel. `/projects/{project:slug}` finds the project by its slug, which another tenant may use too. `/projects/{project:slug}/tasks/{task:slug}` finds the task among that project's tasks, and looks the project up inside the tenant as well:
+
+```rust
+async fn show(
+    TenantBound(project): TenantBound<Project>,
+    TenantBound(task): TenantBound<Task>,
+) -> String {
+    format!("{}: {}", project.name, task.title)
+}
+```
+
+Take **every** model in the route that belongs to a tenant as a `TenantBound`. A plain `Project` argument beside a `TenantBound<Task>` is still any tenant's.
+
+Declare each tenant model with `belongs_to_tenant!`, the parents too. The package can't tell that a model has a tenant column if you implement `BelongsToTenant` by hand, so a task under such a project is a 404 when another tenant's project has the same slug.
+
+### Models without a tenant column {#models-without-a-tenant-column}
+
+Some tables hold a tenant's rows without saying so: a comment belongs to a task, and the task has the `tenant_id`. Declare such a model with `tenant_child!`, and take it as a `TenantBound` as well:
+
+```rust
+#[model]
+pub struct Comment { pub id: i64, pub task_id: i64, pub slug: String }
+
+tenant_child!(Comment);
+
+// GET /tasks/{task:slug}/comments/{comment:slug}
+async fn show(
+    TenantBound(task): TenantBound<Task>,
+    TenantBound(comment): TenantBound<Comment>,
+) -> String {
+    format!("{}: {}", task.title, comment.slug)
+}
+```
+
+The comment is found among the comments of the tenant's own task. The route must name the task before it, and scope the comment to it, as Laravel does for a key such as `{comment:slug}` and for any route with `scope_bindings()`. Otherwise the request is a 500, because the comment could be any tenant's. Do the same for a central model that a route finds through a tenant's, such as the badges attached to a project.
+
+::: danger Don't take such a model as a plain argument.
+For a plain `Comment`, Laravel looks the task up again by its slug alone. If Globex has a task with the same slug, Acme gets **Globex's comment** beside its own task. When the handler also takes a `TenantBound`, the package refuses the request with a 500 that says what to change. A handler that takes only a plain `Comment` isn't checked.
+:::
+
+Outside route binding, read these rows through their parent: `task.comments().get()`, on a task you found with `for_tenant()` or a `TenantBound`.
+
+### Rules and policies {#rules-and-policies}
+
+A form's rules and its authorisation often need the route's model too. Load it from the request with `TenantBound::load`, which finds the row a `TenantBound` argument does:
+
+```rust
+impl ValidatesRequest for UpdateProject {
+    async fn authorize(request: &Request) -> laravel::Result<bool> {
+        let project = TenantBound::<Project>::load(request).await?;
+        request.authorize(ProjectPolicy::update, &project).await?;
+        Ok(true)
+    }
+
+    async fn rules(&self, request: &Request, rules: Rules) -> laravel::Result<Rules> {
+        let project = TenantBound::<Project>::load(request).await?;
+        let slug = Rule::unique(Project::slug).filter(Project::tenant_id.eq(project.tenant_id.clone()));
+        Ok(rules.field("slug", (Rule::required(), slug.ignore(project.id))))
+    }
+}
+```
+
+`TenantBound::<Project>::load_as(request, "source")` reads another parameter than the model's own.
+
+::: danger Don't authorise a tenant's model with `authorize(ProjectPolicy::update, route)`.
+`#[validate(authorize(…, route))]`, `request.bound()` and `request.model("project")` load the first row with the key, whichever tenant owns it, even when the handler takes a `TenantBound<Project>`. If Acme and Globex both have a project `website`, the policy can be asked about Globex's and its answer applied to Acme's. Load the project with `TenantBound::load`, as above.
+:::
+
+Check the tenant in the policy as well, so that a project loaded any other way is refused:
+
+```rust
+#[policy]
+impl ProjectPolicy {
+    pub fn update(user: &User, project: &Project) -> bool {
+        project.ensure_current_tenant().is_ok() && project.owner_id == user.id
+    }
+}
+```
+
+This is a second check, not a replacement for `TenantBound::load`: with `authorize(…, route)`, it would refuse Acme's owner whenever Globex's row is found first.
+
+A handler's arguments are read in order, and the form comes last. So with `TenantBound<Project>` before `Valid<UpdateProject>`, a request for another tenant's project gets its 404 before the form's authorisation or rules run. Precognition (live validation) requests read the arguments the same way.
 
 ## Keep users inside their tenant {#keep-users-inside-their-tenant}
 
@@ -127,7 +264,7 @@ CREATE UNIQUE INDEX projects_tenant_slug ON projects (tenant_id, slug);
 
 Laravel's `unique` rule checks the whole table. Scope it to the current tenant with `filter`, as above, and back it with a composite unique index.
 
-- When updating, add `.ignore(project.id)`, or `.ignore_route::<Project>("project")`, as usual.
+- When updating, add `.ignore(project.id)`, with the project [loaded inside the tenant](#rules-and-policies). Don't use `.ignore_route::<Project>("project")` or `ignore = route`: they skip the first row with the key, which can be another tenant's, and then the project's own slug counts as taken. A `filter` that reads `route::<Project>("project")` has the same gap.
 - `exists` rules need the same `filter`, or a request could reference another tenant's row by ID.
 - Precognition (live validation) requests run the same rules inside the tenant's scope, so they need the same filters.
 

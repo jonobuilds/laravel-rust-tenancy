@@ -26,10 +26,12 @@
 //! [`TenancyConfig::storage_prefix`]: crate::TenancyConfig::storage_prefix
 //! [`TenancyConfig::delete_storage_on_deprovision`]: crate::TenancyConfig::delete_storage_on_deprovision
 
-use std::time::Duration;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
 
-use laravel::storage::{Contents, Disk, EntryStream, FileResponse, Metadata, ReadFile};
-use laravel::stream::StreamExt as _;
+use laravel::http::UploadedFile;
+use laravel::storage::{Bytes, Contents, Disk, EntryStream, FileResponse, Metadata, ReadFile};
+use laravel::stream::{Stream, StreamExt as _};
 use laravel::time::{Dates as _, ToSpan as _};
 
 use crate::config::with_config;
@@ -72,15 +74,19 @@ fn require_key() -> laravel::Result<TenantKey> {
     tenancy::current_tenant_key()?.ok_or_else(|| TenancyError::NoTenant.into_error())
 }
 
-/// `{storage_prefix}/{key}/`.
+/// `{storage_prefix}/{key}/`, written as the framework writes a path, without empty or `.`
+/// segments: listings give the framework's paths, and the prefix is cut from them.
 fn prefix_of(key: &TenantKey) -> laravel::Result<String> {
-    let base = with_config(|config| config.storage_prefix.clone())?;
-    let base = base.trim_matches('/');
-    if base.is_empty() {
-        Ok(format!("{key}/"))
-    } else {
-        Ok(format!("{base}/{key}/"))
-    }
+    let mut prefix = String::new();
+    with_config(|config| {
+        for segment in config.storage_prefix.split('/') {
+            if !segment.is_empty() && segment != "." {
+                prefix.push_str(segment);
+                prefix.push('/');
+            }
+        }
+    })?;
+    Ok(format!("{prefix}{key}/"))
 }
 
 /// `relative` if it stays inside a tenant's prefix: not empty, relative, and made only of
@@ -173,6 +179,33 @@ impl TenantDisk {
         Ok(format!("{}{}", self.prefix, checked(relative)?))
     }
 
+    /// The filesystem path of `relative` on a local disk, for a tool that needs a real file, such
+    /// as an image library or a command-line program. `""` gives the tenant's directory. `None`
+    /// for a disk that isn't local. The file doesn't have to exist.
+    ///
+    /// This is the framework's `Disk::path`. [`path`](Self::path) is the path on the disk instead.
+    ///
+    /// Nothing checks what's done with the result: a program given the path can follow a symbolic
+    /// link out of the disk, which the disk's own methods never do.
+    ///
+    /// ```no_run
+    /// # fn example() -> laravel::Result<()> {
+    /// use laravel_rust_tenancy::storage;
+    ///
+    /// if let Some(path) = storage::disk("local")?.local_path("imports/orders.csv")? {
+    ///     // …/storage/app/private/tenants/acme/imports/orders.csv
+    /// #   let _ = path;
+    /// }
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The path and scope checks of [`path`](Self::path).
+    pub fn local_path(&self, relative: &str) -> laravel::Result<Option<PathBuf>> {
+        self.disk.path(&self.directory(relative)?)
+    }
+
     /// The prefix itself, as a directory path, after checking the scope.
     fn root(&self) -> laravel::Result<String> {
         self.check_scope()?;
@@ -205,13 +238,97 @@ impl TenantDisk {
         self.disk.put(&self.path(relative)?, contents).await
     }
 
+    /// Write a stream to `relative`, replacing any file there.
+    ///
+    /// # Errors
+    ///
+    /// As [`put`](Self::put), and the stream's error.
+    pub async fn write_stream<S, E>(&self, relative: &str, stream: S) -> laravel::Result<()>
+    where
+        S: Stream<Item = Result<Bytes, E>> + Send + 'static,
+        E: Into<laravel::Error> + 'static,
+    {
+        self.disk.write_stream(&self.path(relative)?, stream).await
+    }
+
+    /// Store an upload in the directory `directory` (`""` for the tenant's root) under a random
+    /// name, and return its path relative to the tenant's prefix.
+    ///
+    /// Use this and [`put_file_as`](Self::put_file_as) rather than the upload's own `store` and
+    /// `store_as`, which write to the disk outside every tenant's prefix.
+    ///
+    /// ```no_run
+    /// # async fn example(avatar: laravel::http::UploadedFile) -> laravel::Result<()> {
+    /// use laravel_rust_tenancy::storage;
+    ///
+    /// let path = storage::disk("public")?.put_file("avatars", &avatar).await?; // avatars/7kQ2….png
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`put`](Self::put), and an error if the upload can't be read.
+    pub async fn put_file(&self, directory: &str, file: &UploadedFile) -> laravel::Result<String> {
+        let stored = self
+            .disk
+            .put_file(&self.directory(directory)?, file)
+            .await?;
+        let name = stored.rsplit('/').next().unwrap_or(&stored);
+        Self::join(directory, name)
+    }
+
+    /// Store an upload as `name` in the directory `directory` (`""` for the tenant's root), and
+    /// return its path relative to the tenant's prefix.
+    ///
+    /// # Errors
+    ///
+    /// As [`put_file`](Self::put_file), for `name` too.
+    pub async fn put_file_as(
+        &self,
+        directory: &str,
+        file: &UploadedFile,
+        name: &str,
+    ) -> laravel::Result<String> {
+        let to = self.directory(directory)?;
+        let name = checked(name)?;
+        self.disk.put_file_as(&to, file, name).await?;
+        Self::join(directory, name)
+    }
+
+    /// `name` in the directory `directory`, relative to the prefix.
+    fn join(directory: &str, name: &str) -> laravel::Result<String> {
+        if directory.is_empty() {
+            Ok(name.to_owned())
+        } else {
+            Ok(format!("{}/{name}", checked(directory)?))
+        }
+    }
+
     /// Read `relative`.
     ///
     /// # Errors
     ///
     /// As [`put`](Self::put); the framework's `NotFound` for a missing file.
-    pub async fn get(&self, relative: &str) -> laravel::Result<laravel::storage::Bytes> {
+    pub async fn get(&self, relative: &str) -> laravel::Result<Bytes> {
         self.disk.get(&self.path(relative)?).await
+    }
+
+    /// Read `relative` if it has at most `limit` bytes.
+    ///
+    /// # Errors
+    ///
+    /// As [`get`](Self::get), and the framework's `TooLarge` for a file over `limit`.
+    pub async fn get_with_limit(&self, relative: &str, limit: u64) -> laravel::Result<Bytes> {
+        self.disk.get_with_limit(&self.path(relative)?, limit).await
+    }
+
+    /// Read the JSON file `relative` as a `T`.
+    ///
+    /// # Errors
+    ///
+    /// As [`get`](Self::get), and an error for a file that isn't JSON matching `T`.
+    pub async fn json<T: serde::de::DeserializeOwned>(&self, relative: &str) -> laravel::Result<T> {
+        self.disk.json(&self.path(relative)?).await
     }
 
     /// Stream `relative`.
@@ -259,6 +376,24 @@ impl TenantDisk {
         self.disk.metadata(&self.path(relative)?).await
     }
 
+    /// The MIME type of `relative`, or `None` when the disk doesn't know it.
+    ///
+    /// # Errors
+    ///
+    /// As [`get`](Self::get).
+    pub async fn mime_type(&self, relative: &str) -> laravel::Result<Option<String>> {
+        self.disk.mime_type(&self.path(relative)?).await
+    }
+
+    /// When `relative` was last changed, or `None` when the disk doesn't say.
+    ///
+    /// # Errors
+    ///
+    /// As [`get`](Self::get).
+    pub async fn last_modified(&self, relative: &str) -> laravel::Result<Option<SystemTime>> {
+        self.disk.last_modified(&self.path(relative)?).await
+    }
+
     /// Delete `relative`.
     ///
     /// # Errors
@@ -284,6 +419,88 @@ impl TenantDisk {
     /// As [`put`](Self::put), for either path.
     pub async fn move_to(&self, from: &str, to: &str) -> laravel::Result<()> {
         self.disk.move_to(&self.path(from)?, &self.path(to)?).await
+    }
+
+    /// Copy `relative` to the same path on another disk, inside the same tenant's prefix there.
+    ///
+    /// ```no_run
+    /// # async fn example() -> laravel::Result<()> {
+    /// use laravel_rust_tenancy::storage;
+    ///
+    /// let local = storage::disk("local")?;
+    /// local.copy_to_disk(&storage::disk("s3")?, "reports/monthly.csv").await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`copy_to_disk_as`](Self::copy_to_disk_as).
+    pub async fn copy_to_disk(&self, destination: &Self, relative: &str) -> laravel::Result<()> {
+        self.copy_to_disk_as(destination, relative, relative).await
+    }
+
+    /// Copy `from` to `to` on another disk, inside the same tenant's prefix there.
+    ///
+    /// # Errors
+    ///
+    /// As [`put`](Self::put), for either path and either disk, and
+    /// [`TenancyError::TenantStorageMismatch`] when `destination` is another tenant's, central
+    /// code included.
+    pub async fn copy_to_disk_as(
+        &self,
+        destination: &Self,
+        from: &str,
+        to: &str,
+    ) -> laravel::Result<()> {
+        let (from, to) = self.between(destination, from, to)?;
+        self.disk
+            .copy_to_disk_as(&destination.disk, &from, &to)
+            .await
+    }
+
+    /// Move `relative` to the same path on another disk, inside the same tenant's prefix there.
+    ///
+    /// # Errors
+    ///
+    /// As [`copy_to_disk_as`](Self::copy_to_disk_as).
+    pub async fn move_to_disk(&self, destination: &Self, relative: &str) -> laravel::Result<()> {
+        self.move_to_disk_as(destination, relative, relative).await
+    }
+
+    /// Move `from` to `to` on another disk, inside the same tenant's prefix there.
+    ///
+    /// # Errors
+    ///
+    /// As [`copy_to_disk_as`](Self::copy_to_disk_as).
+    pub async fn move_to_disk_as(
+        &self,
+        destination: &Self,
+        from: &str,
+        to: &str,
+    ) -> laravel::Result<()> {
+        let (from, to) = self.between(destination, from, to)?;
+        self.disk
+            .move_to_disk_as(&destination.disk, &from, &to)
+            .await
+    }
+
+    /// `from` on this disk and `to` on `destination`, after checking that both disks are the same
+    /// tenant's. The scope can't tell that centrally, where every tenant's disk works.
+    fn between(
+        &self,
+        destination: &Self,
+        from: &str,
+        to: &str,
+    ) -> laravel::Result<(String, String)> {
+        let paths = (self.path(from)?, destination.path(to)?);
+        if self.key != destination.key {
+            return Err(TenancyError::TenantStorageMismatch {
+                disk: destination.key.to_string(),
+                current: Some(self.key.to_string()),
+            }
+            .into_error());
+        }
+        Ok(paths)
     }
 
     /// The files directly in the directory `relative` (`""` for the tenant's root), as paths
@@ -315,6 +532,34 @@ impl TenantDisk {
     pub fn directories(&self, relative: &str) -> laravel::Result<EntryStream> {
         let directory = self.directory(relative)?;
         Ok(self.relative(self.disk.directories(&directory)))
+    }
+
+    /// The directories in the directory `relative` and its subdirectories, relative to the prefix.
+    ///
+    /// # Errors
+    ///
+    /// As [`put`](Self::put).
+    pub fn all_directories(&self, relative: &str) -> laravel::Result<EntryStream> {
+        let directory = self.directory(relative)?;
+        Ok(self.relative(self.disk.all_directories(&directory)))
+    }
+
+    /// Create the directory `relative` and any missing parents.
+    ///
+    /// # Errors
+    ///
+    /// As [`put`](Self::put).
+    pub async fn make_directory(&self, relative: &str) -> laravel::Result<()> {
+        self.disk.make_directory(&self.path(relative)?).await
+    }
+
+    /// Whether the directory `relative` exists.
+    ///
+    /// # Errors
+    ///
+    /// As [`put`](Self::put).
+    pub async fn directory_exists(&self, relative: &str) -> laravel::Result<bool> {
+        self.disk.directory_exists(&self.path(relative)?).await
     }
 
     /// Delete the directory `relative` and everything in it.
@@ -372,7 +617,7 @@ impl TenantDisk {
         self.disk.download(&self.path(relative)?)
     }
 
-    /// The directory for a listing: the prefix itself for `""`.
+    /// The directory for a listing or an upload: the prefix itself for `""`.
     fn directory(&self, relative: &str) -> laravel::Result<String> {
         if relative.is_empty() {
             self.root()

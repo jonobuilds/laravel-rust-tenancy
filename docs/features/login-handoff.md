@@ -80,6 +80,8 @@ On success the user is signed in with `Auth::<U>::login`, which gives the sessio
 
 `HandoffCompleted` (tenant, user ID, when) is dispatched centrally before the sign-in, and a listener that fails stops it.
 
+Laravel's own `LoggedIn` and `UserAuthenticated` events are dispatched too, since the user really does sign in to the tenant. If your central login already sent a "new sign-in" email, a listener can skip the second one: during a handoff, `login_origin()` is `LoginOrigin::Handoff`. See [Sign-in emails and last-login times](./impersonation#login-events).
+
 ## When a link is refused {#what-consume-refuses}
 
 Every refusal is `ImpersonationRefused` (`403`), and the reason is logged at `info` level under `laravel_rust_tenancy`. `handoff::consume` refuses exactly what [`impersonation::consume` refuses](./impersonation#what-consume-refuses): a central domain or no tenant in scope; a malformed, unknown or tampered token; a token for another tenant, guard or database of this tenant; an expired or used token (of two racing requests, one gets through); and a user the loader doesn't find in this tenant.

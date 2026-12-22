@@ -4,6 +4,39 @@ All notable changes to `laravel-rust-tenancy` are recorded here. The format foll
 
 ## [Unreleased]
 
+## [0.4.0-beta.2] - 2026-12-22
+
+Fixes tenant route models in single-database mode, and lets login listeners tell an impersonation from a user's own login. It still pins `laravel-rust` and `laravel-rust-workflow` `=0.4.0`. See [UPGRADE.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPGRADE.md#upgrading-to-040-beta2).
+
+### Fixed
+
+- **`TenantBound<M>` answered `404` for a tenant's own row.** In single-database mode it found the first row with the route key in any tenant, and then checked whose it was. With a note `about` in both `globex` and `acme`, `acme` got a `404` for its own whenever the database returned `globex`'s first. The tenant is now part of the lookup, for primary keys, custom keys (`{note:slug}`) and nested routes. Another tenant's row is still a `404`, and is no longer read. Tests: `tests/tenant_bound.rs`. Docs: [Route model binding](https://jonobuilds.github.io/laravel-rust-tenancy/single-database#route-model-binding).
+- **A `{child:key}` route under a `TenantBound` parent wasn't scoped to the parent.** Laravel recognises a bound parent by its argument's type, and didn't know `TenantBound`. So `/projects/{project}/tasks/{task:slug}` found the task in any of the tenant's projects, and a route whose models have no relationship bound the child instead of failing with a `500`, as it does for plain models. `belongs_to_tenant!` now registers `TenantBound` with Laravel. Tests: `tests/tenant_bound.rs`, and `tests/tenant_bound_relationships.rs`, which compares `TenantBound` with plain models under every rule Laravel has for choosing the relationship.
+- **Listeners for `LoggedIn` and `UserAuthenticated` couldn't tell an impersonation or a login handoff from a user's own login.** The session was marked as impersonated only after the login, and a handoff removed the mark only after it. Both now happen before, and are undone if the login fails. Tests: `tests/login_origin.rs`.
+- **Listings from a `TenantDisk` weren't relative when `storage_prefix` had an empty or `.` segment**, as in `files//tenants`, so they couldn't be passed back to the disk. The prefix is now written as Laravel writes a path. The files stay where they are. Tests: `tests/storage.rs`.
+
+### Changed
+
+- **A plain model below a `TenantBound` parent is refused** in single-database mode, with a `500` that says what to change, when it could be another tenant's. For `/orders/{order:number}/lines/{line:sku}`, Laravel finds a plain `Line` through its own lookup of the order, in any tenant. With an order `1001` in two tenants, the handler would get its own order and the other tenant's line. Until now `TenantBound` found the same wrong order, and answered `404`. Take the child as a `TenantBound` too, with `tenant_child!` below. A route that finds every tenant model above the child by its primary key isn't affected. Tests: `tests/tenant_children.rs`.
+
+### Added
+
+- **`TenantBound::load` and `TenantBound::load_as`** load a route's model from a `Request`, inside the tenant, for a form's `authorize` and `rules`. `request.bound()`, `request.model()` and `#[validate(authorize(Policy::method, route))]` find any tenant's row in single-database mode, so a policy can answer about the wrong one. Tests: `tests/tenant_route_models.rs`, Precognition requests included. Docs: [Rules and policies](https://jonobuilds.github.io/laravel-rust-tenancy/single-database#rules-and-policies).
+- **`auth::login_origin()`** tells a listener whether a login is the user's own, an impersonation or a handoff. Use it before sending a "new sign-in" email or recording a last login. Docs: [Sign-in emails and last-login times](https://jonobuilds.github.io/laravel-rust-tenancy/features/impersonation#login-events).
+- **`tenant_child!(Model)`**, for a model with no tenant column that belongs to a tenant through its parent, such as an order's lines. `TenantBound` finds it among the rows of the tenant's parent, and fails with a `500` when the route has none. Tests: `tests/tenant_children.rs`. Docs: [Models without a tenant column](https://jonobuilds.github.io/laravel-rust-tenancy/single-database#models-without-a-tenant-column).
+- **`belongs_to_tenant!(Model, column, own_hooks)`**, for a model with `Hooks` of its own. Docs: [Writing](https://jonobuilds.github.io/laravel-rust-tenancy/single-database#writing).
+- **The disk methods `TenantDisk` lacked:** `json`, `get_with_limit`, `write_stream`, `put_file`, `put_file_as`, `mime_type`, `last_modified`, `make_directory`, `directory_exists`, `all_directories`, `copy_to_disk`, `copy_to_disk_as`, `move_to_disk` and `move_to_disk_as`. `local_path` is Laravel's `Disk::path`, the absolute path on a local disk. A copy or move to another tenant's disk is refused, in central code too. Tests: `tests/storage.rs`. Docs: [Storage](https://jonobuilds.github.io/laravel-rust-tenancy/features/storage).
+
+### Known limits
+
+These aren't new. They're now documented, and pinned by `tests/tenant_route_models.rs`, `tests/single_unscoped.rs` and `tests/tenant_parents.rs`.
+
+- **Laravel's own route model lookups find any tenant's row** in single-database mode. Docs: [Rules and policies](https://jonobuilds.github.io/laravel-rust-tenancy/single-database#rules-and-policies).
+- **`eq_if_some(None)` on the tenant column removes the filter**, and `with_where`, `with_required`, `with_required_where`, `with_count`, `load_where`, `load_missing`, `load_count` and `attach_missing` reach every tenant's rows. Docs: [Reading](https://jonobuilds.github.io/laravel-rust-tenancy/single-database#reading).
+- **A parent that implements `BelongsToTenant` by hand** isn't looked up inside the tenant in a nested route, so the tenant's own child can be a `404`. Declare it with `belongs_to_tenant!`.
+- **An upload's own `store` and `store_as` ignore the tenant.** Use `TenantDisk::put_file`. Docs: [Storing an upload](https://jonobuilds.github.io/laravel-rust-tenancy/features/storage#uploads).
+- **`Auth::logout` rotates the user's remember token.** Used to end an impersonation, it signs the customer out of their own devices. Use `impersonation::end`, or `Auth::logout_current_device` on a shared device. Docs: [Logging out](https://jonobuilds.github.io/laravel-rust-tenancy/features/sessions#logging-out).
+
 ## [0.4.0-beta.1] - 2026-12-21
 
 Pins `laravel-rust` and `laravel-rust-workflow` `=0.4.0` (minimum Rust still 1.99), and starts the package's 0.4 line. 0.3.0-beta.1 is the last release for `laravel-rust` 0.3. Applications on `laravel-rust` 0.4.0 couldn't install the package until now. Every feature 0.4.0 added was checked for tenant safety in both modes: two are fixed, three are documented as known limits, and the rest are pinned by tests. See [UPGRADE.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPGRADE.md#upgrading-to-040-beta1).

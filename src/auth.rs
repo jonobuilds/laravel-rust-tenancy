@@ -19,6 +19,9 @@
 //! In database-per-tenant mode, each tenant's users live in its own database, so both layers
 //! are unnecessary. `EnsureUserBelongsToTenant` does nothing in that mode.
 //!
+//! Whatever the mode, [`login_origin`] tells listeners for the framework's login events whether
+//! the user signed in themselves.
+//!
 //! ```text
 //! web group (StartSession) → InitializeTenancy → BindSessionToTenant → auth middleware
 //!     → EnsureUserBelongsToTenant → handler
@@ -36,6 +39,8 @@ use laravel::http::{Middleware, Next, Request, Response};
 use crate::config::with_config;
 use crate::models::TenantModel;
 use crate::{Mode, TenancyError, tenancy};
+
+pub use crate::login::{LoginOrigin, login_origin};
 
 /// A user that belongs to a tenant. Implement it on the application's user model.
 ///

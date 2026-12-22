@@ -64,6 +64,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::TenantUser;
 use crate::config::with_config;
+use crate::login::MarkedLogin;
 use crate::{Mode, StoredIdentity, TenancyError, Tenant, TenantKey, tenancy};
 
 /// The session key that marks an impersonated session.
@@ -353,9 +354,12 @@ pub struct ImpersonationEnded {
 ///    ([`TenantUser::belongs_to_current_tenant`]);
 /// 6. an [`ImpersonationStarted`] listener fails.
 ///
-/// Then it signs the user in with `Auth::<U>::login` (which gives the session a new ID; no
-/// remember-me cookie), records [`Impersonated`] in the session under [`SESSION_KEY`], and
-/// redirects to the stored path.
+/// Then it records [`Impersonated`] in the session under [`SESSION_KEY`], signs the user in with
+/// `Auth::<U>::login` (which gives the session a new ID; no remember-me cookie), and redirects to
+/// the stored path. If the login fails, the session keeps what it recorded before.
+///
+/// The login dispatches the framework's `LoggedIn` and `UserAuthenticated` events, as a user's own
+/// does. Their listeners can tell with [`login_origin`](crate::auth::login_origin).
 ///
 /// # Errors
 ///
@@ -392,8 +396,10 @@ where
     let session = request.session()?.clone();
     let (mut parts, _body) = request.into_http().into_parts();
     let auth = Auth::<U>::from_request_parts(&mut parts, &()).await?;
+    // Before the login, which dispatches the framework's events; taken back if it fails.
+    let login = MarkedLogin::impersonation(&session, &impersonated);
     auth.login(&user).await?;
-    session.put(SESSION_KEY, &impersonated);
+    drop(login);
 
     Ok(Redirect::to(record.redirect_path))
 }

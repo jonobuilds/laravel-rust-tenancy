@@ -4,6 +4,7 @@
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.4.0-beta.2 | `=0.4.0` |
 | 0.4.0-beta.1 | `=0.4.0` |
 | 0.3.0-beta.1 | `=0.3.0` (last release for 0.3) |
 | 0.2.0-beta.8 | `=0.2.0` (last release for 0.2) |
@@ -24,6 +25,38 @@
 | 0.1.0-beta.3 | `=0.1.4` |
 | 0.1.0-beta.2 | `=0.1.4` |
 | 0.1.0-beta.1 | `=0.1.4` |
+
+## Upgrading to 0.4.0-beta.2
+
+It pins the same framework, `laravel-rust` `=0.4.0`. In database-per-tenant mode there's nothing you must change. In single-database mode, check the first five points.
+
+**A `TenantBound<M>` model must be declared with `belongs_to_tenant!`.** If you implemented `BelongsToTenant` by hand because the model has `Hooks` of its own, `TenantBound<M>` no longer compiles. Declare the model with `own_hooks`, remove your implementations of the package's traits, and keep your `Hooks`:
+
+```rust
+belongs_to_tenant!(Project, tenant_id, own_hooks);
+```
+
+**Take models without a tenant column as a `TenantBound` too.** If a handler takes a plain model below a tenant's, such as `(TenantBound<Order>, Line)` for `/orders/{order:number}/lines/{line:sku}`, the request is now a `500`: Laravel finds the line through any tenant's order with that number. Declare the model, and take a `TenantBound<Line>`:
+
+```rust
+tenant_child!(Line);
+```
+
+A route that finds the order by its primary key isn't affected. A handler that takes only a plain `Line` isn't refused, but has the same problem, so check those yourself. See [Models without a tenant column](https://jonobuilds.github.io/laravel-rust-tenancy/single-database#models-without-a-tenant-column).
+
+**Nested routes are scoped to a `TenantBound` parent**, as they are to a plain model. In `/projects/{project}/tasks/{task:slug}`, a task of another project is now a `404`. If the two models have no relationship, the route is a `500` that names them: add the relationship, or call `.without_scoped_bindings()` on the route.
+
+**Check your forms and policies.** `#[validate(authorize(Policy::method, route))]`, `request.bound()`, `request.model()` and `.ignore_route(..)` find the first row with the key, in any tenant. Load the model with `TenantBound::<Project>::load(request)` instead: see [Rules and policies](https://jonobuilds.github.io/laravel-rust-tenancy/single-database#rules-and-policies).
+
+**Check your queries** for `eq_if_some` on the tenant column, and for `with_where`, `with_required`, `with_required_where`, `with_count`, `load_where`, `load_missing`, `load_count` and `attach_missing`: see [Reading](https://jonobuilds.github.io/laravel-rust-tenancy/single-database#reading).
+
+**Check your login listeners**, in both modes. `LoggedIn` and `UserAuthenticated` are dispatched for impersonations and login handoffs too. If a listener emails the user or records a last login, ask `auth::login_origin()` first, and give the central routes where users sign in `EnsureCentral`, without which it can't tell: see [Sign-in emails and last-login times](https://jonobuilds.github.io/laravel-rust-tenancy/features/impersonation#login-events).
+
+**What behaves differently:**
+
+- **An impersonation is marked before the login**, and a handoff removes the mark before it, so `LoggedIn` listeners that read the session see the new state. If the login fails, the session goes back to what it was.
+- **Another tenant's row is an ordinary `404` from `TenantBound`**, not a `TenancyError::WrongTenant`. The response is the same. Code that looks for `WrongTenant` in the error no longer finds it.
+- **`TenantBound` finds a tenant's own row** where it used to answer `404` because another tenant's row had the same key. You can remove workarounds, such as keys made unique across tenants.
 
 ## Upgrading to 0.4.0-beta.1
 

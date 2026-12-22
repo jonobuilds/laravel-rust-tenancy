@@ -6,7 +6,8 @@
 //!   [`TenancyError::NoTenant`] when no tenant is set. `Model::query()` stays unscoped.
 //! - [`BelongsToTenant`], for single-database mode, adds a tenant column. Its hook helpers fill
 //!   the column on create and refuse to update or delete another tenant's row.
-//! - [`TenantBound`] is route model binding that responds `404` for another tenant's row.
+//! - [`TenantBound`] is route model binding that finds only the current tenant's rows, and
+//!   responds `404` for another's.
 //! - [`TenantRef`] is a job field that stores only a model's key, and loads the row inside the
 //!   job's tenant scope.
 //!
@@ -51,12 +52,15 @@
 
 use std::marker::PhantomData;
 
-use laravel::axum::extract::FromRequestParts;
-use laravel::axum::http::request::Parts;
 use laravel::db::Builder;
 use laravel::model::{Changes, Column, Draft, Model};
-use laravel::routing::{Bound, RouteModel};
 use serde::{Deserialize, Serialize};
+
+pub use crate::binding::TenantBound;
+#[doc(hidden)]
+pub use crate::binding::{
+    __TenantRoute, __TenantRouteModel, __tenant_binding, __tenant_route, __tenant_scope,
+};
 
 use crate::single_guard::WriteKind;
 use crate::{TenancyError, tenancy};
@@ -93,7 +97,8 @@ pub trait TenantModel: Model {
 ///
 /// [`belongs_to_tenant!`](crate::belongs_to_tenant) implements this trait, [`TenantModel`] with
 /// a filtered [`for_tenant`](TenantModel::for_tenant), and the model's `Hooks` with the hook
-/// helpers below. A model that has hooks of its own calls the helpers from them.
+/// helpers below. A model that has hooks of its own calls the helpers from them: declare it with
+/// `belongs_to_tenant!(Model, tenant_id, own_hooks)`.
 pub trait BelongsToTenant: TenantModel {
     /// The column that holds the tenant key.
     const TENANT_COLUMN: Column<Self, String>;
@@ -109,14 +114,7 @@ pub trait BelongsToTenant: TenantModel {
     ///
     /// Returns [`TenancyError::NoTenant`] when no tenant is set.
     fn tenant_rows() -> laravel::Result<Builder<Self>> {
-        let key = tenancy::require_key()?;
-        let table = <Self as Model>::META.table;
-        Ok(
-            match scoped_predicate(table, Self::TENANT_COLUMN.name(), &key)? {
-                Some(predicate) => Self::unscoped().filter(predicate),
-                None => Self::unscoped().filter(Self::TENANT_COLUMN.eq(key)),
-            },
-        )
+        in_current_tenant(Self::unscoped())
     }
 
     /// Fail unless this row belongs to the current tenant.
@@ -215,6 +213,57 @@ macro_rules! tenant_model {
     };
 }
 
+/// Let [`TenantBound`] find a model that has no tenant column, and belongs to a tenant through its
+/// parent, such as the lines of an order.
+///
+/// ```no_run
+/// use laravel::model::{HasMany, model};
+/// use laravel_rust_tenancy::models::TenantBound;
+///
+/// #[model(hooks)]
+/// pub struct Order {
+///     pub id: i64,
+///     pub tenant_id: String,
+///     pub number: String,
+///     #[has_many]
+///     pub lines: HasMany<Line>,
+/// }
+/// laravel_rust_tenancy::belongs_to_tenant!(Order, tenant_id);
+///
+/// #[model]
+/// pub struct Line { pub id: i64, pub order_id: i64, pub sku: String }
+/// laravel_rust_tenancy::tenant_child!(Line);
+///
+/// // GET /orders/{order:number}/lines/{line:sku}
+/// async fn show(_: TenantBound<Order>, TenantBound(line): TenantBound<Line>) -> String {
+///     line.sku
+/// }
+/// ```
+///
+/// `TenantBound<Line>` finds the line among the rows of the tenant's order. Without a tenant model
+/// before it that the binding is scoped to, it fails with a `500`, since the line could be any
+/// tenant's. The parent can be a `tenant_child!` too, as long as one above it has a tenant column.
+///
+/// Use it for a central model that a route finds through a tenant's, too, such as the badges
+/// attached to an order.
+///
+/// It only concerns route model binding. Nothing else scopes the model: read its rows through the
+/// tenant's parent, as in `order.lines()`.
+#[macro_export]
+macro_rules! tenant_child {
+    ($model:ty) => {
+        impl $crate::models::__TenantRouteModel for $model {
+            fn __ensure_current_tenant(&self) -> ::laravel::Result<()> {
+                ::core::result::Result::Ok(())
+            }
+        }
+
+        $crate::__private::inventory::submit! {
+            $crate::models::__tenant_binding::<$model>()
+        }
+    };
+}
+
 /// Implement [`BelongsToTenant`], [`TenantModel`] and the model's `Hooks` for a model with a
 /// tenant column. Declare the model `#[model(hooks)]`.
 ///
@@ -230,27 +279,40 @@ macro_rules! tenant_model {
 ///
 /// laravel_rust_tenancy::belongs_to_tenant!(Post, tenant_id);
 /// ```
+///
+/// A model with hooks of its own implements `Hooks` itself. Pass `own_hooks`, and call the tenant
+/// helper last in each hook, so that nothing in the hook can fail after it authorises the write:
+///
+/// ```no_run
+/// use laravel::model::{Changes, Draft, Hooks, model};
+/// use laravel_rust_tenancy::models::BelongsToTenant as _;
+///
+/// #[model(hooks)]
+/// pub struct Post { pub id: i64, pub tenant_id: String, pub title: String }
+///
+/// laravel_rust_tenancy::belongs_to_tenant!(Post, tenant_id, own_hooks);
+///
+/// impl Hooks for Post {
+///     async fn creating(draft: &mut Draft<Self>) -> laravel::Result<()> {
+///         if draft.get(Self::title).is_none() {
+///             draft.set(Self::title, "Untitled".to_owned());
+///         }
+///         Self::tenant_creating(draft)
+///     }
+///
+///     async fn updating(&mut self, changes: &Changes<Self>) -> laravel::Result<()> {
+///         self.tenant_updating(changes)
+///     }
+///
+///     async fn deleting(&self) -> laravel::Result<()> {
+///         self.tenant_deleting()
+///     }
+/// }
+/// ```
 #[macro_export]
 macro_rules! belongs_to_tenant {
     ($model:ty, $column:ident) => {
-        impl $crate::models::TenantModel for $model {
-            fn unscoped() -> ::laravel::db::Builder<Self> {
-                <$model>::query()
-            }
-
-            fn for_tenant() -> ::laravel::Result<::laravel::db::Builder<Self>> {
-                <Self as $crate::models::BelongsToTenant>::tenant_rows()
-            }
-        }
-
-        impl $crate::models::BelongsToTenant for $model {
-            const TENANT_COLUMN: ::laravel::model::Column<Self, ::std::string::String> =
-                <$model>::$column;
-
-            fn row_tenant(&self) -> &str {
-                &self.$column
-            }
-        }
+        $crate::belongs_to_tenant!($model, $column, own_hooks);
 
         impl ::laravel::model::Hooks for $model {
             fn creating(
@@ -281,12 +343,50 @@ macro_rules! belongs_to_tenant {
                 ))
             }
         }
+    };
+    ($model:ty, $column:ident, own_hooks) => {
+        impl $crate::models::TenantModel for $model {
+            fn unscoped() -> ::laravel::db::Builder<Self> {
+                <$model>::query()
+            }
+
+            fn for_tenant() -> ::laravel::Result<::laravel::db::Builder<Self>> {
+                <Self as $crate::models::BelongsToTenant>::tenant_rows()
+            }
+        }
+
+        impl $crate::models::BelongsToTenant for $model {
+            const TENANT_COLUMN: ::laravel::model::Column<Self, ::std::string::String> =
+                <$model>::$column;
+
+            fn row_tenant(&self) -> &str {
+                &self.$column
+            }
+        }
 
         $crate::__private::inventory::submit! {
             $crate::models::__TenantTable {
                 table: <$model as ::laravel::model::Model>::META.table,
                 column: ::core::option::Option::Some(<$model>::$column.name()),
             }
+        }
+
+        impl $crate::models::__TenantRouteModel for $model {
+            fn __ensure_current_tenant(&self) -> ::laravel::Result<()> {
+                <Self as $crate::models::BelongsToTenant>::ensure_current_tenant(self)
+            }
+        }
+
+        $crate::__private::inventory::submit! {
+            $crate::models::__tenant_route::<$model>()
+        }
+
+        $crate::__private::inventory::submit! {
+            $crate::models::__tenant_scope::<$model>()
+        }
+
+        $crate::__private::inventory::submit! {
+            $crate::models::__tenant_binding::<$model>()
         }
 
         #[allow(dead_code)]
@@ -373,56 +473,6 @@ macro_rules! belongs_to_tenant {
             }
         }
     };
-}
-
-/// Route model binding that responds `404 Not Found` unless the row belongs to the current
-/// tenant.
-///
-/// Laravel's own binding (a handler argument of the model type, or `Bound<M>`) finds the row by
-/// its route key with the model's unscoped query. In single-database mode that finds **any
-/// tenant's** row. Use `TenantBound<M>` instead. In database-per-tenant mode, the tenant's
-/// connection already isolates rows, and `TenantBound` also checks that a tenant is set.
-///
-/// ```no_run
-/// use laravel::model::model;
-/// use laravel_rust_tenancy::models::TenantBound;
-///
-/// #[model(hooks)]
-/// pub struct Post { pub id: i64, pub tenant_id: String, pub title: String }
-///
-/// laravel_rust_tenancy::belongs_to_tenant!(Post, tenant_id);
-///
-/// // GET /posts/{post}
-/// async fn show(TenantBound(post): TenantBound<Post>) -> String {
-///     post.title
-/// }
-/// ```
-#[derive(Debug, Clone)]
-pub struct TenantBound<M>(pub M);
-
-impl<M, S> FromRequestParts<S> for TenantBound<M>
-where
-    M: BelongsToTenant + RouteModel,
-    S: Send + Sync,
-{
-    type Rejection = laravel::Error;
-
-    async fn from_request_parts(parts: &mut Parts, state: &S) -> laravel::Result<Self> {
-        tenancy::require_key()?;
-        let Bound(model) = Bound::<M>::from_request_parts(parts, state).await?;
-        model
-            .ensure_current_tenant()
-            .map_err(|_| TenancyError::WrongTenant.into_error())?;
-        Ok(Self(model))
-    }
-}
-
-impl<M> std::ops::Deref for TenantBound<M> {
-    type Target = M;
-
-    fn deref(&self) -> &M {
-        &self.0
-    }
 }
 
 /// A job field that stores only a model's key, and loads the row inside the active tenant scope.
@@ -526,6 +576,19 @@ impl<M: Model> PartialEq for TenantRef<M> {
     fn eq(&self, other: &Self) -> bool {
         self.key == other.key
     }
+}
+
+/// `query`, filtered to the current tenant's rows.
+pub(crate) fn in_current_tenant<M: BelongsToTenant>(
+    query: Builder<M>,
+) -> laravel::Result<Builder<M>> {
+    let key = tenancy::require_key()?;
+    Ok(
+        match scoped_predicate(M::META.table, M::TENANT_COLUMN.name(), &key)? {
+            Some(predicate) => query.filter(predicate),
+            None => query.filter(M::TENANT_COLUMN.eq(key)),
+        },
+    )
 }
 
 /// `table.column = 'key'` as SQL text, so that the single-database guard can see which tenant a
