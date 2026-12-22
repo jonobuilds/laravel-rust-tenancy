@@ -521,11 +521,17 @@ async fn known_limit_queue_retry_takes_a_tenants_unique_lock_centrally(app: Appl
                 label: label.into(),
             };
             let a_id = as_tenant(a, async {
-                laravel::queue::dispatch(job("a1")).await.unwrap()
+                laravel::queue::dispatch(job("a1"))
+                    .await
+                    .unwrap()
+                    .expect("queued")
             })
             .await;
             let b_id = as_tenant(b, async {
-                laravel::queue::dispatch(job("b1")).await.unwrap()
+                laravel::queue::dispatch(job("b1"))
+                    .await
+                    .unwrap()
+                    .expect("queued")
             })
             .await;
             work(&worker).await;

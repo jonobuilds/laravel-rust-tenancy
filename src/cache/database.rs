@@ -181,7 +181,6 @@ impl Store for DatabaseStore {
             .clone()
             .select(["value", "expiration"])
             .into_query()
-            .retry_on_lost_connection()
             .select_one_as::<(String, Timestamp)>()
             .await?;
         let Some((value, expiration)) = row else {
@@ -309,7 +308,6 @@ impl Store for DatabaseStore {
             .select(["key", "value", "expiration"])
             .filter(col("key").is_in(keys))
             .into_query()
-            .retry_on_lost_connection()
             .select_as::<(String, String, Timestamp)>()
             .await?;
         let now = now();
