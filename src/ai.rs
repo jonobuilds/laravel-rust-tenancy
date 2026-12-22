@@ -16,7 +16,7 @@
 
 use std::future::{Future, ready};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use laravel::ai::{Agent, Event, Participant, PendingPrompt, Response, Stream};
@@ -67,7 +67,10 @@ use crate::{Mode, TenancyError, TenantKey, tenancy};
 ///
 /// A tool that starts a task of its own needs [`tenancy::spawn`], as elsewhere. A task started
 /// with `laravel::task::spawn` has the tenant only until the stream ends, and tenant helpers
-/// refuse it after that.
+/// refuse it after that, as does the single-database write guard.
+///
+/// A job that the agent's `messages` runs inline, before the reply starts, has no tenant unless
+/// it has [`TenantAware`](crate::jobs::TenantAware).
 pub fn stream<A: Agent>(prompt: PendingPrompt<A>) -> AgentStream<A::Output> {
     let Some(handover) = Handover::of_current_scope() else {
         return AgentStream {
@@ -78,8 +81,9 @@ pub fn stream<A: Agent>(prompt: PendingPrompt<A>) -> AgentStream<A::Output> {
     // The task drops the prompt when it ends, and the callback with it, so the scope is held for
     // as long as the task runs, whatever becomes of the stream.
     let held = Arc::clone(&handover);
+    let own_task = OnceLock::new();
     let prompt = prompt.on_start(move |_, _, _| {
-        let _held = &held;
+        own_task.get_or_init(|| held.own_task());
         ready(())
     });
     AgentStream {

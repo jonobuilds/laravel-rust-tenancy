@@ -566,7 +566,7 @@ async fn a_migration_lock_still_times_out_after_its_session_is_lost() {
     with_app(
         "lock",
         false,
-        |config| config.migration_lock_timeout = Duration::from_secs(2),
+        |config| config.migration_lock_timeout = Duration::from_secs(3),
         async |app, proxy| {
             if driver() == TestDriver::Sqlite {
                 return;
@@ -603,8 +603,9 @@ async fn a_migration_lock_still_times_out_after_its_session_is_lost() {
                 let output = format!("{}{}", ran.output(), ran.error_output());
                 assert_ne!(ran.exit_code(), 0, "{lose:?}: {output}");
                 assert!(output.contains("lock"), "{lose:?}: {output}");
+                // Once over, not once for each session.
                 assert!(
-                    started.elapsed() < Duration::from_secs(8),
+                    started.elapsed() < Duration::from_millis(5500),
                     "{lose:?}: waited {:?}",
                     started.elapsed()
                 );
@@ -613,6 +614,58 @@ async fn a_migration_lock_still_times_out_after_its_session_is_lost() {
             app.command(&format!("tenants:migrate --tenant={key}"))
                 .await
                 .assert_successful();
+        },
+    )
+    .await;
+}
+
+/// With per-tenant MySQL users the lock is a central row. Its wait is the session's own setting,
+/// which must be set on the session that waits, also when the first one is lost.
+#[tokio::test]
+async fn a_central_lock_still_times_out_after_its_session_is_lost() {
+    if driver() != TestDriver::MySql {
+        return;
+    }
+    with_app(
+        "central",
+        false,
+        |config| {
+            config.migration_lock_timeout = Duration::from_secs(2);
+            config.tenant_database_users = true;
+            config.tenant_user_prefix = user_prefix("central");
+            config.mysql_tenant_user_host = "%".into();
+        },
+        async |app, proxy| {
+            let key = unique_key("l");
+            let tenant = TenantRecord::register(&key, "Acme").await.unwrap();
+            Box::pin(tenants().await.provision(&tenant)).await.unwrap();
+            let holder = laravel::db::connection(CENTRAL).unwrap();
+            let mut held = holder.begin().await.unwrap();
+            held.query("SELECT name FROM tenant_database_user_locks WHERE name = ? FOR UPDATE")
+                .bind(format!("migrate:{}", tenant_database(&key)))
+                .select_one()
+                .await
+                .unwrap()
+                .expect("provisioning took the lock");
+            for skip in 0..3 {
+                proxy.take_lost();
+                proxy.lose_after(Lose::Request, "begin", skip);
+                let started = Instant::now();
+                let ran = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    app.command(&format!("tenants:migrate --tenant={key}")),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("losing `begin` {skip}: still waiting"));
+                let output = format!("{}{}", ran.output(), ran.error_output());
+                assert_ne!(ran.exit_code(), 0, "{output}");
+                assert!(started.elapsed() < Duration::from_secs(6), "{output}");
+                if proxy.take_lost().is_none() {
+                    assert!(skip > 0, "no lock began a transaction");
+                    break;
+                }
+            }
+            held.rollback().await.unwrap();
         },
     )
     .await;

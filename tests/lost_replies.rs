@@ -24,8 +24,8 @@ use laravel::rate_limit::{self, Limit};
 use laravel_rust_tenancy::cache::{DATABASE_DRIVER, DatabaseStore, DatabaseStoreSettings};
 use lossy_proxy::{Lose, LossyProxy};
 use support::{
-    CENTRAL, PREFIX, database_builder_on, database_url, process_key, url_or_unreachable,
-    with_database, with_database_name,
+    CENTRAL, PREFIX, TestDriver, database_builder_on, database_url, driver, process_key,
+    url_or_unreachable, with_database, with_database_name,
 };
 
 mod cache_tables {
@@ -194,10 +194,7 @@ async fn an_added_value_whose_reply_is_lost_is_added() {
 #[tokio::test]
 async fn an_increment_whose_reply_is_lost_counts_once() {
     with_store("increment", async |proxy, store| {
-        for (n, lose) in [Lose::Reply, Lose::CommitReply, Lose::Request]
-            .into_iter()
-            .enumerate()
-        {
+        for (n, lose) in [Lose::Reply, Lose::Request].into_iter().enumerate() {
             let key = format!("hits-{n}");
             store.put(&key, "1".into(), HOUR).await.unwrap();
             proxy.lose(lose, UPDATE_VALUE);
@@ -209,6 +206,25 @@ async fn an_increment_whose_reply_is_lost_counts_once() {
             proxy.assert_lost(n + 1);
             assert_eq!(store.get(&key).await.unwrap().as_deref(), Some("2"));
         }
+    })
+    .await;
+}
+
+/// Whether a commit whose reply is lost counted can't be told: another process may have counted to
+/// the same value. So the error is returned, and nothing is counted twice.
+#[tokio::test]
+async fn an_increment_whose_commit_reply_is_lost_fails_and_counts_once() {
+    with_store("count_commit", async |proxy, store| {
+        store.put("hits", "1".into(), HOUR).await.unwrap();
+        proxy.lose(Lose::CommitReply, UPDATE_VALUE);
+        let counted = store.increment("hits", 1).await;
+        if driver() == TestDriver::Sqlite {
+            assert_eq!(counted.unwrap(), Some(2));
+        } else {
+            assert!(laravel::db::is_lost_connection(&counted.unwrap_err()));
+        }
+        proxy.assert_lost(1);
+        assert_eq!(store.get("hits").await.unwrap().as_deref(), Some("2"));
     })
     .await;
 }

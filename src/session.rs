@@ -22,8 +22,8 @@
 //! A statement can still run twice. After a lost connection the framework sends it once more, on
 //! a new session, unless it's in a transaction, and the first may have run with only its reply
 //! lost. Most of the package's statements don't mind (`GRANT`, `DROP … IF EXISTS`, `SET x = y`).
-//! The ones that do run in a transaction, or go through [`send`] or [`rows_once`], which never let
-//! a repeat pass unnoticed. `tests/lost_lifecycle.rs` loses the reply of every statement in turn.
+//! The ones that do run in a transaction, or go through [`send`], [`rows_once`] or
+//! [`drop_database`], which never let a repeat pass unnoticed. `tests/lost_lifecycle.rs` loses the reply of every statement in turn.
 //!
 //! Close a connection with [`Connection::close`](laravel::db::Connection::close) when done.
 
@@ -220,6 +220,31 @@ pub(crate) async fn rows_once(
         .cursor()
         .try_collect()
         .await
+}
+
+/// Run `sql`, the `DROP DATABASE` of `database`, exactly once. After a lost connection `exists`
+/// says whether it ran. It's never sent again: once the first has run, another process may make
+/// the tenant's database anew, and the second would delete that one.
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+pub(crate) async fn drop_database(
+    admin: &Connection,
+    database: &str,
+    sql: String,
+    exists: impl Future<Output = laravel::Result<bool>>,
+) -> laravel::Result<()> {
+    let error = match rows_once(admin, sql).await {
+        Err(error) if laravel::db::is_lost_connection(&error) => error,
+        dropped => return dropped.map(drop),
+    };
+    // The other pooled connections were probably lost with it.
+    admin.disconnect();
+    if exists.await? {
+        return Err(error.context(format!(
+            "the connection was lost while the database {database} was dropped, and it exists: \
+             it wasn't dropped, or it was made again since"
+        )));
+    }
+    Ok(())
 }
 
 /// Run `sql`, one statement without parameters that can't be in a transaction (`CREATE

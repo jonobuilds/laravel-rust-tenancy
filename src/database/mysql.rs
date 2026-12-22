@@ -173,13 +173,13 @@ impl TenantDatabaseManager for MySqlDatabaseManager {
 
     async fn drop(&self, database: &str) -> laravel::Result<()> {
         self.check("drop", database)?;
-        let (dropped, again) =
-            crate::session::send(&self.admin, format!("DROP DATABASE `{database}`")).await;
-        match dropped {
-            // 1008, gone after a lost connection: the first try dropped it.
-            Err(error) if again && crate::session::mysql_errno(&error) == Some(1008) => Ok(()),
-            dropped => dropped,
-        }
+        crate::session::drop_database(
+            &self.admin,
+            database,
+            format!("DROP DATABASE `{database}`"),
+            self.exists(database),
+        )
+        .await
     }
 
     async fn exists(&self, database: &str) -> laravel::Result<bool> {

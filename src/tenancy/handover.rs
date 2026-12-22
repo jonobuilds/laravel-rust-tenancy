@@ -11,6 +11,12 @@
 //! belong to one copy is the default connection of each `DatabaseManager`. So the ticket is the
 //! default connection's name of a manager that only this module has, which has no connections.
 //!
+//! Two kinds of work need more than the ticket. A job or listener run inline (`dispatch_sync`, the
+//! `sync` queue) gets a fresh context, without the ticket, so the stream's task is also known by
+//! its ID ([`Handover::own_task`]). And work in another scope inside the stream must not hand
+//! this one's ticket to the tasks it starts, so entering a scope takes the ticket away
+//! ([`without`]).
+//!
 //! A ticket is good until its [`Handover`] is dropped. A task the stream started that outlives it
 //! still holds the ticket, and is refused ([`ended`]) rather than taken for central code.
 
@@ -40,10 +46,17 @@ static CARRIER: LazyLock<DatabaseManager> = LazyLock::new(|| {
 /// The scope each ticket stands for.
 static HANDED_OVER: Mutex<BTreeMap<u64, Scope>> = Mutex::new(BTreeMap::new());
 
+/// The ticket of each stream's own task, while it runs.
+static TASKS: Mutex<BTreeMap<tokio::task::Id, u64>> = Mutex::new(BTreeMap::new());
+
 static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
 
 fn handed_over() -> MutexGuard<'static, BTreeMap<u64, Scope>> {
     HANDED_OVER.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn tasks() -> MutexGuard<'static, BTreeMap<tokio::task::Id, u64>> {
+    TASKS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The ticket the current context holds.
@@ -53,8 +66,18 @@ fn ticket() -> Option<u64> {
 
 /// The scope handed to this task's context, for a task with none of its own.
 pub(super) fn scope() -> Option<Scope> {
-    let ticket = ticket()?;
+    let ticket = ticket().or_else(|| tasks().get(&tokio::task::try_id()?).copied())?;
     handed_over().get(&ticket).cloned()
+}
+
+/// Run `future`, another scope's work, without the ticket: a task it starts has no tenant, as
+/// anywhere else, rather than the stream's.
+pub(super) async fn without<F: Future>(future: F) -> F::Output {
+    let future = std::pin::pin!(future);
+    if ticket().is_none() {
+        return future.await;
+    }
+    CARRIER.using_connection("", future).await
 }
 
 /// Whether this task has no scope of its own and was handed one that has ended.
@@ -112,6 +135,14 @@ impl Handover {
             .expect("nothing in it waits")
     }
 
+    /// Mark the current task as the one that runs the stream, until the returned value is
+    /// dropped: with the task, since IDs are only unique among running ones.
+    pub(crate) fn own_task(&self) -> Option<OwnTask> {
+        let task = tokio::task::try_id()?;
+        tasks().insert(task, self.ticket);
+        Some(OwnTask(task))
+    }
+
     /// Run `future` in the scope.
     pub(crate) async fn enter<F: Future>(self: Arc<Self>, future: F) -> F::Output {
         let scoped = SCOPE.scope(self.scope.clone(), future);
@@ -125,6 +156,15 @@ impl Handover {
             self.span
                 .in_scope(|| SCOPE.sync_scope(self.scope.clone(), function))
         })
+    }
+}
+
+/// See [`Handover::own_task`].
+pub(crate) struct OwnTask(tokio::task::Id);
+
+impl Drop for OwnTask {
+    fn drop(&mut self) {
+        tasks().remove(&self.0);
     }
 }
 

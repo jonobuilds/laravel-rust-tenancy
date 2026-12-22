@@ -321,6 +321,8 @@ async fn in_own_language<F: Future>(future: F) -> F::Output {
     match Context::current() {
         Some(context) => {
             let context = context.with_locale(Some(laravel::lang::locale()));
+            #[cfg(feature = "ai")]
+            let future = handover::without(future);
             context.scope(future).await
         }
         None => future.await,

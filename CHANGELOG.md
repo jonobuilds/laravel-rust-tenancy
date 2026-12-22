@@ -25,13 +25,18 @@ Pins `laravel-rust` and `laravel-rust-workflow` `=0.5.0` (minimum Rust still 1.9
 
 - **Breaking, in the framework: dispatches return an `Option`.** `queue::dispatch`, `bulk` and `chain` give `None` for a unique job that was skipped. See the framework's upgrade guide.
 - **Writes are safe to repeat.** Laravel Rust 0.5 sends a statement again after a lost connection, so a write that committed but lost its reply runs twice. The package's writes now allow for it. Tests: `tests/lost_replies.rs` and `tests/lost_lifecycle.rs`, which lose the reply of every statement in turn, on PostgreSQL and MySQL. Docs: [When a connection is lost](https://jonobuilds.github.io/laravel-rust-tenancy/database/connections#lost-connections).
-  - `tenancy-database` no longer reports a lock you took as held by someone else, which with `#[job(unique)]` skipped a tenant's job until the lock expired, or for good. `add` and `increment` answer correctly too. A second acquire by the same owner still fails.
+  - `tenancy-database` no longer reports a lock you took as held by someone else, which with `#[job(unique)]` skipped a tenant's job until the lock expired, or for good. `add` answers correctly too, and `increment` never counts twice: it fails when it can't tell whether it counted. A second acquire by the same owner still fails.
   - Storing a tenant's identity no longer fails with a false `IdentityConflict`, and claiming a pending database no longer abandons it.
-  - The PostgreSQL migration lock keeps `migration_lock_timeout`. A wait that lost its session could have gone on for ever.
+  - The migration lock keeps `migration_lock_timeout`. On PostgreSQL, a wait that lost its session could have gone on for ever.
+  - `DROP DATABASE` is never sent again, since another process may have made the tenant's database anew. If one is there after a lost connection, removing the tenant fails: run it again.
   - Creating and dropping databases, roles and accounts finish, or fail in a way that running them again puts right. A MySQL password is never set twice.
 - **Rate limits count an IPv6 client by its `/64` network**, as the framework now does, and still per tenant. Tests: `tests/login_throttle.rs`.
 - `tenancy:install`'s message says it writes for `laravel-rust` 0.5, and `scripts/install-check.sh` checks the default starter kit at `v0.5.0`.
 - **Dependencies:** `laravel-rust` and `laravel-rust-workflow` `=0.5.0`, and `serde` 1.0.230, as 1.0.229 was yanked.
+
+### Security
+
+- **Reviewed before release** by a reviewer who didn't write the package. Its eight findings, all in this version's new code, are fixed: see [Tenth review](https://jonobuilds.github.io/laravel-rust-tenancy/project/security-reviews#tenth-review). Tests: `tests/review10_ai.rs`, `tests/review10_locks.rs` and `tests/review10_lifecycle.rs`.
 
 ### Removed
 
@@ -40,6 +45,7 @@ Pins `laravel-rust` and `laravel-rust-workflow` `=0.5.0` (minimum Rust still 1.9
 ### Known limits
 
 - **A prompt's own `.stream()` and `.broadcast()` still have no tenant**, and conversations stored with a plain participant are shared in single-database mode. The package can't change either. Tests: the `known_limit_…` tests in `tests/ai.rs`.
+- **In a stream, a plain job that the agent's `messages` runs inline has no tenant.** Give it `TenantAware`. Test: `known_limit_a_plain_job_run_inline_by_messages_has_no_tenant`.
 - **`laravel::ai::tables!()` fails on MySQL**, with or without this package: two index names are longer than MySQL allows. Docs: [On MySQL](https://jonobuilds.github.io/laravel-rust-tenancy/features/ai#mysql).
 - **After a lost reply the rate limiter may count an attempt twice**, so it can refuse early, never late. Test: `a_rate_limit_never_undercounts_after_a_lost_reply`.
 

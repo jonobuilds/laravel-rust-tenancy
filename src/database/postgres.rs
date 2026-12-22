@@ -382,11 +382,8 @@ impl TenantDatabaseManager for PostgresDatabaseManager {
         self.check("drop", database)?;
         let sql = format!("DROP DATABASE \"{database}\" WITH (FORCE)");
         retry_while_in_use(DROP_BACKOFF, || async {
-            match crate::session::send(&self.admin, sql.clone()).await {
-                // Gone after a lost connection: the first try dropped it.
-                (Err(error), true) if is_missing(&error) => Ok(()),
-                (dropped, _) => dropped,
-            }
+            crate::session::drop_database(&self.admin, database, sql.clone(), self.exists(database))
+                .await
         })
         .await
     }

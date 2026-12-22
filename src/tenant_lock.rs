@@ -605,15 +605,16 @@ mod mysql {
                 return Err(Waited::TimedOut);
             }
             let seconds = left.as_secs_f64().ceil().max(1.0);
-            // On the session the transaction then begins on: the pool holds one connection.
-            connection
-                .query(AssertSqlSafe(format!(
-                    "SET SESSION innodb_lock_wait_timeout = {seconds:.0}"
-                )))
-                .unprepared()
-                .await?;
             let mut transaction = connection.begin().await?;
             let attempt = async {
+                // In the transaction, which stays on its session. Before it, a connection lost in
+                // between would leave the wait at the server's own timeout.
+                transaction
+                    .query(AssertSqlSafe(format!(
+                        "SET SESSION innodb_lock_wait_timeout = {seconds:.0}"
+                    )))
+                    .unprepared()
+                    .await?;
                 transaction
                     .query("INSERT IGNORE INTO tenant_database_user_locks (name) VALUES (?)")
                     .bind(name.to_owned())

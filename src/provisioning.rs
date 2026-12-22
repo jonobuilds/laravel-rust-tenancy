@@ -822,11 +822,21 @@ async fn prepare_database(
                 // Created by something else: it doesn't carry this run's identity.
                 if steps.existing == Existing::Refuse || owner.stored.is_tracked() {
                     Err(if crate::database::maybe_created(&error) {
-                        exists().context(format!(
-                            "{error}. If nothing else did, `tenants:create-database --migrate \
-                             --tenant={}` continues it",
-                            owner.key
-                        ))
+                        exists().context(if owner.stored.is_tracked() {
+                            // Without its marker nothing shows it's the tenant's (R8-6).
+                            format!(
+                                "{error}. It has no marker to say whose it is, so no command \
+                                 continues or drops it: check that it's empty, drop it as the \
+                                 server's admin account, and provision the tenant `{}` again",
+                                owner.key
+                            )
+                        } else {
+                            format!(
+                                "{error}. If nothing else did, `tenants:create-database \
+                                 --migrate --tenant={}` continues it",
+                                owner.key
+                            )
+                        })
                     } else {
                         exists()
                     })

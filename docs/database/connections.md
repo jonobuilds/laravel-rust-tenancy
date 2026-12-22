@@ -68,14 +68,15 @@ What each of the package's operations does when a write commits and its reply is
 | Provisioning, migrating, making and claiming a pending database | Finish. Each write carries the run's own random identity, so finding it already there means this run wrote it |
 | `CREATE DATABASE` for a tenant tracked with a stored identity | Finishes. The identity was written first, so no other run can have made the database |
 | `CREATE DATABASE` for a tenant without one | Refused as `DatabaseExists`, since nothing says who made it. The new database is left, empty and without a marker, for `resume_provisioning` to carry on with, which `tenants:create-database` and the `ProvisionTenant` job call |
-| Removing a tenant | Finishes, except when the lost reply is of clearing the stored identity: that's an `IdentityConflict`, with nothing dropped. Run it again |
-| The migration lock on PostgreSQL | Waited for again, for what's left of `migration_lock_timeout`, never for longer |
+| `DROP DATABASE` | Never sent again, since another process may have made the tenant's database anew. If the database is gone, it finishes. If one is there, it fails: run it again |
+| Removing a tenant | Finishes, except as above, and when the lost reply is of clearing the stored identity: that's an `IdentityConflict`, with nothing dropped. Run it again |
+| The migration lock | Waited for again, for what's left of `migration_lock_timeout`, never for longer |
 | Role statements on PostgreSQL | Run in a transaction, so they aren't repeated |
 | Rotating a tenant's MySQL password | Never repeated. The rotation fails and restores the password it had, so the tenant still logs in |
 | Impersonation and login handoff tokens | The token is spent and the login fails. Issue another |
 | Claiming a scheduled deletion | That tenant is skipped until the claim times out, and the next run finishes it |
 
-`tests/lost_lifecycle.rs` and `tests/lost_replies.rs` run each through a proxy that loses the reply of every statement in turn, on PostgreSQL and MySQL. SQLite has no connection to lose.
+`tests/lost_lifecycle.rs` and `tests/lost_replies.rs` run each through a proxy that loses the reply of every statement in turn, on PostgreSQL and MySQL. `tests/review10_lifecycle.rs` has another process at work in between. SQLite has no connection to lose.
 
 
 ### Checking a new connection {#checking-a-new-connection}

@@ -503,7 +503,7 @@ async fn recorded(connection: &Connection, dialect: Dialect) -> laravel::Result<
 
 pub(crate) mod lock {
     use std::time::Duration;
-    #[cfg(feature = "sqlite")]
+    #[cfg(any(feature = "mysql", feature = "sqlite"))]
     use std::time::Instant;
 
     #[cfg(feature = "postgres")]
@@ -912,13 +912,24 @@ pub(crate) mod lock {
         // MySQL's named locks are server-wide: any session can take this one, so the wait is
         // finite. `GET_LOCK` returns 0 when the timeout passes.
         let seconds = crate::tenant_lock::timeout().as_secs().max(1);
-        let locked = held
-            .query(laravel::db::AssertSqlSafe(format!(
-                "SELECT GET_LOCK({MYSQL_LOCK_NAME}, {seconds}) AS locked, DATABASE() AS name"
-            )))
-            .select_one()
-            .await;
-        let row = match locked {
+        let started = Instant::now();
+        let wait = |seconds: u64| {
+            crate::session::rows_once(
+                &held,
+                format!(
+                    "SELECT GET_LOCK({MYSQL_LOCK_NAME}, {seconds}) AS locked, DATABASE() AS name"
+                ),
+            )
+        };
+        let mut locked = wait(seconds).await;
+        if let Err(error) = &locked
+            && laravel::db::is_lost_connection(error)
+        {
+            // The lock, if it was granted, went with its session. Wait for what's left.
+            held.disconnect();
+            locked = wait(seconds.saturating_sub(started.elapsed().as_secs())).await;
+        }
+        let row = match locked.map(|rows| rows.into_iter().next()) {
             Ok(Some(row)) => row,
             Ok(None) => {
                 held.close().await;

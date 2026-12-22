@@ -216,20 +216,33 @@ impl Store for DatabaseStore {
             .filter(col("key").eq(key) & col("expiration").le(now()))
             .delete()
             .await?;
-        let expiration = self.value_expiration(ttl)?;
-        let row = values! { key: key, value: value.as_str(), expiration: expiration };
-        let ours = values
-            .clone()
-            .filter(col("key").eq(key) & col("value").eq(value.as_str()))
-            .filter(col("expiration").eq(expiration))
-            .use_write_connection();
-        let inserted = once(
-            &self.connection()?,
-            || values.clone().insert_or_ignore(row.clone()),
-            || async { ours.clone().exists().await.map(Some) },
+        let connection = self.connection()?;
+        let precision = connection.configuration().time_precision;
+        once(
+            &connection,
+            || expiration(ttl, precision),
+            |expiration| {
+                values.clone().insert_or_ignore(
+                    values! { key: key, value: value.as_str(), expiration: expiration },
+                )
+            },
+            |expiration| {
+                let ours = values
+                    .clone()
+                    .filter(col("key").eq(key) & col("value").eq(value.as_str()))
+                    .filter(col("expiration").eq(expiration))
+                    .use_write_connection();
+                async move {
+                    Ok(match ours.exists().await? {
+                        // Only microseconds tell our value from an equal one another process
+                        // added after ours was rolled back.
+                        true if precision < 6 => None,
+                        found => Some(found),
+                    })
+                }
+            },
         )
-        .await?;
-        Ok(inserted > 0)
+        .await
     }
 
     async fn increment(&self, key: &str, by: i64) -> laravel::Result<Option<i64>> {
@@ -256,25 +269,19 @@ impl Store for DatabaseStore {
             let new = value.to_string();
             let updated = once(
                 &self.connection()?,
-                || {
+                || (),
+                |()| {
                     values
                         .clone()
                         .filter(col("value").eq(current.as_str()))
                         .update(values! { value: new.as_str() })
                 },
-                || async {
-                    let now: Option<String> =
-                        values.clone().use_write_connection().value("value").await?;
-                    Ok(match now {
-                        Some(now) if now == new => Some(true),
-                        Some(now) if now == current => Some(false),
-                        // Others have counted since, so it can't be told.
-                        _ => None,
-                    })
-                },
+                // Whatever the value is now, others may have counted to it, so it doesn't say
+                // whether ours did.
+                |()| async { Ok(None) },
             )
             .await?;
-            if updated > 0 {
+            if updated {
                 return Ok(Some(value));
             }
         }
@@ -390,27 +397,33 @@ impl Store for DatabaseStore {
     async fn acquire_lock(&self, name: &str, owner: &str, ttl: Duration) -> laravel::Result<bool> {
         let name = checked(name)?;
         let connection = self.lock_connection()?;
-        let expiration = self.lock_expiration(ttl)?;
-        let ours = self
+        let precision = connection.configuration().time_precision;
+        let expires = || expiration(ttl, precision);
+        let mine = self
             .locks()?
             .filter(col("key").eq(name) & col("owner").eq(owner))
-            .filter(col("expiration").eq(expiration))
             .use_write_connection();
-        let is_ours = || async { ours.clone().exists().await.map(Some) };
+        let is_ours = |expiration: Timestamp| {
+            let ours = mine.clone().filter(col("expiration").eq(expiration));
+            async move { Ok(Some(expiration > now() && ours.exists().await?)) }
+        };
 
         let locks = self.locks_in_transaction()?;
-        let row = values! { key: name, owner: owner, expiration: expiration };
-        let insert = || locks.clone().insert_or_ignore(row.clone());
-        if once(&connection, insert, is_ours).await? > 0 {
+        let insert = |expiration| {
+            locks
+                .clone()
+                .insert_or_ignore(values! { key: name, owner: owner, expiration: expiration })
+        };
+        if once(&connection, expires, insert, is_ours).await? {
             return Ok(true);
         }
-        let take_over = || {
+        let take_over = |expiration| {
             locks
                 .clone()
                 .filter(col("key").eq(name) & col("expiration").le(now()))
                 .update(values! { owner: owner, expiration: expiration })
         };
-        Ok(once(&connection, take_over, is_ours).await? > 0)
+        once(&connection, expires, take_over, is_ours).await
     }
 
     async fn release_lock(&self, name: &str, owner: &str) -> laravel::Result<bool> {
@@ -449,59 +462,77 @@ impl Store for DatabaseStore {
     }
 }
 
-/// Run `write`, one statement whose row count is its answer, so that it never runs twice.
+/// Run `write`, one statement whose answer is whether it changed a row, so that it never runs
+/// twice.
 ///
 /// The framework repeats a statement after a lost connection, except in a transaction. So the
 /// statement gets a transaction of its own on `connection`, and a lost connection means one of
 /// two things:
 ///
-/// - before `write` answered: the server rolled it back, so it's safe to start again;
-/// - after, while committing: it may have committed. `landed` reads the row back: `Some(true)`
-///   if it did, `Some(false)` if it didn't (so start again), `None` if that can't be told, which
-///   returns the lost connection as the error.
+/// - before `write` answered: the server rolls it back, so it's safe to start again;
+/// - after, while committing: it may have committed. `landed` looks for it: `Some(true)` when it
+///   did, `Some(false)` when it isn't there (so start again), `None` when that can't be told,
+///   which returns the lost connection as the error.
 ///
-/// Because the count is known before the commit, a write that changed nothing is never taken for
+/// `stamp` is made anew for each try, and tells the row it writes from everyone else's.
+///
+/// Because the answer is known before the commit, a write that changed nothing is never taken for
 /// one that did: a second acquire by a lock's own owner still fails.
 ///
 /// It runs `write` as it is in a transaction the caller already has open, which the framework
 /// doesn't repeat, and on SQLite, which has no connection to lose.
-async fn once<W, L>(
+async fn once<T, W, L>(
     connection: &Connection,
-    write: impl Fn() -> W,
-    landed: impl Fn() -> L,
-) -> laravel::Result<u64>
+    stamp: impl Fn() -> T,
+    write: impl Fn(T) -> W,
+    landed: impl Fn(T) -> L,
+) -> laravel::Result<bool>
 where
+    T: Copy,
     W: Future<Output = laravel::Result<u64>>,
     L: Future<Output = laravel::Result<Option<bool>>>,
 {
     if connection.driver() == Driver::Sqlite || connection.in_transaction() {
-        return write().await;
+        return Ok(write(stamp()).await? > 0);
     }
     let mut retried = false;
+    // A try that changed a row, lost its commit, and wasn't there when it was looked for.
+    let mut missing = None;
     loop {
-        let mut changed = None;
+        // The try's stamp, and whether it changed a row, once the server has said.
+        let mut answer = None;
         let ended = Box::pin(connection.transaction(async |_tx| {
-            changed = Some(write().await?);
+            // Once connected, which can take longer than a short lock lasts.
+            let this = stamp();
+            answer = Some((this, write(this).await? > 0));
             Ok(())
         }))
         .await;
-        let Err(error) = ended else {
-            return Ok(changed.unwrap_or_default());
+        let lost = match ended {
+            Ok(()) => None,
+            Err(error) if laravel::db::is_lost_connection(&error) => Some(error),
+            Err(error) => return Err(error),
         };
-        if !laravel::db::is_lost_connection(&error) {
-            return Err(error);
+        match (answer, lost) {
+            (Some((_, true)), None) => return Ok(true),
+            // Nothing to commit. Unless the row in the way is the first try's, whose commit was
+            // still running when it was looked for.
+            (Some((_, false)), _) => {
+                return match missing {
+                    Some(first) => Ok(landed(first).await? == Some(true)),
+                    None => Ok(false),
+                };
+            }
+            (Some((this, true)), Some(error)) => match landed(this).await? {
+                Some(true) => return Ok(true),
+                Some(false) if !retried => missing = Some(this),
+                _ => return Err(error),
+            },
+            (None, Some(error)) if retried => return Err(error),
+            // Rolled back. With no answer there's always an error, so nothing else gets here.
+            (None, _) => {}
         }
-        let landed = match changed {
-            // Nothing to commit.
-            Some(0) => return Ok(0),
-            Some(_) => landed().await?,
-            None => Some(false),
-        };
-        match landed {
-            Some(true) => return Ok(changed.unwrap_or_default()),
-            Some(false) if !retried => retried = true,
-            _ => return Err(error),
-        }
+        retried = true;
     }
 }
 

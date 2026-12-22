@@ -12,7 +12,9 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use super::support::{TestDriver, driver};
 
@@ -23,6 +25,9 @@ pub enum Lose {
     Reply,
     /// The reply to the `COMMIT` of the transaction the statement ran in.
     CommitReply,
+    /// The connection drops at the `COMMIT` of the transaction the statement ran in, and the
+    /// server only gets to that `COMMIT` half a second later.
+    LateCommit,
     /// The statement itself: the connection drops before the server sees it.
     Request,
 }
@@ -175,6 +180,100 @@ impl LossyProxy {
     }
 }
 
+/// Holds new connections once its proxy has lost something, until it's opened, as while a server
+/// fails over. Connections that are open already keep working.
+#[derive(Debug, Clone)]
+pub struct Gate {
+    armed: Arc<AtomicBool>,
+    shut: Arc<AtomicBool>,
+    proxy: LossyProxy,
+    /// The port it listens on, or `None` on SQLite.
+    port: Option<u16>,
+}
+
+impl Gate {
+    /// Listen in front of `proxy`.
+    pub fn start(proxy: &LossyProxy) -> Self {
+        let mut gate = Self {
+            armed: Arc::default(),
+            shut: Arc::default(),
+            proxy: proxy.clone(),
+            port: None,
+        };
+        let Some(behind) = proxy.port else {
+            return gate;
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
+        gate.port = Some(listener.local_addr().unwrap().port());
+        let accepting = gate.clone();
+        std::thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let gate = accepting.clone();
+                std::thread::spawn(move || {
+                    while gate.is_shut() {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    let Ok(server) = TcpStream::connect(("127.0.0.1", behind)) else {
+                        return;
+                    };
+                    let _ = client.set_nodelay(true);
+                    let _ = server.set_nodelay(true);
+                    for (mut from, mut to) in [
+                        (client.try_clone().unwrap(), server.try_clone().unwrap()),
+                        (server, client),
+                    ] {
+                        std::thread::spawn(move || {
+                            let _ = std::io::copy(&mut from, &mut to);
+                            close(&from, &to);
+                        });
+                    }
+                });
+            }
+        });
+        gate
+    }
+
+    /// `url`, one of its proxy's, through this gate.
+    pub fn url(&self, url: &str) -> String {
+        let Some(port) = self.port else {
+            return url.to_owned();
+        };
+        let mut url = url::Url::parse(url).expect("a URL");
+        url.set_port(Some(port)).unwrap();
+        url.into()
+    }
+
+    /// Shut at the next loss.
+    pub fn arm(&self) {
+        self.proxy.take_lost();
+        self.armed.store(true, Ordering::SeqCst);
+    }
+
+    fn is_shut(&self) -> bool {
+        if self.armed.load(Ordering::SeqCst) && self.proxy.take_lost().is_some() {
+            self.shut.store(true, Ordering::SeqCst);
+            self.armed.store(false, Ordering::SeqCst);
+        }
+        self.shut.load(Ordering::SeqCst)
+    }
+
+    /// Wait until something is lost.
+    pub async fn until_shut(&self) {
+        for _ in 0..5000 {
+            if self.is_shut() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        panic!("nothing was lost");
+    }
+
+    /// Let the waiting connections through.
+    pub fn open(&self) {
+        self.shut.store(false, Ordering::SeqCst);
+    }
+}
+
 /// One connection's state, shared by its two directions.
 #[derive(Default)]
 struct Session {
@@ -182,6 +281,8 @@ struct Session {
     losing: Option<String>,
     /// The next `COMMIT`'s reply is to be lost.
     losing_commit: bool,
+    /// The next `COMMIT` is to reach the server late, with its connection gone.
+    late_commit: bool,
     /// MySQL: the statement being prepared, until the server numbers it.
     preparing: Option<String>,
     /// PostgreSQL: prepared statements by name. MySQL: by number.
@@ -190,6 +291,8 @@ struct Session {
 
 enum Verdict {
     Pass,
+    /// Close the client's connection now, and pass it on later.
+    Late,
     Drop,
 }
 
@@ -203,6 +306,11 @@ impl Session {
             self.losing_commit = false;
             self.losing = Some(sql);
             return Verdict::Pass;
+        }
+        if sql == "commit" && self.late_commit {
+            self.late_commit = false;
+            shared.lost.push(sql);
+            return Verdict::Late;
         }
         match shared.nth {
             Some((lose, 0)) => {
@@ -232,6 +340,7 @@ impl Session {
         match what {
             Lose::Reply => self.losing = Some(sql),
             Lose::CommitReply => self.losing_commit = true,
+            Lose::LateCommit => self.late_commit = true,
             Lose::Request => {
                 shared.lost.push(sql);
                 return Verdict::Drop;
@@ -264,10 +373,19 @@ fn serve(client: &TcpStream, server: &TcpStream, shared: &Arc<Mutex<Shared>>) {
             while let Some(frame) = read_frame(&mut from, postgres, std::mem::take(&mut first)) {
                 let mut session = session.lock().unwrap_or_else(PoisonError::into_inner);
                 let pass = if up {
-                    matches!(
-                        from_client(&frame, postgres, &mut session, &shared),
-                        Verdict::Pass
-                    )
+                    match from_client(&frame, postgres, &mut session, &shared) {
+                        Verdict::Pass => true,
+                        Verdict::Drop => false,
+                        Verdict::Late => {
+                            drop(session);
+                            let _ = from.shutdown(Shutdown::Both);
+                            std::thread::sleep(Duration::from_millis(500));
+                            let _ = to.write_all(&frame.bytes);
+                            // Time to run it, before its connection closes.
+                            std::thread::sleep(Duration::from_millis(100));
+                            break;
+                        }
+                    }
                 } else {
                     from_server(&frame, postgres, &mut session, &shared)
                 };

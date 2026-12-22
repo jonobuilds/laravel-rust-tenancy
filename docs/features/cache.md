@@ -187,9 +187,11 @@ Records live where locks live (the `cache_locks` table for `tenancy-database`, t
 
 ### When the database connection is lost {#lost-connections}
 
-Laravel sends a statement again after a lost connection, and the first may have run with only its reply lost. The `tenancy-database` store takes a lock, adds a value (`add`) and counts (`increment`, `decrement`) so that a repeat can't change the answer: a lock you got is reported as yours, and a count goes up once. A second acquire by the same owner still fails, as it should.
+Laravel sends a statement again after a lost connection, and the first may have run with only its reply lost. The `tenancy-database` store takes a lock, adds a value (`add`) and counts (`increment`, `decrement`) so that a repeat can't change the answer: a lock you got is reported as yours, and nothing is counted twice. A second acquire by the same owner still fails, as it should.
 
-The rate limiter is the exception, to keep it to one statement per attempt: after a lost reply it may count an attempt twice. It can refuse early, never late. Tests: `tests/lost_replies.rs`.
+Counting can fail with the lost connection's error, when the connection drops at the very end. The count may or may not have been stored, and another process may have counted to the same value since, so the store doesn't guess. `add` does the same on a connection whose `time_precision` is below 6.
+
+The rate limiter is the exception, to keep it to one statement per attempt: after a lost reply it may count an attempt twice. It can refuse early, never late. Tests: `tests/lost_replies.rs` and `tests/review10_locks.rs`.
 
 ### When you see `LockOwnerInAnotherTenant` {#when-you-see-lockownerinanothertenant}
 

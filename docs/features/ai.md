@@ -257,13 +257,15 @@ fn search_documents<A>() -> Tool<A> {
 
 The framework starts a stream's task inside `.stream()`, from the current context, with nowhere for a package to wrap it. So `ai::stream` gives the task's own copy of the context a mark, and the package looks the tenant scope up from the mark when the task has none of its own. The mark is on that copy only. It works for as long as the task, or the stream you hold, is alive.
 
-Work that outlives the stream, such as a `laravel::task::spawn` started by a tool, still has the mark, but it no longer finds a scope: tenant helpers fail with `NoTenant` rather than run as central code. The tenant's connection isn't evicted while the stream runs.
+A job or listener run inline gets a fresh context, without the mark, so the package also knows the stream's own task. A tool that works as another tenant, or as central code, loses the mark while it does, so nothing it starts there takes the stream's tenant.
+
+Work that outlives the stream, such as a `laravel::task::spawn` started by a tool, still has the mark, but it no longer finds a scope: tenant helpers fail with `NoTenant` rather than run as central code, and in single-database mode so does an unchecked write to a tenant table. The tenant's connection isn't evicted while the stream runs.
 
 ### What it doesn't carry {#limits}
 
 - **The `tenant` span.** Log lines from a streamed agent's tools have the `tenant` [label](/features/logs-and-errors), but not the span, because the task is the framework's.
-- **Inline jobs.** A job a streamed tool runs with `dispatch_sync` starts in a fresh context, with no tenant. Give it [`TenantAware`](/features/running-commands#inline-jobs), as every tenant job needs.
+- **Inline jobs.** A plain job that a streamed tool runs with `dispatch_sync` is handled as [anywhere in a tenant's scope](/features/queued-jobs#jobs-run-inline): in database-per-tenant mode, tenant helpers refuse it. One run by your agent's `messages`, before the reply starts, has no tenant at all and runs as central code. Give every tenant job [`TenantAware`](/features/running-commands#inline-jobs), which carries its tenant in both.
 
 ### Tests
 
-`tests/ai.rs` covers all of this in both modes, on PostgreSQL, MySQL and SQLite. The tests named `known_limit_…` pin what the framework does without the package: a plain stream has no tenant, plain participants are shared, and the tables macro fails on MySQL.
+`tests/ai.rs` covers all of this in both modes, on PostgreSQL, MySQL and SQLite. The tests named `known_limit_…` pin what the framework does without the package: a plain stream has no tenant, plain participants are shared, and the tables macro fails on MySQL. `tests/review10_ai.rs` attacks the stream's scope: inline jobs, other tenants' work inside a tool, and work that outlives the stream.
