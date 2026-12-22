@@ -264,3 +264,128 @@ async fn one_lock_never_has_two_owners_while_connections_drop() {
     })
     .await;
 }
+
+/// Whole-second expirations, and a commit that's still on its way when it's looked for: the second
+/// try finds a row in the way, which is our own. `add`'s documentation says it fails when it can't
+/// tell; it must not say that someone else added the value.
+#[tokio::test]
+async fn a_value_added_late_with_whole_seconds_isnt_reported_as_someone_elses() {
+    with_stores("late0", 0, async |proxy, _gate, ours, theirs| {
+        proxy.lose(Lose::LateCommit, "into cache ");
+        let mine = ours.add("once", "1".into(), HOUR).await;
+        proxy.assert_lost(1);
+        let stored = theirs.get("once").await.unwrap();
+        assert!(
+            !matches!(mine, Ok(false)),
+            "nobody else added anything, the value is {stored:?}, and we were told {mine:?}"
+        );
+    })
+    .await;
+}
+
+/// A lifetime past the year 9999 is `Duration::MAX`, which the store keeps as one far-off time:
+/// the same stamp for every process, whatever the precision.
+#[tokio::test]
+async fn a_value_added_for_ever_has_one_winner() {
+    with_stores("ever", 6, async |proxy, gate, ours, theirs| {
+        gate.arm();
+        proxy.lose(Lose::Request, "commit");
+        let adding = {
+            let ours = Arc::clone(&ours);
+            laravel::task::spawn(async move { ours.add("once", "1".into(), Duration::MAX).await })
+        };
+        gate.until_shut().await;
+        let other = theirs.add("once", "1".into(), Duration::MAX).await;
+        gate.open();
+        let mine = adding.await.unwrap();
+        assert!(
+            !(matches!(mine, Ok(true)) && matches!(other, Ok(true))),
+            "added twice: {mine:?} {other:?}"
+        );
+    })
+    .await;
+}
+
+/// The column keeps whole seconds and the connection is set to microseconds (an application that
+/// changed `DB_TIME_PRECISION` without changing the column): the stamp never matches.
+#[tokio::test]
+async fn a_lock_in_a_whole_second_column_is_ours_after_a_lost_commit() {
+    with_stores("column", 6, async |proxy, _gate, ours, theirs| {
+        laravel::db::connection("theirs")
+            .unwrap()
+            .query(if driver() == TestDriver::Postgres {
+                "ALTER TABLE cache_locks ALTER COLUMN expiration TYPE timestamptz(0)"
+            } else {
+                "ALTER TABLE cache_locks MODIFY expiration DATETIME(0) NOT NULL"
+            })
+            .statement()
+            .await
+            .unwrap();
+        proxy.lose(Lose::CommitReply, "into cache_locks");
+        let mine = ours.acquire_lock("reports", "me", HOUR).await;
+        proxy.assert_lost(1);
+        let owner = theirs.lock_owner("reports").await.unwrap();
+        assert!(
+            !matches!(mine, Ok(false)),
+            "told {mine:?}, stored {owner:?}"
+        );
+    })
+    .await;
+}
+
+/// The second try's own commit is lost too, after the first's was late.
+#[tokio::test]
+async fn a_storm_of_late_commits_never_misreports_a_lock_or_value() {
+    with_stores("late_storm", 6, async |proxy, _gate, ours, theirs| {
+        for round in 0..12_usize {
+            let first = [Lose::LateCommit, Lose::CommitReply, Lose::Request][round % 3];
+            let second = [
+                Lose::LateCommit,
+                Lose::Request,
+                Lose::Reply,
+                Lose::CommitReply,
+            ][round % 4];
+            let (lock, value) = (format!("l{round}"), format!("v{round}"));
+            for needle in ["into cache_locks", "into cache "] {
+                proxy.lose(
+                    if first == Lose::Request {
+                        Lose::LateCommit
+                    } else {
+                        first
+                    },
+                    needle,
+                );
+                proxy.lose(second, needle);
+            }
+            let (mine, other, added, also) = futures_util::join!(
+                ours.acquire_lock(&lock, "a", HOUR),
+                // A head start for ours, so that it's the one that loses its commit.
+                async {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    theirs.acquire_lock(&lock, "b", HOUR).await
+                },
+                ours.add(&value, "1".into(), HOUR),
+                async {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    theirs.add(&value, "1".into(), HOUR).await
+                },
+            );
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            let owner = theirs.lock_owner(&lock).await.unwrap();
+            let state = format!(
+                "{first:?} then {second:?}: {mine:?} {other:?} stored {owner:?}; {added:?} {also:?}"
+            );
+            let said = |answer: &laravel::Result<bool>| answer.as_ref().ok().copied();
+            // Never two winners, and never a wrong answer about our own.
+            let locked = (said(&mine), said(&other));
+            assert_ne!(locked, (Some(true), Some(true)), "{state}");
+            if let Some(mine) = locked.0 {
+                assert_eq!(mine, owner.as_deref() == Some("a"), "{state}");
+            }
+            let stored = (said(&added), said(&also));
+            assert_ne!(stored, (Some(true), Some(true)), "{state}");
+            assert!(stored.0 != Some(false) || stored.1 == Some(true), "{state}");
+        }
+    })
+    .await;
+}

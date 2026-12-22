@@ -61,6 +61,7 @@ The restore checks everything it can before it changes anything: that the manife
 
 - **On PostgreSQL and SQLite, a failed load changes nothing.** The tenant's database is left as it was, and still served.
 - **On MySQL, a failed load leaves the tenant's database partly restored**, and its requests are refused as not ready. Run the restore again: it finishes the job.
+- **If the connection is lost while the old database is dropped**, the restore fails without loading anything over it. The database is as it was, or gone. Run the restore again. If it was gone, the tenant gets the backup's maintenance state, since its own was in the database.
 
 A check that fails before the load changes nothing on any driver.
 

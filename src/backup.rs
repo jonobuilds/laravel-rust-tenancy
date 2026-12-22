@@ -726,7 +726,7 @@ async fn restore(
     // The tenant keeps the maintenance state it has now, not the backup's. If it can't be read,
     // the backup's state stands.
     let mut before = None;
-    let mut replaced = false;
+    let mut replaced = Replaced::No;
     let loaded = async {
         if let Some(scratch) = &scratch {
             // PostgreSQL: into the scratch database, checked, then swapped in.
@@ -735,20 +735,22 @@ async fn restore(
                 before = crate::maintenance::status(entry).await.ok();
             }
             forget();
-            replaced = true;
             if exists {
+                replaced = Replaced::Unknown;
                 manager.drop(&database).await?;
             }
+            replaced = Replaced::Yes;
             Box::pin(rename_restored(&manager, scratch, &database)).await
         } else {
             if exists {
                 before = crate::maintenance::status(entry).await.ok();
             }
             forget();
-            replaced = true;
             if exists && driver != Driver::Sqlite {
+                replaced = Replaced::Unknown;
                 manager.drop(&database).await?;
             }
+            replaced = Replaced::Yes;
             Box::pin(load(
                 &manager,
                 &database,
@@ -766,13 +768,18 @@ async fn restore(
         let undone = granted.err().map_or_else(String::new, |undone| {
             format!("; and its account's preparation couldn't be undone ({undone})")
         });
-        return Err(failure(if replaced && driver == Driver::MySql {
+        return Err(failure(if replaced == Replaced::Unknown {
+            format!(
+                "{error}. If the tenant's database is still there, it's as it was: nothing was \
+                 loaded into it. Run the restore again{undone}"
+            )
+        } else if replaced == Replaced::Yes && driver == Driver::MySql {
             format!(
                 "{error}. The tenant's database was dropped and is partly loaded; its marker \
                  says `provisioning`, so its requests are refused. Run the restore again to \
                  finish it{undone}"
             )
-        } else if replaced && driver == Driver::Postgres {
+        } else if replaced == Replaced::Yes && driver == Driver::Postgres {
             format!(
                 "{error}. The tenant's database was dropped, and the backup is loaded in the \
                  scratch database; run the restore again to finish it{undone}"
@@ -910,6 +917,17 @@ fn dump_definers(file: &Path) -> laravel::Result<std::collections::BTreeSet<Stri
         }
     }
     Ok(found)
+}
+
+/// Whether a restore dropped the tenant's database.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Replaced {
+    /// Not yet.
+    No,
+    /// It tried, and the server may or may not have.
+    Unknown,
+    /// Yes, or there was none.
+    Yes,
 }
 
 /// Load `file` into `scratch` for tenant `entry` (PostgreSQL), dropping any scratch database an

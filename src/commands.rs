@@ -804,25 +804,16 @@ async fn fresh_here(tenant: &TenantEntry, tenants: &Tenants) -> laravel::Result<
     // By name, then as the server sees it.
     crate::protected::refuse(&config, &database).await?;
     // A tenant that is down stays down in its new database (R5-4).
-    let kept = Arc::new(std::sync::Mutex::new(None));
+    let mut maintenance = None;
     if AnyDatabaseManager::from_config()?.exists(&database).await? {
         // Only the tenant's own database: an orphan isn't wiped in its name.
-        let noted = Arc::clone(&kept);
-        crate::provisioning::with_tenant_database(
+        maintenance = Box::pin(crate::provisioning::maintenance_before_drop(
             tenant,
+            &database,
             "tenants:migrate-fresh",
-            move |connection| {
-                Box::pin(async move {
-                    let maintenance = crate::maintenance::read(&connection).await?;
-                    *noted
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = maintenance;
-                    Ok(())
-                })
-            },
-        )
+        ))
         .await?;
-        crate::provisioning::drop_database(
+        let dropped = crate::provisioning::drop_database(
             tenant.key(),
             tenant.database_server(),
             tenant.connection_name(),
@@ -830,12 +821,21 @@ async fn fresh_here(tenant: &TenantEntry, tenants: &Tenants) -> laravel::Result<
             Some(tenants),
             false,
         )
-        .await?;
+        .await;
+        if let Err(error) = dropped {
+            // The state is in the database. If the server still drops it, nothing else has it.
+            return Err(if maintenance.is_some() {
+                error.context(format!(
+                    "tenant `{key}` was down for maintenance, which its database records: once \
+                     this has been run again, `tenants:down --tenant={key}` makes sure it stays \
+                     down",
+                    key = tenant.key()
+                ))
+            } else {
+                error
+            });
+        }
     }
-    let maintenance = kept
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
     // Loaded again: dropping cleared the row's identity, and the new database's identity is
     // stored by compare-and-set against what the row holds now.
     let tenant = tenants.find(tenant.key()).await?.ok_or_else(|| {

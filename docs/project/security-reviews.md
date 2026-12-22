@@ -8,9 +8,9 @@ Each finding came with a test that asserts the safe behaviour, so it failed unti
 
 ## Which releases were reviewed {#which-releases-were-reviewed}
 
-The package was reviewed three times before its first release, a fourth time before 0.1.0-beta.3, which added MySQL, SQLite and the tenant lifecycle (whose fixes were then verified), a fifth time before 0.1.0-beta.4 (whose fixes were also verified), a seventh time before 0.1.0-beta.7 (whose fixes were also verified), an eighth time before 0.2.0-beta.3, a ninth time before 0.2.0-beta.6, and a tenth time before 0.5.0-beta.1. Newest first:
+The package was reviewed three times before its first release, a fourth time before 0.1.0-beta.3, which added MySQL, SQLite and the tenant lifecycle (whose fixes were then verified), a fifth time before 0.1.0-beta.4 (whose fixes were also verified), a seventh time before 0.1.0-beta.7 (whose fixes were also verified), an eighth time before 0.2.0-beta.3, a ninth time before 0.2.0-beta.6, and a tenth time before 0.5.0-beta.1 (whose fixes were also verified). Newest first:
 
-**0.5.0-beta.1 was reviewed by REVIEW-10**, before release, by a reviewer who didn't write the package. It covered everything that changed since 0.4.0-beta.2, on PostgreSQL, MySQL and SQLite: languages, writes repeated after a lost connection, and the AI SDK. It found eight problems, all new on the branch: three that let an AI stream's work act for the wrong tenant or for none, and one that could delete a database made in the meantime. All were fixed before release: see [Tenth review](#tenth-review).
+**0.5.0-beta.1 was reviewed by REVIEW-10**, before release, by a reviewer who didn't write the package. It covered everything that changed since 0.4.0-beta.2, on PostgreSQL, MySQL and SQLite: languages, writes repeated after a lost connection, and the AI SDK. It found eight problems, all new on the branch: three that let an AI stream's work act for the wrong tenant or for none, and one that could delete a database made in the meantime. All were fixed before release. A second pass over the fixes found nine more, six fixed and three documented: see [Tenth review](#tenth-review) and [Verification](#tenth-review-verification).
 
 **0.2.0-beta.6 was reviewed by REVIEW-9**, before release, by a reviewer who didn't write the package. It covered the tenant-aware workflow store, on PostgreSQL, MySQL and SQLite. It found no way for tenant code holding its scope to start, resume, read, cancel or block another tenant's run. Its findings were fixed or documented before release, in one fix round with no second review, so each fix was shown to matter by its test: see [Ninth review](#ninth-review).
 
@@ -229,6 +229,24 @@ Eight findings (R10-1 to R10-8) on 0.5.0-beta.1's branch at `25a5d93`: one high,
 | R10-8 (PostgreSQL, MySQL): an error after a lost `CREATE DATABASE` named a command that can't continue it | Low | Fixed: it says how to recover by hand, as in [Known limits](/project/known-limits). Test: `a_lost_create_can_be_recovered_as_its_error_says` |
 
 Two of its remarks were fixed too, both for MySQL: after a lost connection the migration lock waited its whole timeout again, and the central lock waited MySQL's own 50 seconds. Tests: `a_migration_lock_still_times_out_after_its_session_is_lost`, `a_central_lock_still_times_out_after_its_session_is_lost`. Fixing R10-7 turned up one more case, a commit that arrives after the store has looked for it: `a_lock_or_value_committed_late_is_still_ours`.
+
+## Verification of the tenth review's fixes {#tenth-review-verification}
+
+The same reviewer then attacked the fixes. The write guard (R10-4) held against nine raw writes from a task that had outlived its stream, and so did the locks (R10-7) and both lock waits. It found nine more problems: some in the fixes, some beside them. Six are fixed and three are limits the package can't close.
+
+| Finding | Severity | Status in 0.5.0-beta.1 |
+|---|---|---|
+| **V10-1**: in a stream, a plain job run inline by an `on_start` hook the application added has no tenant, as in `messages`. In single-database mode its unchecked writes reach every tenant's rows | Medium | **Documented** in [AI SDK](/features/ai#limits): the framework offers no earlier hook, and an inline job's context is always fresh. `TenantAware` carries the tenant. Test: `known_limit_a_plain_job_run_inline_by_an_on_start_hook_has_no_tenant` |
+| **V10-2**: the same for one run by a `laravel::task::spawn` in a tool, while the reply is written or after | Medium | **Documented**, with V10-1. It's so without a stream too: use `tenancy::spawn`. Tests: `known_limit_a_plain_job_run_inline_by_a_plain_task_has_no_tenant`, `known_limit_a_plain_job_run_inline_by_a_task_that_outlives_its_stream_has_no_tenant` |
+| V10-3 (PostgreSQL, MySQL): after a lost drop, `tenants:migrate-fresh` couldn't be run again | Low | Fixed: it takes up a database marked `dropping`, and the tenant stays down. Test: `a_fresh_whose_drop_never_ran_can_be_run_again` |
+| V10-4 (PostgreSQL, MySQL): when the server runs that drop late, the next run can't know the tenant was down | Low | **Documented**: the state is in the database, so the error says to run `tenants:down` again. Test: `known_limit_a_fresh_whose_drop_ran_late_forgets_the_maintenance` |
+| V10-5 (PostgreSQL): a pending database whose drop was lost while it was discarded lost its row as well, so no command could remove it | Low | Fixed: the row goes only with the database. Test: `a_pending_database_whose_drop_is_lost_can_be_cleared` |
+| V10-6 (PostgreSQL, MySQL): a restore whose drop never ran said the tenant's database had been dropped | Low | Fixed. Test: `a_restore_whose_drop_never_ran_says_what_is_there` |
+| V10-7 (PostgreSQL, MySQL): after a late or lost commit, `add` could say someone else had added the value, or have two winners for a value kept for ever, and a lock in a whole-second column could be reported as someone else's | Low | Fixed: it returns the lost connection's error when it can't tell. Tests: `a_value_added_late_with_whole_seconds_isnt_reported_as_someone_elses`, `a_value_added_for_ever_has_one_winner`, `a_lock_in_a_whole_second_column_is_ours_after_a_lost_commit` |
+| V10-8 (MySQL): a rotation that lost two connections locked the tenant's account | Low | Fixed: the stored password is restored in two tries before the account is locked. Test: `a_rotation_that_loses_two_connections_leaves_the_tenant_served` |
+| V10-9 (MySQL): a trigger made again with the tenant's own account could be dropped without its table locked, so rows written then missed it | Low | Fixed: the lock, the drop and the creation stay on one connection, or all start again. Test: `a_trigger_made_again_keeps_its_table_locked` |
+
+These fixes had no third review. Each was shown to matter by its test, which failed before it. Not covered by either pass: PostgreSQL's role statements after a lost connection, which need a role with `CREATEROLE`.
 
 ## Running the review tests
 

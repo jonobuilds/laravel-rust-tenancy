@@ -74,4 +74,4 @@ Each tenant is refreshed on its own: one that fails is reported, and the others 
 
 - **The recreated database has a new identity**, which is stored through the finder, as provisioning always does.
 - **Files on disks are kept**, whatever `delete_storage_on_deprovision` says.
-- **Maintenance carries over.** A tenant that was [down for maintenance](/features/maintenance) stays down in the new database, with its message and retry, until `tenants:up`.
+- **Maintenance carries over.** A tenant that was [down for maintenance](/features/maintenance) stays down in the new database, with its message and retry, until `tenants:up`. The state is in the database, so if the command fails while dropping it, the error says to run `tenants:down` again after the next try.

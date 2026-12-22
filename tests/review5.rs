@@ -411,10 +411,6 @@ async fn sound_a_tenant_whose_drop_failed_is_refused_until_the_drop_is_finished(
         }
         for (command, says) in [
             ("tenants:migrate", "no database identity recorded"),
-            (
-                "tenants:migrate-fresh --force",
-                "no database identity recorded",
-            ),
             // A scope, like a request, checks readiness first.
             ("tenants:seed", "isn't ready"),
         ] {
@@ -433,6 +429,20 @@ async fn sound_a_tenant_whose_drop_failed_is_refused_until_the_drop_is_finished(
             None,
             "a new, empty database"
         );
+
+        // `tenants:migrate-fresh` finishes the drop too, and makes the new database (V10-3).
+        let direct = support::direct_connection(&url, &tenant_database(&key));
+        direct
+            .query("UPDATE tenant_provisioning SET status = 'dropping' WHERE id = 1")
+            .statement()
+            .await
+            .unwrap();
+        direct.close().await;
+        rows().insert(key.clone(), None);
+        app.command(&format!("tenants:migrate-fresh --force --tenant={key}"))
+            .await
+            .assert_successful();
+        assert_eq!(read_note(&load(&key)).await.unwrap(), None);
     })
     .await;
     rows().remove(&key);

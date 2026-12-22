@@ -619,6 +619,88 @@ async fn a_migration_lock_still_times_out_after_its_session_is_lost() {
     .await;
 }
 
+/// The migration lock of the database `lock` is connected to, by driver: take it, let it go, and
+/// say whether it's free.
+fn migration_lock() -> [String; 3] {
+    if driver() == TestDriver::Postgres {
+        let key = laravel_rust_tenancy::migrations::LOCK_KEY;
+        [
+            format!("SELECT CAST(pg_try_advisory_lock({key}) AS TEXT)"),
+            format!("SELECT CAST(pg_advisory_unlock({key}) AS TEXT)"),
+            format!(
+                "SELECT CASE WHEN pg_try_advisory_lock({key}) AND pg_advisory_unlock({key}) \
+                 THEN 'true' ELSE 'false' END"
+            ),
+        ]
+    } else {
+        let name = "CONCAT('tenancy_migrate:', LEFT(SHA2(DATABASE(), 256), 40))";
+        ["GET_LOCK({}, 1)", "RELEASE_LOCK({})", "IS_FREE_LOCK({})"].map(|call| {
+            let call = call.replace("{}", name);
+            format!("SELECT IF({call} = 1, 'true', 'false')")
+        })
+    }
+}
+
+/// The connection drops while it waits for the lock. Still held, it times out when it would have.
+/// Let go meanwhile, the migration runs. Either way nothing keeps the lock.
+#[tokio::test]
+async fn a_migration_lock_wait_cut_half_way_ends_on_time() {
+    if driver() == TestDriver::Sqlite {
+        return;
+    }
+    with_app(
+        "cutwait",
+        false,
+        |config| config.migration_lock_timeout = Duration::from_secs(3),
+        async |app, proxy| {
+            let key = unique_key("w");
+            let tenant = TenantRecord::register(&key, "Acme").await.unwrap();
+            Box::pin(tenants().await.provision(&tenant)).await.unwrap();
+            let url = with_database_name(&url_or_unreachable(), &tenant_database(&key));
+            let holder = support::Raw::connect(&url).await.unwrap();
+            let ask = async |sql: &str| holder.text(sql).await.unwrap().as_deref() == Some("true");
+            let [take, release, is_free] = migration_lock();
+            for released in [false, true] {
+                assert!(ask(&take).await);
+                let started = Instant::now();
+                let migrating = {
+                    let (app, key) = (app.clone(), key.clone());
+                    tokio::spawn(async move {
+                        let command = format!("tenants:migrate --tenant={key}");
+                        let ran = app.command(&command).await;
+                        let said = format!("{}{}", ran.output(), ran.error_output());
+                        (ran.exit_code() == 0, said)
+                    })
+                };
+                tokio::time::sleep(Duration::from_millis(1300)).await;
+                proxy.cut();
+                if released {
+                    assert!(ask(&release).await);
+                }
+                let (migrated, said) = migrating.await.unwrap();
+                assert_eq!(migrated, released, "{said}");
+                let took = started.elapsed();
+                assert!(took < Duration::from_millis(4800), "{took:?}: {said}");
+                if !released {
+                    assert!(ask(&release).await);
+                }
+                // The server ends the lost session when it notices.
+                let mut free = false;
+                for _ in 0..50 {
+                    free = ask(&is_free).await;
+                    if free {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                assert!(free, "released {released}: something keeps the lock");
+            }
+            drop(holder);
+        },
+    )
+    .await;
+}
+
 /// With per-tenant MySQL users the lock is a central row. Its wait is the session's own setting,
 /// which must be set on the session that waits, also when the first one is lost.
 #[tokio::test]
@@ -872,6 +954,116 @@ async fn rotating_a_mysql_password_survives_every_lost_reply() {
                 }
             }
             Box::pin(tenants().await.deprovision(&tenant))
+                .await
+                .unwrap();
+        },
+    )
+    .await;
+}
+
+/// The reply to the rotation is lost, and then the connection the stored password is put back on.
+/// The stored password still logs in, as the retained one: the tenant should be served.
+#[tokio::test]
+async fn a_rotation_that_loses_two_connections_leaves_the_tenant_served() {
+    if driver() != TestDriver::MySql {
+        return;
+    }
+    with_app(
+        "zrotate",
+        false,
+        |config| {
+            config.tenant_database_users = true;
+            config.tenant_user_prefix = user_prefix("zrotate");
+            config.mysql_tenant_user_host = "%".into();
+        },
+        async |app, proxy| {
+            let key = unique_key("r");
+            let tenant = TenantRecord::register(&key, "Acme").await.unwrap();
+            Box::pin(tenants().await.provision(&tenant)).await.unwrap();
+            let (user, before) = credentials(&key).await;
+            let url = url_or_unreachable();
+            assert!(logs_in(&url, &user, &before, &tenant_database(&key)).await);
+            proxy.take_lost();
+            proxy.lose(Lose::Reply, "retain current password");
+            proxy.lose(Lose::Request, "prepare tenancy_restore");
+            let ran = app
+                .command(&format!("tenants:db-users --rotate --tenant={key}"))
+                .await;
+            assert_ne!(ran.exit_code(), 0);
+            proxy.assert_lost(2);
+            let works = logs_in(&url, &user, &before, &tenant_database(&key)).await;
+            let said = format!("{}{}", ran.output(), ran.error_output());
+            assert!(works, "the tenant's account is locked: {said}");
+            let again = app
+                .command(&format!("tenants:db-users --rotate --tenant={key}"))
+                .await;
+            again.assert_successful();
+            assert_serves(&record(&key).await, "a second rotation").await;
+            Box::pin(tenants().await.deprovision(&record(&key).await))
+                .await
+                .unwrap();
+        },
+    )
+    .await;
+}
+
+/// A trigger with the wrong definer is made again with its table locked, so no row is written
+/// without it. The lock goes with the connection: a `DROP TRIGGER` must never be sent without it.
+#[tokio::test]
+async fn a_trigger_made_again_keeps_its_table_locked() {
+    if driver() != TestDriver::MySql {
+        return;
+    }
+    with_app(
+        "trigger",
+        false,
+        |config| {
+            config.tenant_database_users = true;
+            config.tenant_user_prefix = user_prefix("trigger");
+            config.mysql_tenant_user_host = "%".into();
+        },
+        async |app, proxy| {
+            let key = unique_key("t");
+            let tenant = TenantRecord::register(&key, "Acme").await.unwrap();
+            Box::pin(tenants().await.provision(&tenant)).await.unwrap();
+            let (user, _) = credentials(&key).await;
+            let url = with_database_name(&url_or_unreachable(), &tenant_database(&key));
+            let admin = support::Raw::connect(&url).await.unwrap();
+            for (lose, needle) in [
+                (Lose::Reply, "lock tables notes write"),
+                (Lose::Request, "drop trigger"),
+                (Lose::Reply, "drop trigger"),
+                (Lose::Request, "create trigger tidy before"),
+                (Lose::Reply, "create trigger tidy before"),
+            ] {
+                let case = format!("{lose:?} of `{needle}`");
+                admin.run("DROP TRIGGER IF EXISTS tidy").await.unwrap();
+                admin
+                    .run(
+                        "CREATE TRIGGER tidy BEFORE INSERT ON notes FOR EACH ROW \
+                         SET NEW.body = TRIM(NEW.body)",
+                    )
+                    .await
+                    .unwrap();
+                proxy.take_lost();
+                proxy.lose(lose, needle);
+                let ran = app
+                    .command(&format!("tenants:db-users --tenant={key}"))
+                    .await;
+                let said = format!("{}{}", ran.output(), ran.error_output());
+                assert_eq!(ran.exit_code(), 0, "{case}: {said}");
+                assert_eq!(proxy.sent("lock tables notes write"), 2, "{case}");
+                let definer = admin
+                    .text(
+                        "SELECT DEFINER FROM information_schema.TRIGGERS \
+                         WHERE TRIGGER_SCHEMA = DATABASE() AND TRIGGER_NAME = 'tidy'",
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(definer, Some(format!("{user}@%")), "{case}");
+                assert!(proxy.take_lost().is_some(), "{case}: nothing was lost");
+            }
+            Box::pin(tenants().await.deprovision(&record(&key).await))
                 .await
                 .unwrap();
         },

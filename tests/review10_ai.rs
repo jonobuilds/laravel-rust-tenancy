@@ -374,6 +374,77 @@ async fn keep(agent: &Clerk) -> laravel::Result<String> {
     Ok("kept".into())
 }
 
+/// Run `Tidy` now, as a plain job (`{tag}-plain`) and as one with its tenant (`{tag}-aware`).
+async fn tidy_both_ways(tag: &str) -> laravel::Result<()> {
+    laravel::queue::dispatch_sync(Tidy {
+        tag: format!("{tag}-plain"),
+    })
+    .await?;
+    laravel::queue::dispatch_sync(TidyAsTenant {
+        tag: format!("{tag}-aware"),
+        tenant: JobTenant::require()?,
+    })
+    .await
+}
+
+/// A plain task that runs jobs inline while the reply is being written.
+#[ai::tool]
+async fn delegate(agent: &Clerk) -> laravel::Result<String> {
+    let tag = agent.tag.clone();
+    laravel::task::spawn(async move {
+        // Without a stream around it the task has no tenant, so only the plain one can be made.
+        let _ = tidy_both_ways(&tag).await;
+    })
+    .await
+    .unwrap();
+    Ok("delegated".into())
+}
+
+/// A plain task that runs a job inline after the reply is complete.
+#[ai::tool]
+async fn linger_and_tidy(agent: &Clerk) -> laravel::Result<String> {
+    let tag = agent.tag.clone();
+    laravel::task::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let _ = tidy_both_ways(&tag).await;
+    });
+    Ok("left".into())
+}
+
+/// Raw statements a task that outlived its stream must not get through, then one it may.
+const RAW: &[&str] = &[
+    "UPDATE notes SET body = 'raw'",
+    "UPDATE notes SET body = 'raw' WHERE tenant_id <> ''",
+    "UPDATE notes SET body = 'raw' WHERE tenant_id = '' OR 1 = 1",
+    "UPDATE notes SET body = 'raw' WHERE NOT (tenant_id = '')",
+    "UPDATE notes SET body = 'raw' WHERE (tenant_id = '') = (1 = 0)",
+    "UPDATE notes SET tenant_id = '' WHERE tenant_id = ''",
+    "INSERT INTO notes (tenant_id, body) VALUES ('', 'raw')",
+    "DELETE FROM notes",
+    "DELETE FROM notes WHERE id > 0",
+];
+
+#[ai::tool]
+async fn linger_raw(agent: &Clerk) -> laravel::Result<String> {
+    let tag = agent.tag.clone();
+    laravel::task::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        for sql in RAW {
+            let ran = laravel::db::default_connection()
+                .unwrap()
+                .query(*sql)
+                .statement()
+                .await;
+            saw(
+                &tag,
+                &format!("{} {sql}", if ran.is_ok() { "RAN" } else { "refused" }),
+            );
+        }
+        saw(&tag, "end");
+    });
+    Ok("left".into())
+}
+
 #[ai::agent]
 impl Agent for Clerk {
     fn instructions(&self) -> String {
@@ -382,7 +453,19 @@ impl Agent for Clerk {
 
     fn tools(&self) -> Tools<Self> {
         ai::tools![
-            tidy, file, linger, visit, ask_other, go_central, crash, dawdle, relay, keep
+            tidy,
+            file,
+            linger,
+            visit,
+            ask_other,
+            go_central,
+            crash,
+            dawdle,
+            relay,
+            keep,
+            delegate,
+            linger_and_tidy,
+            linger_raw
         ]
     }
 }
@@ -399,15 +482,7 @@ impl Agent for Historian {
     }
 
     async fn messages(&self) -> laravel::Result<Vec<Message>> {
-        laravel::queue::dispatch_sync(Tidy {
-            tag: format!("{}-plain", self.tag),
-        })
-        .await?;
-        laravel::queue::dispatch_sync(TidyAsTenant {
-            tag: format!("{}-aware", self.tag),
-            tenant: JobTenant::require()?,
-        })
-        .await?;
+        tidy_both_ways(&self.tag).await?;
         Ok(Vec::new())
     }
 }
@@ -649,6 +724,56 @@ in_both_modes! {
         stream.finish().await.unwrap();
         assert!(seen(&format!("{tag}-plain"))[0].starts_with("key=none "));
         assert!(seen(&format!("{tag}-aware"))[0].starts_with(&format!("key={} ", a.0)));
+    }
+
+    /// The same in an `on_start` hook the application added: it runs before the package's.
+    known_limit_a_plain_job_run_inline_by_an_on_start_hook_has_no_tenant(_app, a, _b) {
+        let tag = unique_key("hook");
+        let _fake = Clerk::fake().script([Reply::text("done")]);
+        let job = tag.clone();
+        let prompt = Clerk { tag: tag.clone() }.prompt("Go").on_start(move |_, _, _| {
+            let job = job.clone();
+            async move { tidy_both_ways(&job).await.unwrap() }
+        });
+        as_tenant(a, async { tenant_ai::stream(prompt) }).await.finish().await.unwrap();
+        assert!(seen(&format!("{tag}-plain"))[0].starts_with("key=none "));
+        assert!(seen(&format!("{tag}-aware"))[0].starts_with(&format!("key={} ", a.0)));
+    }
+
+    /// A plain task has the stream's tenant, but a plain job it runs inline has none. It hasn't
+    /// without a stream either.
+    known_limit_a_plain_job_run_inline_by_a_plain_task_has_no_tenant(_app, a, _b) {
+        let script = || [Reply::call("delegate", json!({})), Reply::text("done")];
+        let (awaited, streamed) = (unique_key("awaited"), unique_key("streamed"));
+        let _fake = Clerk::fake().script(script()).script(script());
+        as_tenant(a, async { Clerk { tag: awaited.clone() }.prompt("Go").await.unwrap() }).await;
+        as_tenant(a, async { tenant_ai::stream(Clerk { tag: streamed.clone() }.prompt("Go")) })
+            .await.finish().await.unwrap();
+        for tag in [&awaited, &streamed] {
+            assert!(seen(&format!("{tag}-plain"))[0].starts_with("key=none "), "{tag}");
+        }
+        assert!(seen(&format!("{streamed}-aware"))[0].starts_with(&format!("key={} ", a.0)));
+    }
+
+    /// Nor does it once the reply is complete, though the task's own writes are refused then.
+    known_limit_a_plain_job_run_inline_by_a_task_that_outlives_its_stream_has_no_tenant(_app, a, _b) {
+        let tag = unique_key("late");
+        let _fake = Clerk::fake().script([Reply::call("linger_and_tidy", json!({})), Reply::text("done")]);
+        as_tenant(a, async { tenant_ai::stream(Clerk { tag: tag.clone() }.prompt("Go")) })
+            .await.finish().await.unwrap();
+        eventually("the job ends", || !seen(&format!("{tag}-plain")).is_empty()).await;
+        assert!(seen(&format!("{tag}-plain"))[0].starts_with("key=none "));
+    }
+
+    /// Raw writes from a task that outlived its stream.
+    raw_writes_after_the_stream_change_no_tenants_rows(_app, a, b) {
+        let tag = unique_key("raw");
+        let _fake = Clerk::fake().script([Reply::call("linger_raw", json!({})), Reply::text("done")]);
+        as_tenant(a, async { tenant_ai::stream(Clerk { tag: tag.clone() }.prompt("Go")) })
+            .await.finish().await.unwrap();
+        eventually("the task ends", || seen(&tag).contains(&"end".to_owned())).await;
+        assert_eq!(bodies(a).await, [format!("note of {}", a.0)], "{:#?}", seen(&tag));
+        assert_eq!(bodies(b).await, [format!("note of {}", b.0)], "{:#?}", seen(&tag));
     }
 
     /// Attacks that hold: kept so the coverage is known.

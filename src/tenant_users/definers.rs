@@ -233,20 +233,40 @@ async fn again(
             .map(drop)
     };
     let name = quote(&object.name);
-    // `IF EXISTS`: the framework repeats a statement whose reply was lost, and a second plain
-    // `DROP` would fail before the object is made again.
+    // `IF EXISTS`: a `DROP` whose reply was lost is sent again, and a second plain one would fail
+    // before the object is made again.
     match object.kind {
         "view" => run(create.to_owned()).await?,
         "trigger" => {
             let table = quote(table.unwrap_or_default());
-            run(format!("LOCK TABLES {table} WRITE")).await?;
-            let made = async {
-                run(format!("DROP TRIGGER IF EXISTS {name}")).await?;
-                run(create.to_owned()).await
+            let locked = || async {
+                // In a transaction for its connection only (these statements commit by
+                // themselves): it stays on one, and nothing in it is sent again. Repeated on a
+                // new session they'd run without the lock, and a row written in between would
+                // miss the trigger.
+                let mut session = tenant.begin().await?;
+                let mut made = Ok(());
+                for sql in [
+                    format!("LOCK TABLES {table} WRITE"),
+                    format!("DROP TRIGGER IF EXISTS {name}"),
+                    create.to_owned(),
+                ] {
+                    let ran = session.query(laravel::db::AssertSqlSafe(sql)).unprepared();
+                    made = ran.await.map(drop);
+                    if made.is_err() {
+                        break;
+                    }
+                }
+                let unlocked = session.query("UNLOCK TABLES").unprepared().await.map(drop);
+                made?;
+                unlocked?;
+                session.commit().await
+            };
+            match locked().await {
+                // The lock went with the connection: all of it again.
+                Err(error) if laravel::db::is_lost_connection(&error) => locked().await?,
+                made => made?,
             }
-            .await;
-            run("UNLOCK TABLES".to_owned()).await?;
-            made?;
         }
         kind => {
             let drop = kind.to_ascii_uppercase();

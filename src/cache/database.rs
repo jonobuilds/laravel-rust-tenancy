@@ -227,18 +227,19 @@ impl Store for DatabaseStore {
                 )
             },
             |expiration| {
-                let ours = values
+                let equal = values
                     .clone()
                     .filter(col("key").eq(key) & col("value").eq(value.as_str()))
-                    .filter(col("expiration").eq(expiration))
                     .use_write_connection();
                 async move {
-                    Ok(match ours.exists().await? {
-                        // Only microseconds tell our value from an equal one another process
-                        // added after ours was rolled back.
-                        true if precision < 6 => None,
-                        found => Some(found),
-                    })
+                    Ok(
+                        match is_the_one(equal.value("expiration").await?, expiration) {
+                            // Only microseconds tell our value from an equal one another process
+                            // added after ours was rolled back, and "for ever" is the same for all.
+                            Some(true) if precision < 6 || expiration == for_ever() => None,
+                            found => found,
+                        },
+                    )
                 }
             },
         )
@@ -404,8 +405,11 @@ impl Store for DatabaseStore {
             .filter(col("key").eq(name) & col("owner").eq(owner))
             .use_write_connection();
         let is_ours = |expiration: Timestamp| {
-            let ours = mine.clone().filter(col("expiration").eq(expiration));
-            async move { Ok(Some(expiration > now() && ours.exists().await?)) }
+            let ours = mine.clone();
+            async move {
+                let found = is_the_one(ours.value("expiration").await?, expiration);
+                Ok(found.map(|ours| ours && expiration > now()))
+            }
         };
 
         let locks = self.locks_in_transaction()?;
@@ -519,13 +523,13 @@ where
             // still running when it was looked for.
             (Some((_, false)), _) => {
                 return match missing {
-                    Some(first) => Ok(landed(first).await? == Some(true)),
+                    Some((first, error)) => landed(first).await?.ok_or(error),
                     None => Ok(false),
                 };
             }
             (Some((this, true)), Some(error)) => match landed(this).await? {
                 Some(true) => return Ok(true),
-                Some(false) if !retried => missing = Some(this),
+                Some(false) if !retried => missing = Some((this, error)),
                 _ => return Err(error),
             },
             (None, Some(error)) if retried => return Err(error),
@@ -534,6 +538,21 @@ where
         }
         retried = true;
     }
+}
+
+/// Whether a row that expires at `found` is the one written to expire at `written`: `None` when
+/// that can't be told, because the column keeps fewer digits of the seconds than the connection's
+/// `time_precision` says, and `found` could be `written` rounded.
+fn is_the_one(found: Option<Timestamp>, written: Timestamp) -> Option<bool> {
+    let Some(found) = found else {
+        return Some(false);
+    };
+    let (kept, wanted) = (found.as_nanosecond(), written.as_nanosecond());
+    let rounded = (0..6).any(|digits| {
+        let step = 10_i128.pow(9 - digits);
+        kept % step == 0 && wanted % step != 0 && (kept - wanted).abs() < step
+    });
+    if rounded { None } else { Some(kept == wanted) }
 }
 
 /// `current`, a stored integer, plus `by`. Fails when it isn't an integer, or on overflow.
@@ -555,14 +574,22 @@ fn now() -> Timestamp {
 
 /// When a value or lock with this lifetime expires, rounded up to the connection's `precision`
 /// (the fractional digits of seconds it keeps), so truncation on write never expires it early.
+///
+/// Never finer than microseconds, which is all a database keeps, so the row that's read back is
+/// equal to it.
 fn expiration(ttl: Duration, precision: u8) -> Timestamp {
     let Ok(expires) = now().checked_add(ttl) else {
-        return Timestamp::MAX;
+        return for_ever();
     };
-    let step = 10_i128.pow(9 - u32::from(precision.min(9)));
+    let step = 10_i128.pow(9 - u32::from(precision.min(6)));
     let nanoseconds = expires.as_nanosecond();
     let rounded = nanoseconds + (step - nanoseconds.rem_euclid(step)) % step;
-    Timestamp::from_nanosecond(rounded).unwrap_or(Timestamp::MAX)
+    Timestamp::from_nanosecond(rounded).unwrap_or_else(|_| for_ever())
+}
+
+/// The expiration of what never expires: the last whole second, which any column keeps exactly.
+fn for_ever() -> Timestamp {
+    Timestamp::from_second(Timestamp::MAX.as_second()).unwrap_or(Timestamp::MAX)
 }
 
 #[cfg(test)]
@@ -576,7 +603,32 @@ mod tests {
         assert!(whole >= now + Duration::from_millis(1500) && whole.subsec_nanosecond() == 0);
         let micros = expiration(Duration::from_nanos(1), 6);
         assert!(micros > now && micros.subsec_nanosecond() % 1000 == 0);
-        assert_eq!(expiration(Duration::MAX, 6), Timestamp::MAX);
+        assert_eq!(expiration(Duration::MAX, 6), for_ever());
+        assert_eq!(for_ever().subsec_nanosecond(), 0);
+        assert_eq!(
+            expiration(Duration::from_nanos(1), 9).subsec_nanosecond() % 1000,
+            0
+        );
+    }
+
+    #[test]
+    fn a_row_is_known_by_its_expiration_unless_the_column_rounded_it() {
+        let written: Timestamp = "2030-01-01T00:00:00.654321Z".parse().unwrap();
+        let at = |text: &str| Some(text.parse().unwrap());
+        assert_eq!(is_the_one(Some(written), written), Some(true));
+        assert_eq!(is_the_one(None, written), Some(false));
+        assert_eq!(
+            is_the_one(at("2030-01-01T00:00:00.654322Z"), written),
+            Some(false)
+        );
+        assert_eq!(is_the_one(at("2030-01-01T00:00:01Z"), written), None);
+        assert_eq!(is_the_one(at("2030-01-01T00:00:00Z"), written), None);
+        assert_eq!(is_the_one(at("2030-01-01T00:00:02Z"), written), Some(false));
+        assert_eq!(is_the_one(at("2030-01-01T00:00:00.654Z"), written), None);
+        assert_eq!(
+            is_the_one(at("2030-01-01T00:00:00.656Z"), written),
+            Some(false)
+        );
     }
 
     #[test]

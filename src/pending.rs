@@ -121,10 +121,13 @@ pub fn schedule_top_up(schedule: &mut laravel::schedule::Schedule) -> &mut larav
         .every_five_minutes()
 }
 
-/// Dispatched, on the central connection, when a pending database is dropped instead of
-/// handed to a tenant: its marker didn't say `pending` with the identity its row recorded
-/// (spoiled), it was built with migrations the application no longer registers in that order
-/// (stale), or it couldn't be renamed. A warning is logged too.
+/// Dispatched, on the central connection, when a pending database is discarded instead of handed
+/// to a tenant: its marker didn't say `pending` with the identity its row recorded (spoiled), it
+/// was built with migrations the application no longer registers in that order (stale), or it
+/// couldn't be renamed. A warning is logged too.
+///
+/// It's dropped. When that fails it's left with its row, for `tenants:pending-clear --stale`, and
+/// `reason` says so.
 #[derive(Debug, Clone, laravel::event::Event)]
 #[non_exhaustive]
 pub struct PendingDatabaseDiscarded {
@@ -626,15 +629,30 @@ async fn build_in(config: &TenancyConfig, name: &str, identity: &str) -> laravel
 
 // Claiming one ----------------------------------------------------------------------------------
 
-/// Drop `row`'s database and its row, warn, and dispatch [`PendingDatabaseDiscarded`].
-async fn discard(manager: &AnyDatabaseManager, name: &str, reason: String) {
+/// Drop the pending database `name` and then its row. The row goes only with the database: while
+/// it's there, `tenants:pending-clear --stale` finds and drops what's left, and nothing else can.
+async fn drop_with_row(manager: &AnyDatabaseManager, name: &str) -> laravel::Result<()> {
     if manager.exists(name).await.unwrap_or(true) {
-        let _ = manager.drop(name).await;
+        manager.drop(name).await.map_err(|error| {
+            error.context(format!(
+                "the pending database {name} COULDN'T BE DROPPED. It remains, with its row in \
+                 `tenant_pending_databases`: `tenants:pending-clear --stale=MINUTES` drops both"
+            ))
+        })?;
     }
     let _ = delete_row(name).await;
+    Ok(())
+}
+
+/// Drop `row`'s database and its row, warn, and dispatch [`PendingDatabaseDiscarded`].
+async fn discard(manager: &AnyDatabaseManager, name: &str, reason: String) {
+    let reason = match drop_with_row(manager, name).await {
+        Ok(()) => reason,
+        Err(left) => format!("{reason}; {left}"),
+    };
     tracing::warn!(
         target: "laravel_rust_tenancy",
-        "the pending database {name} was dropped instead of claimed: {reason}"
+        "the pending database {name} was discarded instead of claimed: {reason}"
     );
     let event = PendingDatabaseDiscarded {
         database: name.to_owned(),
@@ -777,11 +795,19 @@ async fn still_held(
     identity: &str,
 ) -> laravel::Result<()> {
     let held = tenants.verify_identity(key, Some(identity)).await;
-    if held.is_err() {
-        let _ = manager.drop(target).await;
-        let _ = delete_row(row).await;
-    }
-    held
+    let Err(error) = held else {
+        return Ok(());
+    };
+    let dropped = manager.drop(target).await;
+    let _ = delete_row(row).await;
+    Err(match dropped {
+        Ok(()) => error,
+        Err(left) => error.context(format!(
+            "the database `{target}` it was renamed to COULDN'T BE DROPPED ({left}), and nothing \
+             serves it. Drop it as the admin account: {}",
+            crate::provisioning::drop_statement(target)
+        )),
+    })
 }
 
 /// Ordinary provisioning, reported as not from the pool.
@@ -887,9 +913,10 @@ async fn claim(
                 ) =>
             {
                 put_back().await;
-                let _ = manager.drop(&row.name).await;
-                let _ = delete_row(&row.name).await;
-                return Err(error);
+                return Err(match drop_with_row(manager, &row.name).await {
+                    Ok(()) => error,
+                    Err(left) => error.context(left.to_string()),
+                });
             }
             Err(error) => {
                 put_back().await;

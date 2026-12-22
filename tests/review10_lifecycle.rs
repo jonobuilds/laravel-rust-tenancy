@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use laravel::Application;
 use laravel::testing::MakesConsoleRequests as _;
+use laravel_rust_tenancy::backup::BackupTools;
 use laravel_rust_tenancy::database::TenantDatabaseManager as _;
 use laravel_rust_tenancy::default_tenant::{self, TenantRecord, TenantRecords};
 use laravel_rust_tenancy::migrations::TenantMigrations;
@@ -19,6 +20,7 @@ use laravel_rust_tenancy::provisioning::IfReady;
 use laravel_rust_tenancy::resolvers::TenantFinder as _;
 use laravel_rust_tenancy::{TenantKey, Tenants, tenancy, tenant_migration};
 use lossy_proxy::{Gate, Lose, LossyProxy};
+use support::Raw as PgConnection;
 use support::{
     PREFIX, TestDriver, database_builder_on, database_url, driver, process_key, unique_key,
     url_or_unreachable, with_database, with_database_name,
@@ -37,6 +39,31 @@ fn prefixes(test: &str) -> [String; 2] {
     [format!("{PREFIX}rt_{test}_"), format!("{PREFIX}rp_{test}_")]
 }
 
+/// The client tools `tenants:backup` runs, from `TENANCY_TEST_PG_BIN` or
+/// `TENANCY_TEST_MYSQL_BIN`, or on the `PATH`; `None` without them.
+fn backup_tools() -> Option<BackupTools> {
+    let (variable, names) = match driver() {
+        TestDriver::MySql => ("TENANCY_TEST_MYSQL_BIN", ["mysqldump", "mysql"]),
+        _ => ("TENANCY_TEST_PG_BIN", ["pg_dump", "pg_restore"]),
+    };
+    let directories: Vec<std::path::PathBuf> = match std::env::var_os(variable) {
+        Some(directory) => vec![directory.into()],
+        None => std::env::split_paths(&std::env::var_os("PATH")?).collect(),
+    };
+    let found = |name: &str| {
+        let mut paths = directories.iter().map(|directory| directory.join(name));
+        paths.find(|path| path.is_file())
+    };
+    let (dump, load) = (found(names[0])?, found(names[1])?);
+    let mut tools = BackupTools::default();
+    if driver() == TestDriver::MySql {
+        (tools.mysqldump, tools.mysql) = (dump, load);
+    } else {
+        (tools.pg_dump, tools.pg_restore) = (dump, load);
+    }
+    Some(tools)
+}
+
 /// One process of the application, reaching the server through `server`.
 fn process(test: &'static str, server: &str, central: &str) -> Application {
     database_builder_on(
@@ -45,9 +72,21 @@ fn process(test: &'static str, server: &str, central: &str) -> Application {
         move |config| {
             [config.database_prefix, config.pending_database_prefix] = prefixes(test);
             config.migration_lock_timeout = Duration::from_secs(10);
+            config.pending_pool_size = usize::from(test.starts_with("pool"));
         },
     )
+    .replace_env(laravel::config::Env::from_iter([
+        ("APP_ENV", "testing"),
+        (
+            "APP_KEY",
+            "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+        ),
+    ]))
+    .with_config(|config, _env| {
+        config.set(backup_tools().unwrap_or_default());
+    })
     .with_migrations(default_tenant::migrations())
+    .with_migrations(laravel_rust_tenancy::tenant_users::migrations())
     .with_migrations(laravel_rust_tenancy::pending::migrations())
     .with_services(|app| {
         app.instance(Tenants::new(TenantRecords));
@@ -330,32 +369,6 @@ async fn a_lost_create_can_be_recovered_as_its_error_says() {
     .await;
 }
 
-/// `CREATE DATABASE` ran, its reply is lost, and the server can't be reached for longer than a
-/// connection may take, so the second try fails as well. The same state as a run killed before
-/// its marker: `docs/project/known-limits.md`, R8-6. Not a new finding.
-#[tokio::test]
-#[ignore = "R8-6, a documented limit: a database without its marker can't be continued"]
-async fn a_lost_create_before_an_outage_can_be_recovered() {
-    with_processes("outage", async |ours, theirs, proxy, gate| {
-        let key = unique_key("o");
-        gate.arm();
-        proxy.lose(Lose::Reply, "create database");
-        let failed = ours
-            .scope(async || {
-                let tenant = TenantRecord::register(&key, "Acme").await.unwrap();
-                Box::pin(tenants().await.provision(&tenant)).await
-            })
-            .await;
-        gate.open();
-        assert!(failed.is_err());
-        assert!(
-            recovers(theirs, &key).await,
-            "no command or call recovers the tenant: its database must be dropped by hand"
-        );
-    })
-    .await;
-}
-
 /// A migration cancelled at any moment leaves no lock behind: the next one gets it.
 #[tokio::test]
 async fn a_cancelled_migration_leaves_no_lock() {
@@ -452,6 +465,278 @@ async fn two_provisioners_racing_with_lost_replies_agree() {
                 assert!(served || recovers(theirs, &key).await, "stuck, {state}");
             }
         }
+    })
+    .await;
+}
+
+/// `command`'s exit code and everything it said.
+async fn run(app: &Application, command: &str) -> (u8, String) {
+    let ran = app.command(command).await;
+    let said = format!("{}{}", ran.output(), ran.error_output());
+    (ran.exit_code(), said)
+}
+
+async fn provisioned(app: &Application, key: &str) {
+    app.scope(async || {
+        let tenant = TenantRecord::register(key, "Acme").await.unwrap();
+        Box::pin(tenants().await.provision(&tenant)).await.unwrap();
+    })
+    .await;
+}
+
+/// Whether the tenant is served, and its notes.
+async fn served(app: &Application, key: &str) -> Result<u64, String> {
+    app.scope(async || {
+        let tenant = record(key).await;
+        let count = Box::pin(tenancy::run(&tenant, async {
+            laravel::db::table("notes").count().await
+        }))
+        .await;
+        laravel::db::connection("tenant_template")
+            .unwrap()
+            .disconnect();
+        match count {
+            Ok(Ok(count)) => Ok(count),
+            Ok(Err(error)) | Err(error) => Err(error.to_string()),
+        }
+    })
+    .await
+}
+
+async fn is_down(app: &Application, key: &str) -> bool {
+    app.scope(async || {
+        let entry = tenants()
+            .await
+            .find(&TenantKey::parse(key).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        laravel_rust_tenancy::maintenance::status(&entry)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await
+}
+
+/// `tenants:migrate-fresh` on a tenant that is down, and its `DROP DATABASE` never reaches the
+/// server. "Run it again", says `docs/database/connections.md`.
+#[tokio::test]
+async fn a_fresh_whose_drop_never_ran_can_be_run_again() {
+    with_processes("fresh", async |ours, theirs, proxy, _gate| {
+        let key = unique_key("f");
+        provisioned(ours, &key).await;
+        assert_eq!(
+            run(ours, &format!("tenants:down --tenant={key}")).await.0,
+            0
+        );
+        proxy.lose(Lose::Request, "drop database");
+        let fresh = format!("tenants:migrate-fresh --tenant={key} --force");
+        assert_ne!(run(ours, &fresh).await.0, 0);
+        proxy.assert_lost(1);
+        let (again, said) = run(theirs, &fresh).await;
+        assert_eq!(again, 0, "it can't be run again: {said}");
+        assert!(is_down(theirs, &key).await, "the tenant is up");
+        assert_eq!(
+            run(theirs, &format!("tenants:up --tenant={key}")).await.0,
+            0
+        );
+        assert_eq!(served(theirs, &key).await, Ok(0));
+    })
+    .await;
+}
+
+/// The same, and the server gets to the drop just after it was looked for. The maintenance state
+/// was in the database and nowhere else, so running it again can't keep it: the error says so.
+#[tokio::test]
+async fn known_limit_a_fresh_whose_drop_ran_late_forgets_the_maintenance() {
+    with_processes("late", async |ours, theirs, proxy, _gate| {
+        let key = unique_key("l");
+        provisioned(ours, &key).await;
+        assert_eq!(
+            run(ours, &format!("tenants:down --tenant={key}")).await.0,
+            0
+        );
+        proxy.lose(Lose::Request, "drop database");
+        let fresh = format!("tenants:migrate-fresh --tenant={key} --force");
+        let (failed, said) = run(ours, &fresh).await;
+        assert_ne!(failed, 0);
+        let down = format!("tenants:down --tenant={key}");
+        assert!(
+            said.contains(&down),
+            "it doesn't say to run `{down}`: {said}"
+        );
+        let direct = support::admin_manager(&url_or_unreachable()).0;
+        for name in databases("late").await {
+            direct.drop(&name).await.unwrap();
+        }
+        assert_eq!(run(theirs, &fresh).await.0, 0);
+        assert!(
+            !is_down(theirs, &key).await,
+            "it's kept now: change the documentation"
+        );
+        assert_eq!(run(theirs, &down).await.0, 0);
+        assert!(is_down(theirs, &key).await);
+    })
+    .await;
+}
+
+/// A deprovision whose drop runs late, an orphan's whose drop never runs, and a failed
+/// provisioning's clean-up whose drop never runs: each can be finished with a command.
+#[tokio::test]
+async fn other_lost_drops_can_be_finished() {
+    with_processes("finish", async |ours, theirs, proxy, _gate| {
+        let direct = support::admin_manager(&url_or_unreachable()).0;
+        // Late.
+        let key = unique_key("a");
+        provisioned(ours, &key).await;
+        let drop = format!("tenants:drop-database --tenant={key} --force");
+        proxy.lose(Lose::Request, "drop database");
+        assert_ne!(run(ours, &drop).await.0, 0);
+        for name in databases("finish").await {
+            direct.drop(&name).await.unwrap();
+        }
+        assert_eq!(run(theirs, &drop).await.0, 0);
+        assert_eq!(
+            run(
+                theirs,
+                &format!("tenants:create-database --migrate --tenant={key}")
+            )
+            .await
+            .0,
+            0
+        );
+        assert_eq!(run(theirs, &drop).await.0, 0);
+
+        // An orphan.
+        let key = unique_key("b");
+        provisioned(ours, &key).await;
+        theirs
+            .scope(async || {
+                laravel::db::connection(support::CENTRAL)
+                    .unwrap()
+                    .table("tenants")
+                    .filter(laravel::db::col("key").eq(key.as_str()))
+                    .delete()
+                    .await
+                    .unwrap();
+            })
+            .await;
+        let drop = format!("tenants:drop-database --tenant={key} --orphan --force");
+        proxy.lose(Lose::Request, "drop database");
+        assert_ne!(run(ours, &drop).await.0, 0);
+        assert_eq!(run(theirs, &drop).await.0, 0);
+        assert_eq!(databases("finish").await, Vec::<String>::new());
+
+        // A failed provisioning.
+        let key = unique_key("c");
+        proxy.lose(Lose::Request, "create table notes");
+        proxy.lose(Lose::Request, "drop database");
+        let failed = ours
+            .scope(async || {
+                let tenant = TenantRecord::register(&key, "Acme").await.unwrap();
+                Box::pin(tenants().await.provision(&tenant)).await
+            })
+            .await
+            .unwrap_err();
+        proxy.assert_lost(4);
+        assert_eq!(databases("finish").await.len(), 1);
+        assert!(recovers(theirs, &key).await, "stuck: {failed}");
+        assert_eq!(
+            run(
+                theirs,
+                &format!("tenants:create-database --migrate --tenant={key}")
+            )
+            .await
+            .0,
+            0
+        );
+        assert_eq!(served(theirs, &key).await, Ok(0));
+    })
+    .await;
+}
+
+/// PostgreSQL. A claim can't rename its pending database (a monitoring session is connected), so
+/// it discards it, and that `DROP DATABASE` is lost. Its row stays, so a command can drop it.
+#[tokio::test]
+async fn a_pending_database_whose_drop_is_lost_can_be_cleared() {
+    if driver() != TestDriver::Postgres {
+        return;
+    }
+    with_processes("pool", async |ours, theirs, proxy, _gate| {
+        assert_eq!(run(ours, "tenants:pending-create 1").await.0, 0);
+        let pending = databases("pool").await.pop().unwrap();
+        let mut url = url::Url::parse(&url_or_unreachable()).unwrap();
+        url.set_path(&pending);
+        // Another session on it, as a monitoring tool has.
+        let monitor = PgConnection::connect(url.as_str()).await.unwrap();
+        proxy.lose(Lose::Request, "drop database");
+        let key = unique_key("p");
+        let claimed = ours
+            .scope(async || {
+                let tenant = TenantRecord::register(&key, "Acme").await.unwrap();
+                Box::pin(tenants().await.provision_from_pending(&tenant)).await
+            })
+            .await;
+        assert!(!claimed.unwrap().from_pool);
+        proxy.assert_lost(1);
+        std::mem::drop(monitor);
+        let left = |databases: Vec<String>| databases.contains(&pending);
+        assert!(left(databases("pool").await), "it wasn't lost");
+        // Not without `--stale`: a claim may still be running.
+        assert_eq!(run(theirs, "tenants:pending-clear").await.0, 0);
+        assert!(left(databases("pool").await));
+        assert_eq!(run(theirs, "tenants:pending-clear --stale=0").await.0, 0);
+        assert!(
+            !left(databases("pool").await),
+            "no command drops {pending}, and no row records it"
+        );
+    })
+    .await;
+}
+
+/// A restore whose `DROP DATABASE` never ran. What it says about the tenant's database must be so.
+#[tokio::test]
+async fn a_restore_whose_drop_never_ran_says_what_is_there() {
+    if backup_tools().is_none() {
+        eprintln!("skipped: no backup tools for {:?}", driver());
+        return;
+    }
+    with_processes("restore", async |ours, theirs, proxy, _gate| {
+        let key = unique_key("s");
+        provisioned(ours, &key).await;
+        let dir = std::env::temp_dir().join(format!("tenancy_test_r10m_{key}"));
+        let backed_up = run(
+            ours,
+            &format!("tenants:backup --tenant={key} --to={}", dir.display()),
+        )
+        .await;
+        assert_eq!(backed_up.0, 0);
+        let file = dir.join(format!(
+            "{key}.{}",
+            if driver() == TestDriver::Postgres {
+                "pgdump"
+            } else {
+                "sql"
+            }
+        ));
+        let restore = format!(
+            "tenants:restore --tenant={key} --from={} --force",
+            file.display()
+        );
+        // On PostgreSQL the first drop may be of a scratch database left behind: there is none.
+        proxy.lose(Lose::Request, "drop database");
+        let (code, said) = run(ours, &restore).await;
+        proxy.assert_lost(1);
+        let now = served(theirs, &key).await;
+        let again = run(theirs, &restore).await.0;
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_ne!(code, 0);
+        assert_eq!(again, 0, "it can't be run again");
+        assert!(
+            now.is_err() || !said.contains("The tenant's database was dropped"),
+            "it's intact and served ({now:?})"
+        );
     })
     .await;
 }

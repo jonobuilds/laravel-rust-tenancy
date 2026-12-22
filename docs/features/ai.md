@@ -264,7 +264,10 @@ Work that outlives the stream, such as a `laravel::task::spawn` started by a too
 ### What it doesn't carry {#limits}
 
 - **The `tenant` span.** Log lines from a streamed agent's tools have the `tenant` [label](/features/logs-and-errors), but not the span, because the task is the framework's.
-- **Inline jobs.** A plain job that a streamed tool runs with `dispatch_sync` is handled as [anywhere in a tenant's scope](/features/queued-jobs#jobs-run-inline): in database-per-tenant mode, tenant helpers refuse it. One run by your agent's `messages`, before the reply starts, has no tenant at all and runs as central code. Give every tenant job [`TenantAware`](/features/running-commands#inline-jobs), which carries its tenant in both.
+- **Inline jobs.** A plain job that a streamed tool runs with `dispatch_sync` is handled as [anywhere in a tenant's scope](/features/queued-jobs#jobs-run-inline): in database-per-tenant mode, tenant helpers refuse it. Give every tenant job [`TenantAware`](/features/running-commands#inline-jobs), which carries its tenant everywhere. In three places a plain one has no tenant at all, so it runs as central code, and in single-database mode nothing stops it writing every tenant's rows:
+  - in your agent's `messages`, which runs before the package knows the stream's task;
+  - in an `on_start` hook you added, for the same reason;
+  - in a task a tool started with `laravel::task::spawn`, as without a stream. Use [`tenancy::spawn`](/features/running-commands#spawned-tasks).
 
 ### Tests
 

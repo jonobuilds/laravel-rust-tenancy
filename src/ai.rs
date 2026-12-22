@@ -69,8 +69,10 @@ use crate::{Mode, TenancyError, TenantKey, tenancy};
 /// with `laravel::task::spawn` has the tenant only until the stream ends, and tenant helpers
 /// refuse it after that, as does the single-database write guard.
 ///
-/// A job that the agent's `messages` runs inline, before the reply starts, has no tenant unless
-/// it has [`TenantAware`](crate::jobs::TenantAware).
+/// A job run inline (`dispatch_sync`, a queued listener on `sync`) starts in a fresh context, and
+/// has no tenant when it's run by the agent's `messages`, by an `on_start` hook, or by a task a
+/// tool started with `laravel::task::spawn`. In single-database mode nothing guards its writes.
+/// Give it [`TenantAware`](crate::jobs::TenantAware), as every tenant job needs.
 pub fn stream<A: Agent>(prompt: PendingPrompt<A>) -> AgentStream<A::Output> {
     let Some(handover) = Handover::of_current_scope() else {
         return AgentStream {

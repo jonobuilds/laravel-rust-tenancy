@@ -1227,7 +1227,7 @@ async fn discard_created(
 }
 
 /// The statement that drops `database` by hand, for the tenant driver.
-fn drop_statement(database: &str) -> String {
+pub(crate) fn drop_statement(database: &str) -> String {
     match with_config(crate::driver::tenant_driver) {
         Ok(Ok(Driver::MySql)) => format!("DROP DATABASE `{database}`;"),
         Ok(Ok(Driver::Sqlite)) => {
@@ -1580,6 +1580,42 @@ where
         Box::pin(with_tenant_database_in(tenant, work)),
     ))
     .await?
+}
+
+/// The maintenance state in `tenant`'s own `database`, for a command about to drop it: also in
+/// one whose marker says `dropping`, which a drop that failed leaves, so the command can be run
+/// again. No tenant scope opens that one, so it's read as the template's account.
+pub(crate) async fn maintenance_before_drop(
+    tenant: &TenantEntry,
+    database: &str,
+    operation: &'static str,
+) -> laravel::Result<Option<crate::maintenance::Maintenance>> {
+    let connection = crate::connections::pending_connection(database)?;
+    let read = async {
+        if Box::pin(marker(&connection)).await?.readiness != Readiness::Dropping {
+            return Ok(None);
+        }
+        let stored = Some(tenant.database_identity());
+        Box::pin(check_droppable(tenant.key(), database, stored, operation)).await?;
+        crate::maintenance::read(&connection).await.map(Some)
+    }
+    .await;
+    connection.close().await;
+    if let Some(maintenance) = read? {
+        return Ok(maintenance);
+    }
+    let found = Arc::new(Mutex::new(None));
+    let noted = Arc::clone(&found);
+    with_tenant_database(tenant, operation, move |connection| {
+        Box::pin(async move {
+            let maintenance = crate::maintenance::read(&connection).await?;
+            *noted.lock().unwrap_or_else(PoisonError::into_inner) = maintenance;
+            Ok(())
+        })
+    })
+    .await?;
+    let maintenance = found.lock().unwrap_or_else(PoisonError::into_inner).take();
+    Ok(maintenance)
 }
 
 /// [`with_tenant_database`] inside the tenant's server.

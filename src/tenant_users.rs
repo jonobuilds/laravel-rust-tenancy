@@ -993,7 +993,14 @@ async fn restore_stored(
     let outcome = if credentials.password.is_empty() {
         Err("the stored password is empty".to_owned())
     } else {
-        match admin.restore(account, &credentials.password).await {
+        let mut restored = admin.restore(account, &credentials.password).await;
+        if restored.is_err() {
+            // It uses session variables, so a connection lost on the way fails it, with whatever
+            // error the new session gives. It sets a known password: doing it again is harmless,
+            // and locking the account takes the tenant down.
+            restored = admin.restore(account, &credentials.password).await;
+        }
+        match restored {
             Err(restore) => Err(format!("restoring it failed ({restore})")),
             Ok(()) => logs_in(database, &credentials.username, &credentials.password)
                 .await

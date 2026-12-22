@@ -48,6 +48,9 @@ struct Shared {
     nth: Option<(Lose, usize)>,
     lost: Vec<String>,
     seen: Vec<String>,
+    /// The connections that are open, by number.
+    open: HashMap<usize, [TcpStream; 2]>,
+    opened: usize,
 }
 
 /// See the module's documentation.
@@ -168,6 +171,23 @@ impl LossyProxy {
     /// [`take_lost`](Self::take_lost), a test can lose every statement of a run, one run each.
     pub fn lose_nth(&self, what: Lose, n: usize) {
         lock(&self.shared).nth = Some((what, n));
+    }
+
+    /// Drop every open connection, whatever it's doing.
+    pub fn cut(&self) {
+        for (_, [client, server]) in lock(&self.shared).open.drain() {
+            close(&client, &server);
+        }
+    }
+
+    /// How many statements with `needle` were sent since [`take_lost`](Self::take_lost).
+    pub fn sent(&self, needle: &str) -> usize {
+        let shared = lock(&self.shared);
+        shared
+            .seen
+            .iter()
+            .filter(|sql| sql.contains(needle))
+            .count()
     }
 
     /// What [`lose_nth`](Self::lose_nth) lost, or `None` when the run had fewer statements, and
@@ -359,6 +379,14 @@ fn serve(client: &TcpStream, server: &TcpStream, shared: &Arc<Mutex<Shared>>) {
     let _ = client.set_nodelay(true);
     let _ = server.set_nodelay(true);
     let session = Arc::new(Mutex::new(Session::default()));
+    let number = {
+        let mut shared = lock(shared);
+        shared.opened += 1;
+        let number = shared.opened;
+        let streams = [client.try_clone().unwrap(), server.try_clone().unwrap()];
+        shared.open.insert(number, streams);
+        number
+    };
     for up in [true, false] {
         let (mut from, mut to) = if up {
             (client.try_clone().unwrap(), server.try_clone().unwrap())
@@ -398,6 +426,7 @@ fn serve(client: &TcpStream, server: &TcpStream, shared: &Arc<Mutex<Shared>>) {
                 }
             }
             close(&from, &to);
+            lock(&shared).open.remove(&number);
         });
     }
 }
