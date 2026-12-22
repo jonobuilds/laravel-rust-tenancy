@@ -567,7 +567,7 @@ fn found_in_any_tenant<'a>(
 
 /// The name of the model that the route's handler binds to `parent`, if any.
 ///
-/// A copy of the framework's private `bound_model` (`laravel-rust-0.4.0/src/model/route.rs`).
+/// A copy of the framework's private `bound_model` (`laravel-rust-0.5.0/src/model/route.rs`).
 fn bound_model(parent: &__Parameter) -> Option<&'static str> {
     inventory::iter::<__RouteBinding>
         .into_iter()
@@ -595,7 +595,7 @@ fn unrelated<M: Model>(param: &__Parameter, parent: &__Parameter, model: &str) -
 /// The relationship that scopes the `child` model, which `param` names, to the model that
 /// `parent` names, or `None` when none connects them.
 ///
-/// A copy of the framework's private `scope` (`laravel-rust-0.4.0/src/model/route.rs`), so that a
+/// A copy of the framework's private `scope` (`laravel-rust-0.5.0/src/model/route.rs`), so that a
 /// `TenantBound` child is scoped through the same relationship as a plain one.
 /// `tests/tripwire.rs` fails when the framework changes its rules, and `tests/tenant_bound.rs`
 /// compares the two on every rule.

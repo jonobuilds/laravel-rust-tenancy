@@ -246,6 +246,10 @@ The guard fallbacks need the same order: `Authenticate::via::<G>().or::<G2>()`, 
 
 `TenantUsers` stops logins and lookups across tenants at the source. `EnsureUserBelongsToTenant` is the backstop, and it's the only layer that covers request guards the package doesn't control.
 
+## AI conversations {#ai-conversations}
+
+The AI SDK's conversation tables have no tenant column. Pass `ai::participant(..)` to `for_user` or `conversation`, and prune with the package's `ai::prune_conversations`: see [AI SDK](/features/ai#single-database).
+
 ## Tenant-scoped uniqueness validation {#tenant-scoped-uniqueness-validation}
 
 ```rust

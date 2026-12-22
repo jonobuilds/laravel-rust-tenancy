@@ -111,6 +111,16 @@ impl Middleware for LocaleAfter {
     }
 }
 
+/// Answers in the tenant's own language, as the documentation shows: inside the tenant's scope.
+struct SpeakTenantsLanguage;
+
+impl Middleware for SpeakTenantsLanguage {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        lang::set_locale(format!("x-{}", tenancy::current::<Team>()?.0));
+        Ok(next.run(request).await)
+    }
+}
+
 /// Changes the language, then answers in it.
 async fn speak_french() -> String {
     let before = lang::locale();
@@ -184,6 +194,12 @@ fn app_in(mode: Mode) -> Application {
                 .prefix("plain")
                 .middleware(LocaleAfter)
                 .middleware(tenant())
+                .group(routes);
+            route
+                .prefix("own")
+                .middleware(LocaleAfter)
+                .middleware(InitializeTenancy::new(HeaderResolver::new(), teams()))
+                .middleware(SpeakTenantsLanguage)
                 .group(routes);
             route
                 .prefix("origin")
@@ -422,6 +438,25 @@ in_both_modes! {
                 .assert_status(200)
                 .assert_see("es then fr")
                 .assert_header("x-locale-after", "fr");
+        }
+    }
+
+    a_tenants_own_language_reaches_its_response(app) {
+        for key in KEYS {
+            let own = format!("x-{key}");
+            for path in ["read", "visit", "fail"] {
+                let language = if path == "fail" { "fr" } else { own.as_str() };
+                let response = app
+                    .get(format!("http://example.test/own/{path}"))
+                    .header("x-tenant", key)
+                    .await;
+                response.assert_header("x-locale-after", language);
+                if path == "fail" {
+                    response.assert_header("x-locale-error", language);
+                } else {
+                    response.assert_see(language);
+                }
+            }
         }
     }
 

@@ -132,6 +132,10 @@ pub mod __private {
 /// can't drift from the API. Every fenced block on these pages names its language.
 #[cfg(doctest)]
 mod doc_pages {
+    #[cfg(feature = "ai")]
+    #[doc = include_str!("../docs/features/ai.md")]
+    struct Ai;
+
     #[doc = include_str!("../docs/database/database-identity.md")]
     struct DatabaseIdentity;
 

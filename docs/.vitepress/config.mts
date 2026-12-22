@@ -105,6 +105,7 @@ export default defineConfig({
           { text: 'Workflows', link: '/features/workflows' },
           { text: 'Storage', link: '/features/storage' },
           { text: 'Broadcasting', link: '/features/broadcasting' },
+          { text: 'AI SDK', link: '/features/ai' },
           { text: 'URLs', link: '/features/tenant-urls' },
           { text: 'Signed URLs', link: '/features/signed-urls' },
           { text: 'Custom domains', link: '/features/custom-domains' },

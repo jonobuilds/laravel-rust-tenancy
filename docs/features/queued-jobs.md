@@ -96,6 +96,8 @@ async fn failed(self, _error: &laravel::Error) -> laravel::Result<()> {
 
 Give callbacks a `JobTenant` field too, and call `scope` the same way. For a central job, `scope` runs the code centrally.
 
+They also run in the language the job was dispatched in, not one its `handle` changed to: see [Each tenant's language](/features/running-commands#language).
+
 ## Sending mail and notifications from a job {#sending-mail-and-notifications}
 
 ::: warning Queued mail and notifications run with no tenant, on the central connection.

@@ -4,6 +4,45 @@ All notable changes to `laravel-rust-tenancy` are recorded here. The format foll
 
 ## [Unreleased]
 
+## [0.5.0-beta.1] - 2026-12-22
+
+Pins `laravel-rust` and `laravel-rust-workflow` `=0.5.0` (minimum Rust still 1.99), and starts the package's 0.5 line. 0.4.0-beta.2 is the last release for `laravel-rust` 0.4. See [UPGRADE.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPGRADE.md#upgrading-to-050-beta1).
+
+### Added
+
+- **Laravel's AI SDK inside a tenant**, with the new `ai` feature. It's off by default, and turns on the framework's.
+  - `ai::stream(prompt)` keeps the tenant while a reply streams, in place of the prompt's own `.stream()`. The framework runs that in a task of its own, so tools, the stored conversation and `on_finish` ran as central code. It answers in Laravel's, Vercel's and AG-UI's formats, and broadcasts.
+  - `ai::participant(owner)` keeps conversations apart in single-database mode, whose conversation tables have no tenant column: user 1 of one tenant could resume the conversation of user 1 of another. `ai::prune_conversations` prunes only the current tenant's.
+  - Documented and tested: the conversation tables in tenant migrations (with a version for MySQL, where the framework's fails), generated media and attachments, the embeddings cache, similarity search and broadcasting.
+
+  Tests: `tests/ai.rs`. Docs: [AI SDK](https://jonobuilds.github.io/laravel-rust-tenancy/features/ai).
+
+### Fixed
+
+- **A language set for one tenant stayed for the next.** `lang::set_locale` changes Laravel's shared context, so after `tenancy::run` for a tenant in Spanish, the next tenant and central code were in Spanish too, and tenants running at once changed each other's. A tenant scope, and `tenancy::central`, now starts in the language it's entered with and keeps its own changes to itself, however it ends. This covers `run_each`, `run_each_concurrent`, `tenants:run`, `tenancy::stream`, `tenancy::spawn` and jobs. A language set by middleware before `InitializeTenancy` still applies, and one set inside a request still applies to its response, its error page and its streamed body. Tests: `tests/locale.rs`. Docs: [Each tenant's language](https://jonobuilds.github.io/laravel-rust-tenancy/features/running-commands#language).
+
+### Changed
+
+- **Breaking, in the framework: dispatches return an `Option`.** `queue::dispatch`, `bulk` and `chain` give `None` for a unique job that was skipped. See the framework's upgrade guide.
+- **Writes are safe to repeat.** Laravel Rust 0.5 sends a statement again after a lost connection, so a write that committed but lost its reply runs twice. The package's writes now allow for it. Tests: `tests/lost_replies.rs` and `tests/lost_lifecycle.rs`, which lose the reply of every statement in turn, on PostgreSQL and MySQL. Docs: [When a connection is lost](https://jonobuilds.github.io/laravel-rust-tenancy/database/connections#lost-connections).
+  - `tenancy-database` no longer reports a lock you took as held by someone else, which with `#[job(unique)]` skipped a tenant's job until the lock expired, or for good. `add` and `increment` answer correctly too. A second acquire by the same owner still fails.
+  - Storing a tenant's identity no longer fails with a false `IdentityConflict`, and claiming a pending database no longer abandons it.
+  - The PostgreSQL migration lock keeps `migration_lock_timeout`. A wait that lost its session could have gone on for ever.
+  - Creating and dropping databases, roles and accounts finish, or fail in a way that running them again puts right. A MySQL password is never set twice.
+- **Rate limits count an IPv6 client by its `/64` network**, as the framework now does, and still per tenant. Tests: `tests/login_throttle.rs`.
+- `tenancy:install`'s message says it writes for `laravel-rust` 0.5, and `scripts/install-check.sh` checks the default starter kit at `v0.5.0`.
+- **Dependencies:** `laravel-rust` and `laravel-rust-workflow` `=0.5.0`, and `serde` 1.0.230, as 1.0.229 was yanked.
+
+### Removed
+
+- **The `schedule:run` stack limit.** Laravel Rust 0.5 fixed it, so debug builds no longer need `RUST_MIN_STACK`. `tests/scheduled.rs` runs on a normal thread again.
+
+### Known limits
+
+- **A prompt's own `.stream()` and `.broadcast()` still have no tenant**, and conversations stored with a plain participant are shared in single-database mode. The package can't change either. Tests: the `known_limit_…` tests in `tests/ai.rs`.
+- **`laravel::ai::tables!()` fails on MySQL**, with or without this package: two index names are longer than MySQL allows. Docs: [On MySQL](https://jonobuilds.github.io/laravel-rust-tenancy/features/ai#mysql).
+- **After a lost reply the rate limiter may count an attempt twice**, so it can refuse early, never late. Test: `a_rate_limit_never_undercounts_after_a_lost_reply`.
+
 ## [0.4.0-beta.2] - 2026-12-22
 
 Fixes tenant route models in single-database mode, and lets login listeners tell an impersonation from a user's own login. It still pins `laravel-rust` and `laravel-rust-workflow` `=0.4.0`. See [UPGRADE.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPGRADE.md#upgrading-to-040-beta2).

@@ -109,6 +109,12 @@ Set `allow_shared_default_cache = true` only if nothing tenant-specific uses the
 The same email on two tenants shares one count: failures on `acme` lock the address out of `globex`, and a successful login on `globex` clears `acme`'s count, so an attacker who has an account on any tenant can reset the throttle on another tenant's account. Without the opt-out the application refuses to boot with a shared default store, in either mode.
 :::
 
+Laravel counts every address of an IPv6 `/64` network as one client, here and in HTTP `Throttle`, since one customer usually has a whole network. Each tenant still has its own count. If you build a rate-limit key from the client's address yourself, use `request.ip_network()`, not `request.ip()`:
+
+```rust
+let key = format!("exports:{}", request.ip_network());
+```
+
 ## Wrapping a store of your own {#wrapping-a-store-of-your-own}
 
 Register a driver that returns `TenantStore::new(your_store)`, and list it in `tenant_cache_drivers`:
@@ -178,6 +184,12 @@ So when a lock is taken inside a tenant, `TenantStore` records which tenant took
 - A failed acquire keeps its record, since the store may have taken the lock before the error. A record of a lock its owner doesn't hold frees nothing.
 
 Records live where locks live (the `cache_locks` table for `tenancy-database`, the lock connection for `tenancy-redis`), so a `cache:clear` that keeps locks keeps them too. Each take of a lock inside a tenant reads the lock first: one another owner holds is refused there, with nothing written, so a contended `block` only reads. Otherwise the take writes its record before the lock, and the release deletes it. A record whose lock expires without a release, such as a `unique_for` lock or one whose holder crashed, expires a minute later; on `tenancy-database`, its row stays until `cache:prune` removes it, as an expired lock's does.
+
+### When the database connection is lost {#lost-connections}
+
+Laravel sends a statement again after a lost connection, and the first may have run with only its reply lost. The `tenancy-database` store takes a lock, adds a value (`add`) and counts (`increment`, `decrement`) so that a repeat can't change the answer: a lock you got is reported as yours, and a count goes up once. A second acquire by the same owner still fails, as it should.
+
+The rate limiter is the exception, to keep it to one statement per attempt: after a lost reply it may count an attempt twice. It can refuse early, never late. Tests: `tests/lost_replies.rs`.
 
 ### When you see `LockOwnerInAnotherTenant` {#when-you-see-lockownerinanothertenant}
 

@@ -890,6 +890,47 @@ async fn known_limit_plain_participants_are_shared_in_single_database_mode() {
     .await;
 }
 
+/// The documentation's `UPDATE`, for an application that stored conversations with plain
+/// participants before: afterwards each is its tenant's, and one of no known user is untouched.
+#[tokio::test]
+async fn the_documented_update_gives_stored_conversations_their_tenant() {
+    let page = include_str!("../docs/features/ai.md");
+    // The page's first statement is for PostgreSQL and SQLite, its second for MySQL.
+    let statement = if driver() == TestDriver::MySql { 2 } else { 1 };
+    let update = page.split("```sql\n").nth(statement).unwrap();
+    let update = update.split("```").next().unwrap();
+    with_two_tenants("one_update", Mode::SingleDatabase, async |_app, a, b| {
+        support::execute("CREATE TABLE users (id BIGINT PRIMARY KEY, tenant_id VARCHAR(64))").await;
+        for (id, team) in [(1, a), (2, b)] {
+            support::execute(&format!("INSERT INTO users VALUES ({id}, '{}')", team.0)).await;
+        }
+        let mut theirs = Vec::new();
+        for (id, team) in [(1, a), (2, b), (3, a)] {
+            theirs.push(
+                as_tenant(team, async {
+                    converse(("users".to_owned(), id.to_string()), "from before").await
+                })
+                .await,
+            );
+        }
+        support::execute(update.trim().trim_end_matches(';')).await;
+        for (id, team, other, conversation) in [(1, a, b, &theirs[0]), (2, b, a, &theirs[1])] {
+            let resumed = async |team: &Team| {
+                as_tenant(team, async {
+                    let owner = tenant_ai::participant(("users", id)).unwrap();
+                    resume(owner, conversation).await
+                })
+                .await
+            };
+            assert!(resumed(team).await.unwrap().contains("from before"));
+            assert_eq!(resumed(other).await, Err(404));
+        }
+        let unknown = stored().await.into_iter().find(|(id, _)| *id == theirs[2]);
+        assert_eq!(unknown.unwrap().1, "users");
+    })
+    .await;
+}
+
 /// More conversations than one page of pruning, among others whose participant type is only like
 /// the tenant's: `_` in a key is a wildcard in `LIKE`, which ignores case too.
 #[tokio::test]

@@ -41,6 +41,14 @@ It does **not** limit the total number of open database connections:
 
 The worst case is roughly (registered tenant connections) × `max_connections`, plus the central connection's pool. Size `max_connections` on the template, and the database server's own `max_connections` (PostgreSQL's, say), with that in mind.
 
+## When a connection is lost {#lost-connections}
+
+If the connection drops while a query runs, Laravel reconnects and sends the query once more. That includes writes, but not cursors or anything in a transaction. When the server had committed the write and only its reply was lost, the write happens twice.
+
+The package's own writes allow for it: provisioning, migrations, removal, pending databases, identities, roles and accounts, cache locks and one-time tokens finish as if the reply had arrived, or fail and can be run again.
+
+**Your own tenant writes** need the care the framework's upgrade guide asks for: give a row that must not exist twice a unique index, or write it in a transaction, which is never sent again. In single-database mode, put the tenant column in that index.
+
 ## What the checks don't see {#what-the-checks-don-t-see}
 
 ::: warning A connection from another database manager skips every check.
@@ -50,6 +58,25 @@ Every check the package makes on a query (the scope check, the [central-connecti
 Since Laravel Rust 0.3 there's no raw driver pool to reach past the hooks: every query on a connection from `laravel::db`, a transaction's included, runs them. The package's own sessions for role passwords, account statements and locks come from a manager of its own, so no hook of the application's, or listener, sees what they send (see [PostgreSQL](/database/postgresql#passwords)); the guards don't need to, since those statements are the package's.
 
 ## Under the hood
+
+### Losing a reply {#losing-a-reply}
+
+What each of the package's operations does when a write commits and its reply is lost:
+
+| Operation | What happens |
+|---|---|
+| Provisioning, migrating, making and claiming a pending database | Finish. Each write carries the run's own random identity, so finding it already there means this run wrote it |
+| `CREATE DATABASE` for a tenant tracked with a stored identity | Finishes. The identity was written first, so no other run can have made the database |
+| `CREATE DATABASE` for a tenant without one | Refused as `DatabaseExists`, since nothing says who made it. The new database is left, empty and without a marker, for `resume_provisioning` to carry on with, which `tenants:create-database` and the `ProvisionTenant` job call |
+| Removing a tenant | Finishes, except when the lost reply is of clearing the stored identity: that's an `IdentityConflict`, with nothing dropped. Run it again |
+| The migration lock on PostgreSQL | Waited for again, for what's left of `migration_lock_timeout`, never for longer |
+| Role statements on PostgreSQL | Run in a transaction, so they aren't repeated |
+| Rotating a tenant's MySQL password | Never repeated. The rotation fails and restores the password it had, so the tenant still logs in |
+| Impersonation and login handoff tokens | The token is spent and the login fails. Issue another |
+| Claiming a scheduled deletion | That tenant is skipped until the claim times out, and the next run finishes it |
+
+`tests/lost_lifecycle.rs` and `tests/lost_replies.rs` run each through a proxy that loses the reply of every statement in turn, on PostgreSQL and MySQL. SQLite has no connection to lose.
+
 
 ### Checking a new connection {#checking-a-new-connection}
 

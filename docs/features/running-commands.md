@@ -49,6 +49,41 @@ Laravel shares one context between every task of a request, so `laravel::context
 
 For logs and reported errors, the `tenant` [span](/features/logs-and-errors) carries the right key, even while several tenants run at once.
 
+### Each tenant's language {#language}
+
+```rust
+use laravel::http::{Middleware, Next, Request, Response};
+use laravel::lang;
+use laravel_rust_tenancy::tenancy;
+
+/// Answers in the team's own language.
+pub struct SpeakTeamsLanguage;
+
+impl Middleware for SpeakTeamsLanguage {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        lang::set_locale(tenancy::current::<Team>()?.locale.clone());
+        Ok(next.run(request).await)
+    }
+}
+```
+
+Give tenants a language, such as a `locale` column on `teams`, and set it with a middleware after `InitializeTenancy`. The handler, its translations and the response, an error page included, are then in that language. A visitor's own choice can still win: set it later, in the same middleware or in the handler.
+
+A tenant scope starts in the language it's entered with, and a change made inside ends with the scope. So `tenancy::run` for a team in Spanish leaves the next team, and central code, in the language they had, also when teams run at once. The package doesn't choose a language for you: for a command, a job or a loop over tenants, set it first thing inside the scope.
+
+```rust
+/// `work` as `team`, in its language.
+pub async fn as_team<F: Future>(team: &Team, work: F) -> laravel::Result<F::Output> {
+    tenancy::run(team, async {
+        lang::set_locale(team.locale.clone());
+        work.await
+    })
+    .await
+}
+```
+
+A queued job starts in the language it was dispatched in, so a job dispatched from a request in Spanish runs in Spanish.
+
 ### Work that runs when the request ends {#finish-callbacks}
 
 ```rust
@@ -90,6 +125,8 @@ async fn export() -> Streamed {
 ::: danger A streamed body runs after the tenant scope has ended.
 A `Streamed`, `JsonStream`, `EventStream` or `Download::stream` body is polled after the handler and every middleware have returned, so with no tenant and on the **central** connection: a plain model query inside it reads the central database and sends those rows to the tenant's client. Wrap every streamed body that touches tenant data in `tenancy::stream(..)`, inside the handler, as above.
 :::
+
+An AI agent's streamed reply has a wrapper of its own: see [AI SDK](/features/ai#streaming).
 
 `tenancy::stream` captures the tenant scope and the request's context, with its connection, and re-enters both around every poll. It also keeps the tenant's connection from being evicted while the body streams. A cursor started in the handler (`Model::query().cursor()`) already holds its connection, but wrapping it does no harm.
 
@@ -300,6 +337,12 @@ The key without its connection is the dangerous half-state: the scope says `acme
 While several tenants run at once in `run_each_concurrent`, the `tenant` log context value names none of them, and goes back to what it was once they've all finished: it's a log label only. The `tenant` [span](/features/logs-and-errors) is each tenant's own, so log lines and reported errors carry the right key.
 
 `run_each`, `run_each_concurrent` and scheduled tasks are tested on PostgreSQL, MySQL and SQLite, in database-per-tenant and single-database mode; scheduled tasks with `schedule:run`.
+
+### The language {#the-language}
+
+Laravel keeps the language on its shared context. A scope runs in a copy of the context that differs only in where `set_locale` writes, so there's nothing to put back when the scope ends, fails or is dropped.
+
+A request is the exception. What runs after the tenant's scope belongs to the same response: outer middleware, the error page and a streamed body. So the tenancy middleware hands the language the handler ended in back to the request. In a job, it isn't handed back: job middleware outside `TenantAware`, a `failed` hook and the next job in a chain keep the language the job was dispatched in. Tests: `tests/locale.rs`.
 
 ### The scope
 

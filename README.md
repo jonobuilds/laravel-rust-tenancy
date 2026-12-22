@@ -26,6 +26,7 @@ It's an unofficial package, in beta, and not affiliated with or endorsed by Lara
 - Identifying tenants by subdomain, domain, path or header
 - Queued jobs, cache, storage, broadcasting and sessions kept per tenant
 - Workflows that are tenant-aware
+- Laravel's AI SDK: agents, streamed replies and stored conversations per tenant
 - Impersonation, maintenance mode, backups, scheduled deletion and per-tenant settings
 
 On PostgreSQL and MySQL each tenant can log in as its own database role, so the database server itself refuses another tenant's data. See [PostgreSQL](https://jonobuilds.github.io/laravel-rust-tenancy/database/postgresql#a-postgresql-role-per-tenant) and [MySQL](https://jonobuilds.github.io/laravel-rust-tenancy/database/mysql#a-mysql-user-per-tenant).
@@ -47,8 +48,8 @@ For any other application, add both crates:
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.4.0-beta.2"
+laravel = { package = "laravel-rust", version = "=0.5.0", default-features = false, features = ["database-postgres"] }
+laravel-rust-tenancy = "0.5.0-beta.1"
 ```
 
 Skip the `laravel` line when your app already depends on `laravel-rust`. Then follow the [Quick start](https://jonobuilds.github.io/laravel-rust-tenancy/guide/quick-start). For MySQL or SQLite, see [Installation](https://jonobuilds.github.io/laravel-rust-tenancy/guide/installation). The [example app](examples/saas) is a complete, runnable application.
@@ -57,6 +58,7 @@ Each release supports exactly one `laravel-rust` version, so upgrade the two tog
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.5.0-beta.x | 0.5.0 |
 | 0.4.0-beta.x | 0.4.0 |
 | 0.3.0-beta.x | 0.3.0 |
 | 0.2.0-beta.x | 0.2.0 |
