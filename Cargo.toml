@@ -41,6 +41,9 @@ mysql = ["laravel/database-mysql", "dep:sha2"]
 sqlite = ["laravel/database-sqlite", "dep:sha2"]
 ## The `tenancy-redis` cache driver: a tenant-segmented Redis store.
 redis = ["laravel/redis"]
+## Laravel's AI SDK as the current tenant (`ai`): agent streams that keep the tenant, and
+## conversations that belong to one. Turns on the framework's own `ai` feature.
+ai = ["laravel/ai"]
 ## A ready-made central tenant model: the `tenants` and optional `tenant_domains` tables, their
 ## migrations, `TenantRecord`, `TenantRecords` and `default_tenant::find_domain`. Enable it with a
 ## driver feature.

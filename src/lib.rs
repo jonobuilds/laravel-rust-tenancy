@@ -36,6 +36,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "ai")]
+pub mod ai;
 pub mod auth;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
 pub mod backup;
