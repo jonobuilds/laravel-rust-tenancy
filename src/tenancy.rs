@@ -30,6 +30,15 @@
 //! reporter registered with `report_all` can also call [`current_key`]: reporters run in the
 //! task that reports.
 //!
+//! # The language
+//!
+//! `laravel::lang::set_locale` changes the language of the whole request, command or job, which
+//! would hand one tenant's language to the next. So every scope has a language of its own: it
+//! starts in the language it's entered with, and a change made inside ends with the scope, also
+//! when it ends with an error or a panic. Tenants running at once never share one. In a request,
+//! the middleware that enters the scope carries the language the handler chose back to the
+//! request, so its response, error page or streamed body is in that language.
+//!
 //! # Spawned tasks
 //!
 //! Raw `tokio::spawn` **and** `laravel::task::spawn` start a task without the tenant scope.
@@ -289,10 +298,71 @@ async fn run_in_server<T: Tenant, F: Future>(
     }));
     let scoped = tracing::Instrument::instrument(SCOPE.scope(scope, future), span);
 
-    Ok(match name {
-        Some(name) => laravel::db::using_connection(name, scoped).await,
-        None => scoped.await,
+    Ok(in_own_language(async move {
+        match name {
+            Some(name) => laravel::db::using_connection(name, scoped).await,
+            None => scoped.await,
+        }
     })
+    .await)
+}
+
+/// Run `future`, a scope's work, with a language of its own, which starts as the current one.
+///
+/// The language lives on the context, which every task of a request, command or job shares. So
+/// the scope gets a copy of the context that differs only in where `set_locale` writes: the
+/// caller's language is never touched, and there's nothing to restore, however `future` ends.
+///
+/// Entering a context also restores the default connection it was copied with, so the scope's
+/// `using_connection` must be inside `future`.
+async fn in_own_language<F: Future>(future: F) -> F::Output {
+    match Context::current() {
+        Some(context) => {
+            let context = context.with_locale(Some(laravel::lang::locale()));
+            context.scope(future).await
+        }
+        None => future.await,
+    }
+}
+
+/// `future`, the rest of a request's stack, made to carry the language it ends in back to the
+/// request. Call it outside the scope and await it inside.
+///
+/// A response is finished after the tenant's scope has ended: outer middleware, the error page
+/// and a streamed body all run in the request's own context. A language the handler chose must
+/// still apply to them, as it does without tenancy. It's carried when `future` is dropped, so
+/// also after a panic or a timeout, and only if it changed.
+pub(crate) fn carrying_language<F: Future>(future: F) -> impl Future<Output = F::Output> {
+    let request = Context::current();
+    async move {
+        let _carried = request.zip(Context::current()).map(|(request, scope)| {
+            let entered = scope.locale();
+            CarryLanguage {
+                request,
+                scope,
+                entered,
+            }
+        });
+        future.await
+    }
+}
+
+/// Sets the request's language to its scope's when dropped. See [`carrying_language`].
+struct CarryLanguage {
+    request: Context,
+    scope: Context,
+    entered: Option<String>,
+}
+
+impl Drop for CarryLanguage {
+    fn drop(&mut self) {
+        let left = self.scope.locale();
+        if left != self.entered
+            && let Some(left) = left
+        {
+            self.request.set_locale(left);
+        }
+    }
 }
 
 /// The span every tenant scope runs in: `tenant` with the key as its `tenant` field, so log
@@ -379,10 +449,14 @@ pub async fn central<F: Future>(future: F) -> F::Output {
         future,
     );
 
-    match central_connection() {
-        Some(name) => laravel::db::using_connection(name, scoped).await,
-        None => scoped.await,
-    }
+    let connection = central_connection();
+    in_own_language(async move {
+        match connection {
+            Some(name) => laravel::db::using_connection(name, scoped).await,
+            None => scoped.await,
+        }
+    })
+    .await
 }
 
 /// Spawn a task that keeps the caller's tenant scope, with the caller's Laravel context.
