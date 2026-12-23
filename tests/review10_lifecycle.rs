@@ -55,7 +55,10 @@ fn user_prefix(test: &str) -> String {
     let number = test.bytes().fold(0_u32, |number, byte| {
         number.wrapping_mul(31).wrapping_add(u32::from(byte))
     });
-    format!("{PREFIX}u{:05x}", number % 0x10_0000)
+    let prefix = format!("{PREFIX}u{:04x}", number % 0x1_0000);
+    // The most PostgreSQL's roles may have, checked on MySQL too: many runs have no such roles.
+    assert!(prefix.len() <= 18, "{prefix}");
+    prefix
 }
 
 /// The server `test` runs on, or `None` when it's skipped.

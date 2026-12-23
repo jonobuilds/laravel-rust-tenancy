@@ -226,7 +226,10 @@ fn user_prefix(test: &str) -> String {
     let number = test.bytes().fold(0_u32, |number, byte| {
         number.wrapping_mul(31).wrapping_add(u32::from(byte))
     });
-    format!("{PREFIX}u{:05x}", number % 0x10_0000)
+    let prefix = format!("{PREFIX}u{:04x}", number % 0x1_0000);
+    // The most PostgreSQL's roles may have, checked on MySQL too: many runs have no such roles.
+    assert!(prefix.len() <= 18, "{prefix}");
+    prefix
 }
 
 /// The accounts `test`'s tenants have on the server, as SQL names them: MySQL users, or
@@ -1387,7 +1390,10 @@ async fn rotating_with_the_lock_lost(test: &'static str) {
                     ("retain current password".to_owned(), undoes)
                 };
                 let cut_at = proxy.hold(if after { &undoes } else { &sets });
-                if after {
+                if after && has_roles(test) {
+                    // Set each time, in a transaction the package sends once more by itself.
+                    proxy.lose_times(Lose::CommitReply, &sets, 2);
+                } else if after {
                     proxy.lose(Lose::Reply, &sets);
                 }
                 let first = {
@@ -1403,6 +1409,7 @@ async fn rotating_with_the_lock_lost(test: &'static str) {
                     })
                 };
                 assert!(cut_at.reached().await, "{case}");
+                proxy.lose_no_more();
                 if after && !has_roles(test) {
                     // The framework sends that one again by itself, on a session that no longer
                     // has the password: it changes nothing.

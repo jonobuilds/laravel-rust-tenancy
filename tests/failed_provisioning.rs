@@ -551,7 +551,8 @@ async fn when_the_cleanup_fails_the_error_lists_what_remains(app: Application) {
             assert!(database_exists(&database).await);
             assert!(!public_on(&database).await, "left open to PUBLIC");
             assert_eq!(rows()[&key], None);
-            assert_eq!(credentials_rows(&key).await, "0");
+            // The tenant's roles go after its database, never before it, so they're still there.
+            assert_eq!(credentials_rows(&key).await, "1");
             if let Some(session) = HELD.lock().await.take() {
                 // Marked `dropping` under the migration lock before the run let go of it, so no
                 // other run continues it (as one would, for an untracked tenant, before the
@@ -563,6 +564,18 @@ async fn when_the_cleanup_fails_the_error_lists_what_remains(app: Application) {
                 assert_eq!(status.as_deref(), Some("dropping"));
                 session.close().await;
             }
+            // Once it's dropped by hand, the next run finishes the tenant with those roles.
+            let manager = AnyDatabaseManager::from_config().unwrap();
+            manager.drop(&database).await.unwrap();
+            let report = tenants().await.provision(&shop(&key)).await.unwrap();
+            assert!(report.created && report.ready, "{report:?}");
+            assert_eq!(credentials_rows(&key).await, "1");
+            let user = laravel_rust_tenancy::tenancy::run(&shop(&key), async {
+                support::scalar("SELECT current_user::text").await
+            })
+            .await
+            .unwrap();
+            assert!(user.starts_with(ROLE_PREFIX), "{user}");
         })
         .await;
     })
