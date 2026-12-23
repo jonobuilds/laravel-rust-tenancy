@@ -6,8 +6,8 @@
 //! `DROP DATABASE` waits for other sessions' locks instead of failing, and SQLite removes the
 //! file whoever has it open, so only PostgreSQL retries.
 //!
-//! This needs a second, non-superuser PostgreSQL role that may connect to the test databases:
-//! set `TENANCY_TEST_POSTGRES_OTHER_ROLE_URL`, such as `postgres://other@127.0.0.1:5432/postgres`.
+//! This needs a second, non-superuser PostgreSQL role, which the test lets into its databases: set
+//! `TENANCY_TEST_POSTGRES_OTHER_ROLE_URL`, such as `postgres://other@127.0.0.1:5432/postgres`.
 //! Without it the test is skipped (the default test role can't create one), and fails when
 //! `CI=true`. The retry itself is unit-tested in `src/database/postgres.rs` with an injected
 //! failure.
@@ -67,6 +67,17 @@ async fn a_drop_waits_out_another_roles_session(_app: Application) {
         ),
     ] {
         manager.create(&database).await.unwrap();
+        // A new database is closed to every other role, so this one is let in by name.
+        let role = url::Url::parse(&other).unwrap().username().to_owned();
+        admin
+            .as_ref()
+            .expect("PostgreSQL has an admin connection")
+            .query(laravel::db::AssertSqlSafe(format!(
+                "GRANT CONNECT ON DATABASE \"{database}\" TO \"{role}\""
+            )))
+            .unprepared()
+            .await
+            .unwrap();
         let session = laravel::db::manager()
             .connect(ConnectionConfig::new(with_database_name(&other, &database)))
             .unwrap();

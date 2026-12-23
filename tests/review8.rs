@@ -996,7 +996,8 @@ async fn r8_2_a_changed_server_name_drops_nothing_on_the_other_server(app: Appli
 /// its name belongs to someone else, `tenants:drop-database`, `tenants:delete-due`,
 /// `tenants:restore`, `tenants:backup` and `tenants:usage` each refuse it before anything is
 /// dropped or read: the other database is still there, no backup of it is written, and the
-/// tenant's row is untouched.
+/// tenant's row is untouched. A restore refuses it empty, too: on MySQL it may replace a database
+/// with nothing in it, but only with a backup taken on that server.
 #[laravel::test(app = plain_app)]
 async fn r8_2_no_command_drops_or_reads_the_other_servers_database(app: Application) {
     let test = "r8_2_commands";
@@ -1047,16 +1048,29 @@ async fn r8_2_no_command_drops_or_reads_the_other_servers_database(app: Applicat
             .await
             .unwrap();
 
+        let restore = format!(
+            "tenants:restore --tenant={key} --from={} --force",
+            file.display()
+        );
+        let empty = run(&app, &restore).await;
+        let empty_survived = exists_on(&server_admin, &name).await;
+        // Someone else's, with something in it.
+        let theirs = laravel::db::manager()
+            .connect(ConnectionConfig::new(logging_in(&server, &password, &name)))
+            .unwrap();
+        let made = theirs
+            .query("CREATE TABLE theirs (id BIGINT PRIMARY KEY)")
+            .statement()
+            .await;
+        theirs.close().await;
+
         let commands = [
             format!("tenants:usage --tenant={key}"),
             format!(
                 "tenants:backup --to={} --tenant={key}",
                 dir.join("other").display()
             ),
-            format!(
-                "tenants:restore --tenant={key} --from={} --force",
-                file.display()
-            ),
+            restore,
             format!("tenants:drop-database --tenant={key} --force"),
             "tenants:delete-due".to_owned(),
         ];
@@ -1081,6 +1095,14 @@ async fn r8_2_no_command_drops_or_reads_the_other_servers_database(app: Applicat
             row.0 = None;
         }
         let _ = std::fs::remove_dir_all(&dir);
+        made.unwrap();
+        assert_ne!(empty.0, 0, "restored over an empty database: {}", empty.1);
+        assert!(
+            empty.1.contains("refusing to touch") || empty.1.contains("the backup was taken on"),
+            "{}",
+            empty.1
+        );
+        assert!(empty_survived, "the empty {name} was dropped: {}", empty.1);
         for (command, code, out) in &outcomes {
             assert_ne!(*code, 0, "`{command}` succeeded: {out}");
             assert!(

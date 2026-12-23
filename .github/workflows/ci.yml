@@ -354,9 +354,10 @@ jobs:
         with:
           key: ${{ matrix.name }}
 
+      # Every binary, whatever fails: some tests run only here, and one run should show them all.
       - name: Tests
         if: needs.changes.outputs.tests != 'false'
-        run: cargo test --all-features --tests
+        run: cargo test --all-features --tests --no-fail-fast
 
       # V5-2: whether this MySQL mishandles one prepared `ALTER USER … RETAIN CURRENT PASSWORD`
       # executed again. Client only; it reports and always succeeds. The package doesn't depend
