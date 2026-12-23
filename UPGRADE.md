@@ -38,13 +38,15 @@ laravel-rust-tenancy = "0.5.0-beta.1"
 
 If your application depends on `laravel-rust-workflow` itself, pin it `=0.5.0` too. If `cargo` warns that `serde` 1.0.229 is yanked, run `cargo update -p serde`.
 
-Nothing in the package's API changed. Check these four points, in both modes.
+Nothing in the package's API changed. Check these five points. The fourth is for database-per-tenant mode only.
 
 **Code that relied on a language leaking out of a tenant.** `lang::set_locale` inside `tenancy::run`, `tenancy::central`, `TenantAware` or a tenant command now ends with that scope. If code after the scope needs it, set it there too. Requests aren't affected: a language set in a handler still applies to its response. In a job, middleware outside `TenantAware`, a `failed` hook and the next job of a chain no longer see a language that `handle` set. See [Each tenant's language](https://jonobuilds.github.io/laravel-rust-tenancy/features/running-commands#language).
 
 **Your own writes.** The framework now sends a write again when the connection is lost, unless it's in a transaction, so one that had committed runs twice. Give rows that must not exist twice a unique index. In single-database mode, put the tenant column in it. See [When a connection is lost](https://jonobuilds.github.io/laravel-rust-tenancy/database/connections#lost-connections).
 
 **Rate-limit keys built from `request.ip()`.** Use `request.ip_network()`, so an IPv6 client can't start a new count from each of its addresses.
+
+**Finish the deploy before you remove or restore tenants.** Whatever makes or drops a tenant's database now takes a lock, which processes on an older version don't know. Until they've all stopped, don't run `tenants:drop-database`, `tenants:migrate-fresh` or `tenants:restore`. On PostgreSQL the lock needs a session of its own, so run these, and create tenants, through the direct host, not a transaction-mode pooler. See [The drop lock](https://jonobuilds.github.io/laravel-rust-tenancy/database/creating-and-removing-tenants#the-drop-lock).
 
 **If you start using the AI SDK**, turn on the package's `ai` feature, stream with `laravel_rust_tenancy::ai::stream`, and create the conversation tables in a tenant migration. In single-database mode, use `ai::participant` from the first conversation: ones stored without it need an update to be found again. See [AI SDK](https://jonobuilds.github.io/laravel-rust-tenancy/features/ai).
 

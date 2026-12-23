@@ -10,7 +10,7 @@ Each finding came with a test that asserts the safe behaviour, so it failed unti
 
 The package was reviewed three times before its first release, a fourth time before 0.1.0-beta.3, which added MySQL, SQLite and the tenant lifecycle (whose fixes were then verified), a fifth time before 0.1.0-beta.4 (whose fixes were also verified), a seventh time before 0.1.0-beta.7 (whose fixes were also verified), an eighth time before 0.2.0-beta.3, a ninth time before 0.2.0-beta.6, and a tenth time before 0.5.0-beta.1 (whose fixes were also verified). Newest first:
 
-**0.5.0-beta.1 was reviewed by REVIEW-10**, before release, by a reviewer who didn't write the package. It covered everything that changed since 0.4.0-beta.2, on PostgreSQL, MySQL and SQLite: languages, writes repeated after a lost connection, and the AI SDK. It found eight problems, all new on the branch: three that let an AI stream's work act for the wrong tenant or for none, and one that could delete a database made in the meantime. All were fixed before release. A second pass over the fixes found nine more, six fixed and three documented: see [Tenth review](#tenth-review) and [Verification](#tenth-review-verification).
+**0.5.0-beta.1 was reviewed by REVIEW-10**, before release, by a reviewer who didn't write the package. It covered everything that changed since 0.4.0-beta.2, on PostgreSQL, MySQL and SQLite: languages, writes repeated after a lost connection, and the AI SDK. It found eight problems, all new on the branch: three that let an AI stream's work act for the wrong tenant or for none, and one that could delete a database made in the meantime. All were fixed before release. A second pass over the fixes found nine more, six fixed and three documented. A third found that two of those fixes weren't safe, and older problems in removing, restoring and rotating at the same time, all fixed: see [Tenth review](#tenth-review), [Verification](#tenth-review-verification) and [Third pass](#tenth-review-third-pass).
 
 **0.2.0-beta.6 was reviewed by REVIEW-9**, before release, by a reviewer who didn't write the package. It covered the tenant-aware workflow store, on PostgreSQL, MySQL and SQLite. It found no way for tenant code holding its scope to start, resume, read, cancel or block another tenant's run. Its findings were fixed or documented before release, in one fix round with no second review, so each fix was shown to matter by its test: see [Ninth review](#ninth-review).
 
@@ -246,7 +246,89 @@ The same reviewer then attacked the fixes. The write guard (R10-4) held against 
 | V10-8 (MySQL): a rotation that lost two connections locked the tenant's account | Low | Fixed: the stored password is restored in two tries before the account is locked. Test: `a_rotation_that_loses_two_connections_leaves_the_tenant_served` |
 | V10-9 (MySQL): a trigger made again with the tenant's own account could be dropped without its table locked, so rows written then missed it | Low | Fixed: the lock, the drop and the creation stay on one connection, or all start again. Test: `a_trigger_made_again_keeps_its_table_locked` |
 
-These fixes had no third review. Each was shown to matter by its test, which failed before it. Not covered by either pass: PostgreSQL's role statements after a lost connection, which need a role with `CREATEROLE`.
+A third pass checked these fixes: see below.
+
+## Third pass over the tenth review {#tenth-review-third-pass}
+
+The same reviewer took the six fixes of the second pass one at a time: ran each test with only that fix taken out, lost connections before, during and after each statement, and ran two processes against each other. Every test failed without its fix. Four fixes held, and two didn't.
+
+| Fix | Verdict |
+|---|---|
+| V10-3, `tenants:migrate-fresh` again after a lost drop | **Broken**: it opened a way to lose the tenant's new database (V10-10) |
+| V10-5, a pending database keeps its row | Holds |
+| V10-6, what a restore says after a failed drop | Holds. Two restores at once lost data beside it (V10-11) |
+| V10-7, `add` and a lock when they can't tell | Holds |
+| V10-8, a MySQL rotation that loses two connections | **Broken** once the tenant's lock was lost too (V10-12) |
+| V10-9, a trigger made again under a held lock | Holds as documented, with one limit (V10-15) |
+
+| Finding | Severity | Status in 0.5.0-beta.1 |
+|---|---|---|
+| **V10-10** (PostgreSQL, MySQL): a second `tenants:migrate-fresh` could finish the first one's drop and make the database anew, and the first one's `DROP DATABASE` then deleted it. So could `tenants:drop-database` and `tenants:create-database` beside an older `tenants:migrate-fresh`, which V10-3 hadn't introduced | High | **Fixed** by [the drop lock](/database/creating-and-removing-tenants#the-drop-lock), held by the session that sends the drop, so one that arrives late can't take a newer database either. Tests: `a_second_fresh_isnt_undone_by_the_firsts_drop`, `a_database_made_after_a_drop_isnt_dropped_by_an_older_fresh`, `a_drop_that_arrives_late_doesnt_take_the_next_database`, and `…_with_mysql_users` and `…_with_postgres_roles` |
+| **V10-11**: two commands that drop one tenant's database, such as two restores, could each check it and then drop what the other had made since. In earlier releases too | High | **Fixed** by the same lock, which a restore holds from start to end. Tests: `a_restore_doesnt_drop_what_another_command_made`, `a_drop_doesnt_take_a_database_made_after_its_check` |
+| **V10-12** (PostgreSQL and MySQL, with an account per tenant): a rotation that had lost the tenant's lock put the old password back over one another process had stored since, and the tenant couldn't log in until `--rotate --repair` | Medium | **Fixed**: the lock and the stored password are checked before a password is set, stored or put back. Tests: `a_mysql_rotation_that_lost_its_lock_leaves_the_next_ones_password`, `a_postgres_rotation_that_lost_its_lock_leaves_the_next_ones_password` |
+| V10-13 (MySQL with a user per tenant): one tenant's held lock could hold up another tenant's first one. In earlier releases too | Low | Fixed: a lock's row is made before it's locked. Test: `a_held_lock_doesnt_hold_up_another_tenants_first` |
+| V10-14 (PostgreSQL with a role per tenant): after a lost reply to the commit that makes a tenant's roles, the error said none was made. After one to the statement that stores a rotated password, on both servers, a rotation could reset a password that had been stored | Low | Fixed: the package looks again before it says or resets anything. Tests: the `…_with_postgres_roles_survives_every_lost_reply` tests, `a_postgres_rotation_stored_unseen_leaves_the_tenant_served` and `a_mysql_rotation_stored_unseen_leaves_the_tenant_served` |
+| V10-15 (MySQL): a trigger whose connection is lost between its drop and its creation misses rows written then. If it couldn't be made again, the error didn't say so | Low | The error names it and gives its statement. The gap is **documented** in [Known limits](/project/known-limits#database-per-tenant): MySQL can't replace a trigger. Tests: `a_trigger_that_couldnt_be_made_again_is_named_as_missing`, `known_limit_a_row_misses_a_trigger_whose_connection_is_lost` |
+
+It also corrected two messages: a restore whose drop failed didn't name the copy it left (`a_restore_whose_drop_failed_names_the_copy_it_leaves`), and a pending database's advice to provision a tenant again was wrong when it still had one.
+
+### The fixes, checked again {#tenth-review-third-pass-fixes}
+
+The reviewer then attacked these fixes too, before any of them was committed. These were problems in earlier releases too:
+
+| Finding | Severity | Status in 0.5.0-beta.1 |
+|---|---|---|
+| **V10-16**: `tenants:create-database --migrate`, run between a restore's drop and its new database, made an empty one that the tenant was then served from, and the backup was refused from then on | High | **Fixed**: provisioning holds the drop lock too, from its check until the database has its marker. Test: `a_restore_with_a_create_in_between_is_served` |
+| **V10-17**: two restores of one tenant shared names. On PostgreSQL a repeated rename, or a late drop of a scratch database, could take the other's copy. On MySQL a `mysql` client that outlived its restore could load older data into the next one | High, after a lost connection | **Fixed**: each PostgreSQL restore has a scratch database of its own and settles a lost rename by the database's OID, and the MySQL client holds a lock the next restore waits for. Tests: `a_repeated_rename_doesnt_take_an_empty_copy`, `a_repeated_rename_doesnt_take_the_others_copy`, `a_late_drop_of_a_copy_leaves_the_next_restores`, `a_slow_load_doesnt_write_into_the_next_restore`, `a_load_that_starts_without_the_lock_does_nothing` |
+| **V10-18** (MySQL): a rotation that another process had overtaken could lock the tenant's account | Medium | **Fixed** with V10-12. Test: `an_overtaken_rotation_doesnt_lock_the_account` |
+
+The rest were mistakes in the fixes themselves, and no release has them:
+
+- The connection pool could replace the lock's session just before the `DROP DATABASE`, so it went out without the lock. That session can't be replaced now (`a_drop_isnt_sent_on_a_session_without_the_lock`).
+- Several `tenants:migrate-fresh` at once could all fail and leave no database (`migrate_fresh_twice_at_once_leaves_a_database`).
+- A rotation that had been overtaken could leave the account with a password nobody had stored (`a_repair_doesnt_undo_the_next_ones`, `an_overtaken_mysql_rotation_leaves_the_stored_password`, `an_overtaken_postgres_rotation_leaves_the_stored_password`).
+- A MySQL restore that lost only its central row waited for itself (`a_restore_that_loses_only_the_row_goes_on`).
+- A claim that lost its locks could leave a database under the tenant's name (`a_claim_that_lost_its_locks_leaves_nothing`).
+- On SQLite, one tenant's migration could hold up every other tenant's drop (`a_tenants_migration_doesnt_hold_up_other_tenants_drops`).
+
+### A last look {#tenth-review-last-look}
+
+Its next look at those fixes found these. Most were in earlier releases too, and a lost connection sets them all off:
+
+| Finding | Severity | Status in 0.5.0-beta.1 |
+|---|---|---|
+| **V10-19**: a restore that lost its lock with the reply to its drop went on after another process had removed the tenant, and brought all its data back | High | **Fixed**: it looks at the tenant's row again. Tests: `a_restore_doesnt_bring_back_a_removed_tenant`, `a_restore_doesnt_replace_a_tenant_made_again` |
+| **V10-20**: a `tenants:create-database` that had lost its lock could make its empty database in a restore's place, and the backup was then refused | High | **Fixed**: a new database is made on the session that holds the lock. Test: `a_create_that_lost_its_lock_doesnt_take_a_restores_place` |
+| **V10-21** (with an account per tenant): a drop that lost its locks went on to delete the account of a tenant made again since. Its files too, which the author found while fixing it | High | **Fixed**: neither goes while the tenant has a database again. Tests: `a_drop_that_lost_its_locks_leaves_the_next_mysql_user` and `…_postgres_roles` |
+| V10-22 (MySQL with a user per tenant): a rotation that couldn't reach the server to try its new password locked the tenant's account | Medium | **Fixed**: only the server's own refusal locks it. Test: `a_rotation_that_cant_connect_doesnt_lock_the_tenant` |
+| V10-23 (MySQL): a restore that stopped before its new database had a marker couldn't be run again, and a marker sent twice could make the next restore fail | Medium | **Fixed**. The first fix left out tenants whose row stores no identity, which the reviewer found. Tests: `a_restore_that_stops_before_its_marker_can_be_run_again`, `a_repeated_marker_doesnt_break_the_next_restore` |
+| V10-24 (PostgreSQL with a role per tenant): two `--rotate --repair` at once could leave the role with a password nobody had stored | Medium | **Fixed**. Test: `an_overtaken_postgres_repair_leaves_the_stored_password` |
+| V10-25 (MySQL with a user per tenant), found by the author: after a rotation that lost its lock, `--discard-old` could discard the stored password | Low | **Fixed**: the account gets it back. Test: `a_rotation_that_cant_connect_doesnt_lock_the_tenant` |
+| **V10-26**: a `tenants:create-database` that lost its connections and failed could drop the database, and the MySQL user, of a tenant that a second run had finished meanwhile | High | **Fixed**: it drops only a database no other run has continued, and the account only with it. Tests: `a_failed_run_leaves_what_the_next_one_finished`, `…_with_mysql_users`, `…_with_postgres_roles` and `a_late_ready_isnt_dropped` |
+| **V10-27** (MySQL): a restore cut while the backup's marker replaced its own left a database that no command would touch, the restore included | High | **Fixed**: the marker is loaded beside it and swapped in whole. Test: `a_restore_cut_at_its_marker_can_be_run_again` |
+| V10-28 (PostgreSQL, and SQLite after a killed restore): the copy a cut restore had loaded stayed after its tenant was removed | Medium | **Fixed**: removing the tenant drops it. Tests: `a_removed_tenants_copy_goes_too`, `a_removed_tenants_copied_file_goes_too` |
+| **V10-29**: a `tenants:drop-database` that lost its connections after its check marked the database of a tenant made again since `dropping`. Every command refused it but another removal, which its error asked for | High | **Fixed**: only the database that was checked is marked. Tests: `a_late_removal_leaves_the_next_tenant` and `…_with_mysql_users` |
+| V10-30 (MySQL with a user per tenant): `--discard-old` that couldn't connect right after it discarded the stored password left the tenant locked out until it was run again | Low | **Fixed**: it tries for a while. Test: `a_discard_that_cant_connect_doesnt_lock_the_tenant` |
+| V10-31 (with an account per tenant): a removal that loses both its locks between its last check and its `DROP USER` or `DROP ROLE` can drop the account of a tenant made again since. Its data stays | Low | **Documented** in [Known limits](/project/known-limits), narrowed to that one statement, and on PostgreSQL to roles that haven't been granted anything yet (`a_late_drop_of_postgres_roles_leaves_the_next_tenants`). `tenants:db-users` makes the account again |
+| V10-32: a removal that lost its connections as it cleared the tenant's stored identity cleared it again after another process had restored the tenant, which was then refused until `tenants:record-identity`. Only when its database was missing | Low | **Fixed**: it looks at its lock again, and gives the identity back. Test: `a_late_clear_leaves_the_restored_tenant` |
+| V10-33 (MySQL with a user per tenant): a rotation that lost its connections locked the account after another process had put it right with `--discard-old` | Medium | **Fixed**: once its lock was lost it gives the account the stored password. Test: `a_rotation_overtaken_by_a_discard_doesnt_lock_the_account` |
+
+The rest were mistakes in the fixes, and no release has them:
+
+- The first fix of V10-29 could still mark a tenant that had been restored since as being dropped (`a_failed_removal_leaves_the_restored_tenant` and `…_untracked_tenant`).
+- A MySQL restore that another had overtaken as it put its marker in place said to run it again, which would have thrown away what the tenant had written since (`a_restore_overtaken_at_its_marker_says_so`).
+- A MySQL backup with a routine whose text looks like the marker's own statements couldn't be restored (`a_backup_with_the_markers_line_in_a_routine_restores`).
+- A removal failed when a restore's own drop of its copy ran first (`a_removal_goes_on_when_a_restores_copy_went_first`).
+- An application that spawned `provision_from_pending` could stop compiling (`tests/spawned_claim.rs`).
+- An `init-command` in the user's `~/.my.cnf` could switch off the check a restore's `mysql` client begins with.
+
+### Where it ended {#tenth-review-verdict}
+
+The reviewer ran its connection-loss sweeps against the fixes above, with tracked and untracked tenants and with MySQL users. All six fixes of the second pass hold: V10-3, V10-5, V10-6, V10-7 and V10-8, and V10-9 as documented. It found no way left to lose data, to reach another tenant's, or to leave a lock held. The last six sweeps, of restores, removals and rotations, lost the connection at every statement; the earlier ones skipped some.
+
+Those last sweeps found two smaller problems, which 0.5.0-beta.1 has and [Known limits](/project/known-limits) describes: a removed tenant's data left in a restore's copy on PostgreSQL, and a rotation beside `--discard-old` on MySQL.
+
+It could only read two parts: PostgreSQL's role statements, which need a role with `CREATEROLE` and are tested in CI, and tenants on registered servers.
 
 ## Running the review tests
 
