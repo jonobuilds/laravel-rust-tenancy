@@ -70,7 +70,7 @@ What each of the package's operations does when a write commits and its reply is
 | `CREATE DATABASE` for a tenant without one | Refused as `DatabaseExists`, since nothing says who made it. The new database is left, empty and without a marker, for `resume_provisioning` to carry on with, which `tenants:create-database` and the `ProvisionTenant` job call |
 | `DROP DATABASE` | Sent under [the drop lock](/database/creating-and-removing-tenants#the-drop-lock), and never sent again, since another process may have made the tenant's database anew. If the database is gone, it finishes. If one is there, it fails: run it again. `tenants:migrate-fresh` and `tenants:restore` can be run again too |
 | Removing a tenant | Finishes, except as above, and when the lost reply is of clearing the stored identity: that's an `IdentityConflict`, with nothing dropped. Run it again |
-| The migration lock | Waited for again, for what's left of `migration_lock_timeout`, never for longer |
+| The migration lock | Waited for again, for what's left of `migration_lock_timeout`, never for longer. Losing the reply to its release doesn't fail the run: closing the connection releases it |
 | Role statements on PostgreSQL | Run in a transaction, so they aren't repeated. A role made by a commit whose reply was lost is found and kept |
 | Rotating a tenant's PostgreSQL role | Finishes if the new password was stored. If it wasn't, the previous role stays the tenant's, and the command fails |
 | Discarding a pending database | If it isn't dropped, its row stays, and [`tenants:pending-clear --stale=MINUTES`](/database/pending-databases#checking-and-clearing) drops both |

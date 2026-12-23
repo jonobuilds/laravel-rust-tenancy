@@ -655,10 +655,10 @@ pub(crate) mod lock {
                 }
                 #[cfg(feature = "postgres")]
                 Self::PostgresTable(connection, transaction) => {
-                    let ended = transaction.rollback().await;
-                    // Closing ends the transaction, and the lock, even if the rollback failed.
+                    // Closing ends the transaction, and the lock, even if the rollback failed. So
+                    // a rollback whose reply was lost doesn't fail a run that has finished.
+                    let _ = transaction.rollback().await;
                     connection.close().await;
-                    ended?;
                 }
                 #[cfg(feature = "mysql")]
                 Self::MySql(connection) => {

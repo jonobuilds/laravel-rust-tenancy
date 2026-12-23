@@ -40,6 +40,7 @@ Pins `laravel-rust` and `laravel-rust-workflow` `=0.5.0` (minimum Rust still 1.9
   - `tenancy-database` no longer reports a lock you took as held by someone else, which with `#[job(unique)]` skipped a tenant's job until the lock expired, or for good. `add` and `increment` never write twice, and fail when they can't tell whether they did. A second acquire by the same owner still fails.
   - Storing a tenant's identity no longer fails with a false `IdentityConflict`, and claiming a pending database no longer abandons it.
   - The migration lock keeps `migration_lock_timeout`. On PostgreSQL, a wait that lost its session could have gone on for ever.
+  - With a PostgreSQL role per tenant, a `tenants:create-database` or `tenants:migrate` that had finished no longer fails because the reply to releasing that lock was lost.
   - `DROP DATABASE` is never sent again, since another process may have made the tenant's database anew. If one is there after a lost connection, removing the tenant fails: run it again. `tenants:migrate-fresh` and `tenants:restore` can be run again too, and a pending database that couldn't be dropped keeps its row, so `tenants:pending-clear --stale=MINUTES` finds it.
   - Rotating a MySQL password tries twice to restore the old one before it locks the account, and a MySQL trigger is never made again without its table locked.
   - Creating and dropping databases, roles and accounts finish, or fail in a way that running them again puts right. A MySQL password is never set twice, and a PostgreSQL role's only after another look at whose it is.

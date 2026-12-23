@@ -1514,7 +1514,7 @@ async fn db_users(
             let database = tenant_database(&key);
             let command = format!("tenants:db-users {flags} --tenant={key}");
             for n in 0.. {
-                let (role, password, login) = prepare(app, &key).await;
+                let (mut role, mut password, login) = prepare(app, &key).await;
                 proxy.take_lost();
                 proxy.lose_nth(Lose::Reply, n);
                 let ran = app.command(&command).await;
@@ -1533,6 +1533,15 @@ async fn db_users(
                 if let Err(error) = &result {
                     // A repair that got as far as storing the new password has nothing to repair.
                     let (user, now) = credentials(&key).await;
+                    if login == Login::Keeps {
+                        assert!(
+                            logs_in(&url, &role, &password, &database).await,
+                            "after `{after}`, the failed run ended `{role}`'s login: {error}"
+                        );
+                        // If it had stored its password, the next run is a second rotation, which
+                        // keeps the login the first one stored.
+                        (role, password) = (user.clone(), now.clone());
+                    }
                     if !flags.contains("--repair") || !logs_in(&url, &user, &now, &database).await {
                         let again = app.command(&command).await;
                         assert_eq!(
