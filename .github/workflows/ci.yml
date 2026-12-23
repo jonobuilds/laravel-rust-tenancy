@@ -156,6 +156,7 @@ jobs:
             database_url: postgres://tenancy_admin:tenancy@127.0.0.1:5432/postgres
             roles_url: postgres://tenancy_admin:tenancy@127.0.0.1:5432/postgres
             superuser_url: postgres://tenancy:tenancy@127.0.0.1:5432/postgres
+            other_role_url: postgres://tenancy_other:tenancy@127.0.0.1:5432/postgres
             server_url: postgres://tenancy_admin@127.0.0.1:5433/postgres
             server_password: second-admin-4d9b20e6f1
             server_superuser_url: postgres://tenancy@127.0.0.1:5433/postgres
@@ -166,6 +167,7 @@ jobs:
             database_url: postgres://tenancy_admin:tenancy@127.0.0.1:5432/postgres
             roles_url: postgres://tenancy_admin:tenancy@127.0.0.1:5432/postgres
             superuser_url: postgres://tenancy:tenancy@127.0.0.1:5432/postgres
+            other_role_url: postgres://tenancy_other:tenancy@127.0.0.1:5432/postgres
             server_url: postgres://tenancy_admin@127.0.0.1:5433/postgres
             server_password: second-admin-4d9b20e6f1
             server_superuser_url: postgres://tenancy@127.0.0.1:5433/postgres
@@ -260,6 +262,8 @@ jobs:
       TENANCY_TEST_ROLES_URL: ${{ matrix.roles_url }}
       # The image's bootstrap superuser, for the test that hands the admin a routine.
       TENANCY_TEST_POSTGRES_SUPERUSER_URL: ${{ matrix.superuser_url }}
+      # An ordinary role whose sessions the admin may not end, for the drop that waits for one.
+      TENANCY_TEST_POSTGRES_OTHER_ROLE_URL: ${{ matrix.other_role_url }}
       TENANCY_TEST_REDIS_URL: redis://127.0.0.1:6379/15
       # The second server's admin account; `tenants:server-add --password-env` reads the password.
       TENANCY_TEST_SERVER_URL: ${{ matrix.server_url }}
@@ -320,6 +324,9 @@ jobs:
             echo "$checked"
             grep -qx 'tenancy_admin|f|t|t' <<<"$checked"
           done
+          # Made by the superuser, not the admin, which would then be its administrator.
+          PGPASSWORD=tenancy psql -h 127.0.0.1 -p 5432 -U tenancy -d postgres -v ON_ERROR_STOP=1 -c \
+            "CREATE ROLE tenancy_other LOGIN PASSWORD 'tenancy' NOCREATEDB NOCREATEROLE NOSUPERUSER;"
 
       # `tenants:backup` and `tenants:restore` run `pg_dump` and `pg_restore`, which refuse a
       # server newer than themselves: the runner's own client is older than PostgreSQL 18, so
