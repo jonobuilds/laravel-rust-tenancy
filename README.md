@@ -9,7 +9,7 @@
 
 [![crates.io](https://img.shields.io/crates/v/laravel-rust-tenancy.svg)](https://crates.io/crates/laravel-rust-tenancy)
 [![docs.rs](https://img.shields.io/docsrs/laravel-rust-tenancy)](https://docs.rs/laravel-rust-tenancy)
-[![CI](https://github.com/jonobuilds/laravel-rust-tenancy/actions/workflows/ci.yml/badge.svg)](https://github.com/jonobuilds/laravel-rust-tenancy/actions/workflows/ci.yml)
+[![CI](https://github.com/jonobuilds/laravel-rust-tenancy/actions/workflows/ci.yml/badge.svg?event=pull_request)](https://github.com/jonobuilds/laravel-rust-tenancy/actions/workflows/ci.yml)
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](LICENSE)
 
 Multi-tenancy for [Laravel Rust](https://laravel.com/rust/docs). Each tenant gets its own database, on PostgreSQL, MySQL or SQLite, and everything a request, job or command does for a tenant runs against that database.
