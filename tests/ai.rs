@@ -977,8 +977,8 @@ async fn pruning_goes_through_every_page_and_matches_the_tenant_exactly() {
     .await;
 }
 
-/// The framework's own table macro on MySQL. When this fails, the framework has shortened the
-/// names: drop the written-out migration here and in the documentation.
+/// The framework's own table macro on MySQL. Fixed upstream after 0.5.0 (laravel/rust-framework
+/// #1406): when this fails, drop it, and the written-out migration here and in the documentation.
 #[tokio::test]
 async fn known_limit_the_sdks_tables_macro_fails_on_mysql() {
     if driver() != TestDriver::MySql {

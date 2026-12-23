@@ -97,7 +97,7 @@ Don't create them centrally in this mode: a tenant's prompt looks in the tenant'
 
 ### On MySQL {#mysql}
 
-`laravel::ai::tables!()` fails on MySQL: two of its index names are longer than the 64 characters MySQL allows. Write the migration out, with shorter names. This one is for tenant and central migrations alike:
+`laravel::ai::tables!()` fails on MySQL with Laravel Rust 0.5.0: two of its index names are longer than the 64 characters MySQL allows. It's [fixed](https://github.com/laravel/rust-framework/pull/1406) for the next release. Until then, write the migration out, with shorter names. This one is for tenant and central migrations alike:
 
 ```rust no_run
 use laravel::db::Transaction;

@@ -417,30 +417,6 @@ All of these are backwards compatible: with no middleware registered, the settin
 
 Happy to send a PR for any part.
 
-# Draft upstream issue 11: not posted
-
-Target: https://github.com/laravel/rust-framework
-
----
-
-**Title:** `ai::tables!()` fails on MySQL: two index names are longer than 64 characters
-
-**Version:** `laravel-rust` 0.5.0 (`laravel-rust-ai` 0.5.0)
-
-### What happens
-
-A migration with `laravel::ai::tables!();` fails on MySQL:
-
-```text
-Identifier name 'agent_conversations_participant_type_participant_id_updated_at_index' is too long
-```
-
-That name has 68 characters, and `agent_conversation_messages_conversation_id_status_created_at_index` has 67. MySQL allows 64. MySQL can't roll back a `CREATE TABLE`, so the table is left behind and running the migration again fails on that instead.
-
-### Proposal
-
-Give the two indexes names of their own with `.name(..)`, as `agent_conversations_participant_index` and `agent_conversation_messages_status_index`. Existing PostgreSQL and SQLite databases aren't affected, since the migration has already run there. Failing at the schema builder, before any statement is sent, would help everyone whose own generated names are too long.
-
 # Draft upstream issue 12: not posted
 
 Target: https://github.com/laravel/rust-framework
