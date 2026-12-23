@@ -30,6 +30,8 @@ pub enum Lose {
     LateCommit,
     /// The statement itself: the connection drops before the server sees it.
     Request,
+    /// Nothing of the statement: its whole reply arrives, and the connection drops right after.
+    After,
 }
 
 #[derive(Debug)]
@@ -50,7 +52,64 @@ struct Shared {
     seen: Vec<String>,
     /// The connections that are open, by number.
     open: HashMap<usize, [TcpStream; 2]>,
+    /// What each connection has sent.
+    ran: Vec<(usize, String)>,
     opened: usize,
+    /// What to hold, and all that ever was.
+    holds: Vec<Held>,
+    held: Vec<Held>,
+}
+
+/// A statement kept at the proxy, on its way to the server, until it's [sent](Self::release).
+#[derive(Debug, Clone)]
+pub struct Held {
+    needle: String,
+    reached: Arc<AtomicBool>,
+    abandoned: Arc<AtomicBool>,
+    released: Arc<AtomicBool>,
+}
+
+impl Held {
+    /// Wait until a statement is held; `false` when none is within ten seconds.
+    pub async fn reached(&self) -> bool {
+        for _ in 0..5000 {
+            if self.reached.load(Ordering::SeqCst) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        false
+    }
+
+    /// Close the client's connection, as when the network breaks. The server's stays open, with
+    /// the statement still on its way.
+    pub fn abandon(&self) {
+        self.abandoned.store(true, Ordering::SeqCst);
+    }
+
+    /// Send it.
+    pub fn release(&self) {
+        self.released.store(true, Ordering::SeqCst);
+    }
+
+    /// Keep the statement until it's released: whether its client is still there.
+    fn wait(&self, client: &TcpStream) -> bool {
+        self.reached.store(true, Ordering::SeqCst);
+        let mut gone = false;
+        loop {
+            let released = self.released.load(Ordering::SeqCst);
+            if !gone && self.abandoned.load(Ordering::SeqCst) {
+                // The client sees its connection close. What it has sent can still be read: on
+                // PostgreSQL a statement is several messages, and this is only one of them.
+                let _ = client.shutdown(Shutdown::Write);
+                gone = true;
+            }
+            if released {
+                return !gone;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
 }
 
 /// See the module's documentation.
@@ -141,6 +200,11 @@ impl LossyProxy {
         self.rule(what, needle, skip, 1);
     }
 
+    /// [`lose_times`](Self::lose_times), after passing `skip` such statements on.
+    pub fn lose_times_after(&self, what: Lose, needle: &str, skip: usize, times: usize) {
+        self.rule(what, needle, skip, times);
+    }
+
     fn rule(&self, what: Lose, needle: &str, skip: usize, left: usize) {
         lock(&self.shared).rules.push(Rule {
             needle: needle.to_owned(),
@@ -148,6 +212,41 @@ impl LossyProxy {
             skip,
             left,
         });
+    }
+
+    /// Keep the next statement with `needle` (lowercase, without quotes) from the server until
+    /// it's released: a slow network, or a process that was stopped for a while.
+    pub fn hold(&self, needle: &str) -> Held {
+        let held = Held {
+            needle: needle.to_owned(),
+            reached: Arc::default(),
+            abandoned: Arc::default(),
+            released: Arc::default(),
+        };
+        let mut shared = lock(&self.shared);
+        shared.holds.push(held.clone());
+        shared.held.push(held.clone());
+        held
+    }
+
+    /// Let everything go that is or would be held: after a test, however it ended. A statement
+    /// held for ever keeps its session's locks, and what cleans up after the test waits for them.
+    pub fn let_go(&self) {
+        let mut shared = lock(&self.shared);
+        shared.holds.clear();
+        for held in shared.held.drain(..) {
+            held.release();
+        }
+    }
+
+    /// Lose nothing more of what was asked for and hasn't been lost yet.
+    pub fn lose_no_more(&self) {
+        lock(&self.shared).rules.clear();
+    }
+
+    /// Pass on what [`hold`](Self::hold) asked for and hasn't been sent yet.
+    pub fn hold_no_more(&self) {
+        lock(&self.shared).holds.clear();
     }
 
     /// Assert that exactly `expected` replies or requests have been lost, and none is still
@@ -178,6 +277,41 @@ impl LossyProxy {
         for (_, [client, server]) in lock(&self.shared).open.drain() {
             close(&client, &server);
         }
+    }
+
+    /// Drop the open connections that have sent a statement with `needle`; how many there were.
+    pub fn cut_where(&self, needle: &str) -> usize {
+        let mut shared = lock(&self.shared);
+        let mut numbers: Vec<usize> = shared
+            .ran
+            .iter()
+            .filter(|(_, sql)| sql.contains(needle))
+            .map(|(number, _)| *number)
+            .collect();
+        numbers.sort_unstable();
+        numbers.dedup();
+        let mut cut = 0;
+        for number in numbers {
+            if let Some([client, server]) = shared.open.remove(&number) {
+                close(&client, &server);
+                cut += 1;
+            }
+        }
+        cut
+    }
+
+    /// Drop the open connection with this number.
+    pub fn cut_number(&self, number: usize) -> usize {
+        let Some([client, server]) = lock(&self.shared).open.remove(&number) else {
+            return 0;
+        };
+        close(&client, &server);
+        1
+    }
+
+    /// Everything sent, in order, with its connection's number.
+    pub fn log(&self) -> Vec<(usize, String)> {
+        lock(&self.shared).ran.clone()
     }
 
     /// How many statements with `needle` were sent since [`take_lost`](Self::take_lost).
@@ -288,6 +422,11 @@ impl Gate {
         panic!("nothing was lost");
     }
 
+    /// Hold new connections from now on.
+    pub fn close(&self) {
+        self.shut.store(true, Ordering::SeqCst);
+    }
+
     /// Let the waiting connections through.
     pub fn open(&self) {
         self.shut.store(false, Ordering::SeqCst);
@@ -297,6 +436,10 @@ impl Gate {
 /// One connection's state, shared by its two directions.
 #[derive(Default)]
 struct Session {
+    number: usize,
+    /// The connection drops once the running statement's reply has been passed on, and how many
+    /// packets of it have been.
+    after: Option<(String, usize)>,
     /// The statement whose reply is being lost.
     losing: Option<String>,
     /// The next `COMMIT`'s reply is to be lost.
@@ -313,6 +456,8 @@ enum Verdict {
     Pass,
     /// Close the client's connection now, and pass it on later.
     Late,
+    /// Pass it on once it's released.
+    Hold(Held),
     Drop,
 }
 
@@ -322,6 +467,7 @@ impl Session {
         let sql = plain(sql);
         let mut shared = lock(shared);
         shared.seen.push(sql.clone());
+        shared.ran.push((self.number, sql.clone()));
         if sql == "commit" && self.losing_commit {
             self.losing_commit = false;
             self.losing = Some(sql);
@@ -331,6 +477,13 @@ impl Session {
             self.late_commit = false;
             shared.lost.push(sql);
             return Verdict::Late;
+        }
+        let kept = shared
+            .holds
+            .iter()
+            .position(|held| sql.contains(&held.needle));
+        if let Some(position) = kept {
+            return Verdict::Hold(shared.holds.remove(position));
         }
         match shared.nth {
             Some((lose, 0)) => {
@@ -359,6 +512,7 @@ impl Session {
     fn lose(&mut self, what: Lose, sql: String, shared: &mut Shared) -> Verdict {
         match what {
             Lose::Reply => self.losing = Some(sql),
+            Lose::After => self.after = Some((sql, 0)),
             Lose::CommitReply => self.losing_commit = true,
             Lose::LateCommit => self.late_commit = true,
             Lose::Request => {
@@ -387,6 +541,10 @@ fn serve(client: &TcpStream, server: &TcpStream, shared: &Arc<Mutex<Shared>>) {
         shared.open.insert(number, streams);
         number
     };
+    session
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .number = number;
     for up in [true, false] {
         let (mut from, mut to) = if up {
             (client.try_clone().unwrap(), server.try_clone().unwrap())
@@ -398,12 +556,21 @@ fn serve(client: &TcpStream, server: &TcpStream, shared: &Arc<Mutex<Shared>>) {
         std::thread::spawn(move || {
             let postgres = driver() == TestDriver::Postgres;
             let mut first = up && postgres;
+            let mut abandoned = false;
             while let Some(frame) = read_frame(&mut from, postgres, std::mem::take(&mut first)) {
                 let mut session = session.lock().unwrap_or_else(PoisonError::into_inner);
                 let pass = if up {
                     match from_client(&frame, postgres, &mut session, &shared) {
                         Verdict::Pass => true,
                         Verdict::Drop => false,
+                        Verdict::Hold(held) => {
+                            drop(session);
+                            abandoned |= !held.wait(&from);
+                            if to.write_all(&frame.bytes).is_ok() {
+                                continue;
+                            }
+                            break;
+                        }
                         Verdict::Late => {
                             drop(session);
                             let _ = from.shutdown(Shutdown::Both);
@@ -415,6 +582,20 @@ fn serve(client: &TcpStream, server: &TcpStream, shared: &Arc<Mutex<Shared>>) {
                         }
                     }
                 } else {
+                    if let Some((sql, packets)) = session.after.as_mut() {
+                        *packets += 1;
+                        // MySQL: count, definition, maybe an end, a row, an end.
+                        let end = if postgres {
+                            frame.ends(true)
+                        } else {
+                            *packets > 3 && frame.payload().first() == Some(&0xfe)
+                        };
+                        if end {
+                            lock(&shared).lost.push(sql.clone());
+                            let _ = to.write_all(&frame.bytes);
+                            break;
+                        }
+                    }
                     from_server(&frame, postgres, &mut session, &shared)
                 };
                 drop(session);
@@ -424,6 +605,10 @@ fn serve(client: &TcpStream, server: &TcpStream, shared: &Arc<Mutex<Shared>>) {
                     false if !up && !frame.ends(postgres) => {}
                     _ => break,
                 }
+            }
+            if abandoned {
+                // Time to run it, before its connection closes.
+                std::thread::sleep(Duration::from_millis(100));
             }
             close(&from, &to);
             lock(&shared).open.remove(&number);

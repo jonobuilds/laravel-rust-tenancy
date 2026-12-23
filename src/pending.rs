@@ -80,6 +80,7 @@ use laravel::db::{Connection, Driver};
 
 use crate::config::with_config;
 use crate::database::{AnyDatabaseManager, TenantDatabaseManager as _};
+use crate::drop_lock::{DropLock, Shown};
 use crate::migrations::TenantMigrations;
 use crate::provisioning::{Existing, IfReady, ProvisionReport, Readiness, Steps};
 use crate::{Mode, StoredIdentity, TenancyConfig, TenancyError, TenantEntry, TenantKey, Tenants};
@@ -739,21 +740,33 @@ pub(crate) async fn provision(
     // A deprovision of the key holds this lock from before it reads the row until the database
     // is dropped (`ClaimGuard`): the claim and it never interleave.
     let guard = lock(&config, crate::tenant_lock::claim(&key), "claims").await?;
-    let held = if roles {
-        match Box::pin(crate::postgres_roles::claim_lock(&key)).await {
-            Ok(held) => Some(held),
-            Err(error) => {
-                guard.release().await;
-                return Err(error);
+    let claimed = async {
+        // A claim that fails after its rename drops the database under the tenant's name.
+        let mut drops = Box::pin(DropLock::take(&config, &manager, &target)).await?;
+        let claimed = async {
+            let held = if roles {
+                Some(Box::pin(crate::postgres_roles::claim_lock(&key)).await?)
+            } else {
+                None
+            };
+            let claimed = Box::pin(claim(
+                (&manager, &mut drops),
+                tenant,
+                tenants,
+                &target,
+                roles,
+            ))
+            .await;
+            if let Some(held) = held {
+                held.release().await;
             }
+            claimed
         }
-    } else {
-        None
-    };
-    let claimed = Box::pin(claim(&manager, tenant, tenants, &target, roles)).await;
-    if let Some(held) = held {
-        held.release().await;
+        .await;
+        drops.release().await;
+        claimed
     }
+    .await;
     guard.release().await;
     match claimed? {
         Some(identity) => {
@@ -787,7 +800,7 @@ pub(crate) async fn provision(
 /// claim lock (the application's own code, say) must never leave a tenant whose database
 /// carries an identity nothing stores. The database is the claim's own, and is dropped.
 async fn still_held(
-    manager: &AnyDatabaseManager,
+    (manager, drops): (&AnyDatabaseManager, &mut DropLock),
     tenants: &Tenants,
     key: &TenantKey,
     target: &str,
@@ -798,7 +811,7 @@ async fn still_held(
     let Err(error) = held else {
         return Ok(());
     };
-    let dropped = manager.drop(target).await;
+    let dropped = Box::pin(undo_rename(manager, drops, target, identity)).await;
     let _ = delete_row(row).await;
     Err(match dropped {
         Ok(()) => error,
@@ -808,6 +821,32 @@ async fn still_held(
             crate::provisioning::drop_statement(target)
         )),
     })
+}
+
+/// Drop `target`, the database a claim renamed and gave `identity`. The connection that lost the
+/// rename's reply may have been the lock's too, so it's taken again if it has to be: left there,
+/// the database would keep the tenant from being created. Whatever another process has put there
+/// meanwhile has another marker, and stays.
+async fn undo_rename(
+    manager: &AnyDatabaseManager,
+    drops: &mut DropLock,
+    target: &str,
+    identity: &str,
+) -> laravel::Result<()> {
+    let config = with_config(Clone::clone)?;
+    drops.keep(&config, manager).await?;
+    if !manager.exists(target).await? {
+        return Ok(());
+    }
+    drops.drop_database(manager, &claimed_as(identity)).await
+}
+
+/// The marker a claim gave the database it renamed.
+fn claimed_as(identity: &str) -> Shown {
+    Shown {
+        identity: Some(identity.to_owned()),
+        dropping: false,
+    }
 }
 
 /// Ordinary provisioning, reported as not from the pool.
@@ -824,7 +863,7 @@ async fn fall_back(tenant: &TenantEntry, tenants: &Tenants) -> laravel::Result<P
     reason = "a claim's steps, each undoing the ones before it on failure, read best in order"
 )]
 async fn claim(
-    manager: &AnyDatabaseManager,
+    (manager, drops): (&AnyDatabaseManager, &mut DropLock),
     tenant: &TenantEntry,
     tenants: &Tenants,
     target: &str,
@@ -931,7 +970,12 @@ async fn claim(
         }
         if tracked {
             Box::pin(still_held(
-                manager, tenants, key, target, &row.name, &identity,
+                (manager, drops),
+                tenants,
+                key,
+                target,
+                &row.name,
+                &identity,
             ))
             .await?;
         }
@@ -941,7 +985,7 @@ async fn claim(
         {
             // The database is the tenant's by name and marker, but no role of its may connect:
             // it goes, with the identity stored for it, so the next run starts afresh.
-            let dropped = manager.drop(target).await;
+            let dropped = Box::pin(undo_rename(manager, drops, target, &identity)).await;
             let restored = if tracked {
                 tenants
                     .restore_identity(key, &identity, expected.clone())
@@ -1131,12 +1175,16 @@ async fn clear_row(
             if found.readiness == Readiness::Pending
                 && found.identity.as_deref() == Some(row.identity.as_str())
             {
-                manager.drop(&target).await?;
+                let mut drops = Box::pin(DropLock::take(config, manager, &target)).await?;
+                let dropped =
+                    Box::pin(drops.drop_database(manager, &claimed_as(&row.identity))).await;
+                drops.release().await;
+                dropped?;
                 delete_row(&row.name).await?;
                 return Ok(Some(format!(
                     "{}: a claim by `{key}` stopped in the middle of its rename, before it \
-                     marked the database as the tenant's: dropped. The tenant may have an \
-                     identity stored with no database: provision it again",
+                     marked the database as the tenant's: dropped. If the tenant has no \
+                     database, it may have an identity stored with none: provision it again",
                     row.name
                 )));
             }
@@ -1154,8 +1202,9 @@ async fn clear_row(
             manager.drop(&row.name).await?;
             delete_row(&row.name).await?;
             return Ok(Some(format!(
-                "{}: a claim by `{key}` that never finished, before its rename: dropped. The \
-                 tenant may have an identity stored with no database: provision it again",
+                "{}: a claim by `{key}` that never finished, before its rename: dropped. If \
+                 the tenant has no database, it may have an identity stored with none: provision \
+                 it again",
                 row.name
             )));
         }

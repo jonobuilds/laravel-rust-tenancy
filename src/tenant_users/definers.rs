@@ -148,9 +148,18 @@ pub(crate) async fn recreate(key: &TenantKey, database: &str) -> laravel::Result
     for (object, (table, create)) in objects.iter().zip(&statements) {
         let ran = again(&tenant, object, table.as_deref(), create).await;
         if let Err(error) = ran {
+            // A view is replaced in one statement; the others are dropped first.
+            let missing = if object.kind == "view" {
+                String::new()
+            } else {
+                format!(
+                    ". It was dropped first, so it may be MISSING now: look for it in `{database}`, \
+                     and if it's gone run this there as the tenant's account: {create}"
+                )
+            };
             result = Err(super::refusal(&format!(
                 "tenant `{key}`'s {object} couldn't be made again with its own account as \
-                 definer ({error}); {} were",
+                 definer ({error}); {} were{missing}",
                 done.len()
             )));
             break;

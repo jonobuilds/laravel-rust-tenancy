@@ -13,7 +13,9 @@
 //!   being idle or old, so session state (`SET`, a session lock) stays. If the connection is
 //!   lost the pool opens another: what depends on the session checks it (see the migration lock),
 //!   and what must be one transaction runs in a [`Transaction`](laravel::db::Transaction), which
-//!   pins its connection and fails rather than move.
+//!   pins its connection and fails rather than move. A check can't help a `DROP DATABASE`, which
+//!   can't be in a transaction: the session can be lost between the two. That one runs on a
+//!   [`Sealed`] session, which nothing replaces.
 //! - **No statement cache.** `statement_cache_capacity` is 0, so nothing is prepared under a
 //!   name and kept: the framework's retry of a statement whose cached plan went stale (PostgreSQL
 //!   `0A000`, `26000`) applies only to cached statements, and on MySQL no prepared statement is
@@ -60,6 +62,91 @@ pub(crate) fn dedicated(mut config: ConnectionConfig) -> laravel::Result<Connect
     });
     let manager = DatabaseManager::new(&laravel::config::database::Database::default(), base_path);
     manager.connect(config)
+}
+
+/// A [`dedicated`] connection that can be kept to the session it has. The pool opens another one
+/// in place of a session it finds closed, before it sends the next statement, and nothing tells.
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+pub(crate) struct Sealed {
+    connection: Connection,
+    sealed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+impl Sealed {
+    /// A session to what `config` describes, not sealed yet.
+    pub(crate) fn open(mut config: ConnectionConfig) -> laravel::Result<Self> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let sealed = std::sync::Arc::new(AtomicBool::new(false));
+        // The pool asks its password provider before every login, so that's where it's stopped.
+        let configured = config.password_provider.take();
+        let password = login_password(&config).unwrap_or_default();
+        let shut = std::sync::Arc::clone(&sealed);
+        let config = config.password_provider(move |request| {
+            let shut = shut.load(Ordering::SeqCst);
+            let asked = configured.as_ref().map(|theirs| theirs.password(request));
+            let password = password.clone();
+            async move {
+                if shut {
+                    return Err(laravel::Error::msg(
+                        "the session was lost, and no other may take its place",
+                    ));
+                }
+                match asked {
+                    Some(asked) => asked.await,
+                    None => Ok(password),
+                }
+            }
+        });
+        Ok(Self {
+            connection: dedicated(config)?,
+            sealed,
+        })
+    }
+
+    /// From now on, fail rather than open another session. Whether the one there now is the one
+    /// that was meant is for the caller to look at, after this.
+    pub(crate) fn seal(&self) {
+        self.sealed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+impl std::ops::Deref for Sealed {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        &self.connection
+    }
+}
+
+/// The password `config` logs in with, when it has one: its writer host's, if that has a URL of
+/// its own, or its source's.
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+fn login_password(config: &ConnectionConfig) -> Option<String> {
+    let of_url = |url: &str| {
+        let parsed = url::Url::parse(url).ok()?;
+        let named = parsed
+            .query_pairs()
+            .filter(|(key, _)| key == "password")
+            .last()
+            .map(|(_, value)| value.into_owned());
+        named.or_else(|| parsed.password().map(crate::connections::url_decode))
+    };
+    if let Some(write) = &config.write
+        && let Some(laravel::config::database::Host::Url(url)) = write.hosts.first()
+    {
+        return of_url(url);
+    }
+    match &config.source {
+        Source::Url(url) => of_url(url),
+        #[cfg(feature = "postgres")]
+        Source::Postgres(options) => options.password.clone(),
+        #[cfg(feature = "mysql")]
+        Source::MySql(options) | Source::MariaDb(options) => options.password.clone(),
+        _ => None,
+    }
 }
 
 /// How [`sqlite_file`] opens a file.
@@ -302,6 +389,16 @@ pub(crate) fn message(error: &laravel::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(feature = "postgres", feature = "mysql"))]
+    #[test]
+    fn the_password_is_the_one_the_framework_logs_in_with() {
+        let password = |url: &str| login_password(&ConnectionConfig::new(url));
+        assert_eq!(password("postgres://a@h/db"), None);
+        assert_eq!(password("postgres://a:p%40ss@h/db").unwrap(), "p@ss");
+        assert_eq!(password("postgres://a:x@h/db?password=y").unwrap(), "y");
+        assert_eq!(password("mysql://a:p%25+s@h/db").unwrap(), "p%+s");
+    }
 
     #[test]
     fn the_statement_cache_is_switched_off_in_urls() {

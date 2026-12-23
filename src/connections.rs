@@ -638,7 +638,7 @@ fn mysql_url_database(url: &str) -> Option<String> {
 /// else (`+` and a `%` without two hex digits included) stays as written, and invalid UTF-8 is
 /// replaced.
 #[cfg(any(feature = "postgres", feature = "mysql"))]
-fn url_decode(text: &str) -> String {
+pub(crate) fn url_decode(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;

@@ -59,6 +59,7 @@ pub mod default_tenant;
 pub mod deletion;
 mod directory;
 mod driver;
+mod drop_lock;
 mod error;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
 pub mod handoff;

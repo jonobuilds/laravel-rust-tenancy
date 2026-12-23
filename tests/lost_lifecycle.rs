@@ -9,7 +9,8 @@
 //! and one that fails leaves nothing that running it again doesn't finish.
 //!
 //! On the driver `TENANCY_TEST_DRIVER` selects; skips without `TENANCY_TEST_DATABASE_URL`. SQLite
-//! has no connection to lose: there each sweep is one plain run.
+//! has no connection to lose: there each sweep is one plain run. The tests with a PostgreSQL role
+//! per tenant need `TENANCY_TEST_ROLES_URL`, a server whose test role has `CREATEROLE`.
 
 #![cfg(feature = "default-tenant")]
 // Tests stay async so `#[laravel::test]` runs them inside the application's context. Their
@@ -25,6 +26,7 @@
 mod lossy_proxy;
 mod support;
 
+use std::io::Write as _;
 use std::time::{Duration, Instant};
 
 use laravel::Application;
@@ -46,6 +48,42 @@ use support::{
 /// The prefixes of a test's tenant and pending databases: its own, since tests run side by side.
 fn prefixes(test: &str) -> [String; 2] {
     [format!("{PREFIX}t_{test}_"), format!("{PREFIX}p_{test}_")]
+}
+
+/// The server whose test role may create roles.
+const ROLES_VAR: &str = "TENANCY_TEST_ROLES_URL";
+
+/// Whether `test` gives each tenant a PostgreSQL role: those named `roles_…`.
+fn has_roles(test: &str) -> bool {
+    test.starts_with("roles_")
+}
+
+/// The server `test` runs on, or `None` when it's skipped.
+fn server_of(test: &str) -> Option<String> {
+    if !has_roles(test) {
+        return database_url(test);
+    }
+    if driver() != TestDriver::Postgres {
+        return None;
+    }
+    match std::env::var(ROLES_VAR) {
+        Ok(url) if !url.is_empty() => Some(url),
+        _ if std::env::var("CI").as_deref() == Ok("true") => {
+            panic!("{ROLES_VAR} must be set when CI=true; `{test}` needs it")
+        }
+        _ => {
+            // Written to stderr directly, so the test harness doesn't capture it.
+            let _ = writeln!(std::io::stderr(), "SKIPPED {test}: set {ROLES_VAR}");
+            None
+        }
+    }
+}
+
+/// An account per tenant, for the tests that have them.
+fn with_accounts(config: &mut TenancyConfig, test: &str) {
+    config.tenant_database_users = true;
+    config.tenant_user_prefix = user_prefix(test);
+    config.mysql_tenant_user_host = "%".into();
 }
 
 async fn create_notes(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
@@ -72,12 +110,12 @@ async fn with_app(
     configure: impl FnOnce(&mut TenancyConfig) + 'static,
     body: impl AsyncFnOnce(&Application, &LossyProxy),
 ) {
-    let Some(url) = database_url(test) else {
+    let Some(url) = server_of(test) else {
         return;
     };
     let name = format!("{PREFIX}{}", process_key(&format!("ll_{test}")));
     let proxy = LossyProxy::start(&url);
-    let server = proxy.url(&url_or_unreachable());
+    let server = proxy.url(&url);
     let app = database_builder_on(
         &server,
         &with_database_name(&server, &name),
@@ -122,16 +160,18 @@ async fn with_app(
                     .catch_unwind()
                     .await
             };
+            proxy.let_go();
             let left = databases(test).await;
-            let users = mysql_users(test).await;
+            let users = accounts(test).await;
             let (manager, admin) = support::admin_manager(&url);
             for name in left {
                 let _ = manager.drop(&name).await;
             }
             if let Some(admin) = admin {
+                let kind = if has_roles(test) { "ROLE" } else { "USER" };
                 for account in users {
                     let _ = admin
-                        .query(support::q(&format!("DROP USER {account}")))
+                        .query(support::q(&format!("DROP {kind} {account}")))
                         .unprepared()
                         .await;
                 }
@@ -156,7 +196,7 @@ async fn databases(test: &str) -> Vec<String> {
             .filter_map(|file| file.strip_suffix(".sqlite").map(str::to_owned))
             .collect()
     } else {
-        let admin = support::admin_manager(&url_or_unreachable()).1.unwrap();
+        let admin = admin_of(test);
         let list = match driver() {
             TestDriver::Postgres => "SELECT datname::text AS name FROM pg_database",
             _ => "SELECT SCHEMA_NAME AS name FROM information_schema.SCHEMATA",
@@ -174,16 +214,45 @@ async fn databases(test: &str) -> Vec<String> {
         .collect()
 }
 
-fn user_prefix(test: &str) -> String {
-    format!("{PREFIX}u{}", &test[..1])
+/// A connection of its own to `test`'s server, not through the proxy.
+fn admin_of(test: &str) -> laravel::db::Connection {
+    let url = server_of(test).expect("a test that runs has a server");
+    support::admin_manager(&url).1.unwrap()
 }
 
-/// The MySQL accounts `test` has on the server.
-async fn mysql_users(test: &str) -> Vec<String> {
+/// The start of `test`'s account names: its own. By the whole name, since a test drops every
+/// account that starts like its own when it ends, and others run beside it.
+fn user_prefix(test: &str) -> String {
+    let number = test.bytes().fold(0_u32, |number, byte| {
+        number.wrapping_mul(31).wrapping_add(u32::from(byte))
+    });
+    format!("{PREFIX}u{:05x}", number % 0x10_0000)
+}
+
+/// The accounts `test`'s tenants have on the server, as SQL names them: MySQL users, or
+/// PostgreSQL roles, login roles first.
+async fn accounts(test: &str) -> Vec<String> {
+    if has_roles(test) {
+        let admin = admin_of(test);
+        let roles = admin
+            .query(
+                "SELECT rolname::text AS name FROM pg_roles WHERE starts_with(rolname, $1::text) \
+                 ORDER BY length(rolname) DESC, rolname",
+            )
+            .bind(user_prefix(test))
+            .select()
+            .await
+            .unwrap();
+        admin.close().await;
+        return roles
+            .iter()
+            .map(|row| format!("\"{}\"", row.try_get::<String>("name").unwrap()))
+            .collect();
+    }
     if driver() != TestDriver::MySql {
         return Vec::new();
     }
-    let admin = support::admin_manager(&url_or_unreachable()).1.unwrap();
+    let admin = admin_of(test);
     let users = support::leftover_mysql_users(&admin).await;
     admin.close().await;
     users
@@ -308,10 +377,23 @@ impl Drop for Sweep {
 
 #[tokio::test]
 async fn provisioning_survives_every_lost_reply() {
+    provisioning("provision").await;
+}
+
+#[tokio::test]
+async fn provisioning_with_postgres_roles_survives_every_lost_reply() {
+    provisioning("roles_provision").await;
+}
+
+async fn provisioning(test: &'static str) {
     with_app(
-        "provision",
+        test,
         false,
-        |_| {},
+        move |config| {
+            if has_roles(test) {
+                with_accounts(config, test);
+            }
+        },
         async |_app, proxy| {
             let mut sweep = Sweep::default();
             for n in 0.. {
@@ -338,10 +420,13 @@ async fn provisioning_survives_every_lost_reply() {
                     Err(error) => {
                         // Nothing is left, so the same call works the next time.
                         assert!(
-                            !databases("provision")
-                                .await
-                                .contains(&tenant_database(&key)),
+                            !databases(test).await.contains(&tenant_database(&key)),
                             "after `{after}`, a database was left: {error}"
+                        );
+                        assert_eq!(
+                            accounts(test).await,
+                            Vec::<String>::new(),
+                            "after `{after}`, roles were left: {error}"
                         );
                         assert_eq!(
                             record(&key).await.database_identity(),
@@ -358,6 +443,11 @@ async fn provisioning_survives_every_lost_reply() {
                 Box::pin(tenants().await.deprovision(&record(&key).await))
                     .await
                     .unwrap();
+                assert_eq!(
+                    accounts(test).await,
+                    Vec::<String>::new(),
+                    "after `{after}`"
+                );
                 if lost.is_none() {
                     break;
                 }
@@ -426,10 +516,23 @@ async fn provisioning_an_untracked_tenant_survives_every_lost_reply() {
 
 #[tokio::test]
 async fn deprovisioning_survives_every_lost_reply() {
+    deprovisioning("deprovision").await;
+}
+
+#[tokio::test]
+async fn deprovisioning_with_postgres_roles_survives_every_lost_reply() {
+    deprovisioning("roles_deprovision").await;
+}
+
+async fn deprovisioning(test: &'static str) {
     with_app(
-        "deprovision",
+        test,
         false,
-        |_| {},
+        move |config| {
+            if has_roles(test) {
+                with_accounts(config, test);
+            }
+        },
         async |_app, proxy| {
             let mut sweep = Sweep::default();
             for n in 0.. {
@@ -451,10 +554,11 @@ async fn deprovisioning_survives_every_lost_reply() {
                             .unwrap_or_else(|error| panic!("again, after `{after}`: {error}"));
                     }
                 }
-                assert!(
-                    !databases("deprovision")
-                        .await
-                        .contains(&tenant_database(&key))
+                assert!(!databases(test).await.contains(&tenant_database(&key)));
+                assert_eq!(
+                    accounts(test).await,
+                    Vec::<String>::new(),
+                    "after `{after}`"
                 );
                 assert_eq!(
                     record(&key).await.database_identity(),
@@ -830,13 +934,27 @@ async fn making_a_pending_database_survives_every_lost_reply() {
 
 #[tokio::test]
 async fn claiming_a_pending_database_survives_every_lost_reply() {
+    claiming("claim").await;
+}
+
+#[tokio::test]
+async fn claiming_with_postgres_roles_survives_every_lost_reply() {
+    claiming("roles_claim").await;
+}
+
+async fn claiming(test: &'static str) {
     if driver() == TestDriver::MySql {
         return; // MySQL has no pending databases.
     }
     with_app(
-        "claim",
+        test,
         false,
-        |config| config.pending_pool_size = 1,
+        move |config| {
+            config.pending_pool_size = 1;
+            if has_roles(test) {
+                with_accounts(config, test);
+            }
+        },
         async |app, proxy| {
             let mut sweep = Sweep::default();
             for n in 0.. {
@@ -868,7 +986,7 @@ async fn claiming_a_pending_database_survives_every_lost_reply() {
                 let serves = Box::pin(tenancy::run(&row, async {})).await;
                 if serves.is_err() {
                     let name = tenant_database(&key);
-                    let made = databases("claim").await;
+                    let made = databases(test).await;
                     let again = if made.contains(&name) {
                         Box::pin(tenants().await.resume_provisioning(&row, IfReady::Refuse)).await
                     } else {
@@ -881,6 +999,11 @@ async fn claiming_a_pending_database_survives_every_lost_reply() {
                 Box::pin(tenants().await.deprovision(&record(&key).await))
                     .await
                     .unwrap();
+                assert_eq!(
+                    accounts(test).await,
+                    Vec::<String>::new(),
+                    "after `{after}`"
+                );
                 app.command("tenants:pending-clear")
                     .await
                     .assert_successful();
@@ -910,11 +1033,7 @@ async fn rotating_a_mysql_password_survives_every_lost_reply() {
     with_app(
         "rotate",
         false,
-        |config| {
-            config.tenant_database_users = true;
-            config.tenant_user_prefix = user_prefix("rotate");
-            config.mysql_tenant_user_host = "%".into();
-        },
+        |config| with_accounts(config, "rotate"),
         async |app, proxy| {
             let mut sweep = Sweep::default();
             let key = unique_key("r");
@@ -971,11 +1090,7 @@ async fn a_rotation_that_loses_two_connections_leaves_the_tenant_served() {
     with_app(
         "zrotate",
         false,
-        |config| {
-            config.tenant_database_users = true;
-            config.tenant_user_prefix = user_prefix("zrotate");
-            config.mysql_tenant_user_host = "%".into();
-        },
+        |config| with_accounts(config, "zrotate"),
         async |app, proxy| {
             let key = unique_key("r");
             let tenant = TenantRecord::register(&key, "Acme").await.unwrap();
@@ -1017,18 +1132,10 @@ async fn a_trigger_made_again_keeps_its_table_locked() {
     with_app(
         "trigger",
         false,
-        |config| {
-            config.tenant_database_users = true;
-            config.tenant_user_prefix = user_prefix("trigger");
-            config.mysql_tenant_user_host = "%".into();
-        },
+        |config| with_accounts(config, "trigger"),
         async |app, proxy| {
-            let key = unique_key("t");
-            let tenant = TenantRecord::register(&key, "Acme").await.unwrap();
-            Box::pin(tenants().await.provision(&tenant)).await.unwrap();
+            let (key, admin) = with_a_trigger().await;
             let (user, _) = credentials(&key).await;
-            let url = with_database_name(&url_or_unreachable(), &tenant_database(&key));
-            let admin = support::Raw::connect(&url).await.unwrap();
             for (lose, needle) in [
                 (Lose::Reply, "lock tables notes write"),
                 (Lose::Request, "drop trigger"),
@@ -1037,14 +1144,7 @@ async fn a_trigger_made_again_keeps_its_table_locked() {
                 (Lose::Reply, "create trigger tidy before"),
             ] {
                 let case = format!("{lose:?} of `{needle}`");
-                admin.run("DROP TRIGGER IF EXISTS tidy").await.unwrap();
-                admin
-                    .run(
-                        "CREATE TRIGGER tidy BEFORE INSERT ON notes FOR EACH ROW \
-                         SET NEW.body = TRIM(NEW.body)",
-                    )
-                    .await
-                    .unwrap();
+                make_trigger(&admin).await;
                 proxy.take_lost();
                 proxy.lose(lose, needle);
                 let ran = app
@@ -1053,13 +1153,7 @@ async fn a_trigger_made_again_keeps_its_table_locked() {
                 let said = format!("{}{}", ran.output(), ran.error_output());
                 assert_eq!(ran.exit_code(), 0, "{case}: {said}");
                 assert_eq!(proxy.sent("lock tables notes write"), 2, "{case}");
-                let definer = admin
-                    .text(
-                        "SELECT DEFINER FROM information_schema.TRIGGERS \
-                         WHERE TRIGGER_SCHEMA = DATABASE() AND TRIGGER_NAME = 'tidy'",
-                    )
-                    .await
-                    .unwrap();
+                let definer = definer(&admin).await;
                 assert_eq!(definer, Some(format!("{user}@%")), "{case}");
                 assert!(proxy.take_lost().is_some(), "{case}: nothing was lost");
             }
@@ -1071,6 +1165,475 @@ async fn a_trigger_made_again_keeps_its_table_locked() {
     .await;
 }
 
+/// The trigger is dropped, and then both tries to make it lose their connection. It's gone, and
+/// the error is the only thing that says so: it must hold the trigger's text.
+#[tokio::test]
+async fn a_trigger_that_couldnt_be_made_again_is_named_as_missing() {
+    if driver() != TestDriver::MySql {
+        return;
+    }
+    with_app(
+        "gone",
+        false,
+        |config| with_accounts(config, "gone"),
+        async |app, proxy| {
+            let (key, admin) = with_a_trigger().await;
+            proxy.lose_times(Lose::Request, "create trigger tidy before", 2);
+            let ran = app
+                .command(&format!("tenants:db-users --tenant={key}"))
+                .await;
+            let said = format!("{}{}", ran.output(), ran.error_output());
+            assert_ne!(ran.exit_code(), 0, "{said}");
+            assert_eq!(definer(&admin).await, None, "it's there: change the text");
+            assert!(said.contains("MISSING"), "{said}");
+            assert!(
+                said.contains("run this there as the tenant's account: CREATE TRIGGER"),
+                "{said}"
+            );
+            assert!(said.contains("SET NEW.body = TRIM(NEW.body)"), "{said}");
+        },
+    )
+    .await;
+}
+
+/// A row that waits for the table while its trigger is made again, whose connection is lost once
+/// the trigger is dropped: the lock goes with it, and MySQL lets the row in before the next try
+/// has the table. MySQL has no way to replace a trigger, so the row isn't touched by it.
+#[tokio::test]
+async fn known_limit_a_row_misses_a_trigger_whose_connection_is_lost() {
+    if driver() != TestDriver::MySql {
+        return;
+    }
+    with_app(
+        "missed",
+        false,
+        |config| with_accounts(config, "missed"),
+        async |app, proxy| {
+            let (key, admin) = with_a_trigger().await;
+            let url = with_database_name(&url_or_unreachable(), &tenant_database(&key));
+            for lost in [false, true] {
+                admin.run("DELETE FROM notes").await.unwrap();
+                make_trigger(&admin).await;
+                let held = proxy.hold("drop trigger");
+                if lost {
+                    proxy.lose(Lose::Request, "create trigger tidy before");
+                }
+                let making = {
+                    let (app, command) = (app.clone(), format!("tenants:db-users --tenant={key}"));
+                    tokio::spawn(async move { app.command(&command).await.exit_code() })
+                };
+                assert!(held.reached().await);
+                let writer = support::Raw::connect(&url).await.unwrap();
+                let writing = tokio::spawn(async move {
+                    writer.run("INSERT INTO notes VALUES (1, '  x  ')").await
+                });
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                assert!(!writing.is_finished(), "the table isn't locked");
+                held.release();
+                assert_eq!(making.await.unwrap(), 0);
+                writing.await.unwrap().unwrap();
+                let body = admin.text("SELECT body FROM notes").await.unwrap();
+                let expected = if lost { "  x  " } else { "x" };
+                assert_eq!(
+                    body.as_deref(),
+                    Some(expected),
+                    "lost {lost}: change docs/project/known-limits.md if no row misses it now"
+                );
+            }
+        },
+    )
+    .await;
+}
+
+/// A tenant with its own account, and a trigger on its notes that the admin account defined.
+async fn with_a_trigger() -> (String, support::Raw) {
+    let key = unique_key("t");
+    let tenant = TenantRecord::register(&key, "Acme").await.unwrap();
+    Box::pin(tenants().await.provision(&tenant)).await.unwrap();
+    let url = with_database_name(&url_or_unreachable(), &tenant_database(&key));
+    let admin = support::Raw::connect(&url).await.unwrap();
+    make_trigger(&admin).await;
+    (key, admin)
+}
+
+async fn make_trigger(admin: &support::Raw) {
+    admin.run("DROP TRIGGER IF EXISTS tidy").await.unwrap();
+    admin
+        .run(
+            "CREATE TRIGGER tidy BEFORE INSERT ON notes FOR EACH ROW \
+             SET NEW.body = TRIM(NEW.body)",
+        )
+        .await
+        .unwrap();
+}
+
+/// The trigger's definer, or `None` when there's no trigger.
+async fn definer(admin: &support::Raw) -> Option<String> {
+    admin
+        .text(
+            "SELECT DEFINER FROM information_schema.TRIGGERS \
+             WHERE TRIGGER_SCHEMA = DATABASE() AND TRIGGER_NAME = 'tidy'",
+        )
+        .await
+        .unwrap()
+}
+
+/// A rotation whose new password is stored, though the replies to both tries are lost, is a
+/// rotation: with the old password put back, or the new one replaced, the tenant couldn't log in.
+/// When reading the row back fails too, nothing more is changed, so whichever password is stored
+/// logs in.
+async fn rotating_unseen(test: &'static str) {
+    if driver() == TestDriver::Sqlite {
+        return;
+    }
+    with_app(
+        test,
+        false,
+        move |config| with_accounts(config, test),
+        async |app, proxy| {
+            let key = unique_key("n");
+            let tenant = TenantRecord::register(&key, "Acme").await.unwrap();
+            Box::pin(tenants().await.provision(&tenant)).await.unwrap();
+            let url = server_of(test).unwrap();
+            let command = format!("tenants:db-users --rotate --tenant={key}");
+            let store = "update tenant_database_users";
+            let read = "select password from tenant_database_users";
+            for (case, lose, unread, stored) in [
+                ("stored, and read back", Lose::Reply, false, true),
+                ("not stored, and read back", Lose::Request, false, false),
+                ("stored, and not read back", Lose::Reply, true, true),
+                ("not stored, and not read back", Lose::Request, true, false),
+            ] {
+                let (_, before) = credentials(&key).await;
+                proxy.take_lost();
+                proxy.lose_times(lose, store, 2);
+                if unread {
+                    // The rotation reads it before it changes anything too, once more on MySQL.
+                    let before = if driver() == TestDriver::MySql { 2 } else { 1 };
+                    proxy.lose_times_after(Lose::Reply, read, before, 2);
+                }
+                let ran = app.command(&command).await;
+                let said = format!("{case}: {}{}", ran.output(), ran.error_output());
+                proxy.assert_lost(if unread { 4 } else { 2 });
+                proxy.take_lost();
+                let (user, now) = credentials(&key).await;
+                assert_eq!(now != before, stored, "{said}");
+                assert!(
+                    logs_in(&url, &user, &now, &tenant_database(&key)).await,
+                    "the stored password doesn't log in: {said}"
+                );
+                assert_eq!(ran.exit_code() == 0, stored && !unread, "{said}");
+                if unread {
+                    assert!(said.contains("couldn't be checked"), "{said}");
+                }
+                assert_serves(&record(&key).await, case).await;
+                app.command(&command).await.assert_successful();
+                assert_serves(&record(&key).await, case).await;
+            }
+            Box::pin(tenants().await.deprovision(&record(&key).await))
+                .await
+                .unwrap();
+            assert_eq!(accounts(test).await, Vec::<String>::new());
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_mysql_rotation_stored_unseen_leaves_the_tenant_served() {
+    if driver() == TestDriver::MySql {
+        rotating_unseen("nrotate").await;
+    }
+}
+
+#[tokio::test]
+async fn a_postgres_rotation_stored_unseen_leaves_the_tenant_served() {
+    rotating_unseen("roles_nrotate").await;
+}
+
+/// A rotation loses every connection, the one that holds the tenant's lock included, before or
+/// after its new password is set. Before it's connected again another process rotates the
+/// password. The first one's clean-up must then leave the account alone.
+async fn rotating_with_the_lock_lost(test: &'static str) {
+    with_app(
+        test,
+        false,
+        move |config| with_accounts(config, test),
+        async |app, proxy| {
+            let key = unique_key("w");
+            let tenant = TenantRecord::register(&key, "Acme").await.unwrap();
+            Box::pin(tenants().await.provision(&tenant)).await.unwrap();
+            let url = server_of(test).unwrap();
+            let command = format!("tenants:db-users --rotate --tenant={key}");
+            // The first statement of taking the tenant's lock.
+            let locks = if has_roles(test) {
+                "insert into tenant_database_user_locks"
+            } else {
+                "select 1 from tenant_database_user_locks"
+            };
+            for after in [false, true] {
+                let case = format!("after its password was set: {after}");
+                let (user, _) = credentials(&key).await;
+                // What sets the new password, and what the clean-up sends about it.
+                let (sets, undoes) = if has_roles(test) {
+                    let idle = match user.strip_suffix("_1") {
+                        Some(group) => format!("{group}_2"),
+                        None => format!("{}_1", user.strip_suffix("_2").unwrap()),
+                    };
+                    let undoes = format!("alter role {idle} password '");
+                    (format!("alter role {idle} login password '"), undoes)
+                } else {
+                    let undoes = "prepare tenancy_restore".to_owned();
+                    ("retain current password".to_owned(), undoes)
+                };
+                let cut_at = proxy.hold(if after { &undoes } else { &sets });
+                if after {
+                    proxy.lose(Lose::Reply, &sets);
+                }
+                let first = {
+                    let (app, command) = (app.clone(), command.clone());
+                    tokio::spawn(async move {
+                        let ran = app.command(&command).await;
+                        format!(
+                            "{}: {}{}",
+                            ran.exit_code(),
+                            ran.output(),
+                            ran.error_output()
+                        )
+                    })
+                };
+                assert!(cut_at.reached().await, "{case}");
+                if after && !has_roles(test) {
+                    // The framework sends that one again by itself, on a session that no longer
+                    // has the password: it changes nothing.
+                    proxy.hold(&undoes).release();
+                }
+                let (undoing, locking) = (proxy.hold(&undoes), proxy.hold(locks));
+                proxy.cut();
+                cut_at.release();
+                let looked = tokio::select! {
+                    true = undoing.reached() => false,
+                    true = locking.reached() => true,
+                    else => panic!("{case}: the first did neither"),
+                };
+                proxy.hold_no_more();
+                let second = app.command(&command).await;
+                let second = format!("{}{}", second.output(), second.error_output());
+                let (user, stored) = credentials(&key).await;
+                assert!(second.contains("rotated its password"), "{case}: {second}");
+                undoing.release();
+                locking.release();
+                let first = first.await.unwrap();
+                let (_, now) = credentials(&key).await;
+                assert_eq!(now, stored, "{case}: {first}");
+                assert!(
+                    logs_in(&url, &user, &stored, &tenant_database(&key)).await,
+                    "{case}: the stored password doesn't log in. The first said {first}"
+                );
+                assert!(looked, "{case}: it didn't look at the lock: {first}");
+                assert!(
+                    first.contains("another process has changed"),
+                    "{case}: {first}"
+                );
+                assert_serves(&record(&key).await, &case).await;
+            }
+            Box::pin(tenants().await.deprovision(&record(&key).await))
+                .await
+                .unwrap();
+            assert_eq!(accounts(test).await, Vec::<String>::new());
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_mysql_rotation_that_lost_its_lock_leaves_the_next_ones_password() {
+    if driver() == TestDriver::MySql {
+        rotating_with_the_lock_lost("wrotate").await;
+    }
+}
+
+#[tokio::test]
+async fn a_postgres_rotation_that_lost_its_lock_leaves_the_next_ones_password() {
+    if driver() == TestDriver::Postgres {
+        rotating_with_the_lock_lost("roles_wrotate").await;
+    }
+}
+
+/// The admin account's memberships in `test`'s roles that carry privileges: granted only around
+/// ending their sessions and moving their large objects, never left.
+async fn memberships(test: &str) -> i64 {
+    let admin = admin_of(test);
+    let held = admin
+        .query(
+            "SELECT count(*) FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.roleid \
+             WHERE starts_with(r.rolname, $1::text) AND (m.inherit_option OR m.set_option) \
+             AND m.member = (SELECT oid FROM pg_roles WHERE rolname = current_user)",
+        )
+        .bind(user_prefix(test))
+        .scalar::<i64>()
+        .await
+        .unwrap();
+    admin.close().await;
+    held.unwrap()
+}
+
+/// What a `tenants:db-users` run does to a login that worked before it.
+#[derive(Clone, Copy, PartialEq)]
+enum Login {
+    Keeps,
+    Ends,
+}
+
+/// Run `tenants:db-users` with `flags` once for every statement it sends, losing that one's reply,
+/// each time after `prepare`, which returns a login and what the run should do to it. Whatever was
+/// lost, a run that succeeds has done all of it, one that fails works the next time, the tenant's
+/// stored role logs in, and the admin account keeps no privileges of a tenant's role.
+async fn db_users(
+    test: &'static str,
+    flags: &'static str,
+    prepare: impl AsyncFn(&Application, &str) -> (String, String, Login),
+) {
+    with_app(
+        test,
+        false,
+        move |config| with_accounts(config, test),
+        async |app, proxy| {
+            let mut sweep = Sweep::default();
+            let key = unique_key("k");
+            let tenant = TenantRecord::register(&key, "Acme").await.unwrap();
+            Box::pin(tenants().await.provision(&tenant)).await.unwrap();
+            let url = server_of(test).unwrap();
+            let database = tenant_database(&key);
+            let command = format!("tenants:db-users {flags} --tenant={key}");
+            for n in 0.. {
+                let (role, password, login) = prepare(app, &key).await;
+                proxy.take_lost();
+                proxy.lose_nth(Lose::Reply, n);
+                let ran = app.command(&command).await;
+                let lost = proxy.take_lost();
+                let after = lost.as_deref().unwrap_or("nothing");
+                let result = if ran.exit_code() == 0 {
+                    Ok(())
+                } else {
+                    Err(laravel::Error::msg(format!(
+                        "{}{}",
+                        ran.output(),
+                        ran.error_output()
+                    )))
+                };
+                sweep.ran(after, &result);
+                if let Err(error) = &result {
+                    // A repair that got as far as storing the new password has nothing to repair.
+                    let (user, now) = credentials(&key).await;
+                    if !flags.contains("--repair") || !logs_in(&url, &user, &now, &database).await {
+                        let again = app.command(&command).await;
+                        assert_eq!(
+                            again.exit_code(),
+                            0,
+                            "again, after `{after}` ({error}): {}{}",
+                            again.output(),
+                            again.error_output()
+                        );
+                    }
+                }
+                let (user, now) = credentials(&key).await;
+                assert!(
+                    logs_in(&url, &user, &now, &database).await,
+                    "after `{after}`, the stored role doesn't log in"
+                );
+                assert_serves(&record(&key).await, after).await;
+                if login == Login::Keeps {
+                    assert!(
+                        logs_in(&url, &role, &password, &database).await,
+                        "after `{after}`, `{role}` no longer logs in as other processes do"
+                    );
+                } else if result.is_ok() {
+                    assert!(
+                        !logs_in(&url, &role, &password, &database).await,
+                        "after `{after}`, `{role}` still logs in"
+                    );
+                }
+                assert_eq!(accounts(test).await.len(), 3, "after `{after}`");
+                if result.is_ok() {
+                    assert_eq!(memberships(test).await, 0, "after `{after}`");
+                }
+                if lost.is_none() {
+                    break;
+                }
+            }
+            Box::pin(tenants().await.deprovision(&record(&key).await))
+                .await
+                .unwrap();
+            assert_eq!(accounts(test).await, Vec::<String>::new());
+        },
+    )
+    .await;
+}
+
+/// `sql`, about the tenant's roles, as the admin account.
+async fn on_roles(test: &str, sql: String) {
+    let admin = admin_of(test);
+    admin.query(support::q(&sql)).unprepared().await.unwrap();
+    admin.close().await;
+}
+
+/// With a large object to move each time: the statements that lend the admin account the roles.
+#[tokio::test]
+async fn rotating_a_postgres_role_survives_every_lost_reply() {
+    db_users("roles_rotate", "--rotate", async |_, key| {
+        Box::pin(tenancy::run(&record(key).await, async {
+            support::scalar("SELECT lo_create(0)::text").await;
+        }))
+        .await
+        .unwrap();
+        let (role, password) = credentials(key).await;
+        (role, password, Login::Keeps)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn discarding_a_postgres_role_survives_every_lost_reply() {
+    db_users("roles_old", "--discard-old", async |app, key| {
+        let (role, password) = credentials(key).await;
+        app.command(&format!("tenants:db-users --rotate --tenant={key}"))
+            .await
+            .assert_successful();
+        (role, password, Login::Ends)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn repairing_a_postgres_role_survives_every_lost_reply() {
+    db_users("roles_fix", "--rotate --repair", async |_, key| {
+        let (role, _) = credentials(key).await;
+        let changed = "changed-outside-the-package";
+        on_roles(
+            "roles_fix",
+            format!("ALTER ROLE \"{role}\" PASSWORD '{changed}'"),
+        )
+        .await;
+        (role, changed.to_owned(), Login::Ends)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn making_a_missing_postgres_role_again_survives_every_lost_reply() {
+    db_users("roles_missing", "", async |_, key| {
+        let (role, password) = credentials(key).await;
+        let idle = match role.strip_suffix("_1") {
+            Some(group) => format!("{group}_2"),
+            None => format!("{}_1", role.strip_suffix("_2").unwrap()),
+        };
+        on_roles("roles_missing", format!("DROP ROLE \"{idle}\"")).await;
+        (role, password, Login::Keeps)
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn provisioning_with_a_mysql_user_survives_every_lost_reply() {
     if driver() != TestDriver::MySql {
@@ -1079,11 +1642,7 @@ async fn provisioning_with_a_mysql_user_survives_every_lost_reply() {
     with_app(
         "users",
         false,
-        |config| {
-            config.tenant_database_users = true;
-            config.tenant_user_prefix = user_prefix("users");
-            config.mysql_tenant_user_host = "%".into();
-        },
+        |config| with_accounts(config, "users"),
         async |_app, proxy| {
             let mut sweep = Sweep::default();
             for n in 0.. {
@@ -1097,7 +1656,7 @@ async fn provisioning_with_a_mysql_user_survives_every_lost_reply() {
                 sweep.ran(after, &result);
                 if let Err(error) = result {
                     assert_eq!(
-                        mysql_users("users").await,
+                        accounts("users").await,
                         Vec::<String>::new(),
                         "after `{after}`, an account was left: {error}"
                     );
@@ -1122,7 +1681,9 @@ async fn provisioning_with_a_mysql_user_survives_every_lost_reply() {
 async fn credentials(key: &str) -> (String, String) {
     let row = laravel::db::connection(CENTRAL)
         .unwrap()
-        .query("SELECT username, password FROM tenant_database_users WHERE tenant_key = ?")
+        .query(support::q(
+            "SELECT username, password FROM tenant_database_users WHERE tenant_key = $1",
+        ))
         .bind(key)
         .select_one()
         .await
@@ -1140,7 +1701,7 @@ async fn logs_in(url: &str, user: &str, password: &str, database: &str) -> bool 
             support::url_logging_in(url, database, user, password),
         ))
         .unwrap();
-    let result = connection.query("SELECT 1").scalar::<i64>().await;
+    let result = connection.query("SELECT 1").select().await;
     connection.close().await;
     result.is_ok()
 }

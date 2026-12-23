@@ -101,6 +101,110 @@ impl MySqlDatabaseManager {
         Ok(self)
     }
 
+    /// The connection its statements run on.
+    pub(crate) fn admin(&self) -> &Connection {
+        &self.admin
+    }
+
+    /// Drop `database`, sent on `session` when there is one.
+    pub(crate) async fn drop_on(
+        &self,
+        session: Option<&Connection>,
+        database: &str,
+    ) -> laravel::Result<()> {
+        self.check("drop", database)?;
+        crate::session::drop_database(
+            session.unwrap_or(&self.admin),
+            database,
+            format!("DROP DATABASE `{database}`"),
+            self.exists(database),
+        )
+        .await
+    }
+
+    /// Make `database`, sent once, on `session`.
+    pub(crate) async fn create_on(
+        &self,
+        session: &Connection,
+        database: &str,
+    ) -> laravel::Result<()> {
+        self.check("create", database)?;
+        crate::session::rows_once(session, format!("CREATE DATABASE `{database}`"))
+            .await
+            .map(drop)
+    }
+
+    /// Whether `database` holds nothing: no table or view, no routine and no event. The marker's
+    /// table doesn't count while it has no row, as when a restore stopped between the two.
+    pub(crate) async fn is_unused(&self, database: &str) -> laravel::Result<bool> {
+        let held = self
+            .admin
+            .query(
+                "SELECT (SELECT COUNT(*) FROM information_schema.TABLES \
+                 WHERE TABLE_SCHEMA = ? AND TABLE_NAME <> 'tenant_provisioning') \
+                 + (SELECT COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ?) \
+                 + (SELECT COUNT(*) FROM information_schema.EVENTS WHERE EVENT_SCHEMA = ?)",
+            )
+            .bind(database)
+            .bind(database)
+            .bind(database)
+            .scalar::<i64>()
+            .await?;
+        if held != Some(0) {
+            return Ok(false);
+        }
+        let marker = self
+            .admin
+            .query(
+                "SELECT COUNT(*) FROM information_schema.TABLES \
+                 WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'tenant_provisioning'",
+            )
+            .bind(database)
+            .scalar::<i64>()
+            .await?;
+        if marker == Some(0) {
+            return Ok(true);
+        }
+        // The name is ASCII letters, digits, `_` and `-`, so backtick quoting can't be escaped.
+        check_database_name(database, Driver::MySql)?;
+        let rows = self
+            .admin
+            .query(laravel::db::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM `{database}`.tenant_provisioning"
+            )))
+            .scalar::<i64>()
+            .await?;
+        Ok(rows == Some(0))
+    }
+
+    /// Whether `database` has a table named `table`.
+    pub(crate) async fn has_table(&self, database: &str, table: &str) -> laravel::Result<bool> {
+        let found = self
+            .admin
+            .query(
+                "SELECT COUNT(*) FROM information_schema.TABLES \
+                 WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
+            )
+            .bind(database)
+            .bind(table)
+            .scalar::<i64>()
+            .await?;
+        Ok(found != Some(0))
+    }
+
+    /// Drop `database`'s table `table`, whose name no other has ever had: sent again, or late, it
+    /// drops nothing else.
+    pub(crate) async fn drop_own_table(&self, database: &str, table: &str) -> laravel::Result<()> {
+        self.check("drop a table of", database)?;
+        self.admin
+            .query(laravel::db::AssertSqlSafe(format!(
+                "DROP TABLE IF EXISTS `{database}`.`{table}`"
+            )))
+            .statement()
+            .await?;
+        Ok(())
+    }
+
     /// The prefix the manager is restricted to, if any.
     #[must_use]
     pub fn prefix(&self) -> Option<&str> {
@@ -172,14 +276,7 @@ impl TenantDatabaseManager for MySqlDatabaseManager {
     }
 
     async fn drop(&self, database: &str) -> laravel::Result<()> {
-        self.check("drop", database)?;
-        crate::session::drop_database(
-            &self.admin,
-            database,
-            format!("DROP DATABASE `{database}`"),
-            self.exists(database),
-        )
-        .await
+        self.drop_on(None, database).await
     }
 
     async fn exists(&self, database: &str) -> laravel::Result<bool> {

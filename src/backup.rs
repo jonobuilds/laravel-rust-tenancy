@@ -45,6 +45,7 @@ use sha2::Digest as _;
 
 use crate::config::with_config;
 use crate::database::{AnyDatabaseManager, TenantDatabaseManager as _};
+use crate::drop_lock::{DropLock, Shown, Wanted};
 #[cfg(feature = "sqlite")]
 use crate::session::SqliteOpen;
 use crate::{StoredIdentity, TenancyConfig, TenantEntry, TenantKey, Tenants};
@@ -258,8 +259,9 @@ impl RestoreTenant {
 
         // On the tenant's server: its database, the server's admin account, and the tenant's
         // own account there.
-        let restored = Box::pin(crate::servers::scoped(entry.database_server(), async {
-            Box::pin(restore(&entry, &self.from, &config)).await
+        let server = entry.database_server().map(str::to_owned);
+        let restored = Box::pin(crate::servers::scoped(server.as_deref(), async {
+            Box::pin(restore(&tenants, entry, &self.from, &config)).await
         }))
         .await
         .and_then(std::convert::identity);
@@ -526,6 +528,11 @@ async fn mysql_dumper(
 /// The marker table, loaded last on MySQL.
 const MARKER: &str = crate::provisioning::TABLE;
 
+/// Where a restore on MySQL loads the backup's marker, before it takes the place of the one the
+/// restore wrote.
+#[cfg(any(feature = "mysql", test))]
+const LOADED_MARKER: &str = "tenant_provisioning_loaded";
+
 /// Append `from`'s bytes to `to`.
 fn append(from: &Path, to: &Path) -> laravel::Result<()> {
     let mut input = std::fs::File::open(from)
@@ -618,26 +625,92 @@ fn check_current(entry: &TenantEntry, manifest: &Manifest) -> laravel::Result<()
     }
 }
 
-/// The scratch database a PostgreSQL restore of tenant `key` loads into: under the prefix,
-/// with a name no tenant key gives (keys have no capitals), the same for every restore of the
-/// tenant, so one a crash left is found and dropped by the next.
-fn scratch_name(config: &TenancyConfig, key: &TenantKey) -> laravel::Result<String> {
+/// The scratch database a PostgreSQL restore of tenant `key` loads into, and how the names of all
+/// of the tenant's start: under the prefix, with a name no tenant key gives (keys have no
+/// capitals). The start finds what an earlier restore left, one by 0.4 included: its names had
+/// more of the digest and nothing else. The rest is this restore's own, so whatever a restore that
+/// lost the lock still does with its copy, it does to no other's.
+fn scratch_name(config: &TenancyConfig, key: &TenantKey) -> laravel::Result<(String, String)> {
     use std::fmt::Write as _;
     let digest = sha2::Sha256::digest(key.as_str().as_bytes());
     let mut hex = String::new();
-    for byte in &digest[..8] {
+    for byte in &digest[..6] {
         let _ = write!(hex, "{byte:02x}");
     }
-    let name = format!("{}Restore_{hex}", config.database_prefix);
+    let start = format!("{}Restore_{hex}", config.database_prefix);
+    let name = format!("{start}{}", laravel::str::random(4));
     if name.len() > crate::driver::max_database_name_len(Driver::Postgres) {
         return Err(failure(format!(
             "the database prefix is too long for a restore's scratch database name `{name}`"
         )));
     }
-    Ok(name)
+    Ok((start, name))
 }
 
-/// Replace `entry`'s database with `file`, then check the tenant can be entered.
+/// Replace `entry`'s database with `file`, under the database's
+/// [drop lock](crate::drop_lock) from the first check to the end: a second restore, or anything
+/// else that drops the tenant's database, waits or refuses, and neither takes the other's scratch
+/// database or drops what the other made.
+async fn restore(
+    tenants: &Tenants,
+    entry: TenantEntry,
+    file: &Path,
+    config: &TenancyConfig,
+) -> laravel::Result<String> {
+    let database = crate::driver::database_name(config, entry.key())?;
+    let manager = AnyDatabaseManager::from_config()?;
+    // The file first: hashing it can take a while, and nothing waits for a file that won't do.
+    let manifest = verified(file, entry.key(), manager.driver())?;
+    // A database the configuration protects, such as the central one, is never replaced.
+    Box::pin(crate::protected::refuse(config, &database)).await?;
+    let mut lock = Box::pin(DropLock::take(config, &manager, &database)).await?;
+    let restored = async {
+        // Read again: another command may have replaced the database while this waited.
+        let now = tenants.find(entry.key()).await?;
+        let entry = now
+            .filter(|now| now.database_server() == entry.database_server())
+            .ok_or_else(|| {
+                failure(format!(
+                    "tenant `{}`'s row was deleted, or names another server now. Nothing was \
+                     replaced",
+                    entry.key()
+                ))
+            })?;
+        let target = Target {
+            tenants,
+            entry: &entry,
+            config,
+            database: &database,
+            manager: &manager,
+        };
+        Box::pin(restore_locked(target, file, &manifest, &mut lock)).await
+    }
+    .await;
+    lock.release().await;
+    restored
+}
+
+/// What a restore replaces.
+#[derive(Clone, Copy)]
+struct Target<'a> {
+    tenants: &'a Tenants,
+    entry: &'a TenantEntry,
+    config: &'a TenancyConfig,
+    database: &'a str,
+    manager: &'a AnyDatabaseManager,
+}
+
+impl<'a> Target<'a> {
+    /// Whose database is put back.
+    const fn wanted(self) -> Wanted<'a> {
+        Wanted {
+            tenants: self.tenants,
+            entry: self.entry,
+        }
+    }
+}
+
+/// Replace the tenant's database with `file`, then check the tenant can be entered.
 ///
 /// Everything that can be checked is checked before the tenant's database is touched: the
 /// manifest, the backup's identity and server against the tenant's, the live database's
@@ -651,57 +724,71 @@ fn scratch_name(config: &TenancyConfig, key: &TenantKey) -> laravel::Result<Stri
 ///   `provisioning` marker carrying the tenant's identity, and loads the dump as the account
 ///   that defined its objects: the tenant's own (with per-tenant users) or the admin account.
 ///   A load that fails after the drop leaves that marker, so the tenant is refused, not served
-///   half loaded, and running the restore again finishes it.
+///   half loaded, and running the restore again finishes it. The dump's own marker is loaded
+///   beside it, and takes its place last.
 #[expect(
     clippy::too_many_lines,
     reason = "one sequence of checks and steps, each commented, in the order they must run"
 )]
-async fn restore(
-    entry: &TenantEntry,
+async fn restore_locked(
+    target: Target<'_>,
     file: &Path,
-    config: &TenancyConfig,
+    manifest: &Manifest,
+    lock: &mut DropLock,
 ) -> laravel::Result<String> {
+    let Target {
+        entry,
+        config,
+        database,
+        manager,
+        ..
+    } = target;
     let key = entry.key();
-    let database = crate::driver::database_name(config, key)?;
-    let manager = AnyDatabaseManager::from_config()?;
     let driver = manager.driver();
 
     // Everything is checked before anything is dropped.
-    let manifest = verified(file, key, driver)?;
     let login = match driver {
         Driver::Sqlite => None,
         _ => Some(Login::from_template(config, driver)?),
     };
 
-    // A database the configuration protects, such as the central one, is never replaced.
-    Box::pin(crate::protected::refuse(config, &database)).await?;
-    // Nor one that isn't shown to be the tenant's.
-    let exists = manager.exists(&database).await?;
-    if exists {
-        Box::pin(crate::provisioning::check_owned(
-            key,
-            &database,
-            Some(entry.database_identity()),
-            "tenants:restore",
-        ))
-        .await?;
-    }
-    // The backup is of the tenant's database as it is now, on its server.
-    check_current(entry, &manifest)?;
-    // On MySQL, who loads the dump: the account its objects name as definer.
-    let mysql_login = match (driver, &login) {
-        (Driver::MySql | Driver::MariaDb, Some(admin)) => Some(
-            Box::pin(mysql_loader(
-                config,
+    // A database that isn't shown to be the tenant's is never replaced.
+    let exists = manager.exists(database).await?;
+    // Except one with nothing in it, which a restore on MySQL leaves when it stops before the new
+    // database has its marker. The backup must still be of the tenant's stored identity, below.
+    let unused = exists && left_unused(target).await?;
+    let shown = Shown {
+        identity: if exists && !unused {
+            Box::pin(crate::provisioning::check_owned(
                 key,
-                &database,
-                exists,
-                file,
-                admin.clone(),
+                database,
+                Some(entry.database_identity()),
+                "tenants:restore",
             ))
-            .await?,
-        ),
-        _ => login.clone(),
+            .await?
+        } else {
+            None
+        },
+        dropping: false,
+    };
+    // The backup is of the tenant's database as it is now, on its server.
+    check_current(entry, manifest)?;
+    // On MySQL, who loads the dump: the account its objects name as definer.
+    let (mysql_login, marker) = match (driver, &login) {
+        (Driver::MySql | Driver::MariaDb, Some(admin)) => {
+            let dump = read_dump(file)?;
+            if dump.marker.is_none() {
+                return Err(failure(format!(
+                    "the backup `{}` has no `{MARKER}` table, so the tenant's database couldn't be \
+                     served from it: nothing was dropped",
+                    file.display()
+                )));
+            }
+            let admin = admin.clone();
+            let loader = mysql_loader(config, key, database, exists, &dump.definers, admin);
+            (Some(Box::pin(loader).await?), dump.marker)
+        }
+        _ => (login.clone(), None),
     };
     let scratch = match driver {
         Driver::Postgres => Some(scratch_name(config, key)?),
@@ -728,50 +815,123 @@ async fn restore(
     let mut before = None;
     let mut replaced = Replaced::No;
     let loaded = async {
-        if let Some(scratch) = &scratch {
+        if let Some((start, scratch)) = &scratch {
             // PostgreSQL: into the scratch database, checked, then swapped in.
-            Box::pin(load_scratch(&manager, scratch, file, login.as_ref(), entry)).await?;
+            drop_scratches(manager, start, lock).await?;
+            let oid = lock
+                .during(Box::pin(load_scratch(
+                    manager,
+                    scratch,
+                    file,
+                    login.as_ref(),
+                    entry,
+                )))
+                .await?;
             if exists {
                 before = crate::maintenance::status(entry).await.ok();
             }
             forget();
             if exists {
+                // A restore that ran while the lock was lost has dropped this one's copy.
+                if scratch_oid(manager, scratch).await? != Some(oid) {
+                    return Err(failure(format!(
+                        "the scratch database `{scratch}` this restore loaded is gone"
+                    )));
+                }
                 replaced = Replaced::Unknown;
-                manager.drop(&database).await?;
+                Box::pin(lock.drop_database(manager, &shown)).await?;
+                replaced = Replaced::Overtaken;
+                Box::pin(still_ours(target, lock)).await?;
             }
             replaced = Replaced::Yes;
-            Box::pin(rename_restored(&manager, scratch, &database)).await
+            let renamed = Box::pin(rename_restored(target, scratch, oid, lock)).await;
+            if renamed.is_err()
+                && (scratch_oid(manager, scratch).await.ok().flatten() != Some(oid)
+                    || lock
+                        .keep_for(config, manager, target.wanted())
+                        .await
+                        .is_err())
+            {
+                replaced = Replaced::Overtaken;
+            }
+            renamed
         } else {
-            if exists {
+            if exists && !unused {
                 before = crate::maintenance::status(entry).await.ok();
             }
             forget();
             if exists && driver != Driver::Sqlite {
                 replaced = Replaced::Unknown;
-                manager.drop(&database).await?;
+                Box::pin(lock.drop_database(manager, &shown)).await?;
+                replaced = Replaced::Overtaken;
+                Box::pin(still_ours(target, lock)).await?;
             }
             replaced = Replaced::Yes;
-            Box::pin(load(
-                &manager,
-                &database,
+            let identity = manifest.identity.as_deref();
+            let loaded = Box::pin(load_in_place(
+                target,
                 file,
-                mysql_login.as_ref(),
-                manifest.identity.as_deref(),
+                (mysql_login.as_ref(), marker),
+                identity,
+                lock,
             ))
-            .await
+            .await;
+            if loaded.is_err()
+                && (!lock.is_held().await
+                    || lock
+                        .keep_for(config, manager, target.wanted())
+                        .await
+                        .is_err()
+                    || Box::pin(may_be_anothers(target)).await)
+            {
+                replaced = Replaced::Overtaken;
+            }
+            loaded
         }
     }
     .await;
     forget();
-    let granted = Box::pin(held.release(key, &database, loaded.is_ok())).await;
+    let granted = Box::pin(held.release(key, database, loaded.is_ok())).await;
     if let Err(error) = loaded {
         let undone = granted.err().map_or_else(String::new, |undone| {
             format!("; and its account's preparation couldn't be undone ({undone})")
         });
+        // Its failed load drops its copy, unless the connection is what failed.
+        let unfinished = match &scratch {
+            Some((_, scratch))
+                if replaced == Replaced::No
+                    && !matches!(manager.exists(scratch).await, Ok(false)) =>
+            {
+                format!(
+                    ". An unfinished copy of the backup may be left in the database `{scratch}`, \
+                     which goes with the tenant's next restore, or with the tenant"
+                )
+            }
+            _ => String::new(),
+        };
+        // A tenant that was removed has no next restore, so the copy goes now, if it can.
+        let copy = match scratch {
+            Some((_, scratch))
+                if replaced != Replaced::Overtaken
+                    || drop_copy(target, &scratch, lock).await.is_err() =>
+            {
+                format!(
+                    ". The backup is loaded in the scratch database `{scratch}`, which the next \
+                     restore of the tenant drops"
+                )
+            }
+            _ => String::new(),
+        };
         return Err(failure(if replaced == Replaced::Unknown {
             format!(
                 "{error}. If the tenant's database is still there, it's as it was: nothing was \
-                 loaded into it. Run the restore again{undone}"
+                 loaded into it. Run the restore again{copy}{undone}"
+            )
+        } else if replaced == Replaced::Overtaken {
+            format!(
+                "{error}. The tenant's old database is gone, and this restore didn't put the \
+                 backup in its place. Another command may have removed the tenant or made its \
+                 database: check the tenant before running the restore again{copy}{undone}"
             )
         } else if replaced == Replaced::Yes && driver == Driver::MySql {
             format!(
@@ -784,8 +944,16 @@ async fn restore(
                 "{error}. The tenant's database was dropped, and the backup is loaded in the \
                  scratch database; run the restore again to finish it{undone}"
             )
+        } else if exists {
+            format!(
+                "{error}. Nothing was replaced: the tenant's database is as it was{unfinished}\
+                 {undone}"
+            )
         } else {
-            format!("{error}. Nothing was replaced: the tenant's database is as it was{undone}")
+            format!(
+                "{error}. Nothing was put in its place: the tenant has no database, and had none \
+                 when this restore began{undone}"
+            )
         }));
     }
     granted.map_err(|error| {
@@ -835,10 +1003,9 @@ async fn mysql_loader(
     key: &TenantKey,
     database: &str,
     exists: bool,
-    file: &Path,
+    definers: &std::collections::BTreeSet<String>,
     admin: Login,
 ) -> laravel::Result<Login> {
-    let definers = dump_definers(file)?;
     let tenant = if crate::provisioning::uses_mysql_users(config)? {
         crate::tenant_users::credentials(key).await?
     } else {
@@ -888,18 +1055,42 @@ async fn mysql_loader(
     Ok(admin.as_account(credentials.username, credentials.password))
 }
 
-/// Every `DEFINER` a `mysqldump` file names, as `user@host`, outside its data. A `DEFINER=` the
-/// dump writes that can't be read is refused.
-fn dump_definers(file: &Path) -> laravel::Result<std::collections::BTreeSet<String>> {
+/// What a restore must know of a `mysqldump` file before it loads it.
+#[derive(Default)]
+struct Dump {
+    /// Every `DEFINER` it names, as `user@host`, outside its data.
+    definers: std::collections::BTreeSet<String>,
+    /// Where the marker's table begins: the last statement that drops it, since a backup has it
+    /// after every other.
+    marker: Option<u64>,
+}
+
+/// Read a `mysqldump` file. A `DEFINER=` the dump writes that can't be read is refused.
+fn read_dump(file: &Path) -> laravel::Result<Dump> {
     use std::io::BufRead as _;
     let reader = std::io::BufReader::new(
         std::fs::File::open(file)
             .map_err(|error| failure(format!("couldn't read `{}`: {error}", file.display())))?,
     );
-    let mut found = std::collections::BTreeSet::new();
+    let mut found = Dump::default();
+    let drops_marker = format!("DROP TABLE IF EXISTS `{MARKER}`;");
+    let mut next = 0u64;
+    // Between these two lines is a routine, trigger or event, whose text is the application's.
+    let mut in_body = false;
     for line in reader.split(b'\n') {
         let line =
             line.map_err(|error| failure(format!("couldn't read `{}`: {error}", file.display())))?;
+        let at = next;
+        next += line.len() as u64 + 1;
+        match line.as_slice() {
+            b"DELIMITER ;;" => in_body = true,
+            b"DELIMITER ;" => in_body = false,
+            _ => {}
+        }
+        if !in_body && line == drops_marker.as_bytes() {
+            found.marker = Some(at);
+            continue;
+        }
         // Rows: one `INSERT` a line, whatever they hold.
         if line.starts_with(b"INSERT INTO ") {
             continue;
@@ -912,11 +1103,79 @@ fn dump_definers(file: &Path) -> laravel::Result<std::collections::BTreeSet<Stri
                 crate::tenant_users::definers::parse_definer(rest).ok_or_else(|| {
                     failure("the dump has a `DEFINER` clause this version can't read")
                 })?;
-            found.insert(definer);
+            found.definers.insert(definer);
             rest = &rest[used..];
         }
     }
     Ok(found)
+}
+
+/// What the `mysql` client is given to load: `file` up to where its marker's table begins, at
+/// `marker`, and then `rest`, with that table under another name.
+struct Script<'a> {
+    file: &'a Path,
+    marker: u64,
+    rest: Vec<u8>,
+}
+
+/// `file`, with the marker's table at `marker` loaded as [`LOADED_MARKER`].
+#[cfg(any(feature = "mysql", test))]
+fn marker_apart(file: &Path, marker: Option<u64>) -> laravel::Result<Script<'_>> {
+    use std::io::{Read as _, Seek as _};
+    let marker = marker.ok_or_else(|| {
+        failure(format!(
+            "the backup `{}` has no `{MARKER}` table",
+            file.display()
+        ))
+    })?;
+    let mut rest = Vec::new();
+    std::fs::File::open(file)
+        .and_then(|mut opened| {
+            opened.seek(std::io::SeekFrom::Start(marker))?;
+            opened.read_to_end(&mut rest)
+        })
+        .map_err(|error| failure(format!("couldn't read `{}`: {error}", file.display())))?;
+    Ok(Script {
+        file,
+        marker,
+        rest: rename_marker(&rest),
+    })
+}
+
+/// The statements `mysqldump` writes for the marker's table, for [`LOADED_MARKER`] instead: its
+/// names, and those of its constraints, which are unique in the database. Its row is left as it
+/// is, and so is everything after the table.
+#[cfg(any(feature = "mysql", test))]
+fn rename_marker(dumped: &[u8]) -> Vec<u8> {
+    let (name, loaded) = (format!("`{MARKER}"), format!("`{LOADED_MARKER}"));
+    let mut renamed = Vec::with_capacity(dumped.len() + 256);
+    let mut inside = true;
+    for line in dumped.split_inclusive(|byte| *byte == b'\n') {
+        if !inside {
+            renamed.extend_from_slice(line);
+            continue;
+        }
+        let names = if line.starts_with(b"INSERT INTO ") {
+            1
+        } else {
+            usize::MAX
+        };
+        let mut rest = line;
+        for _ in 0..names {
+            let Some(at) = rest
+                .windows(name.len())
+                .position(|found| found == name.as_bytes())
+            else {
+                break;
+            };
+            renamed.extend_from_slice(&rest[..at]);
+            renamed.extend_from_slice(loaded.as_bytes());
+            rest = &rest[at + name.len()..];
+        }
+        renamed.extend_from_slice(rest);
+        inside = !line.starts_with(b"UNLOCK TABLES;");
+    }
+    renamed
 }
 
 /// Whether a restore dropped the tenant's database.
@@ -926,25 +1185,222 @@ enum Replaced {
     No,
     /// It tried, and the server may or may not have.
     Unknown,
+    /// Yes, and then it stopped: the lock was lost, and another command may have gone on.
+    Overtaken,
     /// Yes, or there was none.
     Yes,
 }
 
-/// Load `file` into `scratch` for tenant `entry` (PostgreSQL), dropping any scratch database an
-/// earlier restore left, and check its marker before it can replace anything: `ready`, with the
-/// tenant's stored identity. On failure the scratch database is dropped.
+/// Whether the tenant's database, which exists, is one a restore on MySQL made and never marked:
+/// there's nothing in it, so nothing is lost with it. Not when the tenant's row has a place for an
+/// identity and stores none: then no backup is shown to be the tenant's either.
+#[allow(clippy::unused_async, reason = "awaits only with the `mysql` feature")]
+async fn left_unused(target: Target<'_>) -> laravel::Result<bool> {
+    match target.manager {
+        #[cfg(feature = "mysql")]
+        AnyDatabaseManager::MySql(mysql) => Ok(!matches!(
+            target.entry.database_identity(),
+            StoredIdentity::NotStored
+        ) && mysql.is_unused(target.database).await?),
+        #[allow(
+            unreachable_patterns,
+            reason = "the MySQL arm, in a build with only that driver"
+        )]
+        _ => Ok(false),
+    }
+}
+
+/// After a load failed on MySQL: whether the database may be another command's by now, made while
+/// the lock was lost. This restore's own has the marker it wrote, which says `provisioning`, or
+/// none yet. Anything else, or a marker that can't be read, may be a tenant that's served, whose
+/// user mustn't be told to restore over what it has written since.
+#[allow(clippy::unused_async, reason = "awaits only with the `mysql` feature")]
+async fn may_be_anothers(target: Target<'_>) -> bool {
+    #[cfg(feature = "mysql")]
+    use crate::provisioning::Readiness;
+
+    match target.manager {
+        #[cfg(feature = "mysql")]
+        AnyDatabaseManager::MySql(_) => {
+            let Ok(connection) = crate::connections::pending_connection(target.database) else {
+                return true;
+            };
+            let found = Box::pin(crate::provisioning::marker(&connection)).await;
+            connection.close().await;
+            !matches!(
+                found.map(|found| found.readiness),
+                Ok(Readiness::Provisioning | Readiness::Unprovisioned)
+            )
+        }
+        #[allow(
+            unreachable_patterns,
+            reason = "the MySQL arm, in a build with only that driver"
+        )]
+        _ => false,
+    }
+}
+
+/// Drop `scratch`, the copy a restore loaded and couldn't put in place (PostgreSQL), if the lock
+/// is held.
+async fn drop_copy(target: Target<'_>, scratch: &str, lock: &mut DropLock) -> laravel::Result<()> {
+    lock.check().await?;
+    #[cfg(feature = "postgres")]
+    if target.manager.exists(scratch).await? {
+        lock.drop_scratch(target.manager, scratch).await?;
+    }
+    let _ = (target, scratch);
+    Ok(())
+}
+
+/// After the drop: the lock is held, or held again when its session was lost with the drop's
+/// reply; the tenant is still the one whose backup this is; and nothing has its database's name.
+async fn still_ours(target: Target<'_>, lock: &mut DropLock) -> laravel::Result<()> {
+    lock.keep_for(target.config, target.manager, target.wanted())
+        .await?;
+    if target.manager.exists(target.database).await? {
+        return Err(failure(format!(
+            "the connection was lost while the database `{}` was dropped, and another command \
+             has made it again since",
+            target.database
+        )));
+    }
+    Ok(())
+}
+
+/// The scratch database's OID, which says whether it's still the one that was loaded.
+#[allow(
+    clippy::unused_async,
+    reason = "awaits only with the `postgres` feature"
+)]
+async fn scratch_oid(manager: &AnyDatabaseManager, scratch: &str) -> laravel::Result<Option<i64>> {
+    match manager {
+        #[cfg(feature = "postgres")]
+        AnyDatabaseManager::Postgres(postgres) => postgres.oid(scratch).await,
+        #[allow(
+            unreachable_patterns,
+            reason = "the PostgreSQL arm, in a build with it"
+        )]
+        _ => {
+            let _ = scratch;
+            Ok(None)
+        }
+    }
+}
+
+/// Drop every scratch database whose name begins with `start` (PostgreSQL): what restores of the
+/// tenant that failed or were killed left. Under the lock, none is another restore's to use.
+#[allow(
+    clippy::unused_async,
+    reason = "awaits only with the `postgres` feature"
+)]
+async fn drop_scratches(
+    manager: &AnyDatabaseManager,
+    start: &str,
+    lock: &mut DropLock,
+) -> laravel::Result<()> {
+    #[cfg(feature = "postgres")]
+    for left in manager.prefixed_databases().await? {
+        if left.starts_with(start) {
+            lock.drop_scratch(manager, &left).await?;
+        }
+    }
+    let _ = (manager, start, lock);
+    Ok(())
+}
+
+/// Drop every copy of tenant `key`'s data that a restore made and left, when the tenant is removed:
+/// scratch databases on PostgreSQL, and on SQLite the files it was copying beside the tenant's when
+/// its process was killed. `lock` is the database's drop lock, so no restore is using one.
+#[cfg_attr(
+    not(feature = "postgres"),
+    allow(
+        clippy::unused_async,
+        reason = "awaits only with the `postgres` feature"
+    )
+)]
+pub(crate) async fn drop_copies(
+    config: &TenancyConfig,
+    key: &TenantKey,
+    manager: &AnyDatabaseManager,
+    lock: &mut DropLock,
+) -> laravel::Result<()> {
+    match manager {
+        #[cfg(feature = "postgres")]
+        AnyDatabaseManager::Postgres(_) => {
+            // A prefix too long for a scratch database's name never had one.
+            let Ok((start, _)) = scratch_name(config, key) else {
+                return Ok(());
+            };
+            drop_scratches(manager, &start, lock).await
+        }
+        #[cfg(feature = "sqlite")]
+        AnyDatabaseManager::Sqlite(sqlite) => {
+            let _ = lock;
+            let target = sqlite.path(&crate::driver::database_name(config, key)?)?;
+            drop_partial_copies(&target).map_err(|error| {
+                failure(format!(
+                    "couldn't remove what a restore left beside `{}`: {error}",
+                    target.display()
+                ))
+            })
+        }
+        #[cfg(feature = "mysql")]
+        AnyDatabaseManager::MySql(_) => {
+            // Loaded in place, so there's no copy.
+            let _ = (config, key, lock);
+            Ok(())
+        }
+    }
+}
+
+/// How the file a SQLite restore copies to ends, before 16 letters and digits.
+#[cfg(feature = "sqlite")]
+const PARTIAL: &str = "restore-";
+
+/// Remove the files [`sqlite_restore`] was copying to beside `target`, with their side files.
+#[cfg(feature = "sqlite")]
+fn drop_partial_copies(target: &Path) -> std::io::Result<()> {
+    let (Some(directory), Some(stem)) = (target.parent(), target.file_stem()) else {
+        return Ok(());
+    };
+    let start = format!("{}.{PARTIAL}", stem.to_string_lossy());
+    let entries = match std::fs::read_dir(directory) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        entries => entries?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let ours = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(&start))
+            .map(|rest| {
+                rest.trim_end_matches("-wal")
+                    .trim_end_matches("-shm")
+                    .trim_end_matches("-journal")
+            })
+            .is_some_and(|random| {
+                random.len() == 16 && random.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            });
+        if ours && entry.file_type()?.is_file() {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Load `file` into `scratch` for tenant `entry` (PostgreSQL), and check its marker before it can
+/// replace anything: `ready`, with the tenant's stored identity. Returns its OID. On failure the
+/// scratch database is dropped.
 async fn load_scratch(
     manager: &AnyDatabaseManager,
     scratch: &str,
     file: &Path,
     login: Option<&Login>,
     entry: &TenantEntry,
-) -> laravel::Result<()> {
-    if manager.exists(scratch).await? {
-        manager.drop(scratch).await?;
-    }
+) -> laravel::Result<i64> {
     let loaded = async {
-        Box::pin(load(manager, scratch, file, login, None)).await?;
+        Box::pin(load(manager, scratch, file, login)).await?;
         let connection = crate::connections::pending_connection(scratch)?;
         let marker = Box::pin(crate::provisioning::marker(&connection)).await;
         connection.close().await;
@@ -956,7 +1412,8 @@ async fn load_scratch(
             StoredIdentity::Untracked => true,
         };
         if ready && ours {
-            Ok(())
+            let oid = scratch_oid(manager, scratch).await?;
+            oid.ok_or_else(|| failure(format!("the scratch database `{scratch}` is gone")))
         } else {
             Err(failure(format!(
                 "the loaded backup's marker ({}, identity {}) isn't a ready database with \
@@ -974,44 +1431,109 @@ async fn load_scratch(
     loaded
 }
 
-/// Rename the scratch database a PostgreSQL restore loaded to the tenant's.
+/// Rename the scratch database a PostgreSQL restore loaded, whose OID is `oid`, to the tenant's.
 #[allow(
     clippy::unused_async,
     reason = "awaits only with the `postgres` feature"
 )]
 async fn rename_restored(
-    manager: &AnyDatabaseManager,
+    target: Target<'_>,
     scratch: &str,
-    database: &str,
+    oid: i64,
+    lock: &mut DropLock,
 ) -> laravel::Result<()> {
-    match manager {
-        #[cfg(feature = "postgres")]
-        AnyDatabaseManager::Postgres(postgres) => postgres.rename_restored(scratch, database).await,
-        #[allow(
-            unreachable_patterns,
-            reason = "the PostgreSQL arm, in a build with it"
-        )]
-        _ => {
-            let _ = (scratch, database);
-            Err(failure(
-                "only PostgreSQL restores through a scratch database",
-            ))
-        }
+    #[cfg(feature = "postgres")]
+    return lock
+        .rename_restored(
+            target.config,
+            target.manager,
+            (scratch, oid),
+            target.wanted(),
+        )
+        .await;
+    #[cfg(not(feature = "postgres"))]
+    {
+        let _ = (target, scratch, oid, lock);
+        Err(failure(
+            "only PostgreSQL restores through a scratch database",
+        ))
     }
 }
 
-/// Load `file` into `database`: SQLite's file copied into place, or a new database (closed to
-/// every role, with PostgreSQL `roles`) loaded by the client tools as `login`. On MySQL, the new
-/// database first gets a `provisioning` marker with `identity`, which the dump's own marker,
-/// loaded last, replaces.
+/// Load `file` where the tenant's database was: SQLite's file copied into place, or on MySQL a new
+/// database under the tenant's name, which first gets a `provisioning` marker with `identity`.
+/// The dump's own marker, at `marker` in the file, goes into a table beside it, which takes its
+/// place once everything is loaded. So the database has a marker throughout: without one, nothing
+/// would show whose it is, and every command would refuse it.
+///
+/// Every step on MySQL names the database, so each runs only while the lock is held.
+async fn load_in_place(
+    target: Target<'_>,
+    file: &Path,
+    (login, marker): (Option<&Login>, Option<u64>),
+    identity: Option<&str>,
+    lock: &mut DropLock,
+) -> laravel::Result<()> {
+    #[cfg(feature = "mysql")]
+    #[allow(
+        irrefutable_let_patterns,
+        reason = "the only driver, in a MySQL-only build"
+    )]
+    if let AnyDatabaseManager::MySql(mysql) = target.manager {
+        let input = marker_apart(file, marker)?;
+        lock.create_database(target.config, target.manager, target.wanted())
+            .await?;
+        if let Some(identity) = identity {
+            lock.mark_restoring(identity).await?;
+        }
+        let login = login.expect("a login for a server driver");
+        let first = lock.loading().await?;
+        let invocation = login.mysql(&tools().mysql, target.database, first.as_deref())?;
+        lock.during(Box::pin(invocation.run(Some(input)))).await?;
+        return Box::pin(finish_marker(target, mysql, lock)).await;
+    }
+    let _ = (identity, marker);
+    lock.during(Box::pin(load(target.manager, target.database, file, login)))
+        .await
+}
+
+/// Everything is loaded: the backup's marker takes the place of the one the restore wrote, and the
+/// tenant's database is ready.
+#[cfg(feature = "mysql")]
+async fn finish_marker(
+    target: Target<'_>,
+    mysql: &crate::database::MySqlDatabaseManager,
+    lock: &mut DropLock,
+) -> laravel::Result<()> {
+    let database = target.database;
+    let old = format!("{MARKER}_{}", laravel::str::random(16).to_lowercase());
+    if let Err(error) = lock.swap_marker(LOADED_MARKER, &old).await {
+        // The reply may have been lost. The old one's name is this restore's own, so it's there
+        // only if the swap was made, in the database this restore loaded.
+        lock.keep_for(target.config, target.manager, target.wanted())
+            .await?;
+        if !mysql.has_table(database, &old).await? {
+            return Err(error);
+        }
+    }
+    if let Err(error) = mysql.drop_own_table(database, &old).await {
+        tracing::warn!(
+            target: "laravel_rust_tenancy",
+            tenant = %target.entry.key(),
+            "the restore left an unused table, `{old}`, in the tenant's database: {error}"
+        );
+    }
+    Ok(())
+}
+
+/// Load `file` into `database`: SQLite's file copied into place, or on PostgreSQL a new database
+/// (closed to every role, when tenants have their own) loaded by `pg_restore` as `login`.
 async fn load(
     manager: &AnyDatabaseManager,
     database: &str,
     file: &Path,
     login: Option<&Login>,
-    identity: Option<&str>,
 ) -> laravel::Result<()> {
-    let driver = manager.driver();
     match manager {
         #[cfg(feature = "sqlite")]
         AnyDatabaseManager::Sqlite(sqlite) => {
@@ -1027,28 +1549,13 @@ async fn load(
         )]
         _ => {
             manager.create(database).await?;
-            if driver == Driver::Postgres && with_config(crate::postgres_roles::enabled)? {
+            if with_config(crate::postgres_roles::enabled)? {
                 // Closed to every role until the backup's contents are checked and granted.
                 Box::pin(crate::postgres_roles::close_database(database)).await?;
             }
-            if driver != Driver::Postgres
-                && let Some(identity) = identity
-            {
-                let connection = crate::connections::pending_connection(database)?;
-                let marked = crate::provisioning::write_new_marker(&connection, identity).await;
-                connection.close().await;
-                marked?;
-            }
             let login = login.expect("a login for a server driver");
-            let invocation = match driver {
-                Driver::Postgres => login.pg_restore(&tools().pg_restore, database, file),
-                _ => login.mysql(&tools().mysql, database)?,
-            };
-            let input = match driver {
-                Driver::Postgres => None,
-                _ => Some(file),
-            };
-            invocation.run(input).await
+            let invocation = login.pg_restore(&tools().pg_restore, database, file);
+            invocation.run(None).await
         }
     }
 }
@@ -1116,7 +1623,7 @@ async fn sqlite_restore(file: &Path, target: &Path) -> laravel::Result<()> {
     if &header != b"SQLite format 3\0" {
         return Err(failure("the backup isn't a SQLite database"));
     }
-    let partial = target.with_extension(format!("restore-{}", laravel::str::random(16)));
+    let partial = target.with_extension(format!("{PARTIAL}{}", laravel::str::random(16)));
     let cleanup = Cleanup(Some(partial.clone()));
     std::fs::copy(file, &partial)
         .and_then(|_| make_private(&partial))
@@ -1275,13 +1782,19 @@ impl Login {
     }
 
     /// The MySQL connection arguments: the password only in a private option file, which must
-    /// be the first argument.
-    fn mysql_login(&self, invocation: &mut Invocation) -> laravel::Result<()> {
+    /// be the first argument. `first` is a statement for `mysql` to begin with, and to go no
+    /// further when it fails.
+    fn mysql_login(&self, invocation: &mut Invocation, first: Option<&str>) -> laravel::Result<()> {
         if let Some(password) = &self.password {
             invocation.option_file(password)?;
         } else {
             // No password: never read one from the user's own option files either.
             invocation.arg("--no-defaults");
+        }
+        if let Some(first) = first {
+            // Not in the option file: `~/.my.cnf` is read after it, and an `init-command` there
+            // would take this one's place.
+            invocation.arg(format!("--init-command={first}"));
         }
         if let Some(socket) = &self.socket {
             invocation.arg(format!("--socket={socket}"));
@@ -1301,7 +1814,8 @@ impl Login {
         Ok(())
     }
 
-    /// Dump `database`, without the table `except`.
+    /// Dump `database`, its routines included, without the table `except`; or, without one, for
+    /// [`only`](Invocation::only) a table.
     fn mysqldump(
         &self,
         program: &Path,
@@ -1310,18 +1824,20 @@ impl Login {
         except: Option<&str>,
     ) -> laravel::Result<Invocation> {
         let mut invocation = Invocation::new(program);
-        self.mysql_login(&mut invocation)?;
+        self.mysql_login(&mut invocation, None)?;
         invocation.arg("--single-transaction");
         // No GTID statements: they'd make MySQL lock every table for the dump (`FLUSH TABLES
         // WITH READ LOCK`, which needs RELOAD), and a restore into a server with GTIDs fails on
         // them.
         invocation.arg("--set-gtid-purged=OFF");
-        invocation.arg("--routines");
         invocation.arg("--triggers");
         invocation.arg("--no-tablespaces");
         invocation.arg_os(file_argument("--result-file=", output));
         if let Some(table) = except {
             invocation.arg(format!("--ignore-table={database}.{table}"));
+            // Not again in the marker's own dump: they'd come after its table, and a routine's
+            // text may look like the statements a restore finds that by.
+            invocation.arg("--routines");
         }
         // The database alone, without `--databases`, so the dump has no `CREATE DATABASE` or
         // `USE`: it restores into whichever database it's given.
@@ -1329,9 +1845,17 @@ impl Login {
         Ok(invocation)
     }
 
-    fn mysql(&self, program: &Path, database: &str) -> laravel::Result<Invocation> {
+    #[cfg(any(feature = "mysql", test))]
+    fn mysql(
+        &self,
+        program: &Path,
+        database: &str,
+        first: Option<&str>,
+    ) -> laravel::Result<Invocation> {
         let mut invocation = Invocation::new(program);
-        self.mysql_login(&mut invocation)?;
+        self.mysql_login(&mut invocation, first)?;
+        // It would go on in a new session, without what the first statement took.
+        invocation.arg("--skip-reconnect");
         invocation.arg("--binary-mode");
         invocation.arg("--batch");
         invocation.arg(format!("--database={database}"));
@@ -1399,8 +1923,8 @@ impl Invocation {
         self.env.push((name.to_owned(), value.to_owned()));
     }
 
-    /// Write `password` to an option file in a new directory only this user can read, and pass
-    /// it as `--defaults-extra-file`, the first argument.
+    /// Write `password` to an option file in a new directory only this user can read, and pass it
+    /// as `--defaults-extra-file`, the first argument.
     fn option_file(&mut self, password: &str) -> laravel::Result<()> {
         use std::io::Write as _;
         // A random name, made new (never reused): two runs at once in one process each get
@@ -1455,7 +1979,7 @@ impl Invocation {
     }
 
     /// Run the tool, with `input` as its standard input, and fail with its error output.
-    async fn run(self, input: Option<&Path>) -> laravel::Result<()> {
+    async fn run(self, input: Option<Script<'_>>) -> laravel::Result<()> {
         let name = self.name();
         let mut command = tokio::process::Command::new(&self.program);
         command
@@ -1464,13 +1988,29 @@ impl Invocation {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        command.stdin(match input {
-            Some(path) => Stdio::from(std::fs::File::open(path).map_err(|error| {
-                failure(format!("couldn't read `{}`: {error}", path.display()))
-            })?),
-            None => Stdio::null(),
+        command.stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
         });
-        let output = command.output().await;
+        let ran = async {
+            let mut child = command.spawn()?;
+            let stdin = child.stdin.take();
+            // Together: it may stop reading to write an error, or end before it has read it all.
+            let sending = async {
+                match (input, stdin) {
+                    (Some(script), Some(stdin)) => script.feed(stdin).await,
+                    _ => Ok(()),
+                }
+            };
+            let (sent, output) =
+                futures_util::future::join(sending, child.wait_with_output()).await;
+            output.map(|output| (sent, output))
+        };
+        let (sent, output) = match ran.await {
+            Ok((sent, output)) => (sent, Ok(output)),
+            Err(error) => (Ok(()), Err(error)),
+        };
         if let Some(directory) = &self.option_dir {
             let _ = std::fs::remove_dir_all(directory);
         }
@@ -1485,7 +2025,9 @@ impl Invocation {
             }
         })?;
         if output.status.success() {
-            return Ok(());
+            return sent.map_err(|error| {
+                failure(format!("`{name}` wasn't given the whole backup: {error}"))
+            });
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
         let tail: String = {
@@ -1504,6 +2046,27 @@ impl Invocation {
     }
 }
 
+impl Script<'_> {
+    /// Write it all to `stdin`, then close it.
+    async fn feed(self, mut stdin: tokio::process::ChildStdin) -> std::io::Result<()> {
+        use std::io::Read as _;
+        use tokio::io::AsyncWriteExt as _;
+        let mut file = std::fs::File::open(self.file)?.take(self.marker);
+        let mut chunk = vec![0u8; 256 * 1024];
+        let mut left = self.marker;
+        while left > 0 {
+            let read = file.read(&mut chunk)?;
+            if read == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            stdin.write_all(&chunk[..read]).await?;
+            left -= read as u64;
+        }
+        stdin.write_all(&self.rest).await?;
+        stdin.shutdown().await
+    }
+}
+
 impl Drop for Invocation {
     fn drop(&mut self) {
         if let Some(directory) = self.option_dir.take() {
@@ -1515,6 +2078,46 @@ impl Drop for Invocation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The marker's statements are rewritten for another table, and nothing else in the dump is:
+    /// not the row, whatever it holds, and not what follows the table.
+    #[test]
+    fn a_dumps_marker_is_loaded_beside_the_restores_own() {
+        let before =
+            "INSERT INTO `notes` VALUES (1,'DROP TABLE IF EXISTS `tenant_provisioning`;\\n');\n";
+        let marker = "DROP TABLE IF EXISTS `tenant_provisioning`;\n\
+                      CREATE TABLE `tenant_provisioning` (\n  \
+                      CONSTRAINT `tenant_provisioning_chk_1` CHECK ((`id` = 1))\n);\n\
+                      LOCK TABLES `tenant_provisioning` WRITE;\n\
+                      INSERT INTO `tenant_provisioning` VALUES (1,'ready','`tenant_provisioning`');\n\
+                      UNLOCK TABLES;\n";
+        // A routine may hold the very line the marker's table begins with.
+        let after = "DELIMITER ;;\nCREATE PROCEDURE `p`()\nBEGIN\n\
+                     DROP TABLE IF EXISTS `tenant_provisioning`;\nEND ;;\nDELIMITER ;\n-- end";
+        let directory = std::env::temp_dir().join(format!("dump-{}", laravel::str::random(16)));
+        std::fs::create_dir(&directory).unwrap();
+        let file = directory.join("acme.sql");
+        std::fs::write(&file, format!("{before}{marker}{after}")).unwrap();
+        let dump = read_dump(&file).unwrap();
+        let script = marker_apart(&file, dump.marker).map(|script| (script.marker, script.rest));
+        let missing = marker_apart(&file, None).is_err();
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert_eq!(dump.marker, Some(before.len() as u64));
+        let (at, rest) = script.unwrap();
+        assert_eq!(at, before.len() as u64);
+        assert_eq!(
+            String::from_utf8(rest).unwrap(),
+            format!(
+                "DROP TABLE IF EXISTS `tenant_provisioning_loaded`;\n\
+                 CREATE TABLE `tenant_provisioning_loaded` (\n  \
+                 CONSTRAINT `tenant_provisioning_loaded_chk_1` CHECK ((`id` = 1))\n);\n\
+                 LOCK TABLES `tenant_provisioning_loaded` WRITE;\n\
+                 INSERT INTO `tenant_provisioning_loaded` VALUES (1,'ready','`tenant_provisioning`');\n\
+                 UNLOCK TABLES;\n{after}"
+            )
+        );
+        assert!(missing, "a dump without a marker was taken");
+    }
 
     /// R8-14. Option files made at the same instant, from threads of one process, each get a
     /// directory of their own: none fails on a name another took.
@@ -1654,6 +2257,14 @@ mod tests {
         let file = directory.join("client.cnf");
         let contents = std::fs::read_to_string(&file).unwrap();
         assert_eq!(contents, "[client]\npassword=\"p\\\"w\\\\\"\n");
+        // The statement `mysql` begins with isn't in a file: `~/.my.cnf` is read after this one,
+        // and an `init-command` there would take its place. The command line has the last word.
+        let load = login
+            .mysql(Path::new("mysql"), "tenancy_acme", Some("SELECT 1"))
+            .unwrap();
+        let args = all_text(&load);
+        assert!(args.starts_with("--defaults-extra-file="), "{args}");
+        assert!(args.contains("--init-command=SELECT 1"), "{args}");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -1669,7 +2280,9 @@ mod tests {
     #[test]
     fn without_a_password_mysql_reads_no_option_files() {
         let login = Login::from_url("mysql://reader@127.0.0.1/app", Driver::MySql).unwrap();
-        let restore = login.mysql(Path::new("mysql"), "tenancy_acme").unwrap();
+        let restore = login
+            .mysql(Path::new("mysql"), "tenancy_acme", Some("SELECT 1"))
+            .unwrap();
         assert!(all_text(&restore).starts_with("--no-defaults"));
         assert!(restore.option_dir.is_none());
     }

@@ -35,6 +35,13 @@ pub(crate) fn claim(key: &TenantKey) -> String {
     format!("claim:{key}")
 }
 
+/// The lock around dropping `database`, where it's a central row: see
+/// [`drop_lock`](crate::drop_lock).
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+pub(crate) fn dropping(database: &str) -> String {
+    format!("drop:{database}")
+}
+
 /// The lock around migrating `database`, where it's a central row.
 pub(crate) fn migrate(database: &str) -> String {
     format!("migrate:{database}")
@@ -328,10 +335,8 @@ impl CentralLock {
         self.end(&[]).await;
     }
 
-    /// Fail unless the lock's session and transaction are still alive: for the MySQL migration
-    /// lock with per-tenant users, which is a central lock. A transaction never moves to another
-    /// session, so a lost one fails here.
-    #[cfg(feature = "mysql")]
+    /// Fail unless the lock's session and transaction are still alive. A transaction never moves
+    /// to another session, so a lost one fails here.
     pub(crate) async fn check(&mut self) -> laravel::Result<()> {
         self.transaction
             .query("SELECT 1")
@@ -592,8 +597,48 @@ mod mysql {
         crate::session::mysql_errno(error) == Some(1205)
     }
 
-    /// In a transaction: make the row if it's missing, then lock it, each statement waiting at
-    /// most what's left (`innodb_lock_wait_timeout` counts whole seconds).
+    /// Make the row `name` if it's missing, waiting at most `seconds` for another process that is
+    /// making it too.
+    async fn make(connection: &Connection, name: &str, seconds: f64) -> Result<(), Waited> {
+        // Read without a lock first: waiting to insert a row that's there would hold its gap.
+        let found = connection
+            .query("SELECT 1 FROM tenant_database_user_locks WHERE name = ?")
+            .bind(name.to_owned())
+            .select_one()
+            .await?;
+        if found.is_some() {
+            return Ok(());
+        }
+        let mut transaction = connection.begin().await?;
+        let made = async {
+            transaction
+                .query(AssertSqlSafe(format!(
+                    "SET SESSION innodb_lock_wait_timeout = {seconds:.0}"
+                )))
+                .unprepared()
+                .await?;
+            transaction
+                .query("INSERT IGNORE INTO tenant_database_user_locks (name) VALUES (?)")
+                .bind(name.to_owned())
+                .statement()
+                .await
+        }
+        .await;
+        match made {
+            Ok(_) => Ok(transaction.commit().await?),
+            Err(error) => {
+                let _ = transaction.rollback().await;
+                Err(error.into())
+            }
+        }
+    }
+
+    /// Make the row if it's missing, in a transaction of its own, then lock it in another, each
+    /// waiting at most what's left (`innodb_lock_wait_timeout` counts whole seconds).
+    ///
+    /// Not in one transaction: an insert that finds its row there locks the gap before it too, and
+    /// until the lock's release no other tenant could make a row in that gap. A locking read of a
+    /// row that exists locks that row only.
     async fn lock(
         connection: &Connection,
         name: &str,
@@ -605,6 +650,7 @@ mod mysql {
                 return Err(Waited::TimedOut);
             }
             let seconds = left.as_secs_f64().ceil().max(1.0);
+            make(connection, name, seconds).await?;
             let mut transaction = connection.begin().await?;
             let attempt = async {
                 // In the transaction, which stays on its session. Before it, a connection lost in
@@ -616,11 +662,6 @@ mod mysql {
                     .unprepared()
                     .await?;
                 transaction
-                    .query("INSERT IGNORE INTO tenant_database_user_locks (name) VALUES (?)")
-                    .bind(name.to_owned())
-                    .statement()
-                    .await?;
-                transaction
                     .query("SELECT name FROM tenant_database_user_locks WHERE name = ? FOR UPDATE")
                     .bind(name.to_owned())
                     .select_one()
@@ -629,7 +670,7 @@ mod mysql {
             .await;
             match attempt {
                 Ok(Some(_)) => return Ok(transaction),
-                // Deleted by its holder after the insert was skipped: try again.
+                // Deleted by its holder after it was seen: try again.
                 Ok(None) => {
                     transaction.rollback().await?;
                 }

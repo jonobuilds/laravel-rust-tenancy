@@ -609,23 +609,7 @@ pub(crate) mod lock {
         pub(crate) async fn check(&mut self, next: Option<&str>) -> laravel::Result<()> {
             let held: Result<(), String> = match self {
                 #[cfg(feature = "postgres")]
-                Self::Postgres(connection) => connection
-                    .query(
-                        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_locks WHERE locktype = 'advisory' \
-                         AND pid = pg_catalog.pg_backend_pid() AND granted \
-                         AND database = (SELECT oid FROM pg_catalog.pg_database \
-                           WHERE datname = current_database()) \
-                         AND ((classid::bigint << 32) | objid::bigint) = $1::bigint)",
-                    )
-                    .bind(super::LOCK_KEY)
-                    .scalar::<bool>()
-                    .await
-                    .map_err(|error| crate::session::message(&error))
-                    .and_then(|held| {
-                        (held == Some(true))
-                            .then_some(())
-                            .ok_or_else(|| "it isn't held".to_owned())
-                    }),
+                Self::Postgres(connection) => postgres_held(connection, super::LOCK_KEY).await,
                 #[cfg(feature = "postgres")]
                 Self::PostgresTable(_, transaction) => transaction
                     .query("SELECT 1")
@@ -634,18 +618,7 @@ pub(crate) mod lock {
                     .map(drop)
                     .map_err(|error| crate::session::message(&error)),
                 #[cfg(feature = "mysql")]
-                Self::MySql(connection) => connection
-                    .query(laravel::db::AssertSqlSafe(format!(
-                        "SELECT IS_USED_LOCK({MYSQL_LOCK_NAME}) = CONNECTION_ID()"
-                    )))
-                    .scalar::<i64>()
-                    .await
-                    .map_err(|error| crate::session::message(&error))
-                    .and_then(|held| {
-                        (held == Some(1))
-                            .then_some(())
-                            .ok_or_else(|| "it isn't held".to_owned())
-                    }),
+                Self::MySql(connection) => mysql_held(connection, MYSQL_LOCK_NAME).await,
                 #[cfg(feature = "mysql")]
                 Self::Central(lock) => lock.check().await.map_err(|error| error.to_string()),
                 #[cfg(feature = "sqlite")]
@@ -709,6 +682,53 @@ pub(crate) mod lock {
         }
     }
 
+    /// `Ok` while `connection`'s session holds the advisory lock `key`, or why it doesn't.
+    #[cfg(feature = "postgres")]
+    pub(crate) async fn postgres_held(connection: &Connection, key: i64) -> Result<(), String> {
+        let held = connection
+            .query(
+                "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_locks WHERE locktype = 'advisory' \
+                 AND pid = pg_catalog.pg_backend_pid() AND granted \
+                 AND database = (SELECT oid FROM pg_catalog.pg_database \
+                   WHERE datname = current_database()) \
+                 AND ((classid::bigint << 32) | objid::bigint) = $1::bigint)",
+            )
+            .bind(key)
+            .scalar::<bool>()
+            .await
+            .map_err(|error| crate::session::message(&error))?;
+        (held == Some(true))
+            .then_some(())
+            .ok_or_else(|| "it isn't held".to_owned())
+    }
+
+    /// `Ok` while `connection`'s session holds the lock `name` (an SQL expression), or why it
+    /// doesn't.
+    #[cfg(feature = "mysql")]
+    pub(crate) async fn mysql_held(connection: &Connection, name: &str) -> Result<(), String> {
+        let held = connection
+            .query(laravel::db::AssertSqlSafe(format!(
+                "SELECT IS_USED_LOCK({name}) = CONNECTION_ID()"
+            )))
+            .scalar::<i64>()
+            .await
+            .map_err(|error| crate::session::message(&error))?;
+        (held == Some(1))
+            .then_some(())
+            .ok_or_else(|| "it isn't held".to_owned())
+    }
+
+    /// Why a session lock wasn't taken in time.
+    #[cfg(any(feature = "postgres", feature = "mysql"))]
+    pub(crate) struct Busy {
+        /// The database the session is in.
+        pub(crate) database: String,
+        /// The session holding the lock, as far as the server said.
+        pub(crate) blocking: String,
+        /// How long it waited.
+        pub(crate) waited: Duration,
+    }
+
     /// Whether `error` is PostgreSQL's `lock_timeout` (55P03, `lock_not_available`).
     #[cfg(feature = "postgres")]
     fn is_lock_timeout(error: &laravel::Error) -> bool {
@@ -729,41 +749,57 @@ pub(crate) mod lock {
             held.close().await;
             return Err(error);
         }
+        let key = (!roles).then_some(super::LOCK_KEY);
+        match postgres_take(&held, key).await {
+            Ok(Ok(Some(transaction))) => Ok(Lock::PostgresTable(held, Box::new(transaction))),
+            Ok(Ok(None)) => Ok(Lock::Postgres(held)),
+            Ok(Err(busy)) => {
+                held.close().await;
+                Err(timed_out(&busy.database, busy.waited, &busy.blocking))
+            }
+            Err(error) => {
+                held.close().await;
+                Err(error)
+            }
+        }
+    }
+
+    /// Take a lock on the session `held`, waiting at most the configured time: the advisory lock
+    /// `key`, which the session then holds, or without one [`POSTGRES_TABLE`], which the
+    /// returned transaction holds.
+    #[cfg(feature = "postgres")]
+    pub(crate) async fn postgres_take(
+        held: &Connection,
+        key: Option<i64>,
+    ) -> laravel::Result<Result<Option<Transaction<'static>>, Busy>> {
         let timeout = crate::tenant_lock::timeout();
         let started = std::time::Instant::now();
         let mut lost = false;
-        let (database, blocking, error) = loop {
+        loop {
             // What's left of the wait, when a session was lost part-way through it.
             let left = timeout.saturating_sub(started.elapsed());
             let mut database = String::new();
-            let (locked, blocking) = postgres_wait(&held, roles, left, &mut database).await;
-            match locked {
-                Ok(Some(transaction)) => {
-                    return Ok(Lock::PostgresTable(held, Box::new(transaction)));
-                }
-                Ok(None) => return Ok(Lock::Postgres(held)),
+            let (locked, blocking) = postgres_wait(held, key, left, &mut database).await;
+            return match locked {
+                Ok(transaction) => Ok(Ok(transaction)),
                 // The lock, if it was granted, went with its session.
                 Err(error) if laravel::db::is_lost_connection(&error) && !lost => {
                     lost = true;
                     held.disconnect();
+                    continue;
                 }
-                Err(error) => break (database, blocking, error),
-            }
-        };
-        held.close().await;
-        if is_lock_timeout(&error) {
-            Err(timed_out(
-                &database,
-                timeout,
-                &blocking.unwrap_or_else(|| crate::tenant_lock::UNNAMED.to_owned()),
-            ))
-        } else {
-            Err(error)
+                Err(error) if is_lock_timeout(&error) => Ok(Err(Busy {
+                    database,
+                    blocking: blocking.unwrap_or_else(|| crate::tenant_lock::UNNAMED.to_owned()),
+                    waited: timeout,
+                })),
+                Err(error) => Err(error),
+            };
         }
     }
 
-    /// Wait up to `timeout` for the lock on the session `held`: the transaction that holds the
-    /// table with `roles`, or `None` when the session itself holds the advisory lock. Also
+    /// Wait up to `timeout` for the lock on the session `held`: `None` when the session itself
+    /// holds the advisory lock `key`, or without a key the transaction that holds the table. Also
     /// returns the sessions that were in the way, if it waited long enough to ask, and sets
     /// `database` to the database's name.
     ///
@@ -773,11 +809,11 @@ pub(crate) mod lock {
     #[cfg(feature = "postgres")]
     async fn postgres_wait(
         held: &Connection,
-        roles: bool,
+        key: Option<i64>,
         timeout: Duration,
         database: &mut String,
     ) -> (
-        laravel::Result<Option<laravel::db::Transaction<'static>>>,
+        laravel::Result<Option<Transaction<'static>>>,
         Option<String>,
     ) {
         let begun = async {
@@ -802,16 +838,7 @@ pub(crate) mod lock {
 
         let wait = timeout.as_millis().max(1);
         let lock = async {
-            let locked = if roles {
-                transaction
-                    .query(laravel::db::AssertSqlSafe(format!(
-                        "SET LOCAL lock_timeout = {wait}; \
-                         SET LOCAL idle_in_transaction_session_timeout = 0; \
-                         LOCK TABLE {POSTGRES_TABLE} IN EXCLUSIVE MODE"
-                    )))
-                    .unprepared()
-                    .await
-            } else {
+            let locked = if let Some(key) = key {
                 // `pg_advisory_lock` holds for the session, past the commit; `lock_timeout` goes
                 // with the transaction. The session then sits idle while the migrations run on
                 // another; PostgreSQL 14 and later would end it after `idle_session_timeout`.
@@ -822,14 +849,22 @@ pub(crate) mod lock {
                          SELECT set_config('idle_session_timeout', '0', false) \
                          WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_settings \
                          WHERE name = 'idle_session_timeout'); \
-                         SELECT pg_advisory_lock({})",
-                        super::LOCK_KEY
+                         SELECT pg_advisory_lock({key})"
+                    )))
+                    .unprepared()
+                    .await
+            } else {
+                transaction
+                    .query(laravel::db::AssertSqlSafe(format!(
+                        "SET LOCAL lock_timeout = {wait}; \
+                         SET LOCAL idle_in_transaction_session_timeout = 0; \
+                         LOCK TABLE {POSTGRES_TABLE} IN EXCLUSIVE MODE"
                     )))
                     .unprepared()
                     .await
             };
             match locked {
-                Ok(_) if roles => Ok(Some(transaction)),
+                Ok(_) if key.is_none() => Ok(Some(transaction)),
                 Ok(_) => transaction.commit().await.map(|()| None),
                 Err(error) => {
                     let _ = transaction.rollback().await;
@@ -909,16 +944,34 @@ pub(crate) mod lock {
                 });
         }
         let held = session_for(connection)?;
+        match mysql_take(&held, MYSQL_LOCK_NAME).await {
+            Ok(Ok(())) => Ok(Lock::MySql(held)),
+            Ok(Err(busy)) => {
+                held.close().await;
+                Err(timed_out(&busy.database, busy.waited, &busy.blocking))
+            }
+            Err(error) => {
+                held.close().await;
+                Err(error)
+            }
+        }
+    }
+
+    /// Take the lock `name` (an SQL expression) for the session `held`, waiting at most the
+    /// configured time.
+    #[cfg(feature = "mysql")]
+    pub(crate) async fn mysql_take(
+        held: &Connection,
+        name: &str,
+    ) -> laravel::Result<Result<(), Busy>> {
         // MySQL's named locks are server-wide: any session can take this one, so the wait is
         // finite. `GET_LOCK` returns 0 when the timeout passes.
         let seconds = crate::tenant_lock::timeout().as_secs().max(1);
         let started = Instant::now();
         let wait = |seconds: u64| {
             crate::session::rows_once(
-                &held,
-                format!(
-                    "SELECT GET_LOCK({MYSQL_LOCK_NAME}, {seconds}) AS locked, DATABASE() AS name"
-                ),
+                held,
+                format!("SELECT GET_LOCK({name}, {seconds}) AS locked, DATABASE() AS name"),
             )
         };
         let mut locked = wait(seconds).await;
@@ -929,48 +982,32 @@ pub(crate) mod lock {
             held.disconnect();
             locked = wait(seconds.saturating_sub(started.elapsed().as_secs())).await;
         }
-        let row = match locked.map(|rows| rows.into_iter().next()) {
-            Ok(Some(row)) => row,
-            Ok(None) => {
-                held.close().await;
-                return Err(laravel::Error::msg(
-                    "MySQL refused the tenant migration lock (`GET_LOCK` returned no row)",
-                ));
-            }
-            Err(error) => {
-                held.close().await;
-                return Err(error);
-            }
-        };
-        let got: Option<i64> = row.try_get("locked")?;
-        let database: Option<String> = row.try_get("name")?;
-        match got {
-            Some(1) => Ok(Lock::MySql(held)),
+        let row = locked?.into_iter().next().ok_or_else(|| {
+            laravel::Error::msg("MySQL refused the lock (`GET_LOCK` returned no row)")
+        })?;
+        match row.try_get::<Option<i64>>("locked")? {
+            Some(1) => Ok(Ok(())),
             Some(0) => {
                 let holder = held
                     .query(laravel::db::AssertSqlSafe(format!(
-                        "SELECT IS_USED_LOCK({MYSQL_LOCK_NAME})"
+                        "SELECT IS_USED_LOCK({name})"
                     )))
                     .scalar::<i64>()
                     .await
                     .ok()
                     .flatten();
-                held.close().await;
-                Err(timed_out(
-                    &database.unwrap_or_default(),
-                    Duration::from_secs(seconds),
-                    &holder.map_or_else(
+                Ok(Err(Busy {
+                    database: row.try_get::<Option<String>>("name")?.unwrap_or_default(),
+                    blocking: holder.map_or_else(
                         || crate::tenant_lock::UNNAMED.to_owned(),
                         |id| format!("session {id}"),
                     ),
-                ))
+                    waited: Duration::from_secs(seconds),
+                }))
             }
-            _ => {
-                held.close().await;
-                Err(laravel::Error::msg(
-                    "MySQL refused the tenant migration lock (`GET_LOCK` didn't return 1)",
-                ))
-            }
+            _ => Err(laravel::Error::msg(
+                "MySQL refused the lock (`GET_LOCK` didn't return 1)",
+            )),
         }
     }
 

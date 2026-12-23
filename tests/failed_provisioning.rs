@@ -404,7 +404,7 @@ async fn when_role_creation_fails_the_database_goes(app: Application) {
 
             assert_nothing_left(&key, &failed).await;
             let error = failed.unwrap_err().to_string();
-            assert!(error.contains("no role was made"), "{error}");
+            assert!(error.contains("no role was made or left"), "{error}");
             assert!(
                 error.contains("permission denied to create role"),
                 "{error}"

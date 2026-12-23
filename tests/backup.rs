@@ -487,8 +487,8 @@ impl LockHolder {
             Self::Postgres(connection)
         } else {
             for sql in [
-                "START TRANSACTION".to_owned(),
                 format!("INSERT IGNORE INTO tenant_database_user_locks (name) VALUES ('{row}')"),
+                "START TRANSACTION".to_owned(),
                 format!(
                     "SELECT name FROM tenant_database_user_locks WHERE name = '{row}' FOR UPDATE"
                 ),
