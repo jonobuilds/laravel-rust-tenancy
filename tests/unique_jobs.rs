@@ -16,6 +16,8 @@
 // futures hold the framework's query futures, which are large; boxing them would only add noise.
 #![allow(clippy::unused_async, clippy::large_futures, missing_docs)]
 
+#[path = "support/lossy_proxy.rs"]
+mod lossy_proxy;
 mod support;
 
 use std::sync::Mutex;
@@ -28,6 +30,7 @@ use laravel_rust_tenancy::cache::{DATABASE_DRIVER, DatabaseStoreSettings};
 use laravel_rust_tenancy::jobs::{JobTenant, TenantAware};
 use laravel_rust_tenancy::resolvers::{FindWith, find_with};
 use laravel_rust_tenancy::{TenantKey, tenancy};
+use lossy_proxy::{Lose, LossyProxy};
 use support::{
     CENTRAL, PREFIX, Team, database_builder_on, database_url, process_key, url_or_unreachable,
     with_database, with_database_name, with_keys,
@@ -154,8 +157,11 @@ fn central(test: &str) -> String {
 /// An application on `test`'s central database, with the queue there too and `store` as the
 /// default cache store. The test's dispatching application, and with a second call its worker.
 fn build(test: &'static str, store: Store) -> Application {
-    let url = url_or_unreachable();
-    database_builder_on(&url, &with_database_name(&url, &central(test)), |_| {})
+    build_on(&url_or_unreachable(), test, store)
+}
+
+fn build_on(url: &str, test: &'static str, store: Store) -> Application {
+    database_builder_on(url, &with_database_name(url, &central(test)), |_| {})
         .with_migrations(cache_tables())
         .with_config(move |config, _env| {
             config.queue.default = "database".into();
@@ -521,11 +527,17 @@ async fn known_limit_queue_retry_takes_a_tenants_unique_lock_centrally(app: Appl
                 label: label.into(),
             };
             let a_id = as_tenant(a, async {
-                laravel::queue::dispatch(job("a1")).await.unwrap()
+                laravel::queue::dispatch(job("a1"))
+                    .await
+                    .unwrap()
+                    .expect("queued")
             })
             .await;
             let b_id = as_tenant(b, async {
-                laravel::queue::dispatch(job("b1")).await.unwrap()
+                laravel::queue::dispatch(job("b1"))
+                    .await
+                    .unwrap()
+                    .expect("queued")
             })
             .await;
             work(&worker).await;
@@ -848,6 +860,63 @@ async fn known_limit_a_unique_job_later_in_a_chain_takes_its_lock_centrally(app:
             );
             assert_eq!(unique_locks().await, Vec::<String>::new());
             assert_eq!(lock_records().await, Vec::<String>::new());
+        })
+        .await;
+    })
+    .await;
+}
+
+/// The write that takes the job's lock commits, but its reply is lost and the framework sends it
+/// again. The lock is our own, so the job is queued; were it taken for someone else's, nothing
+/// would ever release it, and the tenant's job would be skipped from then on.
+#[tokio::test]
+async fn a_unique_job_whose_lock_reply_was_lost_is_queued() {
+    let Some(url) = database_url("a_unique_job_whose_lock_reply_was_lost_is_queued") else {
+        return;
+    };
+    let proxy = LossyProxy::start(&url);
+    let app = build_on(&proxy.url(&url), "lost", Store::Database);
+    let running = app.clone();
+    app.scope(async move || {
+        with_database(&url, &central("lost"), async {
+            prepare(&running).await;
+            let worker = build("lost", Store::Database);
+            let key = process_key("uq_lost_tenant");
+            with_keys(&url, vec![key.clone()], |_| async {
+                let job = |label: &str| Reindex {
+                    tenant: tenant_job(),
+                    id: 7,
+                    label: label.into(),
+                };
+                for (n, lose) in [Lose::Reply, Lose::CommitReply, Lose::Request]
+                    .into_iter()
+                    .enumerate()
+                {
+                    // Two locks per job: the record of whose it is, then the lock itself.
+                    for (m, needle) in ["into cache_locks", "into cache_locks"].iter().enumerate() {
+                        if m == 1 {
+                            proxy.lose_after(lose, needle, 1);
+                        } else {
+                            proxy.lose(lose, needle);
+                        }
+                        let id = as_tenant(&key, async {
+                            let id = laravel::queue::dispatch(job(&format!("{n}{m}"))).await;
+                            let duplicate = laravel::queue::dispatch(job("duplicate")).await;
+                            assert_eq!(duplicate.unwrap(), None, "{lose:?}: two in the queue");
+                            id
+                        })
+                        .await
+                        .unwrap();
+                        proxy.assert_lost(n * 2 + m + 1);
+                        assert!(id.is_some(), "{lose:?}: the job was skipped");
+                        work(&worker).await;
+                        assert_eq!(unique_locks().await, Vec::<String>::new());
+                        assert_eq!(lock_records().await, Vec::<String>::new());
+                    }
+                }
+                assert_eq!(ran_for(&key).len(), 6);
+            })
+            .await;
         })
         .await;
     })

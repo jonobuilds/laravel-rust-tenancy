@@ -88,7 +88,7 @@ use laravel::db::Driver;
 
 use crate::config::with_config;
 use crate::tenant_lock::CentralLock;
-use crate::tenant_users::Credentials;
+use crate::tenant_users::{Credentials, Stored, changed_since, hold, still_ours, stored_after_all};
 use crate::{TenancyConfig, TenancyError, TenantKey, TenantUserPasswords};
 
 /// Characters of randomness after the role name prefix.
@@ -721,17 +721,43 @@ impl Admin {
         Ok(())
     }
 
-    /// Run `sql`, one statement that sets a role password, as [`run_secret_in`] does: never as
+    /// Set a role's password with `sql`, one statement, as [`run_secret_in`] sends it: never as
     /// text, which `tokio-postgres` would log. When it fails, the error returned is the server's
     /// message with each of `secrets` (the passwords and what was sent for them) removed:
     /// Laravel's error, which quotes the statement, is dropped.
-    async fn run_secret(&mut self, sql: String, secrets: &[String]) -> laravel::Result<()> {
-        self.0
-            .query(laravel::db::AssertSqlSafe(sql))
-            .statement()
-            .await
-            .map(|_| ())
-            .map_err(|error| redacted_error(&error, secrets))
+    ///
+    /// Only while the role is `ours` to change, looked at right before. In a transaction, which
+    /// the framework never sends again: after a lost connection it's looked at once more first,
+    /// since the tenant's lock was probably lost too, and another process may have given the role
+    /// a password and stored it.
+    async fn set_password(
+        &mut self,
+        ours: &mut Ours<'_>,
+        sql: &str,
+        secrets: &[String],
+    ) -> Result<(), Unset> {
+        let mut lost = false;
+        loop {
+            ours.still().await.map_err(Unset::NotOurs)?;
+            let sent = async {
+                let mut transaction = self.0.begin().await?;
+                transaction
+                    .query(laravel::db::AssertSqlSafe(sql.to_owned()))
+                    .statement()
+                    .await?;
+                transaction.commit().await
+            }
+            .await;
+            match sent {
+                Err(error) if laravel::db::is_lost_connection(&error) && !lost => {
+                    lost = true;
+                    self.0.disconnect();
+                }
+                sent => {
+                    return sent.map_err(|error| Unset::Failed(redacted_error(&error, secrets)));
+                }
+            }
+        }
     }
 
     /// The text column of each row `sql` returns, with `bind` as `$1`.
@@ -869,17 +895,14 @@ impl Admin {
         Ok(())
     }
 
-    /// Give `role` a random password nothing stores, and end its sessions. Hold the tenant's
-    /// lock.
-    async fn scramble(&mut self, role: &str) -> laravel::Result<()> {
+    /// Give `role` a random password nothing stores, and end its sessions, while it's `ours`.
+    async fn scramble(&mut self, role: &str, ours: &mut Ours<'_>) -> Result<(), Unset> {
         let password = new_password();
-        let literal = password_literal(&password, password_mode()?)?;
-        self.run_secret(
-            format!("ALTER ROLE \"{role}\" PASSWORD '{literal}'"),
-            &[password, literal],
-        )
-        .await?;
-        self.terminate(&[role]).await
+        let literal = password_mode().and_then(|mode| password_literal(&password, mode));
+        let literal = literal.map_err(Unset::Failed)?;
+        let sql = format!("ALTER ROLE \"{role}\" PASSWORD '{literal}'");
+        self.set_password(ours, &sql, &[password, literal]).await?;
+        self.terminate(&[role]).await.map_err(Unset::Failed)
     }
 
     /// Which of `roles` exist.
@@ -933,7 +956,12 @@ impl Admin {
     fn run(&mut self, _sql: String) -> Ready<laravel::Result<()>> {
         ready(Ok(()))
     }
-    fn run_secret(&mut self, _sql: String, _secrets: &[String]) -> Ready<laravel::Result<()>> {
+    fn set_password(
+        &mut self,
+        _ours: &mut Ours<'_>,
+        _sql: &str,
+        _secrets: &[String],
+    ) -> Ready<Result<(), Unset>> {
         ready(Ok(()))
     }
     fn texts(&mut self, _sql: &'static str, _bind: &str) -> Ready<laravel::Result<Vec<String>>> {
@@ -964,7 +992,7 @@ impl Admin {
     fn end_sessions(&mut self, _role: &str) -> Ready<laravel::Result<()>> {
         ready(Ok(()))
     }
-    fn scramble(&mut self, _role: &str) -> Ready<laravel::Result<()>> {
+    fn scramble(&mut self, _role: &str, _ours: &mut Ours<'_>) -> Ready<Result<(), Unset>> {
         ready(Ok(()))
     }
     fn existing(&mut self, _roles: &[&str]) -> Ready<laravel::Result<Vec<String>>> {
@@ -996,6 +1024,9 @@ pub(crate) struct LoginFailure {
     /// The server answered that the password is wrong (`28P01`, `invalid_password`): the only
     /// answer that means the stored password no longer works.
     rejected: bool,
+    /// The server answered. Otherwise nothing is known of the role.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    answered: bool,
     /// The server's reason, which names the role but never the password, or why the server
     /// couldn't be asked.
     reason: String,
@@ -1008,15 +1039,26 @@ impl std::fmt::Display for LoginFailure {
 }
 
 /// Log in to `database` as `role` with `password` on a new connection of its own, outside every
-/// pool, and close it.
+/// pool, and close it. A login the server didn't answer is tried once more: the framework doesn't
+/// repeat one, and a failure undoes the change being checked.
 #[cfg(feature = "postgres")]
 async fn logs_in(database: &str, role: &str, password: &str) -> Result<(), LoginFailure> {
+    match try_login(database, role, password).await {
+        Err(failure) if !failure.answered => try_login(database, role, password).await,
+        tried => tried,
+    }
+}
+
+/// One try of [`logs_in`].
+#[cfg(feature = "postgres")]
+async fn try_login(database: &str, role: &str, password: &str) -> Result<(), LoginFailure> {
     let credentials = Credentials {
         username: role.to_owned(),
         password: password.to_owned(),
     };
     let failed = |error: &laravel::Error| LoginFailure {
         rejected: false,
+        answered: true,
         reason: error.to_string(),
     };
     let config = crate::connections::postgres_login_config(database, Some(&credentials))
@@ -1030,10 +1072,12 @@ async fn logs_in(database: &str, role: &str, password: &str) -> Result<(), Login
         Err(error) => Err(match crate::session::server_error(&error) {
             Some(server) => LoginFailure {
                 rejected: server.code.as_deref() == Some("28P01"),
+                answered: true,
                 reason: server.message.clone(),
             },
             None => LoginFailure {
                 rejected: false,
+                answered: false,
                 reason: format!(
                     "the server couldn't be reached ({})",
                     crate::session::message(&error)
@@ -1048,6 +1092,7 @@ async fn logs_in(database: &str, role: &str, password: &str) -> Result<(), Login
 async fn logs_in(_database: &str, _role: &str, _password: &str) -> Result<(), LoginFailure> {
     Err(LoginFailure {
         rejected: false,
+        answered: true,
         reason: "the package was built without the `postgres` feature".to_owned(),
     })
 }
@@ -1228,9 +1273,19 @@ async fn create_locked(
     )
     .await;
     if let Err(error) = made {
+        // The reply to the `COMMIT` may be all that was lost, and then the roles are there. The
+        // group's name is random, so any that exist are these.
+        let undone = abandon(&mut admin, Some(database), &group).await;
         admin.close().await;
         return Err(refusal(format!(
-            "tenant `{key}`'s roles couldn't be created ({error}); no role was made"
+            "tenant `{key}`'s roles couldn't be created ({error}); {}",
+            match undone {
+                Ok(()) => "no role was made or left".to_owned(),
+                Err(undo) => format!(
+                    "whether any was made couldn't be checked, or it couldn't be dropped \
+                     ({undo}): drop `{first}`, `{second}` and `{group}` if they exist"
+                ),
+            }
         )));
     }
     let checked = match logs_in(database, &first, &password).await {
@@ -1248,8 +1303,8 @@ async fn create_locked(
         Err(error) => Err(error),
     };
     if let Err(error) = stored {
-        let _ = forget(key).await;
-        let undone = abandon(&mut admin, database, &group).await;
+        let _ = forget(key, &group).await;
+        let undone = abandon(&mut admin, Some(database), &group).await;
         admin.close().await;
         return Err(refusal(format!(
             "tenant `{key}`'s roles were made but not kept ({error}); {}",
@@ -1678,10 +1733,11 @@ pub(crate) async fn grant(key: &TenantKey, database: &str) -> laravel::Result<()
 }
 
 /// Undo half-made roles: revoke what they were granted in `database` (if it exists), then drop
-/// them.
+/// them. Without a `database`, roles that still have anything in one stay: the server refuses to
+/// drop them.
 /// Hold the tenant's lock: the admin is given the roles' privileges for `DROP OWNED` and to end
 /// their sessions, and the membership goes with the roles (or is revoked if they can't go).
-async fn abandon(admin: &mut Admin, database: &str, group: &str) -> laravel::Result<()> {
+async fn abandon(admin: &mut Admin, database: Option<&str>, group: &str) -> laravel::Result<()> {
     let (first, second) = (format!("{group}_1"), format!("{group}_2"));
     let existing = admin.existing(&[group, &first, &second]).await?;
     if existing.is_empty() {
@@ -1698,13 +1754,17 @@ async fn abandon(admin: &mut Admin, database: &str, group: &str) -> laravel::Res
         for role in &logins {
             admin.end_sessions(role).await?;
         }
-        let present = admin
-            .texts(
-                "SELECT datname::text FROM pg_catalog.pg_database WHERE datname = $1::text",
-                database,
-            )
-            .await?;
-        if !present.is_empty() {
+        let present =
+            match database {
+                Some(database) => admin
+                    .texts(
+                        "SELECT datname::text FROM pg_catalog.pg_database WHERE datname = $1::text",
+                        database,
+                    )
+                    .await?,
+                None => Vec::new(),
+            };
+        if let (Some(database), false) = (database, present.is_empty()) {
             // `DROP OWNED` also revokes their grants and default privileges in this database,
             // and their grants on shared objects such as the database itself.
             let mut inside = Admin::in_database(database).await?;
@@ -1736,7 +1796,7 @@ pub(crate) async fn drop(key: &TenantKey) -> laravel::Result<bool> {
         };
         let (group, _) = group_and_sibling(&login)?;
         let mut admin = Admin::open().await?;
-        let dropped = abandon(&mut admin, &database, &group).await;
+        let dropped = abandon(&mut admin, Some(&database), &group).await;
         admin.close().await;
         dropped.map_err(|error| {
             refusal(format!(
@@ -1744,7 +1804,7 @@ pub(crate) async fn drop(key: &TenantKey) -> laravel::Result<bool> {
                  ({error}); its credentials are kept, so `tenants:doctor` keeps listing them"
             ))
         })?;
-        forget(key).await?;
+        forget(key, &group).await?;
         Ok(true)
     }
     .await;
@@ -1879,7 +1939,38 @@ impl Dropping {
         }
         let finished = async {
             let database = with_config(|config| crate::driver::database_name(config, &self.key))??;
-            let dropped = abandon(&mut self.admin, &database, &self.group).await;
+            // A database that's there was made since, by a process that found these roles and
+            // kept them. Whoever makes one later finds none, since it looks under this same lock.
+            let made_again = async {
+                hold(&self.key, &mut self.lock).await?;
+                let there = self
+                    .admin
+                    .texts(
+                        "SELECT datname::text FROM pg_catalog.pg_database \
+                         WHERE datname = $1::text",
+                        &database,
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if there.is_empty() {
+                    Ok(())
+                } else {
+                    Err("another process has made its database again since it was dropped".into())
+                }
+            }
+            .await;
+            if let Err(why) = made_again {
+                let why: String = why;
+                let _ = self.admin.disinherit(&names).await;
+                return Err(refusal(format!(
+                    "tenant `{}`'s roles `{}`, `{}_1` and `{}_2` weren't dropped: {why}",
+                    self.key, self.group, self.group, self.group
+                )));
+            }
+            // Not told which database: it's gone, and if one has its name by now, after the lock
+            // was lost, these are that one's roles. What they've been granted in it keeps them;
+            // before they've been granted anything they still go.
+            let dropped = abandon(&mut self.admin, None, &self.group).await;
             let group = &self.group;
             dropped.map_err(|error| {
                 refusal(format!(
@@ -1888,7 +1979,7 @@ impl Dropping {
                     self.key
                 ))
             })?;
-            forget(&self.key).await
+            forget(&self.key, &self.group).await
         }
         .await;
         self.admin.close().await;
@@ -1901,11 +1992,17 @@ impl Dropping {
     }
 }
 
-/// Delete `key`'s credentials row.
-async fn forget(key: &TenantKey) -> laravel::Result<()> {
+/// Delete `key`'s credentials row, if it names one of `group`'s login roles. If the tenant's lock
+/// was lost, the tenant may have been made again since, with roles of its own.
+async fn forget(key: &TenantKey, group: &str) -> laravel::Result<()> {
     central()?
-        .query("DELETE FROM tenant_database_users WHERE tenant_key = $1::text")
+        .query(
+            "DELETE FROM tenant_database_users WHERE tenant_key = $1::text \
+             AND username IN ($2::text, $3::text)",
+        )
         .bind(key.as_str())
+        .bind(format!("{group}_1"))
+        .bind(format!("{group}_2"))
         .statement()
         .await?;
     Ok(())
@@ -2096,8 +2193,8 @@ fn quoted_names(names: &[String]) -> String {
 pub(crate) async fn rotate(key: &TenantKey, repair: bool) -> laravel::Result<String> {
     let config = with_config(Clone::clone)?;
     let database = crate::driver::database_name(&config, key)?;
-    let lock = lock(key).await?;
-    let rotated = rotate_locked(key, &database, repair).await;
+    let mut lock = lock(key).await?;
+    let rotated = rotate_locked(key, &database, repair, &mut lock).await;
     lock.release().await;
     let (report, account, repaired) = rotated?;
     // After the lock is released, and never failing the rotation: see `lifecycle`.
@@ -2117,8 +2214,10 @@ async fn rotate_locked(
     key: &TenantKey,
     database: &str,
     repair: bool,
+    lock: &mut CentralLock,
 ) -> laravel::Result<(String, String, bool)> {
-    let (active, idle, group, repairing) = rotation_checks(key, database, repair).await?;
+    let checked = rotation_checks(key, database, repair).await?;
+    let (Login { active, encrypted }, idle, group, repairing) = checked;
     // The large objects first, while nothing has changed: if they can't all be moved, the
     // tenant stays on `active`, which still owns the rest.
     give_large_objects(database, &group, &active)
@@ -2135,15 +2234,20 @@ async fn rotate_locked(
     let mut admin = Admin::open().await?;
     // Settings the tenant gave either login role (`ALTER ROLE CURRENT_USER SET`, such as
     // `default_transaction_read_only`) go first: the role being switched to starts clean.
+    let mut ours = Ours {
+        key,
+        lock,
+        encrypted,
+    };
     let changed = async {
         admin.reset_settings(&idle).await?;
         admin.reset_settings(&active).await?;
-        admin
-            .run_secret(
-                format!("ALTER ROLE \"{idle}\" LOGIN PASSWORD '{literal}'"),
-                &[password.clone(), literal.clone()],
-            )
-            .await
+        // Moving the large objects may have taken minutes. If another process has rotated since,
+        // `idle` is the stored role now.
+        let sql = format!("ALTER ROLE \"{idle}\" LOGIN PASSWORD '{literal}'");
+        let secrets = [password.clone(), literal.clone()];
+        let set = admin.set_password(&mut ours, &sql, &secrets).await;
+        set.map_err(Unset::into_error)
     }
     .await;
     let checked = match changed {
@@ -2158,28 +2262,30 @@ async fn rotate_locked(
         Err(error) => Err(error),
     };
     let stored = match checked {
-        Ok(()) => store_rotated(key, &idle, &password).await,
-        Err(error) => Err(error),
+        Ok(()) => store_rotated(key, &ours.encrypted, &idle, &password).await,
+        Err(error) => Err((error, Stored::No)),
     };
-    if let Err(error) = stored {
-        // Nothing stores the new password: leave the idle role with none anyone knows.
-        let scrambled = admin.scramble(&idle).await;
-        admin.close().await;
-        return Err(refusal(format!(
-            "tenant `{key}`'s password wasn't rotated ({error}); its stored role `{active}` is \
-             unchanged{}",
-            match scrambled {
-                Ok(()) => String::new(),
-                Err(scramble) => format!(
-                    ", and `{idle}` COULDN'T BE RESET ({scramble}): \
-                     `ALTER ROLE \"{idle}\" PASSWORD NULL`"
-                ),
-            }
-        )));
+    match stored {
+        // From here a role is this process's while the row holds the new password.
+        Ok(stored) => ours.encrypted = stored,
+        Err((error, held)) => {
+            let refused = not_rotated(&mut admin, &mut ours, (&active, &idle), &error, &held).await;
+            // A repair's stored password never logged in, so there's nothing to mend; unless
+            // another process has stored one since, and this one's was set over it.
+            let mended = match held {
+                Stored::No if !repairing || ours.still().await.is_err() => {
+                    mend(&mut admin, key, ours.lock, database).await
+                }
+                _ => None,
+            };
+            admin.close().await;
+            return Err(with_mended(refused, mended));
+        }
     }
     let finished = async {
         if repairing {
-            admin.scramble(&active).await.map_err(|error| {
+            let scrambled = admin.scramble(&active, &mut ours).await;
+            scrambled.map_err(Unset::into_error).map_err(|error| {
                 refusal(format!(
                     "tenant `{key}` now logs in as `{idle}` with a new password, but `{active}`, \
                      whose stored password didn't log in, COULDN'T BE RESET ({error}): \
@@ -2202,9 +2308,18 @@ async fn rotate_locked(
         prove(key, database).await
     }
     .await;
+    if let Err(error) = finished {
+        let mended = mend(&mut admin, key, ours.lock, database).await;
+        admin.close().await;
+        return Err(with_mended(error, mended));
+    }
     admin.close().await;
-    finished?;
-    let report = if repairing {
+    Ok((rotated(&active, &idle, repairing), idle, repairing))
+}
+
+/// What a finished rotation from `active` to `idle` says it did.
+fn rotated(active: &str, idle: &str, repairing: bool) -> String {
+    if repairing {
         format!(
             "repaired: its stored password didn't log in as `{active}`, so connections now log \
              in as `{idle}` with a new one, `{active}`'s password was discarded and its \
@@ -2216,8 +2331,178 @@ async fn rotate_locked(
             "rotated its password: connections now log in as `{idle}`; `{active}` keeps \
              working until --discard-old"
         )
+    }
+}
+
+/// Undo a rotation from `active` to `idle` whose new password couldn't be set, checked or stored,
+/// and say what was done.
+async fn not_rotated(
+    admin: &mut Admin,
+    ours: &mut Ours<'_>,
+    (active, idle): (&str, &str),
+    error: &laravel::Error,
+    held: &Stored,
+) -> laravel::Error {
+    let key = ours.key;
+    if matches!(held, Stored::Unknown) {
+        // Either role may be the stored one, and both log in: resetting `idle` could lock the
+        // tenant out.
+        return refusal(format!(
+            "tenant `{key}`'s new password for `{idle}` couldn't be stored ({error}), and \
+             whether it was stored after all couldn't be checked either, so nothing more was \
+             changed: `{active}` and `{idle}` keep their passwords. Rotate again once the \
+             central database answers"
+        ));
+    }
+    // Nothing stores the new password: leave the idle role with none anyone knows.
+    let scrambled = match admin.scramble(idle, ours).await {
+        Ok(()) => Ok(()),
+        // Another process that rotated since has made `idle` the stored role, with its own
+        // password.
+        Err(Unset::NotOurs(why)) => {
+            return refusal(format!(
+                "tenant `{key}`'s password wasn't rotated by this command ({error}), and {why}, \
+                 so nothing more was changed: `{idle}` keeps the password it has"
+            ));
+        }
+        Err(Unset::Failed(error)) => Err(error),
     };
-    Ok((report, idle, repairing))
+    refusal(format!(
+        "tenant `{key}`'s password wasn't rotated ({error}); its stored role `{active}` is \
+         unchanged{}",
+        match scrambled {
+            Ok(()) => String::new(),
+            Err(scramble) => format!(
+                ", and `{idle}` COULDN'T BE RESET ({scramble}): \
+                 `ALTER ROLE \"{idle}\" PASSWORD NULL`"
+            ),
+        }
+    ))
+}
+
+/// `error`, with what [`mend`] did about it.
+fn with_mended(error: laravel::Error, mended: Option<String>) -> laravel::Error {
+    match mended {
+        Some(mended) => refusal(format!("{error}; {mended}")),
+        None => error,
+    }
+}
+
+/// After a change that went wrong: the role `key`'s row names logs in with the password the row
+/// holds, or is given it again. Says what it did, or why it couldn't; `None` when all is well.
+///
+/// Looking whose a role is and the `ALTER ROLE` after it are two steps. If the tenant's lock is
+/// lost between them, another process's rotation can finish first, and this one's password is
+/// then set over the one it stored.
+async fn mend(
+    admin: &mut Admin,
+    key: &TenantKey,
+    lock: &mut CentralLock,
+    database: &str,
+) -> Option<String> {
+    let mut mended = None;
+    // Set at most twice, and looked at once more after the second.
+    for tries in 0..3 {
+        if let Err(why) = hold(key, lock).await {
+            return Some(format!(
+                "whether the stored password still logs in wasn't checked: {why}"
+            ));
+        }
+        let stored = match row(key).await {
+            Ok(Some((role, encrypted))) => laravel::crypt::decrypt_string(&encrypted)
+                .map(|password| (role, encrypted, password)),
+            Ok(None) => return None,
+            Err(error) => Err(error),
+        };
+        let (role, encrypted, password) = match stored {
+            Ok(stored) => stored,
+            Err(error) => {
+                return Some(format!(
+                    "whether the stored password still logs in couldn't be checked: it couldn't \
+                     be read ({error})"
+                ));
+            }
+        };
+        match logs_in(database, &role, &password).await {
+            Ok(()) => return mended,
+            Err(failure) if !failure.rejected => {
+                return Some(format!(
+                    "whether the stored password still logs in as `{role}` couldn't be checked \
+                     ({failure})"
+                ));
+            }
+            Err(_) if tries == 2 => break,
+            Err(_) => {}
+        }
+        let set = async {
+            let literal = password_literal(&password, password_mode()?)?;
+            let sql = format!("ALTER ROLE \"{role}\" LOGIN PASSWORD '{literal}'");
+            let secrets = [password.clone(), literal];
+            let mut ours = Ours {
+                key,
+                lock: &mut *lock,
+                encrypted,
+            };
+            let set = admin.set_password(&mut ours, &sql, &secrets).await;
+            set.map_err(Unset::into_error)
+        }
+        .await;
+        mended = Some(match set {
+            Ok(()) => {
+                format!("another process had rotated it, and `{role}` has that password again")
+            }
+            Err(error) => format!("`{role}` COULDN'T BE GIVEN its stored password again ({error})"),
+        });
+    }
+    Some(format!(
+        "the stored password doesn't log in: run `tenants:db-users --rotate --repair \
+         --tenant={key}`"
+    ))
+}
+
+/// A tenant's roles while this process may change their passwords: it holds the tenant's lock,
+/// and the row holds the password it last saw there.
+struct Ours<'a> {
+    key: &'a TenantKey,
+    lock: &'a mut CentralLock,
+    encrypted: String,
+}
+
+#[cfg_attr(
+    not(feature = "postgres"),
+    allow(dead_code, reason = "no role is changed")
+)]
+impl Ours<'_> {
+    /// `Err` says why the roles aren't this process's to change any more.
+    async fn still(&mut self) -> Result<(), String> {
+        still_ours(self.key, self.lock, &self.encrypted).await
+    }
+}
+
+/// Why a role's password wasn't set.
+#[cfg_attr(
+    not(feature = "postgres"),
+    allow(dead_code, reason = "no role is changed")
+)]
+enum Unset {
+    /// Another process may have set it since: see [`Ours`].
+    NotOurs(String),
+    Failed(laravel::Error),
+}
+
+impl Unset {
+    fn into_error(self) -> laravel::Error {
+        match self {
+            Self::NotOurs(why) => refusal(format!("{why}, so it was left as it is")),
+            Self::Failed(error) => error,
+        }
+    }
+}
+
+/// A tenant's stored login role and password, still encrypted.
+struct Login {
+    active: String,
+    encrypted: String,
 }
 
 /// What [`rotate_locked`] checks before changing anything: the tenant's stored login role, its
@@ -2228,7 +2513,7 @@ async fn rotation_checks(
     key: &TenantKey,
     database: &str,
     repair: bool,
-) -> laravel::Result<(String, String, String, bool)> {
+) -> laravel::Result<(Login, String, String, bool)> {
     let (active, encrypted) = row(key).await?.ok_or_else(|| {
         refusal(format!(
             "tenant `{key}` has no PostgreSQL role; run `tenants:db-users --tenant={key}`"
@@ -2275,25 +2560,44 @@ async fn rotation_checks(
             )));
         }
     };
-    Ok((active, idle, group, repairing))
+    Ok((Login { active, encrypted }, idle, group, repairing))
 }
 
-async fn store_rotated(key: &TenantKey, login: &str, password: &str) -> laravel::Result<()> {
-    let encrypted = laravel::crypt::encrypt_string(password)?;
-    let updated = central()?
+/// Store `login` and `password` as `key`'s credentials, if the row still holds the password
+/// `before`: another process may have stored one since, when the lock was lost. Returns the
+/// password as the row holds it. An error comes with what the row holds all the same, never
+/// [`Stored::Yes`]: that's a success.
+async fn store_rotated(
+    key: &TenantKey,
+    before: &str,
+    login: &str,
+    password: &str,
+) -> Result<String, (laravel::Error, Stored)> {
+    let not = |error| (error, Stored::No);
+    let encrypted = laravel::crypt::encrypt_string(password).map_err(not)?;
+    let updated = central()
+        .map_err(not)?
         .query(
             "UPDATE tenant_database_users SET username = $1, password = $2, \
-             rotated_at = CURRENT_TIMESTAMP WHERE tenant_key = $3",
+             rotated_at = CURRENT_TIMESTAMP \
+             WHERE tenant_key = $3 AND password COLLATE \"C\" = $4",
         )
         .bind(login.to_owned())
-        .bind(encrypted)
+        .bind(encrypted.clone())
         .bind(key.as_str())
+        .bind(before.to_owned())
         .statement()
-        .await?;
-    if updated.rows_affected() == 0 {
-        return Err(refusal(format!("tenant `{key}`'s credentials row is gone")));
+        .await;
+    let error = match updated {
+        Ok(updated) if updated.rows_affected() > 0 => return Ok(encrypted),
+        // Sent twice after a lost reply, the second changes nothing.
+        Ok(_) => changed_since(),
+        Err(error) => error,
+    };
+    match stored_after_all(key, &encrypted).await {
+        Stored::Yes => Ok(encrypted),
+        held => Err((error, held)),
     }
-    Ok(())
 }
 
 /// Give the large objects `login` owns in `database` to `group`, so whichever login role is
@@ -2378,9 +2682,9 @@ async fn give_large_objects(_database: &str, _group: &str, _login: &str) -> lara
 pub(crate) async fn discard_old(key: &TenantKey) -> laravel::Result<String> {
     let config = with_config(Clone::clone)?;
     let database = crate::driver::database_name(&config, key)?;
-    let lock = lock(key).await?;
+    let mut lock = lock(key).await?;
     let discarded = async {
-        let Some((active, _)) = row(key).await? else {
+        let Some((active, encrypted)) = row(key).await? else {
             return Err(refusal(format!(
                 "tenant `{key}` has no PostgreSQL role; run `tenants:db-users --tenant={key}`"
             )));
@@ -2406,10 +2710,16 @@ pub(crate) async fn discard_old(key: &TenantKey) -> laravel::Result<String> {
                 ))
             })?;
         let mut admin = Admin::open().await?;
-        let scrambled = match admin.scramble(&idle).await {
+        // A rotation since, when the lock was lost, has made `idle` the stored role.
+        let mut ours = Ours {
+            key,
+            lock: &mut lock,
+            encrypted,
+        };
+        let scrambled = match admin.scramble(&idle, &mut ours).await {
             // A membership a crash left on the stored role goes too.
             Ok(()) => admin.disinherit(&[&active]).await,
-            Err(error) => Err(error),
+            Err(error) => Err(error.into_error()),
         };
         admin.close().await;
         scrambled.map_err(|error| {
@@ -2427,7 +2737,17 @@ pub(crate) async fn discard_old(key: &TenantKey) -> laravel::Result<String> {
                      --discard-old tries again"
                 ))
             })?;
-        prove(key, &database).await?;
+        if let Err(error) = prove(key, &database).await {
+            let mended = match Admin::open().await {
+                Ok(mut admin) => {
+                    let mended = mend(&mut admin, key, ours.lock, &database).await;
+                    admin.close().await;
+                    mended
+                }
+                Err(_) => None,
+            };
+            return Err(with_mended(error, mended));
+        }
         Ok(format!(
             "discarded `{idle}`'s password and ended its sessions"
         ))

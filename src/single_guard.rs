@@ -55,26 +55,29 @@ pub(crate) enum WriteKind {
     Delete,
 }
 
-/// The current tenant's key, re-validated: the guard compares it with an SQL literal, so it must
-/// be a key the literal could have been built from. `None` for central code, which isn't
-/// restricted, and for a mismatched scope, which the helpers refuse.
-fn scope_key() -> laravel::Result<Option<crate::TenantKey>> {
-    match tenancy::checked_key() {
-        Ok(Some(key)) => crate::TenantKey::parse(key).map(Some),
-        _ => Ok(None),
-    }
-}
-
 /// The guard, run before every query in single-database mode.
 ///
 /// Everything is decided from the statement's tokens, in every reading of the dialect (two on
 /// MySQL); a write is allowed only when every reading allows it. Before anything else, a
 /// statement the reader can't read reliably is refused, whatever it names.
+///
+/// Central code isn't restricted, nor is a mismatched scope, which the helpers refuse.
 pub(crate) fn check(sql: &str, driver: Driver) -> laravel::Result<()> {
-    let Some(key) = scope_key()? else {
-        return Ok(());
-    };
-    let key = key.as_str();
+    match tenancy::checked_key() {
+        // Re-validated: the guard compares it with an SQL literal, so it must be a key the
+        // literal could have been built from.
+        Ok(Some(key)) => check_as(crate::TenantKey::parse(key)?.as_str(), sql, driver),
+        // A task that outlived its AI stream. It has no tenant any more, so it writes to no
+        // tenant's rows: no key is empty.
+        Err(error) if matches!(error.downcast_ref(), Some(TenancyError::NoTenant)) => {
+            check_as("", sql, driver).map_err(|_| error)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// [`check`] for the tenant `key`.
+fn check_as(key: &str, sql: &str, driver: Driver) -> laravel::Result<()> {
     let dialect = Dialect::of(driver);
     // Every statement takes the task's token, so a token authorises only the next statement.
     let token = tenancy::take_write_token();

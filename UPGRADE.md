@@ -4,7 +4,8 @@
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
-| 0.4.0-beta.2 | `=0.4.0` |
+| 0.5.0-beta.1 | `=0.5.0` |
+| 0.4.0-beta.2 | `=0.4.0` (last release for 0.4) |
 | 0.4.0-beta.1 | `=0.4.0` |
 | 0.3.0-beta.1 | `=0.3.0` (last release for 0.3) |
 | 0.2.0-beta.8 | `=0.2.0` (last release for 0.2) |
@@ -25,6 +26,34 @@
 | 0.1.0-beta.3 | `=0.1.4` |
 | 0.1.0-beta.2 | `=0.1.4` |
 | 0.1.0-beta.1 | `=0.1.4` |
+
+## Upgrading to 0.5.0-beta.1
+
+It pins `laravel-rust` and `laravel-rust-workflow` `=0.5.0`, so upgrade the framework with it. Follow the framework's own upgrade guide (`docs/upgrade.md` in the `laravel-rust` 0.5.0 crate) for your application, then:
+
+```toml
+laravel = { package = "laravel-rust", version = "=0.5.0", default-features = false, features = ["database-postgres"] }
+laravel-rust-tenancy = "0.5.0-beta.1"
+```
+
+If your application depends on `laravel-rust-workflow` itself, pin it `=0.5.0` too. If `cargo` warns that `serde` 1.0.229 is yanked, run `cargo update -p serde`.
+
+Nothing in the package's API changed. Check these five points. The fourth is for database-per-tenant mode only.
+
+**Code that relied on a language leaking out of a tenant.** `lang::set_locale` inside `tenancy::run`, `tenancy::central`, `TenantAware` or a tenant command now ends with that scope. If code after the scope needs it, set it there too. Requests aren't affected: a language set in a handler still applies to its response. In a job, middleware outside `TenantAware`, a `failed` hook and the next job of a chain no longer see a language that `handle` set. See [Each tenant's language](https://jonobuilds.github.io/laravel-rust-tenancy/features/running-commands#language).
+
+**Your own writes.** The framework now sends a write again when the connection is lost, unless it's in a transaction, so one that had committed runs twice. Give rows that must not exist twice a unique index. In single-database mode, put the tenant column in it. See [When a connection is lost](https://jonobuilds.github.io/laravel-rust-tenancy/database/connections#lost-connections).
+
+**Rate-limit keys built from `request.ip()`.** Use `request.ip_network()`, so an IPv6 client can't start a new count from each of its addresses.
+
+**Finish the deploy before you remove or restore tenants.** Whatever makes or drops a tenant's database now takes a lock, which processes on an older version don't know. Until they've all stopped, don't run `tenants:drop-database`, `tenants:migrate-fresh` or `tenants:restore`. On PostgreSQL the lock needs a session of its own, so run these, and create tenants, through the direct host, not a transaction-mode pooler. See [The drop lock](https://jonobuilds.github.io/laravel-rust-tenancy/database/creating-and-removing-tenants#the-drop-lock).
+
+**If you start using the AI SDK**, turn on the package's `ai` feature, stream with `laravel_rust_tenancy::ai::stream`, and create the conversation tables in a tenant migration. In single-database mode, use `ai::participant` from the first conversation: ones stored without it need an update to be found again. See [AI SDK](https://jonobuilds.github.io/laravel-rust-tenancy/features/ai).
+
+**What you can remove:**
+
+- `RUST_MIN_STACK`, if you set it for `schedule:run` in debug builds.
+- Any `lang::set_locale` that put the language back after a tenant scope.
 
 ## Upgrading to 0.4.0-beta.2
 
@@ -566,7 +595,7 @@ Do this for every new `laravel-rust` version, before releasing a `laravel-rust-t
    - Every database-backed framework driver still appears in the boot check (`src/boot_check.rs`): compare it with every config field that names a connection (session, cache stores and locks, queue connections, failed jobs, batches, features, workflow, and anything new). Do the same for every place the framework picks a cache store.
    - The workflow `Store` trait still has exactly the methods `TenantWorkflowStore` forwards, and the other details in NOTES.md's "Workflows (0.2.0-beta.6)" still hold. `laravel-rust-workflow` is pinned beside `laravel-rust`; the re-pin scripts move both.
    - Anything the framework now accepts that the package allowlists or refuses (0.1.5's new SQLite URL options against `check_template_source`, say).
-4. **Check the hidden APIs** in NOTES.md's table (`Raw::__verbatim`, used by `for_tenant()` and by the finder macro `tenant_finder!` through `resolvers::__byte_ordered`; `UserProvider::__id_column` and `__resolve`; the `laravel::axum` re-export). Update the line numbers on both sides, and copy the table to `docs/reference/version-pairing.md`, which must match it. `the_generated_finder_walks_a_linguistic_column_in_byte_order` in `tests/review4_fixes.rs` and `holds_the_generated_finder_walks_awkward_keys_in_byte_order` in `tests/review4_verify.rs` fail if the finder's byte ordering breaks. `tests/tripwire.rs` fails if the `UserProvider` trait's items change: review `TenantUsers` in `src/auth.rs` before updating its snapshot.
+4. **Check the hidden APIs** in NOTES.md's table (`Raw::__verbatim`, used by `for_tenant()` and by the finder macro `tenant_finder!` through `resolvers::__byte_ordered`; `UserProvider::__id_column` and `__resolve`; the `laravel::axum` re-export; `Internals::with_locale` and `sync_scope`, for a scope's language and AI streams). Update the line numbers on both sides, and copy the table to `docs/reference/version-pairing.md`, which must match it. `the_generated_finder_walks_a_linguistic_column_in_byte_order` in `tests/review4_fixes.rs` and `holds_the_generated_finder_walks_awkward_keys_in_byte_order` in `tests/review4_verify.rs` fail if the finder's byte ordering breaks. `tests/tripwire.rs` fails if the `UserProvider` trait's items change: review `TenantUsers` in `src/auth.rs` before updating its snapshot.
 5. **Re-read the upstream drafts** in UPSTREAM_ISSUE.md, and update each draft's **Version** line. Where the framework now offers what an issue asked for (an exported migrator, a hook for queued mail, wrappable cache stores, middleware around `failed`), plan to adopt it. Check too whether the framework pull requests NOTES.md waits on (`WithoutOverlapping`, laravel/rust-framework#388) have shipped.
 6. **Bump the pin and the version** in `Cargo.toml` (the pin and the package's own `version`: its minor follows the framework's, so a new framework minor starts a new package line at `0.N.0-beta.1`, and a patch release takes the next beta number), `examples/saas/Cargo.toml` (then `cargo update -p laravel-rust` there), this file's table and a new "Upgrading to" section, the pairing tables in README.md and `docs/reference/version-pairing.md`, the version in `docs/.vitepress/config.mts`, the install snippets in README.md and `docs/`, SPEC.md, and source comments that describe the current framework ("Laravel Rust 0.1.4 doesn't…"). Leave history as it is ("since 0.1.0-beta.4", "in 0.1.4"). Planned work never names a version number (the roadmap says "next feature release" or "planned"); keep it that way.
 7. **Run everything,** as CI does, with `CI=true` so missing databases fail rather than skip: `cargo fmt --check`; clippy with `-D warnings` on `--all-features` and on each driver alone; `cargo test --doc --all-features`; rustdoc with `-D warnings`; `cargo test --all-features --tests` on PostgreSQL, MySQL and SQLite, with `TENANCY_TEST_REDIS_URL` set; and in `examples/saas`, `cargo fmt --check`, clippy, `cargo test` and `smoke.sh`; and **the docs site**, `scripts/docs-check.sh` (after `npm ci` in `docs/` once), which builds it as the Docs workflow does, failing on a dead link, and checks its `#anchors`. A release isn't ready until it passes: the Docs workflow only runs on `main`, and 0.2.0-beta.1's site failed to deploy on a dead link found after merging. CI's "Docs site" check runs the same on every pull request.

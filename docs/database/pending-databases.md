@@ -74,6 +74,8 @@ pub struct PendingDatabaseDiscarded {
 
 A spoiled database is dropped with a warning and a `PendingDatabaseDiscarded` event. Listen for it to alert: a pending database whose marker changed was touched by something other than the package.
 
+If it can't be dropped, `reason` says so, and its row stays in state `claiming`. `tenants:pending-clear --stale=MINUTES` drops both.
+
 ## Checking and clearing the pool {#checking-and-clearing}
 
 ```bash
@@ -141,7 +143,7 @@ Under the tenant's claim lock (`claim:{key}` in the central lock table, and with
 3. **Stale:** a database built with tenant migrations that aren't the start of today's list, in order (one was removed, renamed or reordered), is dropped and the next one is tried. A database built before a migration was *added* is fine: the claim runs the new one.
 4. A new identity is stored on the tenant's row before the database is the tenant's.
 5. **Spoiled:** under its migration lock, its marker must still say `pending`, with exactly the identity its row recorded, compared byte for byte. It then says `provisioning` with the tenant's identity. Otherwise it's spoiled: dropped with a warning and a `PendingDatabaseDiscarded` event, and the next one is tried.
-6. It's renamed to `{database_prefix}{key}`. If a database with that name appeared meanwhile, the claim fails with `DatabaseExists`, the stored identity is removed again, and the pending database is dropped.
+6. It's renamed to `{database_prefix}{key}`. If a database with that name appeared meanwhile, the claim fails with `DatabaseExists`, the stored identity is removed again, and the pending database is dropped. A pending database's row goes only once its database has: one that couldn't be dropped keeps it, for `tenants:pending-clear --stale=MINUTES`.
 7. The tenant's row is read again. If it no longer stores the identity the claim stored (something that doesn't take the claim lock changed it, such as the application's own code), the database is dropped and the claim fails with `IdentityConflict`: it never reports a tenant whose identity is gone.
 8. With a role per tenant, the tenant's roles are created inside the tenant's lock. The step ends by logging in with the stored credential.
 9. Provisioning then continues as `Tenants::resume_provisioning` would: migrations added since the database was built, the grant run (with its checks again), and `ready`.

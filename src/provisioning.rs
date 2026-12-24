@@ -45,6 +45,7 @@ use laravel::queue::{Attempt, job};
 use crate::config::with_config;
 use crate::connections::TenantConnections;
 use crate::database::{AnyDatabaseManager, TenantDatabaseManager as _};
+use crate::drop_lock::{DropLock, Shown};
 use crate::migrations::TenantMigrations;
 use crate::migrations::lock::Lock;
 use crate::{Mode, StoredIdentity, TenancyError, TenantEntry, TenantKey, Tenants, tenancy};
@@ -295,6 +296,20 @@ async fn table_exists(
         > 0)
 }
 
+/// The marker table's definition on MySQL, as `table`.
+fn mysql_table(table: &str) -> String {
+    format!(
+        "CREATE TABLE IF NOT EXISTS {table} (\
+         id INT PRIMARY KEY CHECK (id = 1), \
+         status VARCHAR(16) NOT NULL, \
+         identity VARCHAR(64), \
+         maintenance_since VARCHAR(64), \
+         maintenance_message VARCHAR(1000), \
+         maintenance_retry_after BIGINT, \
+         updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+    )
+}
+
 async fn create_table(connection: &Connection) -> laravel::Result<()> {
     let sql = match connection.driver() {
         Driver::Postgres => {
@@ -308,14 +323,10 @@ async fn create_table(connection: &Connection) -> laravel::Result<()> {
              updated_at TIMESTAMPTZ NOT NULL DEFAULT now())"
         }
         Driver::MySql | Driver::MariaDb => {
-            "CREATE TABLE IF NOT EXISTS tenant_provisioning (\
-             id INT PRIMARY KEY CHECK (id = 1), \
-             status VARCHAR(16) NOT NULL, \
-             identity VARCHAR(64), \
-             maintenance_since VARCHAR(64), \
-             maintenance_message VARCHAR(1000), \
-             maintenance_retry_after BIGINT, \
-             updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+            let sql = mysql_table("tenant_provisioning");
+            let sql = laravel::db::AssertSqlSafe(sql);
+            connection.query(sql).statement().await?;
+            return Ok(());
         }
         Driver::Sqlite => {
             "CREATE TABLE IF NOT EXISTS tenant_provisioning (\
@@ -365,8 +376,89 @@ pub(crate) async fn write_new_marker(
     } else {
         "INSERT INTO tenant_provisioning (id, status, identity) VALUES (1, 'provisioning', ?)"
     };
-    connection.query(sql).bind(identity).statement().await?;
+    let inserted = connection.query(sql).bind(identity).statement().await;
+    accept_own_marker(connection, inserted, &Readiness::Provisioning, identity).await
+}
+
+/// [`write_new_marker`] on MySQL, from a `session` that isn't in `database`. A sealed session's
+/// statements are sent once: a repeat would need a new login, which it refuses.
+#[cfg(feature = "mysql")]
+pub(crate) async fn write_new_marker_in(
+    session: &Connection,
+    database: &str,
+    identity: &str,
+) -> laravel::Result<()> {
+    // Quoted: ASCII letters, digits, `_` and `-` only.
+    crate::database::check_database_name(database, Driver::MySql)?;
+    let table = format!("`{database}`.tenant_provisioning");
+    let made = laravel::db::AssertSqlSafe(mysql_table(&table));
+    session.query(made).statement().await?;
+    session
+        .query(laravel::db::AssertSqlSafe(format!(
+            "INSERT INTO {table} (id, status, identity) VALUES (1, 'provisioning', ?)"
+        )))
+        .bind(identity)
+        .statement()
+        .await?;
     Ok(())
+}
+
+/// Put the marker a restore loaded into `table` in the place of `database`'s own (MySQL), which
+/// becomes `old`: in one statement, so the database is never without one. From a sealed `session`,
+/// as [`write_new_marker_in`].
+#[cfg(feature = "mysql")]
+pub(crate) async fn swap_marker_in(
+    session: &Connection,
+    database: &str,
+    table: &str,
+    old: &str,
+) -> laravel::Result<()> {
+    crate::database::check_database_name(database, Driver::MySql)?;
+    // A tenant that stores no identity had no marker written before the load.
+    let there = session
+        .query(
+            "SELECT COUNT(*) FROM information_schema.TABLES \
+             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'tenant_provisioning'",
+        )
+        .bind(database)
+        .scalar::<i64>()
+        .await?;
+    let away = if there == Some(0) {
+        String::new()
+    } else {
+        format!("`{database}`.tenant_provisioning TO `{database}`.`{old}`, ")
+    };
+    session
+        .query(laravel::db::AssertSqlSafe(format!(
+            "RENAME TABLE {away}`{database}`.`{table}` TO `{database}`.tenant_provisioning"
+        )))
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// `inserted`, the result of inserting a marker with `identity`, taking a unique violation as
+/// success when the marker there says `readiness` with exactly `identity`. The framework repeats
+/// an insert whose reply was lost, and an identity is random and made for one run, so that marker
+/// is this run's own.
+async fn accept_own_marker<T>(
+    connection: &Connection,
+    inserted: laravel::Result<T>,
+    readiness: &Readiness,
+    identity: &str,
+) -> laravel::Result<()> {
+    match inserted {
+        Ok(_) => Ok(()),
+        Err(error) if laravel::db::is_unique_violation(&error) => {
+            let found = Box::pin(marker(connection)).await?;
+            if found.readiness == *readiness && found.identity.as_deref() == Some(identity) {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Mark the database `connection` reaches as provisioned, so requests may use it.
@@ -387,39 +479,58 @@ pub(crate) async fn write_new_marker(
 /// ```
 pub async fn mark_ready(connection: &Connection) -> laravel::Result<()> {
     create_table(connection).await?;
-    write_ready(connection).await
+    write_ready(connection, &[PENDING]).await
 }
 
-/// Write `ready` to an existing marker table. A `pending` marker is never made ready: the
-/// statement leaves it as it is, and the call fails.
-async fn write_ready(connection: &Connection) -> laravel::Result<()> {
+/// Write `ready` to an existing marker table. A marker that says one of `never` is left as it is,
+/// and the call fails: a `pending` database is no tenant's, and one that says `dropping` is about
+/// to go.
+async fn write_ready(connection: &Connection, never: &[&str]) -> laravel::Result<()> {
+    let kept = never
+        .iter()
+        .map(|status| format!("'{status}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
     let sql = match connection.driver() {
-        Driver::Postgres => {
+        Driver::Postgres => format!(
             "INSERT INTO public.tenant_provisioning (id, status) VALUES (1, 'ready') \
              ON CONFLICT (id) DO UPDATE SET status = 'ready', updated_at = now() \
-             WHERE public.tenant_provisioning.status <> 'pending'"
-        }
-        Driver::MySql | Driver::MariaDb => {
+             WHERE public.tenant_provisioning.status NOT IN ({kept})"
+        ),
+        Driver::MySql | Driver::MariaDb => format!(
             "INSERT INTO tenant_provisioning (id, status) VALUES (1, 'ready') \
              ON DUPLICATE KEY UPDATE \
-             updated_at = IF(status = 'pending', updated_at, CURRENT_TIMESTAMP), \
-             status = IF(status = 'pending', status, 'ready')"
-        }
-        Driver::Sqlite => {
+             updated_at = IF(status IN ({kept}), updated_at, CURRENT_TIMESTAMP), \
+             status = IF(status IN ({kept}), status, 'ready')"
+        ),
+        Driver::Sqlite => format!(
             "INSERT INTO tenant_provisioning (id, status) VALUES (1, 'ready') \
              ON CONFLICT (id) DO UPDATE SET status = 'ready', updated_at = CURRENT_TIMESTAMP \
-             WHERE tenant_provisioning.status <> 'pending'"
-        }
+             WHERE tenant_provisioning.status NOT IN ({kept})"
+        ),
     };
-    connection.query(sql).statement().await?;
+    connection
+        .query(laravel::db::AssertSqlSafe(sql))
+        .statement()
+        .await?;
     let status = connection
         .query(select_marker(connection.driver(), Column::Status))
         .scalar::<String>()
         .await?;
-    if status.as_deref() == Some(PENDING) {
-        return Err(pending_refusal("the database"));
+    match status.as_deref() {
+        Some(PENDING) => Err(pending_refusal("the database")),
+        Some(found) if never.contains(&found) => Err(laravel::Error::msg(
+            "another run failed and is dropping the database, so it wasn't made ready",
+        )),
+        _ => ensure_identity(connection).await,
     }
-    ensure_identity(connection).await
+}
+
+/// [`mark_ready`] for a provisioning run. The run that made the database may have failed since and
+/// be dropping it, when this one lost the lock that keeps them apart: it would go with whatever a
+/// tenant told it's ready writes.
+async fn write_finished(connection: &Connection) -> laravel::Result<()> {
+    write_ready(connection, &[PENDING, DROPPING]).await
 }
 
 /// Fail when `marker` is a pending database's: nothing but a claim continues one.
@@ -462,13 +573,14 @@ pub(crate) async fn write_pending_marker(
     } else {
         "INSERT INTO tenant_provisioning (id, status, identity) VALUES (1, 'pending', ?)"
     };
-    connection.query(sql).bind(identity).statement().await?;
-    Ok(())
+    let inserted = connection.query(sql).bind(identity).statement().await;
+    accept_own_marker(connection, inserted, &Readiness::Pending, identity).await
 }
 
 /// Turn a pending database's marker into a tenant's: `provisioning`, with `identity`, only if it
 /// still says `pending` with exactly `pending_identity` (compared by bytes). Returns whether it
-/// did.
+/// says so now: the framework repeats an update whose reply was lost, and the second run no
+/// longer finds `pending`, but `identity` is random and only this claim writes it.
 pub(crate) async fn claim_marker(
     connection: &Connection,
     pending_identity: &str,
@@ -487,7 +599,11 @@ pub(crate) async fn claim_marker(
         .bind(pending_identity)
         .update()
         .await?;
-    Ok(changed == 1)
+    if changed == 1 {
+        return Ok(true);
+    }
+    let now = Box::pin(marker(connection)).await?;
+    Ok(now.readiness == Readiness::Provisioning && now.identity.as_deref() == Some(identity))
 }
 
 /// What [`Tenants::provision`](crate::Tenants::provision) did.
@@ -700,13 +816,39 @@ impl Owner {
         }
     }
 
+    /// Whether this run made the database, which didn't exist just before and does now, when the
+    /// server's answer to creating it was lost. The row holds `identity` since before the create,
+    /// by compare-and-set, so no other run for this tenant got that far; and a database with a
+    /// marker is something else's.
+    async fn made(&self, identity: &str) -> bool {
+        if self.tenants.is_none()
+            || !self.stored.is_tracked()
+            || self.verify(identity).await.is_err()
+        {
+            return false;
+        }
+        self.unmarked().await
+    }
+
+    /// Whether the database is there with no marker to say whose it is.
+    async fn unmarked(&self) -> bool {
+        let Ok(connection) = crate::connections::pending_connection(&self.database) else {
+            return false;
+        };
+        let found = Box::pin(marker(&connection)).await;
+        connection.close().await;
+        found.is_ok_and(|found| {
+            found.readiness == Readiness::Unprovisioned && found.identity.is_none()
+        })
+    }
+
     /// Put back what the row stored before this run, which stored `wrote`: by compare-and-set,
     /// so a row another run has changed since is left alone.
     async fn restore(&self, wrote: &str) -> laravel::Result<()> {
         match &self.tenants {
             Some(tenants) if self.stored.is_tracked() => {
                 tenants
-                    .swap_identity(&self.key, Some(wrote), self.expected().map(str::to_owned))
+                    .restore_identity(&self.key, wrote, self.expected().map(str::to_owned))
                     .await
             }
             _ => Ok(()),
@@ -728,12 +870,20 @@ impl Owner {
 /// something else creates first, after this run stored its identity, is refused for a tracked
 /// tenant (and the row put back, as it doesn't carry this run's identity); an untracked tenant
 /// continues it.
+///
+/// When the connection is lost during the create and the database exists afterwards, the server
+/// doesn't say who made it. For a tracked tenant it was this run ([`Owner::made`]); for an
+/// untracked one it's treated as something else's.
+///
+/// Under `lock`, the database's [drop lock](crate::drop_lock): looked at before the identity is
+/// stored, which would make a restore's backup another database's, and held by the session that
+/// makes the database.
 async fn prepare_database(
+    (config, manager, lock): (&crate::TenancyConfig, &AnyDatabaseManager, &mut DropLock),
     database: &str,
     steps: Steps,
     owner: &Owner,
 ) -> laravel::Result<Option<String>> {
-    let manager = AnyDatabaseManager::from_config()?;
     let exists = || {
         TenancyError::DatabaseExists {
             database: database.to_owned(),
@@ -753,9 +903,13 @@ async fn prepare_database(
         )));
     }
     let identity = new_identity();
+    lock.check().await?;
     owner.store(&identity).await?;
-    match manager.create(database).await {
+    match Box::pin(lock.create_new(config, manager)).await {
         Ok(()) => Ok(Some(identity)),
+        Err(error) if crate::database::maybe_created(&error) && owner.made(&identity).await => {
+            Ok(Some(identity))
+        }
         Err(error) => {
             let _ = owner.restore(&identity).await;
             if crate::database::left_open(&error) {
@@ -764,7 +918,27 @@ async fn prepare_database(
             if manager.exists(database).await.unwrap_or(false) {
                 // Created by something else: it doesn't carry this run's identity.
                 if steps.existing == Existing::Refuse || owner.stored.is_tracked() {
-                    Err(exists())
+                    Err(
+                        if crate::database::maybe_created(&error) && owner.unmarked().await {
+                            exists().context(if owner.stored.is_tracked() {
+                                // Without its marker nothing shows it's the tenant's (R8-6).
+                                format!(
+                                    "{error}. It has no marker to say whose it is, so no command \
+                                 continues or drops it: check that it's empty, drop it as the \
+                                 server's admin account, and provision the tenant `{}` again",
+                                    owner.key
+                                )
+                            } else {
+                                format!(
+                                    "{error}. If nothing else did, `tenants:create-database \
+                                 --migrate --tenant={}` continues it",
+                                    owner.key
+                                )
+                            })
+                        } else {
+                            exists()
+                        },
+                    )
                 } else {
                     Ok(None)
                 }
@@ -775,22 +949,61 @@ async fn prepare_database(
     }
 }
 
+/// [`prepare_database`] under the database's drop lock, which is returned with a database this run
+/// made: until that has its marker, it's nobody else's to see. A restore that has just dropped the
+/// tenant's database holds the lock until its own is there, and a `tenants:migrate-fresh` that
+/// waits for it never finds a database half made.
+async fn prepare_locked(
+    config: &crate::TenancyConfig,
+    database: &str,
+    steps: Steps,
+    owner: &Owner,
+) -> laravel::Result<(Option<String>, Option<DropLock>)> {
+    let manager = AnyDatabaseManager::from_config()?;
+    let mut lock = DropLock::take(config, &manager, database).await?;
+    let under = (config, &manager, &mut lock);
+    match Box::pin(prepare_database(under, database, steps, owner)).await {
+        Ok(Some(identity)) => Ok((Some(identity), Some(lock))),
+        other => {
+            lock.release().await;
+            other.map(|fresh| (fresh, None))
+        }
+    }
+}
+
+/// The drop lock a run still has, if it has.
+fn taken(making: &Mutex<Option<DropLock>>) -> Option<DropLock> {
+    making.lock().unwrap_or_else(PoisonError::into_inner).take()
+}
+
 /// The first write of a provisioning run, under the tenant's migration lock: the marker of a
 /// database this run created (`fresh`, its identity), or the check that an existing one is the
 /// tenant's, then its marker as it stands or `provisioning`. Returns whether the tenant wasn't
 /// ready when the run started.
+///
+/// One this run created also gets `maintenance`, and then its drop lock, `making`, is let go: the
+/// migrations, which can take minutes, run under the tenant's own.
 async fn write_start(
     connection: &Connection,
     fresh: Option<&str>,
     owner: &Owner,
     refuse_ready: bool,
     database: &str,
+    maintenance: Option<&crate::maintenance::Maintenance>,
+    making: &Mutex<Option<DropLock>>,
 ) -> laravel::Result<bool> {
     if let Some(identity) = fresh {
         // This run created the database: its marker gets the identity already stored for the
         // tenant, by compare-and-set, so no other run can have replaced it. Checked again.
         write_new_marker(connection, identity).await?;
         owner.verify(identity).await?;
+        if let Some(maintenance) = maintenance {
+            crate::maintenance::write(connection, maintenance).await?;
+        }
+        let lock = taken(making);
+        if let Some(lock) = lock {
+            lock.release().await;
+        }
         return Ok(true);
     }
     let was = marker(connection).await?;
@@ -808,7 +1021,8 @@ async fn write_start(
     if was.readiness == Readiness::Ready {
         // Provisioning never makes a ready tenant unready: a ready tenant without a marker (from
         // before 0.1.0-beta.3) gets one that says `ready`.
-        mark_ready(connection).await?;
+        create_table(connection).await?;
+        write_finished(connection).await?;
         Ok(false)
     } else {
         mark_provisioning(connection).await?;
@@ -907,35 +1121,35 @@ async fn provision_keeping_in(
         stored: tenant.database_identity().clone(),
         tenants: tenants.cloned(),
     };
-    let fresh = prepare_database(&database, steps, &owner).await?;
+    let (fresh, making) = Box::pin(prepare_locked(&config, &database, steps, &owner)).await?;
     let created = fresh.is_some();
-    let fresh_identity = fresh.clone();
-    let cleanup = owner.clone();
+    let (fresh_identity, cleanup) = (fresh.clone(), owner.clone());
     let made = match Box::pin(make_accounts(&config, tenant.key(), &database)).await {
         Ok(made) => made,
         // Nothing has connected to a database this run created yet: it goes, with the identity
         // stored for it.
         Err(error) => {
-            return Err(match &fresh {
-                Some(identity) => {
-                    discard_created(&cleanup, &database, identity, false, error).await
-                }
-                None => error,
-            });
+            let Some(identity) = &fresh else {
+                return Err(error);
+            };
+            let failed = (error, making);
+            let created = (identity.as_str(), Made::default());
+            return Err(discard_created(&cleanup, &database, created, false, failed).await);
         }
     };
     let roles = crate::postgres_roles::enabled(&config);
-    let granted_key = tenant.key().clone();
+    let (granted_key, checked) = (tenant.key().clone(), database.clone());
     let migrations = registered_migrations(steps.migrate).await;
     let ran = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&ran);
     let migrate = steps.migrate;
     let refuse_ready = steps.existing == Existing::Continue(IfReady::Refuse) && !created;
-    let checked = database.clone();
     // The registration this run used, the marker once it carries its identity, and whether the
     // tenant wasn't ready when this run started.
     let registration = Arc::new(Mutex::new((None::<u64>, None::<Marker>, false)));
     let noted = Arc::clone(&registration);
+    let making = Arc::new(Mutex::new(making));
+    let made_now = Arc::clone(&making);
     let result = tenant
         .run_provisioning(Box::pin(async move {
             noted.lock().unwrap_or_else(PoisonError::into_inner).0 =
@@ -949,12 +1163,11 @@ async fn provision_keeping_in(
                     &owner,
                     refuse_ready,
                     &checked,
+                    maintenance.as_ref(),
+                    &made_now,
                 )
                 .await?;
                 noted.lock().unwrap_or_else(PoisonError::into_inner).2 = unready;
-                if let (Some(_), Some(maintenance)) = (&fresh, &maintenance) {
-                    crate::maintenance::write(&connection, maintenance).await?;
-                }
                 let now = marker(&connection).await?;
                 noted.lock().unwrap_or_else(PoisonError::into_inner).1 = Some(now);
                 Box::pin(migrate_and_grant(
@@ -967,15 +1180,14 @@ async fn provision_keeping_in(
                 ))
                 .await?;
                 if migrate {
-                    write_ready(&connection).await?;
+                    write_finished(&connection).await?;
                 }
                 Ok::<_, laravel::Error>(())
             }
             .await;
-            // A database this run created and failed: marked `dropping` before the lock goes, so
-            // no other run continues it before `conclude` drops it.
-            if outcome.is_err() && fresh.is_some() {
-                let _ = write_dropping(&connection).await;
+            if let (Err(_), Some(identity)) = (&outcome, &fresh) {
+                mark_failed(&connection, lock, identity).await;
+                return outcome;
             }
             let released = lock.release().await;
             outcome?;
@@ -998,6 +1210,7 @@ async fn provision_keeping_in(
             made,
             registration,
             migrated,
+            making: taken(&making),
         },
         result,
     )
@@ -1020,6 +1233,8 @@ struct Concluding<'a> {
     /// tenant wasn't ready when the run started.
     registration: (Option<u64>, Option<Marker>, bool),
     migrated: Vec<&'static str>,
+    /// The database's drop lock, when the run stopped before it let it go.
+    making: Option<DropLock>,
 }
 
 /// Settle this process's registration after a provisioning run, and report it: with whether it
@@ -1066,30 +1281,32 @@ async fn conclude(
                 error.downcast_ref::<TenancyError>(),
                 Some(TenancyError::IdentityConflict { .. })
             );
-            Box::pin(drop_accounts(run.tenant.key(), run.made)).await;
-            match &run.fresh {
-                Some(identity) => {
-                    Err(discard_created(&run.owner, &run.database, identity, lost, error).await)
-                }
-                None => Err(error),
+            if let Some(identity) = &run.fresh {
+                let created = (identity.as_str(), run.made);
+                let failed = (error, run.making);
+                Err(discard_created(&run.owner, &run.database, created, lost, failed).await)
+            } else {
+                Box::pin(drop_accounts(&run.owner, run.made)).await;
+                Err(error)
             }
         }
     }
 }
 
 /// After a provisioning run that created `database` (with `identity`) failed with `error`: drop
-/// the database and, unless the row was `lost` to another run, put back what the tenant's row
-/// stored before. Returns the error to report: `error`, saying what was undone, or what remains
-/// and how to remove it.
+/// the database, then the accounts it `made`, and, unless the row was `lost` to another run, put
+/// back what the tenant's row stored before. Returns the error to report: `error`, saying what was
+/// undone, or what remains and how to remove it. `making` is the database's drop lock, if the run
+/// still has it.
 async fn discard_created(
     owner: &Owner,
     database: &str,
-    identity: &str,
+    (identity, made): (&str, Made),
     lost: bool,
-    error: laravel::Error,
+    (error, making): (laravel::Error, Option<DropLock>),
 ) -> laravel::Error {
     let key = &owner.key;
-    let dropped = match Box::pin(drop_created(database, identity)).await {
+    let dropped = match Box::pin(drop_created(key, database, (identity, made), making)).await {
         Ok(Dropped::Yes) => Ok(()),
         // Another run continued it: it's that run's now, and so is the tenant's row.
         Ok(Dropped::TakenOver) => {
@@ -1151,7 +1368,7 @@ async fn discard_created(
 }
 
 /// The statement that drops `database` by hand, for the tenant driver.
-fn drop_statement(database: &str) -> String {
+pub(crate) fn drop_statement(database: &str) -> String {
     match with_config(crate::driver::tenant_driver) {
         Ok(Ok(Driver::MySql)) => format!("DROP DATABASE `{database}`;"),
         Ok(Ok(Driver::Sqlite)) => {
@@ -1163,9 +1380,68 @@ fn drop_statement(database: &str) -> String {
 
 /// Drop `database`, which this provisioning run created and gave `identity`, once its marker
 /// shows it's this run's: none yet (the run failed before writing one), or one carrying exactly
-/// `identity`. A database that no longer exists is fine.
-async fn drop_created(database: &str, identity: &str) -> laravel::Result<Dropped> {
+/// `identity`. A database that no longer exists is fine. With it go the accounts the run `made`;
+/// when another run has the database now, it has the accounts too.
+async fn drop_created(
+    key: &TenantKey,
+    database: &str,
+    (identity, made): (&str, Made),
+    making: Option<DropLock>,
+) -> laravel::Result<Dropped> {
+    let config = with_config(Clone::clone)?;
     let manager = AnyDatabaseManager::from_config()?;
+    let lock = match making {
+        Some(mut making) => Box::pin(making.keep(&config, &manager))
+            .await
+            .map(|()| making),
+        None => Box::pin(DropLock::take(&config, &manager, database)).await,
+    };
+    let mut lock = match lock {
+        Ok(lock) => lock,
+        Err(error) => return Ok(Dropped::Unknown(error.to_string())),
+    };
+    let dropped = async {
+        // As for a deprovision: the forced drop ends the sessions of the tenant's login roles.
+        let roles = if made.roles {
+            match Box::pin(crate::postgres_roles::before_drop(key)).await {
+                Ok(roles) => roles,
+                // Nothing was looked at yet, so nothing says the database is this run's.
+                Err(error) => return Ok(Dropped::Unknown(error.to_string())),
+            }
+        } else {
+            None
+        };
+        let dropped = Box::pin(drop_created_held(&manager, &mut lock, database, identity)).await;
+        let gone = matches!(dropped, Ok(Dropped::Yes));
+        let accounts = if let Some(roles) = roles {
+            Box::pin(roles.finish(gone)).await
+        } else if made.user && gone {
+            let removed = Box::pin(crate::tenant_users::drop(key, Some(&manager))).await;
+            removed.map(drop)
+        } else {
+            Ok(())
+        };
+        if let Err(error) = accounts {
+            tracing::error!(
+                target: "laravel_rust_tenancy",
+                tenant = %key,
+                "the account a failed provisioning run made wasn't dropped: {error}"
+            );
+        }
+        dropped
+    }
+    .await;
+    lock.release().await;
+    dropped
+}
+
+/// [`drop_created`], under the database's drop lock.
+async fn drop_created_held(
+    manager: &AnyDatabaseManager,
+    lock: &mut DropLock,
+    database: &str,
+    identity: &str,
+) -> laravel::Result<Dropped> {
     match manager.exists(database).await {
         Ok(false) => return Ok(Dropped::Yes),
         Ok(true) => {}
@@ -1193,10 +1469,22 @@ async fn drop_created(database: &str, identity: &str) -> laravel::Result<Dropped
                     )),
                     _ => Some(Dropped::TakenOver),
                 };
-                if verdict.is_none() {
-                    write_dropping(&connection).await?;
+                if let Some(verdict) = verdict {
+                    return Ok(Ok(verdict));
                 }
-                Ok::<_, laravel::Error>(verdict)
+                write_own_dropping(&connection, identity).await?;
+                // Read again: it changes nothing that another run has written since.
+                let now = Box::pin(marker(&connection)).await?;
+                let ours = now.readiness == Readiness::Dropping
+                    && now.identity.as_deref() == Some(identity);
+                Ok::<_, laravel::Error>(if ours {
+                    Err(Shown {
+                        identity: now.identity,
+                        dropping: true,
+                    })
+                } else {
+                    Ok(Dropped::TakenOver)
+                })
             }
             .await;
             let released = lock.release().await;
@@ -1209,11 +1497,13 @@ async fn drop_created(database: &str, identity: &str) -> laravel::Result<Dropped
     }
     .await;
     match checked {
-        Ok(Some(verdict)) => Ok(verdict),
+        Ok(Ok(verdict)) => Ok(verdict),
         Err(error) => Ok(Dropped::Unknown(error.to_string())),
         // Marked `dropping`: from here no run continues it, and a failed drop is reported as
         // what remains.
-        Ok(None) => manager.drop(database).await.map(|()| Dropped::Yes),
+        Ok(Err(shown)) => Box::pin(lock.drop_database(manager, &shown))
+            .await
+            .map(|()| Dropped::Yes),
     }
 }
 
@@ -1228,7 +1518,7 @@ enum Dropped {
 }
 
 /// Which accounts [`make_accounts`] made: a MySQL user, PostgreSQL roles.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Made {
     user: bool,
     roles: bool,
@@ -1248,10 +1538,35 @@ async fn make_accounts(
     Ok(Made { user, roles })
 }
 
-/// Drop the accounts a refused run made, for a database such as an orphan.
-async fn drop_accounts(key: &TenantKey, made: Made) {
+/// Drop the accounts a run made for a database that isn't the tenant's, such as an orphan, which
+/// it was then refused. An account for the tenant's own database stays, though the run failed:
+/// another run that continued the database may have finished it, and be served with that account.
+async fn drop_accounts(owner: &Owner, made: Made) {
+    if !(made.user || made.roles) {
+        return;
+    }
+    let refused = async {
+        let connection = crate::connections::pending_connection(&owner.database)?;
+        let found = Box::pin(marker(&connection)).await;
+        connection.close().await;
+        let found = found?;
+        if found.readiness == Readiness::Pending {
+            return Ok(true);
+        }
+        // The row may have been given this database's identity since it was read.
+        let theirs = match &found.identity {
+            Some(identity) if owner.stored.is_tracked() => owner.verify(identity).await.is_ok(),
+            _ => false,
+        };
+        Ok::<_, laravel::Error>(!theirs && owner.check(&found).is_err())
+    }
+    .await;
+    if !refused.unwrap_or(false) {
+        return;
+    }
+    let key = &owner.key;
     if made.user {
-        let _ = Box::pin(crate::tenant_users::drop(key)).await;
+        let _ = Box::pin(crate::tenant_users::drop(key, None)).await;
     }
     if made.roles {
         let _ = Box::pin(crate::postgres_roles::drop(key)).await;
@@ -1504,6 +1819,42 @@ where
         Box::pin(with_tenant_database_in(tenant, work)),
     ))
     .await?
+}
+
+/// The maintenance state in `tenant`'s own `database`, for a command about to drop it: also in
+/// one whose marker says `dropping`, which a drop that failed leaves, so the command can be run
+/// again. No tenant scope opens that one, so it's read as the template's account.
+pub(crate) async fn maintenance_before_drop(
+    tenant: &TenantEntry,
+    database: &str,
+    operation: &'static str,
+) -> laravel::Result<Option<crate::maintenance::Maintenance>> {
+    let connection = crate::connections::pending_connection(database)?;
+    let read = async {
+        if Box::pin(marker(&connection)).await?.readiness != Readiness::Dropping {
+            return Ok(None);
+        }
+        let stored = Some(tenant.database_identity());
+        Box::pin(check_droppable(tenant.key(), database, stored, operation)).await?;
+        crate::maintenance::read(&connection).await.map(Some)
+    }
+    .await;
+    connection.close().await;
+    if let Some(maintenance) = read? {
+        return Ok(maintenance);
+    }
+    let found = Arc::new(Mutex::new(None));
+    let noted = Arc::clone(&found);
+    with_tenant_database(tenant, operation, move |connection| {
+        Box::pin(async move {
+            let maintenance = crate::maintenance::read(&connection).await?;
+            *noted.lock().unwrap_or_else(PoisonError::into_inner) = maintenance;
+            Ok(())
+        })
+    })
+    .await?;
+    let maintenance = found.lock().unwrap_or_else(PoisonError::into_inner).take();
+    Ok(maintenance)
 }
 
 /// [`with_tenant_database`] inside the tenant's server.
@@ -1887,11 +2238,23 @@ async fn owned(
 /// Before a deprovision clears the identity: `database`'s marker says `dropping`, under its
 /// migration lock, so requests and provisioning refuse it from now on and a deprovision that
 /// stops after the identity is cleared can be run again.
-async fn mark_dropping(database: &str) -> laravel::Result<()> {
+///
+/// Only the marker that was checked, which carried `identity`, and only while the database's drop
+/// lock is held. After that lock is lost another process may remove the tenant and make it again,
+/// and its new database would be refused by everything but a second deprovision.
+async fn mark_dropping(
+    database: &str,
+    identity: Option<&str>,
+    drops: &mut DropLock,
+) -> laravel::Result<()> {
     let connection = crate::connections::pending_connection(database)?;
     let written = async {
         let lock = Lock::acquire(&connection).await?;
-        let written = write_dropping(&connection).await;
+        // Now: it may have waited for the migration lock.
+        let written = match drops.check().await {
+            Ok(()) => write_dropping(&connection, identity, drops).await,
+            lost => lost,
+        };
         let released = lock.release().await;
         written?;
         released
@@ -1901,9 +2264,20 @@ async fn mark_dropping(database: &str) -> laravel::Result<()> {
     written
 }
 
-/// Write `dropping` to the marker, made if missing. A `pending` marker is never changed.
-async fn write_dropping(connection: &Connection) -> laravel::Result<()> {
+/// Write `dropping` to the marker, made if missing, if it still carries `identity`. A `pending`
+/// marker is never changed.
+///
+/// In a transaction: that isn't sent again on another connection, by when the database may be
+/// another's, and it's undone when the marker isn't the one that was checked, or `drops` was lost
+/// before it. A restore keeps the identity, so that alone can't tell a database restored since.
+async fn write_dropping(
+    connection: &Connection,
+    identity: Option<&str>,
+    drops: &mut DropLock,
+) -> laravel::Result<()> {
+    // A tenant from before markers, or identities, was checked by what else it has.
     create_table(connection).await?;
+    add_column_if_missing(connection, "identity", "VARCHAR(64)").await?;
     let sql = match connection.driver() {
         Driver::Postgres => {
             "INSERT INTO public.tenant_provisioning (id, status) VALUES (1, 'dropping') \
@@ -1922,16 +2296,83 @@ async fn write_dropping(connection: &Connection) -> laravel::Result<()> {
              WHERE tenant_provisioning.status <> 'pending'"
         }
     };
-    connection.query(sql).statement().await?;
-    let status = connection
+    let mut transaction = connection.begin().await?;
+    transaction.query(sql).statement().await?;
+    let status = transaction
         .query(select_marker(connection.driver(), Column::Status))
         .scalar::<String>()
         .await?;
-    if status.as_deref() != Some(DROPPING) {
-        return Err(laravel::Error::msg(
-            "the database's marker didn't take `dropping`, so nothing was cleared or dropped",
-        ));
+    // As the check read it: see `marker`.
+    let found = transaction
+        .query(select_marker(connection.driver(), Column::Identity))
+        .scalar::<Option<String>>()
+        .await?
+        .flatten()
+        .filter(|identity| well_formed(identity));
+    let problem = if status.as_deref() != Some(DROPPING) {
+        "the database's marker didn't take `dropping`, so nothing was cleared or dropped"
+    } else if found.as_deref() != identity {
+        "the database isn't the one that was checked any more, so nothing was cleared or dropped"
+    } else {
+        // Now that the transaction is in the database: nobody replaces that under it.
+        let Err(lost) = drops.check().await else {
+            return transaction.commit().await;
+        };
+        transaction.rollback().await?;
+        return Err(lost);
+    };
+    transaction.rollback().await?;
+    Err(laravel::Error::msg(problem))
+}
+
+/// A database this run created with `identity`, and failed: marked `dropping` before its
+/// migration `lock` goes, so no other run continues it before [`conclude`] drops it.
+///
+/// Only while it's this run's. Once the lock was lost another run may have continued it, so it's
+/// taken again, which waits for that run, and the marker says whether that one finished it.
+async fn mark_failed(connection: &Connection, mut lock: Lock, identity: &str) {
+    if lock.check(None).await.is_err() {
+        // What's left of it first: the new one would wait for it.
+        let _ = lock.release().await;
+        lock = match Lock::acquire(connection).await {
+            Ok(again) => again,
+            Err(_) => return,
+        };
     }
+    let _ = write_own_dropping(connection, identity).await;
+    let _ = lock.release().await;
+}
+
+/// Write `dropping` to the marker of a database this run created with `identity`: a marker that
+/// carries `identity` and says `provisioning`, or a new one with it when the run failed before
+/// writing any. A marker with another identity, or none, is another run's, and one that says
+/// `ready` is a tenant's that another run finished: both are left as they are.
+async fn write_own_dropping(connection: &Connection, identity: &str) -> laravel::Result<()> {
+    create_table(connection).await?;
+    let sql = match connection.driver() {
+        Driver::Postgres => {
+            "INSERT INTO public.tenant_provisioning (id, status, identity) \
+             VALUES (1, 'dropping', $1) \
+             ON CONFLICT (id) DO UPDATE SET status = 'dropping', updated_at = now() \
+             WHERE public.tenant_provisioning.identity COLLATE \"C\" = excluded.identity \
+             AND public.tenant_provisioning.status = 'provisioning'"
+        }
+        Driver::MySql | Driver::MariaDb => {
+            "INSERT INTO tenant_provisioning (id, status, identity) VALUES (1, 'dropping', ?) \
+             ON DUPLICATE KEY UPDATE \
+             updated_at = IF(identity = VALUES(identity) AND status = 'provisioning', \
+             CURRENT_TIMESTAMP, updated_at), \
+             status = IF(identity = VALUES(identity) AND status = 'provisioning', \
+             'dropping', status)"
+        }
+        Driver::Sqlite => {
+            "INSERT INTO tenant_provisioning (id, status, identity) VALUES (1, 'dropping', ?) \
+             ON CONFLICT (id) DO UPDATE SET status = 'dropping', updated_at = CURRENT_TIMESTAMP \
+             WHERE tenant_provisioning.identity = excluded.identity \
+             AND tenant_provisioning.status = 'provisioning'"
+        }
+    };
+    connection.query(sql).bind(identity).statement().await?;
     Ok(())
 }
 
@@ -1975,15 +2416,23 @@ async fn drop_database_in(
     // A claim of the key from the pending pool and this never interleave: the claim stores an
     // identity, then renames a database to the tenant's name, both under this lock.
     let guard = Box::pin(crate::pending::ClaimGuard::take(&config, key)).await?;
-    let dropped = Box::pin(drop_guarded(
-        key,
-        &config,
-        database,
-        connection,
-        tenants,
-        purge_files,
-        operation,
-    ))
+    let dropped = async {
+        let manager = AnyDatabaseManager::from_config()?;
+        // Held from the check that the database may go until it's gone: see `drop_lock`.
+        let mut lock = Box::pin(DropLock::take(&config, &manager, &database)).await?;
+        let dropped = Box::pin(drop_guarded(
+            key,
+            &config,
+            (&manager, &mut lock),
+            database,
+            connection,
+            (tenants, purge_files),
+            operation,
+        ))
+        .await;
+        lock.release().await;
+        dropped
+    }
     .await;
     if let Some(guard) = guard {
         guard.release().await;
@@ -1992,14 +2441,14 @@ async fn drop_database_in(
 }
 
 /// Before anything is dropped: a database under the tenant's name is shown to be its own, then
-/// the stored identity is cleared.
+/// the stored identity is cleared. Returns what was there to drop.
 async fn check_and_clear(
     key: &TenantKey,
     database: &str,
-    manager: &AnyDatabaseManager,
+    (config, manager, lock): (&crate::TenancyConfig, &AnyDatabaseManager, &mut DropLock),
     operation: &str,
     tenants: Option<&Tenants>,
-) -> laravel::Result<()> {
+) -> laravel::Result<Option<Shown>> {
     // What the row holds now. Before anything is cleared or dropped, a database under the name
     // must be shown to be this tenant's: a row changed to name another server must never reach
     // a database of the same name there.
@@ -2009,34 +2458,127 @@ async fn check_and_clear(
             .map(|entry| entry.database_identity().clone()),
         None => None,
     };
-    if manager.exists(database).await? {
-        Box::pin(check_droppable(key, database, stored.as_ref(), operation)).await?;
+    let shown = if manager.exists(database).await? {
+        let identity = Box::pin(check_droppable(key, database, stored.as_ref(), operation)).await?;
         // The first change, and only once the database is shown to be the tenant's.
-        Box::pin(mark_dropping(database)).await?;
-    }
+        Box::pin(mark_dropping(database, identity.as_deref(), lock)).await?;
+        Some(Shown {
+            identity,
+            dropping: true,
+        })
+    } else {
+        None
+    };
 
     // Clear the stored identity before anything is dropped: every process refuses the tenant
     // from its next request, and a database provisioned again under the key is never served on
     // the old identity. If it can't be cleared, nothing is dropped.
     if let (Some(tenants), Some(StoredIdentity::Stored(stored))) = (tenants, &stored) {
+        // Without the lock another process may have restored the tenant, with the same identity.
+        lock.check().await?;
         // By compare-and-set against what the row held: a concurrent change is refused rather
         // than overwritten, and nothing is dropped.
-        tenants.swap_identity(key, Some(stored), None).await?;
+        let cleared = tenants.swap_identity(key, Some(stored), None).await;
+        // Whatever that said: it may have been written, and only its answer lost.
+        if lock.check().await.is_err() {
+            let drops = (config, manager, lock);
+            Box::pin(put_back_if_restored(key, database, stored, drops, tenants)).await?;
+        }
+        cleared?;
     }
-    Ok(())
+    Ok(shown)
 }
 
-/// [`drop_database_in`], under the claim lock.
+/// The drop lock was lost around the statement that cleared tenant `key`'s `stored` identity.
+/// That statement may have been sent a second time, after another process restored the tenant: a
+/// restored database has the same identity, and isn't `dropping`. So the lock is taken again, and
+/// such a tenant gets its identity back, and the deprovision fails.
+async fn put_back_if_restored(
+    key: &TenantKey,
+    database: &str,
+    stored: &str,
+    (config, manager, lock): (&crate::TenancyConfig, &AnyDatabaseManager, &mut DropLock),
+    tenants: &Tenants,
+) -> laravel::Result<()> {
+    let restored = async {
+        lock.keep(config, manager).await?;
+        if !manager.exists(database).await? {
+            return Ok(false);
+        }
+        let connection = crate::connections::pending_connection(database)?;
+        let found = Box::pin(marker(&connection)).await;
+        connection.close().await;
+        let found = found?;
+        let restored =
+            found.identity.as_deref() == Some(stored) && found.readiness != Readiness::Dropping;
+        if restored {
+            let identity = Some(stored.to_owned());
+            tenants.swap_identity(key, None, identity).await?;
+        }
+        Ok::<_, laravel::Error>(restored)
+    }
+    .await;
+    match restored {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(laravel::Error::msg(format!(
+            "another process restored tenant `{key}` after this one had lost its lock on dropping \
+             the database `{database}`, so the tenant was left as it is"
+        ))),
+        Err(error) => Err(laravel::Error::msg(format!(
+            "this process lost its lock on dropping the database `{database}`, and couldn't tell \
+             whether another one restored tenant `{key}` since ({error}). Nothing was dropped, but \
+             the tenant's stored identity may have been cleared. To remove the tenant, run this again; if it \
+             was restored, run `tenants:record-identity --tenant={key}`"
+        ))),
+    }
+}
+
+/// Before a removed tenant's files are deleted: its drop lock is held, or held again, and nobody
+/// has made the tenant anew since its database was dropped.
+async fn still_gone(
+    config: &crate::TenancyConfig,
+    manager: &AnyDatabaseManager,
+    lock: &mut DropLock,
+    database: &str,
+    (key, tenants): (&TenantKey, Option<&Tenants>),
+) -> laravel::Result<()> {
+    let gone = async {
+        lock.keep(config, manager).await?;
+        if manager.exists(database).await? {
+            return Ok(false);
+        }
+        let now = match tenants {
+            Some(tenants) => Box::pin(tenants.find(key)).await?,
+            None => None,
+        };
+        Ok::<_, laravel::Error>(!matches!(
+            now.as_ref().map(TenantEntry::database_identity),
+            Some(StoredIdentity::Stored(_))
+        ))
+    }
+    .await;
+    let why = match gone {
+        Ok(true) => return Ok(()),
+        Ok(false) => "another process has made the tenant again since".to_owned(),
+        Err(error) => {
+            format!("whether another process has made it again couldn't be told: {error}")
+        }
+    };
+    Err(laravel::Error::msg(format!(
+        "tenant `{key}`'s database `{database}` is gone, but its files weren't deleted: {why}"
+    )))
+}
+
+/// [`drop_database_in`], under the claim lock and the database's drop lock.
 async fn drop_guarded(
     key: &TenantKey,
     config: &crate::TenancyConfig,
+    (manager, lock): (&AnyDatabaseManager, &mut DropLock),
     database: String,
     connection: &str,
-    tenants: Option<&Tenants>,
-    purge_files: bool,
+    (tenants, purge_files): (Option<&Tenants>, bool),
     operation: &str,
 ) -> laravel::Result<DeprovisionReport> {
-    let manager = AnyDatabaseManager::from_config()?;
     let connections: Arc<TenantConnections> = laravel::resolve::<TenantConnections>().await?.into();
     let admin = crate::connections::admin_connection_name(connection);
     // Per-tenant PostgreSQL roles: the admin may end their sessions only while it holds their
@@ -2048,15 +2590,22 @@ async fn drop_guarded(
         None
     };
     let checked = Box::pin(check_and_clear(
-        key, &database, &manager, operation, tenants,
+        key,
+        &database,
+        (config, manager, lock),
+        operation,
+        tenants,
     ))
     .await;
-    if let Err(error) = checked {
-        if let Some(roles) = roles {
-            let _ = Box::pin(roles.finish(false)).await;
+    let shown = match checked {
+        Ok(shown) => shown,
+        Err(error) => {
+            if let Some(roles) = roles {
+                let _ = Box::pin(roles.finish(false)).await;
+            }
+            return Err(error);
         }
-        return Err(error);
-    }
+    };
 
     // Close this process's pools for the tenant first. A request that registers the connection
     // again before the drop is forgotten again after it, so later requests find the database
@@ -2064,12 +2613,18 @@ async fn drop_guarded(
     connections.forget(connection);
     connections.forget(&admin);
     let dropped = async {
-        Ok::<_, laravel::Error>(if manager.exists(&database).await? {
-            manager.drop(&database).await?;
-            true
-        } else {
-            false
-        })
+        // What its restores left goes too, first: a removed tenant has no next restore to drop it.
+        if purge_files {
+            Box::pin(crate::backup::drop_copies(config, key, manager, lock)).await?;
+        }
+        let Some(shown) = shown else {
+            return Ok(false);
+        };
+        if !manager.exists(&database).await? {
+            return Ok(false);
+        }
+        Box::pin(lock.drop_database(manager, &shown)).await?;
+        Ok::<_, laravel::Error>(true)
     }
     .await;
     let dropped = match dropped {
@@ -2086,7 +2641,7 @@ async fn drop_guarded(
     // The account and its grants go whether or not its password still decrypts. A failure here
     // is reported, not returned: the database is gone, and the rest still has to happen.
     let mysql_user_left = if uses_mysql_users(config)? {
-        match Box::pin(crate::tenant_users::drop(key)).await {
+        match Box::pin(crate::tenant_users::drop(key, Some(manager))).await {
             Ok(_) => None,
             Err(error) => {
                 tracing::error!(
@@ -2114,6 +2669,8 @@ async fn drop_guarded(
         None
     };
     let deleted_storage = if purge_files {
+        // The files are the tenant's by its key alone, so also those of one made again since.
+        Box::pin(still_gone(config, manager, lock, &database, (key, tenants))).await?;
         crate::storage::delete_for_deprovision(key).await?
     } else {
         Vec::new()

@@ -12,8 +12,8 @@ The `postgres` feature is on by default, so the package's dependency line needs 
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.4.0-beta.2"
+laravel = { package = "laravel-rust", version = "=0.5.0", default-features = false, features = ["database-postgres"] }
+laravel-rust-tenancy = "0.5.0-beta.1"
 ```
 
 If you turn the package's default features off, add `features = ["postgres"]`.
@@ -39,6 +39,7 @@ Tenant connections take the template's URL, so they inherit it. The package's ow
 Some of the package's work needs one server session from start to end, which a transaction-mode pooler doesn't give:
 
 - **The migration lock without per-tenant roles** is a session-level advisory lock (`pg_advisory_lock`). Through a transaction-mode pooler it can be taken on one server session and checked on another, and `tenants:migrate` stops, saying the lock was lost. Run tenant migrations, and `migrate`, against the direct host (Neon's host without `-pooler`), or a pooler in session mode. With [per-tenant roles](#a-postgresql-role-per-tenant) the lock is a table locked in a transaction, which a transaction-mode pooler keeps on one session.
+- **[The drop lock](/database/creating-and-removing-tenants#the-drop-lock)** belongs to a session on the admin connection's database. Through a transaction-mode pooler, making or removing a tenant, `tenants:migrate-fresh`, `tenants:restore` and claiming a pending database can stop, saying the lock was lost, with nothing dropped. Run them against the direct host too.
 - **Plaintext role passwords** ([Laravel Cloud and Neon](#laravel-cloud-and-neon)) need the direct URL anyway.
 
 Session-mode pooling needs none of this: each client connection keeps its server session, prepared statements included.
@@ -266,6 +267,8 @@ Single-database mode is experimental on every driver. PostgreSQL is the one driv
 
 `PostgresDatabaseManager` runs `CREATE DATABASE` and `DROP DATABASE … WITH (FORCE)` on the central connection. Straight after `CREATE DATABASE` it revokes `CONNECT` and `TEMPORARY` from `PUBLIC` and grants them back to the template connection's role (when a role of that name exists: a pooler such as Supavisor maps its user names to roles), so a new database is never open to other roles, even for a moment; if that fails, it drops the database again, and if that fails too, the error says so and gives the statement. A `PostgresDatabaseManager::new` you build yourself grants nothing back: tenant connections that log in as another role than the admin account need `CONNECT` granted. `WITH (FORCE)` ends other sessions on the database being dropped, but only those the central role may signal. Another role's session, such as an autovacuum worker or a monitoring tool, fails the drop with "permission denied to terminate process". The manager then tries again, five times over about 1.5 seconds, and returns the error if the session is still there. MySQL waits for other sessions instead, and SQLite removes the file regardless, so they don't need this.
 
+Each drop holds [the drop lock](/database/creating-and-removing-tenants#the-drop-lock): an advisory lock on the session that sends it. With a role per tenant it's a row of the central `tenant_database_user_locks` table instead, and the session is marked by its `application_name` (`tenancy_drop:` and a digest). PostgreSQL shows every role the advisory locks others hold, so a tenant's role could take the same one and hold up another tenant's drop. A mark counts only on the admin account's own sessions.
+
 A new tenant connection is checked once, with `SELECT current_database()`. Then its [provisioning marker](/database/creating-and-removing-tenants#not-ready-tenants) is read.
 
 ### The roles {#the-roles}
@@ -343,7 +346,7 @@ PostgreSQL grants `CONNECT` on every new database to `PUBLIC`, which includes ev
 
 The admin account holds no standing privileges of a tenant's roles. Having created them, it holds the `ADMIN`-only membership PostgreSQL 16 and later give a role's creator, which lets it change their passwords and drop them, and nothing else. To end a login role's sessions (`--discard-old`, the `--repair` rotation, dropping a tenant's database, undoing a half-made tenant), it grants itself membership in that role (`INHERIT TRUE, SET FALSE`), ends them, and revokes it.
 
-- **A per-tenant lock** surrounds each of these, and creating, rotating, repairing, making missing roles again and dropping. It's a row in the central `tenant_database_user_locks` table, locked with `SELECT … FOR UPDATE` in a transaction on a connection of its own. Tenant roles can't reach it: they can't connect to the central database once it's [closed](#databases-every-role-can-connect-to), and hold no privilege on the table.
+- **A per-tenant lock** surrounds each of these, and creating, rotating, repairing, making missing roles again and dropping its roles. It's a row in the central `tenant_database_user_locks` table, locked with `SELECT … FOR UPDATE` in a transaction on a connection of its own. Tenant roles can't reach it: they can't connect to the central database once it's [closed](#databases-every-role-can-connect-to), and hold no privilege on the table.
 - Two processes acting on one tenant wait for each other, at most `migration_lock_timeout` (30 seconds by default), then fail with `PostgresTenantRoles`, naming the session that holds the lock, and change nothing. Each reads the tenant's stored role inside the lock, and finishes by logging in with what's stored. Deprovisioning removes the tenant's row.
 - The lock's session exempts itself from `idle_in_transaction_session_timeout`. Its connection is taken out of the central pool, which opens another in its place, so **lock connections aren't bounded by the central pool's size**: see [Known limits](/project/known-limits).
 - **A membership a crash leaves behind**, between the grant and the revoke, is cleared by the next of these on that tenant. `tenants:doctor` lists every one and fails; `tenants:doctor --revoke-admin-memberships` revokes them.

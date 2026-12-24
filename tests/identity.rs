@@ -17,18 +17,39 @@ mod support;
 
 use laravel_rust_tenancy::resolvers::IdentityWrite;
 use std::collections::{HashMap, HashSet};
-use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use laravel::Application;
 use laravel_rust_tenancy::database::TenantDatabaseManager as _;
 use laravel_rust_tenancy::provisioning::{IfReady, ProvisionTenant};
 use laravel_rust_tenancy::resolvers::TenantFinder;
 use laravel_rust_tenancy::{StoredIdentity, TenancyError, Tenant, TenantKey, Tenants, tenancy};
+use tokio::sync::Notify;
+
 use support::{Team, database_url, execute, url_or_unreachable, with_cleanup};
 
 static ROWS: LazyLock<Mutex<HashMap<String, Option<String>>>> = LazyLock::new(Mutex::default);
 /// Keys whose identity can't be stored, as when the central database is down.
 static STORE_FAILS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+
+/// Keys whose next write is stored but reported as a conflict, as when its reply is lost and the
+/// framework sends it again.
+static REPLY_LOST: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+
+/// A key whose identity has just been cleared, as a drop does right before `DROP DATABASE`: that
+/// run says so, then waits to go on.
+static PAUSE: LazyLock<Mutex<Option<Pause>>> = LazyLock::new(Mutex::default);
+
+/// The key, what the paused run says, and what it waits for.
+type Pause = (String, Arc<Notify>, Arc<Notify>);
+
+fn lose_reply(key: &str) {
+    REPLY_LOST
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(key.to_owned());
+}
 
 fn store_fails(key: &str, fails: bool) {
     let mut keys = STORE_FAILS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -95,15 +116,43 @@ impl TenantFinder for Shops {
         }
         // Central: the package calls the finder outside any tenant scope.
         assert_eq!(tenancy::current_key(), None);
-        // A compare-and-set under the map's lock, as the contract asks.
-        let mut rows = rows();
-        Ok(match rows.get_mut(key.as_str()) {
-            Some(row) if row.as_deref() == expected => {
-                *row = identity;
+        let cleared = identity.is_none();
+        let wrote = compare_and_set(key, expected, identity);
+        let pause = if cleared {
+            let mut pause = PAUSE.lock().unwrap_or_else(PoisonError::into_inner);
+            pause.take_if(|(paused, _, _)| paused.as_str() == key.as_str())
+        } else {
+            None
+        };
+        if let Some((_, reached, go_on)) = pause {
+            reached.notify_one();
+            go_on.notified().await;
+        }
+        Ok(wrote)
+    }
+}
+
+/// A compare-and-set under the map's lock, as the contract asks.
+fn compare_and_set(
+    key: &TenantKey,
+    expected: Option<&str>,
+    identity: Option<String>,
+) -> IdentityWrite {
+    let mut rows = rows();
+    match rows.get_mut(key.as_str()) {
+        Some(row) if row.as_deref() == expected => {
+            *row = identity;
+            let lost = REPLY_LOST
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(key.as_str());
+            if lost {
+                IdentityWrite::Conflict
+            } else {
                 IdentityWrite::Written
             }
-            _ => IdentityWrite::Conflict,
-        })
+        }
+        _ => IdentityWrite::Conflict,
     }
 }
 
@@ -318,6 +367,55 @@ async fn a_store_that_fails_stops_the_lifecycle(_app: Application) {
             key,
             "nothing was dropped"
         );
+    })
+    .await;
+    rows().remove(&key);
+}
+
+/// A stored identity reported as a conflict, because the write ran twice, is this run's own.
+/// Another run's stays a conflict, and so does a row found cleared: who cleared it can't be told.
+#[laravel::test(app = app)]
+async fn an_identity_whose_reply_was_lost_is_our_own(_app: Application) {
+    let Some(url) = database_url("an_identity_whose_reply_was_lost_is_our_own") else {
+        return;
+    };
+    let key = support::unique_key("idlost");
+    rows().insert(key.clone(), None);
+    with_cleanup(&url, std::slice::from_ref(&key), async {
+        let conflict = |error: &laravel::Error| {
+            is(error, |error| {
+                matches!(error, TenancyError::IdentityConflict { .. })
+            })
+        };
+        lose_reply(&key);
+        let report = tenants().await.provision(&load(&key)).await.unwrap();
+        assert_eq!(rows()[&key], report.identity);
+        assert_eq!(enter(&load(&key)).await.unwrap(), key);
+
+        // Cleared, with the reply lost: refused before anything is dropped, and run again it
+        // finishes.
+        lose_reply(&key);
+        let error = tenants().await.deprovision(&load(&key)).await.unwrap_err();
+        assert!(conflict(&error), "{error:?}");
+        assert_eq!(rows()[&key], None);
+        assert!(database_exists(&key).await);
+        assert!(
+            tenants()
+                .await
+                .deprovision(&load(&key))
+                .await
+                .unwrap()
+                .dropped
+        );
+
+        // Another run's identity on the row.
+        let stale = load(&key);
+        let theirs = Some("0123456789abcdef0123456789abcdef".to_owned());
+        rows().insert(key.clone(), theirs.clone());
+        let error = tenants().await.provision(&stale).await.unwrap_err();
+        assert!(conflict(&error), "{error:?}");
+        assert_eq!(rows()[&key], theirs, "another run's identity was replaced");
+        assert!(!database_exists(&key).await);
     })
     .await;
     rows().remove(&key);
@@ -629,4 +727,60 @@ async fn untracked_tenants_are_unchanged(_app: Application) {
         tenants().await.deprovision(&team).await.unwrap();
     })
     .await;
+}
+
+fn short_waits() -> Application {
+    support::database_builder(&url_or_unreachable(), |config| {
+        config.migration_lock_timeout = Duration::from_secs(1);
+    })
+    .with_services(|app| {
+        app.instance(Tenants::new(Shops));
+    })
+    .create()
+}
+
+/// A drop has checked the database, cleared the identity, and is about to send its
+/// `DROP DATABASE`. Another run finishes the drop, makes the tenant's database anew and serves
+/// it: the first run must not drop that one. On every driver: SQLite has no server to be late,
+/// but the check and the removal of the file are as far apart.
+#[laravel::test(app = short_waits)]
+async fn a_drop_doesnt_take_a_database_made_after_its_check(_app: Application) {
+    let Some(url) = database_url("a_drop_doesnt_take_a_database_made_after_its_check") else {
+        return;
+    };
+    let key = support::unique_key("idpause");
+    rows().insert(key.clone(), None);
+    with_cleanup(&url, std::slice::from_ref(&key), async {
+        tenants().await.provision(&load(&key)).await.unwrap();
+        let (reached, go_on) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        *PAUSE.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((key.clone(), Arc::clone(&reached), Arc::clone(&go_on)));
+        let first = async { Box::pin(tenants().await.deprovision(&load(&key))).await };
+        let second = async {
+            reached.notified().await;
+            let made = async {
+                Box::pin(tenants().await.deprovision(&load(&key))).await?;
+                Box::pin(tenants().await.provision(&load(&key))).await
+            }
+            .await;
+            go_on.notify_one();
+            made
+        };
+        let (first, second) = tokio::join!(first, second);
+        if second.is_ok() {
+            let served = enter(&load(&key)).await;
+            assert!(served.is_ok(), "the first run dropped it: {served:?}");
+        }
+        first.unwrap();
+        let error = second.unwrap_err().to_string();
+        assert!(
+            error.contains("another process is making, dropping"),
+            "{error}"
+        );
+        // The lock went with the first run.
+        tenants().await.provision(&load(&key)).await.unwrap();
+        tenants().await.deprovision(&load(&key)).await.unwrap();
+    })
+    .await;
+    rows().remove(&key);
 }
