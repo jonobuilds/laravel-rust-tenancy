@@ -450,6 +450,11 @@ struct Session {
     preparing: Option<String>,
     /// PostgreSQL: prepared statements by name. MySQL: by number.
     prepared: HashMap<Vec<u8>, String>,
+    /// PostgreSQL: how many times the server has still to say it's ready.
+    unready: usize,
+    /// How many of those are for what was sent before the statement being lost: the framework's
+    /// driver runs a statement before the server has said it's done preparing it.
+    earlier: usize,
 }
 
 enum Verdict {
@@ -470,8 +475,7 @@ impl Session {
         shared.ran.push((self.number, sql.clone()));
         if sql == "commit" && self.losing_commit {
             self.losing_commit = false;
-            self.losing = Some(sql);
-            return Verdict::Pass;
+            return self.lose(Lose::Reply, sql, &mut shared);
         }
         if sql == "commit" && self.late_commit {
             self.late_commit = false;
@@ -511,8 +515,14 @@ impl Session {
 
     fn lose(&mut self, what: Lose, sql: String, shared: &mut Shared) -> Verdict {
         match what {
-            Lose::Reply => self.losing = Some(sql),
-            Lose::After => self.after = Some((sql, 0)),
+            Lose::Reply => {
+                self.losing = Some(sql);
+                self.earlier = self.unready;
+            }
+            Lose::After => {
+                self.after = Some((sql, 0));
+                self.earlier = self.unready;
+            }
             Lose::CommitReply => self.losing_commit = true,
             Lose::LateCommit => self.late_commit = true,
             Lose::Request => {
@@ -521,6 +531,16 @@ impl Session {
             }
         }
         Verdict::Pass
+    }
+
+    /// Whether the server's `frame` answers something sent before the statement being lost.
+    fn is_earlier(&mut self, frame: &Frame, postgres: bool) -> bool {
+        let earlier = self.earlier > 0;
+        if postgres && frame.ends(true) {
+            self.unready = self.unready.saturating_sub(1);
+            self.earlier = self.earlier.saturating_sub(1);
+        }
+        earlier
     }
 }
 
@@ -581,6 +601,8 @@ fn serve(client: &TcpStream, server: &TcpStream, shared: &Arc<Mutex<Shared>>) {
                             break;
                         }
                     }
+                } else if session.is_earlier(&frame, postgres) {
+                    true
                 } else {
                     if let Some((sql, packets)) = session.after.as_mut() {
                         *packets += 1;
@@ -676,7 +698,15 @@ fn from_client(
     let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
     let sql = if postgres {
         match frame.tag {
-            b'Q' => text(until_nul(payload).0),
+            b'Q' => {
+                let verdict = session.runs(&text(until_nul(payload).0), shared);
+                session.unready += 1;
+                return verdict;
+            }
+            b'S' => {
+                session.unready += 1;
+                return Verdict::Pass;
+            }
             b'P' => {
                 let (name, rest) = until_nul(payload);
                 session

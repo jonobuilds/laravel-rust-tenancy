@@ -249,3 +249,60 @@ async fn a_rate_limit_never_undercounts_after_a_lost_reply() {
     })
     .await;
 }
+
+/// The proxy itself. The framework's PostgreSQL driver runs a statement before the server has
+/// said it's done preparing it, so the first `ReadyForQuery` the proxy sees after the statement
+/// may be the preparation's. The statement's reply is lost at its own: until then the server may
+/// still be running it.
+#[test]
+fn a_reply_isnt_lost_before_the_server_has_finished() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    if driver() != TestDriver::Postgres {
+        return;
+    }
+    let message = |tag: u8, body: &[u8]| {
+        let length = u32::try_from(body.len() + 4).unwrap();
+        [&[tag], length.to_be_bytes().as_slice(), body].concat()
+    };
+    let ready = message(b'Z', b"I");
+    let sent = [
+        8_u32.to_be_bytes().to_vec(),
+        196_608_u32.to_be_bytes().to_vec(),
+        message(b'P', b"s0\0DROP DATABASE x\0\0\0"),
+        message(b'S', b""),
+        message(b'B', b"\0s0\0\0\0\0\0\0\0"),
+        message(b'E', b"\0\0\0\0\0"),
+        message(b'S', b""),
+    ]
+    .concat();
+
+    for lose in [Lose::Reply, Lose::After] {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let proxy = LossyProxy::start(&format!("postgres://x@127.0.0.1:{port}/x"));
+        proxy.lose(lose, "drop database");
+        let through = url::Url::parse(&proxy.url("postgres://x@127.0.0.1/x")).unwrap();
+        let mut client = TcpStream::connect(("127.0.0.1", through.port().unwrap())).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let (mut server, _) = server.accept().unwrap();
+        client.write_all(&sent).unwrap();
+        server.read_exact(&mut vec![0; sent.len()]).unwrap();
+
+        // The server has it all, and has only finished the preparation.
+        server.write_all(&ready).unwrap();
+        let mut reply = vec![0; ready.len()];
+        client
+            .read_exact(&mut reply)
+            .unwrap_or_else(|error| panic!("{lose:?}: the preparation's reply was lost: {error}"));
+        assert_eq!(proxy.take_lost(), None, "{lose:?}: it's still running");
+
+        server.write_all(&ready).unwrap();
+        let mut rest = Vec::new();
+        let _ = client.read_to_end(&mut rest);
+        assert_eq!(rest.is_empty(), lose == Lose::Reply, "{lose:?}");
+        assert_eq!(proxy.take_lost().as_deref(), Some("drop database x"));
+    }
+}
