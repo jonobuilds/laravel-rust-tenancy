@@ -481,8 +481,12 @@ impl Tenants {
     /// After the finder reports [`IdentityWrite::Written`], the tenant is loaded again and its
     /// [`database_identity`](crate::Tenant::database_identity) compared with `identity` in Rust,
     /// byte for byte. [`IdentityWrite::Conflict`] fails with
-    /// [`TenancyError::IdentityConflict`]. [`IdentityWrite::Ignored`] (a finder that doesn't
-    /// store identities) succeeds without a check.
+    /// [`TenancyError::IdentityConflict`], unless the row already stores `identity`: the
+    /// framework repeats a write whose reply was lost, and the second run no longer finds
+    /// `expected`. An identity is random and made for one run, so a row that holds it was
+    /// written by that run. A row found *cleared* says nothing of who cleared it, so it stays a
+    /// conflict: two deprovisions must not both go on to drop. [`IdentityWrite::Ignored`] (a
+    /// finder that doesn't store identities) succeeds without a check.
     pub(crate) async fn swap_identity(
         &self,
         key: &TenantKey,
@@ -500,11 +504,45 @@ impl Tenants {
         .await?;
         match wrote {
             IdentityWrite::Ignored => Ok(()),
-            IdentityWrite::Conflict => Err(TenancyError::IdentityConflict {
-                key: key.to_string(),
+            IdentityWrite::Conflict => {
+                let entry = Box::pin(tenancy::central(self.finder.find(key))).await?;
+                let ours = matches!(
+                    (entry.as_ref().map(TenantEntry::database_identity), &identity),
+                    (Some(StoredIdentity::Stored(stored)), Some(identity)) if stored == identity
+                );
+                if ours {
+                    return Ok(());
+                }
+                Err(TenancyError::IdentityConflict {
+                    key: key.to_string(),
+                }
+                .into_error())
             }
-            .into_error()),
             IdentityWrite::Written => self.verify_identity(key, identity.as_deref()).await,
+        }
+    }
+
+    /// Put the tenant `key`'s stored identity back to `previous` after a run that stored `wrote`
+    /// failed, by [compare-and-set](Self::swap_identity), so a row another run has changed since
+    /// is left alone. A row that already holds `previous`, cleared or not, is what's wanted,
+    /// whoever wrote it.
+    pub(crate) async fn restore_identity(
+        &self,
+        key: &TenantKey,
+        wrote: &str,
+        previous: Option<String>,
+    ) -> laravel::Result<()> {
+        let restored = self.swap_identity(key, Some(wrote), previous.clone()).await;
+        match restored {
+            Err(error)
+                if matches!(
+                    error.downcast_ref(),
+                    Some(TenancyError::IdentityConflict { .. })
+                ) =>
+            {
+                self.verify_identity(key, previous.as_deref()).await
+            }
+            restored => restored,
         }
     }
 

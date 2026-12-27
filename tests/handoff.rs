@@ -10,6 +10,8 @@
     missing_docs
 )]
 
+#[path = "support/lossy_proxy.rs"]
+mod lossy_proxy;
 mod support;
 
 use std::sync::{LazyLock, Mutex, PoisonError};
@@ -32,9 +34,10 @@ use laravel_rust_tenancy::middleware::{BindSessionToTenant, EnsureCentral, Initi
 use laravel_rust_tenancy::models::TenantModel as _;
 use laravel_rust_tenancy::resolvers::{SubdomainResolver, find_with};
 use laravel_rust_tenancy::{Mode, TenancyError, TenantKey, Tenants, belongs_to_tenant, tenancy};
+use lossy_proxy::{Lose, LossyProxy};
 use support::{
-    PREFIX, Team, database_builder_on, database_url, execute, process_key, url_or_unreachable,
-    with_database, with_database_name,
+    PREFIX, Team, TestDriver, database_builder_on, database_url, execute, process_key,
+    url_or_unreachable, with_database, with_database_name,
 };
 
 const APP_KEY: &str = "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
@@ -118,10 +121,13 @@ fn central(label: &str) -> String {
 }
 
 fn app(mode: Mode, label: &'static str) -> Application {
-    let url = url_or_unreachable();
+    app_on(&url_or_unreachable(), mode, label)
+}
+
+fn app_on(url: &str, mode: Mode, label: &'static str) -> Application {
     database_builder_on(
-        &url,
-        &with_database_name(&url, &central(label)),
+        url,
+        &with_database_name(url, &central(label)),
         move |config| {
             config.mode = mode;
             config.central_domains = vec!["saas.test".into()];
@@ -389,6 +395,50 @@ async fn handoff_in_single_database_mode(app: Application) {
             )
             .await,
         );
+    })
+    .await;
+}
+
+/// Using a token up is a write the framework may send twice when its reply is lost, and the
+/// second finds the token used. That request is refused and the token is gone: never a second
+/// sign-in, at the price of asking for a new link.
+#[tokio::test]
+async fn a_token_whose_use_lost_its_reply_is_refused_for_good() {
+    let Some(url) = database_url("a_token_whose_use_lost_its_reply_is_refused_for_good") else {
+        return;
+    };
+    let proxy = LossyProxy::start(&url);
+    let app = app_on(&proxy.url(&url), Mode::SingleDatabase, "lost");
+    let running = app.clone();
+    app.scope(async move || {
+        with_database(&url, &central("lost"), async {
+            running.command("migrate").await.assert_successful();
+            execute(USERS).await;
+            insert_user(1, "acme", "a@acme.test").await;
+            let acme = Team("acme".into());
+            for n in 0..2 {
+                let token = if n == 0 {
+                    handoff_for(&acme, 1).await
+                } else {
+                    impersonation_for(&acme, 1).await
+                };
+                let path = format!("/{}/{token}", ["handoff", "impersonate"][n]);
+                proxy.lose(Lose::Reply, "update tenant_impersonation_tokens");
+                let first = get(&running, &host(&acme), &path).await;
+                proxy.assert_lost(n + 1);
+                if support::driver() == TestDriver::Sqlite {
+                    first.assert_redirect();
+                } else {
+                    refused(&first);
+                    // And it signed nobody in.
+                    get_with(&running, &host(&acme), "/me", &first)
+                        .await
+                        .assert_dont_see("a@acme.test");
+                }
+                refused(&get(&running, &host(&acme), &path).await);
+            }
+        })
+        .await;
     })
     .await;
 }

@@ -105,11 +105,11 @@ impl<R: TenantResolver, F: TenantFinder> Middleware for InitializeTenancy<R, F> 
         crate::login::remember_session_of(&request);
         if let Some(tenant) = self.find(&request).await? {
             // A tenant in maintenance is refused inside its scope, before the rest of the stack.
-            return tenancy::run(&tenant, async {
+            let rest = tenancy::carrying_language(async {
                 crate::maintenance::refuse_if_down().await?;
                 Ok(next.run(request).await)
-            })
-            .await?;
+            });
+            return tenancy::run(&tenant, rest).await?;
         }
 
         let unresolved = match self.unresolved {
@@ -117,7 +117,10 @@ impl<R: TenantResolver, F: TenantFinder> Middleware for InitializeTenancy<R, F> 
             None => with_config(|config| config.unresolved)?,
         };
         match unresolved {
-            Unresolved::Central => Ok(tenancy::central(next.run(request)).await),
+            Unresolved::Central => {
+                let rest = tenancy::carrying_language(next.run(request));
+                Ok(tenancy::central(rest).await)
+            }
             _ => Err(TenancyError::TenantNotFound.into_error()),
         }
     }
@@ -243,11 +246,11 @@ impl<H: HostLookup, F: TenantFinder> Middleware for InitializeTenancyFromOrigin<
         let Some(tenant) = crate::resolvers::find_exact(&self.finder, &key).await? else {
             return Err(TenancyError::TenantNotFound.into_error());
         };
-        let mut response = tenancy::run(&tenant, async {
+        let rest = tenancy::carrying_language(async {
             crate::maintenance::refuse_if_down().await?;
             Ok::<_, laravel::Error>(next.run(request).await)
-        })
-        .await??;
+        });
+        let mut response = tenancy::run(&tenant, rest).await??;
         response.headers_mut().append(
             laravel::http::header::VARY,
             laravel::http::HeaderValue::from_static("origin"),
@@ -322,7 +325,8 @@ impl Middleware for EnsureCentral {
         }
 
         crate::login::remember_session_of(&request);
-        Ok(tenancy::central(next.run(request)).await)
+        let rest = tenancy::carrying_language(next.run(request));
+        Ok(tenancy::central(rest).await)
     }
 }
 

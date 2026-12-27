@@ -1,6 +1,6 @@
 [package]
 name = "laravel-rust-tenancy"
-version = "0.4.0-beta.2"
+version = "0.5.0-beta.1"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -35,12 +35,15 @@ default = ["postgres"]
 ## SCRAM-SHA-256 password verifiers need `sha2`, `hmac` and `pbkdf2`.
 postgres = ["laravel/database-postgres", "dep:sha2", "dep:hmac", "dep:pbkdf2"]
 ## MySQL support: `MySqlDatabaseManager`, the migrator's `GET_LOCK` lock, and the MySQL SQL dialect.
-mysql = ["laravel/database-mysql", "dep:sha2"]
+mysql = ["laravel/database-mysql", "dep:sha2", "dep:hmac"]
 ## SQLite support: `SqliteDatabaseManager` (one file per tenant in a directory), the migrator's
 ## lock file, and the SQLite SQL dialect.
 sqlite = ["laravel/database-sqlite", "dep:sha2"]
 ## The `tenancy-redis` cache driver: a tenant-segmented Redis store.
 redis = ["laravel/redis"]
+## Laravel's AI SDK as the current tenant (`ai`): agent streams that keep the tenant, and
+## conversations that belong to one. Turns on the framework's own `ai` feature.
+ai = ["laravel/ai"]
 ## A ready-made central tenant model: the `tenants` and optional `tenant_domains` tables, their
 ## migrations, `TenantRecord`, `TenantRecords` and `default_tenant::find_domain`. Enable it with a
 ## driver feature.
@@ -50,11 +53,11 @@ default-tenant = []
 testing = []
 
 [dependencies]
-laravel = { version = "=0.4.0", package = "laravel-rust", default-features = false, features = ["database"] }
+laravel = { version = "=0.5.0", package = "laravel-rust", default-features = false, features = ["database"] }
 # The framework's internal workflow crate, already in the graph through `laravel`, at the same
 # pinned version: `laravel` doesn't re-export what a wrapping workflow store needs (the erased
 # store, the store manager, the clock it keeps runs by). See `workflows`.
-laravel_workflow = { version = "=0.4.0", package = "laravel-rust-workflow", default-features = false }
+laravel_workflow = { version = "=0.5.0", package = "laravel-rust-workflow", default-features = false }
 url = "2"
 inventory = "0.3"
 serde = { version = "1", features = ["derive"] }
@@ -69,7 +72,7 @@ serde_json = "1"
 # Same range as laravel-rust 0.1.5 (`tokio = "1"`), so both resolve to one tokio. Only the
 # task-local scope, `time::sleep` (retrying a drop) and `process` (the backup tools) are used
 # directly.
-tokio = { version = "1", features = ["process", "rt", "time"] }
+tokio = { version = "1", features = ["io-util", "process", "rt", "time"] }
 # SCRAM-SHA-256 verifiers for PostgreSQL runtime roles, computed here so a password never appears
 # in a statement, and backup checksums. The same `sha2` and `hmac` releases laravel-rust 0.1.5
 # already uses.
@@ -80,7 +83,7 @@ pbkdf2 = { version = "0.13", optional = true, default-features = false, features
 [dev-dependencies]
 # The framework's local Reverb server, for the package's own WebSocket tests only. A
 # dev-dependency's features never reach a build that depends on this package.
-laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false, features = ["reverb"] }
+laravel = { package = "laravel-rust", version = "=0.5.0", default-features = false, features = ["reverb"] }
 # The WebSocket client those tests use, the version Reverb's own server uses.
 tokio-tungstenite = "0.29"
 futures-util = "0.3"

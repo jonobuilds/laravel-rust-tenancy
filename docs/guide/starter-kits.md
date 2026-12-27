@@ -16,27 +16,28 @@ The starters keep users in one `users` table. Left central, an account that sign
 
 | Starter | Framework today | Package line |
 |---|---|---|
-| [`laravel/rust`](https://github.com/laravel/rust), branch `0.x` (`laravel new --rust`) | `laravel-rust` 0.4 | 0.4: add the package and go |
-| [`laravel/cloud-starter-laravel-rust`](https://github.com/laravel/cloud-starter-laravel-rust) | `laravel-rust` 0.4 | 0.4: add the package and go |
-| [`laravel/laravel-rust-flux-react`](https://github.com/laravel/laravel-rust-flux-react) | `laravel-rust` 0.1 | 0.4, after [three edits](#moving-a-starter-to-framework-0-4) |
+| [`laravel/rust`](https://github.com/laravel/rust), branch `0.x` (`laravel new --rust`) | `laravel-rust` 0.5 | 0.5: add the package and go |
+| [`laravel/cloud-starter-laravel-rust`](https://github.com/laravel/cloud-starter-laravel-rust) | `laravel-rust` 0.4 | 0.5, after changing the starter's `laravel-rust` line to `version = "0.5"` |
+| [`laravel/laravel-rust-flux-react`](https://github.com/laravel/laravel-rust-flux-react) | `laravel-rust` 0.1 | 0.5, after [three edits](#moving-a-starter-to-framework-0-5) |
 
-On a 0.1 starter, `cargo add laravel-rust-tenancy` picks the 0.4 line, which brings a second copy of the framework, and the first build that uses the package fails with:
+On a starter with an older framework, `cargo add laravel-rust-tenancy` picks the 0.5 line, which brings a second copy of the framework, and the first build that uses the package fails with:
 
 ```text
 note: there are multiple different versions of crate `laravel` in the dependency graph
 ```
 
-You can stay on 0.1 with `laravel-rust-tenancy = "0.1.0-beta.10"`, which builds against the starter's framework. It has no `tenancy:install`, gets no further releases, and lacks later security fixes: see [Version pairing](/reference/version-pairing#starter-kits). Moving the starter to 0.4 is three edits, so that's the path this page takes.
+You can stay on 0.1 with `laravel-rust-tenancy = "0.1.0-beta.10"`, which builds against the starter's framework. It has no `tenancy:install`, gets no further releases, and lacks later security fixes: see [Version pairing](/reference/version-pairing#starter-kits). Moving the starter to 0.5 is three edits, so that's the path this page takes.
 
-## Moving a starter to framework 0.4 {#moving-a-starter-to-framework-0-4}
+## Moving a starter to framework 0.5 {#moving-a-starter-to-framework-0-5}
 
+<a id="moving-a-starter-to-framework-0-4"></a>
 <a id="moving-a-starter-to-framework-0-3"></a>
 <a id="moving-a-starter-to-framework-0-2"></a>
 
 Clone the starter, then make three edits. In `Cargo.toml`, the framework's version:
 
 ```toml
-laravel-rust = { version = "0.4", features = ["database-postgres", "redis", "sqs"] }
+laravel-rust = { version = "0.5", features = ["database-postgres", "redis", "sqs"] }
 ```
 
 In `src/app.rs`, the migrations move to the module level, where 0.2 and later want them:
@@ -61,7 +62,7 @@ use laravel::db::Transaction;
 pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
 ```
 
-The starter has no other code that 0.3 or 0.4 changed: no `419` handling, no `sqlx`, no `one_of`/`contains` validation rules, no `Ulid`, no `load_where` and no `RequestGuard`. This move was checked by reading the starter at commit `83ece10` against the framework's upgrade guides; the full walk-through below was run on framework 0.2.
+The starter has no other code that 0.3, 0.4 or 0.5 broke: no `419` handling, no `sqlx`, no `one_of`/`contains` validation rules, no `Ulid`, no `load_where`, no `RequestGuard`, no `JobId` and no `retry_on_lost_connection`. Its login throttle builds a key from `request().ip()`: change that to `ip_network()`, so an IPv6 client can't get a new count from each of its addresses. This move was checked by reading the starter at commit `83ece10` against the framework's upgrade guides; the full walk-through below was run on framework 0.2.
 
 ## Adding the package {#adding-the-package}
 
@@ -328,8 +329,8 @@ The starter's auth tests request `/register`, `/dashboard` and the rest on the c
 
 Both have only a welcome page, so they need fewer steps:
 
-- **The default starter** is on framework 0.4 already: add the package, run the installer, wire it in, set up `.env`, and add tenant routes. The `domain` group matters as soon as a tenant route uses `/`.
-- **The Cloud starter** is on 0.4 too (since commit `bb972cf`): follow the default starter's steps.
+- **The default starter** is on framework 0.5 already: add the package, run the installer, wire it in, set up `.env`, and add tenant routes. The `domain` group matters as soon as a tenant route uses `/`.
+- **The Cloud starter** is on 0.4 (checked on 22nd December 2026, commit `e1b3e6a`). Change its `laravel-rust` line to `version = "0.5"`, then follow the default starter's steps. It has no code that 0.5 changed.
 
 Neither signs users in, so the users table and the Inertia middleware only matter once you add auth or tenant pages that use Inertia.
 
@@ -337,7 +338,7 @@ Neither signs users in, so the users table and the Inertia middleware only matte
 
 ### What was run
 
-This page was run end to end on the Flux React starter (commit `83ece10`, moved to framework 0.2) against PostgreSQL, and the routing, environment and installer steps on the default (`1f0686d`) and Cloud (`12cf9c6`) starters, with package 0.2. On 0.4, `scripts/install-check.sh postgres starter` repeats the default starter's run (tag `v0.4.0`), in CI too: it clones the starter at a pinned commit, runs `tenancy:install`, makes the edits it prints, and serves a central and a tenant route on `/`.
+This page was run end to end on the Flux React starter (commit `83ece10`, moved to framework 0.2) against PostgreSQL, and the routing, environment and installer steps on the default (`1f0686d`) and Cloud (`12cf9c6`) starters, with package 0.2. On 0.5, `scripts/install-check.sh postgres starter` repeats the default starter's run (tag `v0.5.0`), in CI too: it clones the starter at a pinned commit, runs `tenancy:install`, makes the edits it prints, and serves a central and a tenant route on `/`.
 
 ### What the session and password reset do {#session-and-password-reset}
 

@@ -113,6 +113,8 @@ const NO_HOOK: u8 = 0;
 const HOOK_DEPROVISION: u8 = 1;
 const HOOK_RESUME: u8 = 2;
 const HOOK_PROVISION_STALE: u8 = 3;
+/// The row's identity is cleared without any lock: by an older version, or by hand.
+const HOOK_FORGET: u8 = 4;
 /// Does nothing and says `Ignored`, though its tenants carry an identity column.
 const IGNORES: u8 = 2;
 /// Compares, but says `Written` when the comparison fails, without writing.
@@ -145,6 +147,10 @@ impl laravel_rust_tenancy::resolvers::TenantFinder for Finder {
                                 })
                                 .await
                                 .map(|report| format!("{report:?}")),
+                            HOOK_FORGET => {
+                                rows().get_mut(&key).expect("the tenant's row").1 = None;
+                                Ok("cleared".to_owned())
+                            }
                             HOOK_DEPROVISION => tenants
                                 .deprovision(&placed(&key))
                                 .await
@@ -990,7 +996,8 @@ async fn r8_2_a_changed_server_name_drops_nothing_on_the_other_server(app: Appli
 /// its name belongs to someone else, `tenants:drop-database`, `tenants:delete-due`,
 /// `tenants:restore`, `tenants:backup` and `tenants:usage` each refuse it before anything is
 /// dropped or read: the other database is still there, no backup of it is written, and the
-/// tenant's row is untouched.
+/// tenant's row is untouched. A restore refuses it empty, too: on MySQL it may replace a database
+/// with nothing in it, but only with a backup taken on that server.
 #[laravel::test(app = plain_app)]
 async fn r8_2_no_command_drops_or_reads_the_other_servers_database(app: Application) {
     let test = "r8_2_commands";
@@ -1041,16 +1048,29 @@ async fn r8_2_no_command_drops_or_reads_the_other_servers_database(app: Applicat
             .await
             .unwrap();
 
+        let restore = format!(
+            "tenants:restore --tenant={key} --from={} --force",
+            file.display()
+        );
+        let empty = run(&app, &restore).await;
+        let empty_survived = exists_on(&server_admin, &name).await;
+        // Someone else's, with something in it.
+        let theirs = laravel::db::manager()
+            .connect(ConnectionConfig::new(logging_in(&server, &password, &name)))
+            .unwrap();
+        let made = theirs
+            .query("CREATE TABLE theirs (id BIGINT PRIMARY KEY)")
+            .statement()
+            .await;
+        theirs.close().await;
+
         let commands = [
             format!("tenants:usage --tenant={key}"),
             format!(
                 "tenants:backup --to={} --tenant={key}",
                 dir.join("other").display()
             ),
-            format!(
-                "tenants:restore --tenant={key} --from={} --force",
-                file.display()
-            ),
+            restore,
             format!("tenants:drop-database --tenant={key} --force"),
             "tenants:delete-due".to_owned(),
         ];
@@ -1075,6 +1095,14 @@ async fn r8_2_no_command_drops_or_reads_the_other_servers_database(app: Applicat
             row.0 = None;
         }
         let _ = std::fs::remove_dir_all(&dir);
+        made.unwrap();
+        assert_ne!(empty.0, 0, "restored over an empty database: {}", empty.1);
+        assert!(
+            empty.1.contains("refusing to touch") || empty.1.contains("the backup was taken on"),
+            "{}",
+            empty.1
+        );
+        assert!(empty_survived, "the empty {name} was dropped: {}", empty.1);
         for (command, code, out) in &outcomes {
             assert_ne!(*code, 0, "`{command}` succeeded: {out}");
             assert!(
@@ -1873,6 +1901,9 @@ async fn r8_11_unrecorded_drops_only_what_carries_a_pending_marker(app: Applicat
 /// R8-12 (every driver). Provisioning that loses to a concurrent deprovision fails with
 /// `IdentityConflict`, whose message says "nothing was created or dropped". The database it
 /// created is still there, empty and unready, and a retry is refused until an operator drops it.
+///
+/// Since the drop lock a deprovision waits for the run instead. What still clears the row in
+/// between is an older version during a deploy, or a person, and that's what happens here.
 #[laravel::test(app = plain_app)]
 async fn r8_12_an_identity_conflict_leaves_nothing_behind(app: Application) {
     let test = "r8_12";
@@ -1883,7 +1914,7 @@ async fn r8_12_an_identity_conflict_leaves_nothing_behind(app: Application) {
     let keys = [key.clone()];
     with_central(&url, None, "plain", &app, &keys, || async {
         let tenant = place(&key, None);
-        HOOK.store(HOOK_DEPROVISION, Ordering::SeqCst);
+        HOOK.store(HOOK_FORGET, Ordering::SeqCst);
         let made = tenants().await.provision(&tenant).await;
         HOOK.store(NO_HOOK, Ordering::SeqCst);
         let Err(error) = made else {
@@ -1918,9 +1949,9 @@ async fn r8_12_a_run_that_loses_removes_the_database_it_created(app: Application
     let ignored = process_key("r812b");
     let keys = [raced.clone(), ignored.clone()];
     with_central(&url, None, "plain", &app, &keys, || async {
-        // A deprovision between the identity write and the database's creation.
+        // The row is cleared between the identity write and the database's creation.
         let tenant = place(&raced, None);
-        HOOK.store(HOOK_DEPROVISION, Ordering::SeqCst);
+        HOOK.store(HOOK_FORGET, Ordering::SeqCst);
         let made = tenants().await.provision(&tenant).await;
         HOOK.store(NO_HOOK, Ordering::SeqCst);
         let raced_error = made.err().map(|error| error.to_string());

@@ -13,11 +13,19 @@
 //!   being idle or old, so session state (`SET`, a session lock) stays. If the connection is
 //!   lost the pool opens another: what depends on the session checks it (see the migration lock),
 //!   and what must be one transaction runs in a [`Transaction`](laravel::db::Transaction), which
-//!   pins its connection and fails rather than move.
+//!   pins its connection and fails rather than move. A check can't help a `DROP DATABASE`, which
+//!   can't be in a transaction: the session can be lost between the two. That one runs on a
+//!   [`Sealed`] session, which nothing replaces.
 //! - **No statement cache.** `statement_cache_capacity` is 0, so nothing is prepared under a
 //!   name and kept: the framework's retry of a statement whose cached plan went stale (PostgreSQL
-//!   `0A000`, `26000`) applies only to cached statements, so none of these is ever sent twice, and
-//!   on MySQL no prepared statement is executed again (see `tenant_users`).
+//!   `0A000`, `26000`) applies only to cached statements, and on MySQL no prepared statement is
+//!   executed again (see `tenant_users`).
+//!
+//! A statement can still run twice. After a lost connection the framework sends it once more, on
+//! a new session, unless it's in a transaction, and the first may have run with only its reply
+//! lost. Most of the package's statements don't mind (`GRANT`, `DROP … IF EXISTS`, `SET x = y`).
+//! The ones that do run in a transaction, or go through [`send`], [`rows_once`] or
+//! [`drop_database`], which never let a repeat pass unnoticed. `tests/lost_lifecycle.rs` loses the reply of every statement in turn.
 //!
 //! Close a connection with [`Connection::close`](laravel::db::Connection::close) when done.
 
@@ -54,6 +62,91 @@ pub(crate) fn dedicated(mut config: ConnectionConfig) -> laravel::Result<Connect
     });
     let manager = DatabaseManager::new(&laravel::config::database::Database::default(), base_path);
     manager.connect(config)
+}
+
+/// A [`dedicated`] connection that can be kept to the session it has. The pool opens another one
+/// in place of a session it finds closed, before it sends the next statement, and nothing tells.
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+pub(crate) struct Sealed {
+    connection: Connection,
+    sealed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+impl Sealed {
+    /// A session to what `config` describes, not sealed yet.
+    pub(crate) fn open(mut config: ConnectionConfig) -> laravel::Result<Self> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let sealed = std::sync::Arc::new(AtomicBool::new(false));
+        // The pool asks its password provider before every login, so that's where it's stopped.
+        let configured = config.password_provider.take();
+        let password = login_password(&config).unwrap_or_default();
+        let shut = std::sync::Arc::clone(&sealed);
+        let config = config.password_provider(move |request| {
+            let shut = shut.load(Ordering::SeqCst);
+            let asked = configured.as_ref().map(|theirs| theirs.password(request));
+            let password = password.clone();
+            async move {
+                if shut {
+                    return Err(laravel::Error::msg(
+                        "the session was lost, and no other may take its place",
+                    ));
+                }
+                match asked {
+                    Some(asked) => asked.await,
+                    None => Ok(password),
+                }
+            }
+        });
+        Ok(Self {
+            connection: dedicated(config)?,
+            sealed,
+        })
+    }
+
+    /// From now on, fail rather than open another session. Whether the one there now is the one
+    /// that was meant is for the caller to look at, after this.
+    pub(crate) fn seal(&self) {
+        self.sealed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+impl std::ops::Deref for Sealed {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        &self.connection
+    }
+}
+
+/// The password `config` logs in with, when it has one: its writer host's, if that has a URL of
+/// its own, or its source's.
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+fn login_password(config: &ConnectionConfig) -> Option<String> {
+    let of_url = |url: &str| {
+        let parsed = url::Url::parse(url).ok()?;
+        let named = parsed
+            .query_pairs()
+            .filter(|(key, _)| key == "password")
+            .last()
+            .map(|(_, value)| value.into_owned());
+        named.or_else(|| parsed.password().map(crate::connections::url_decode))
+    };
+    if let Some(write) = &config.write
+        && let Some(laravel::config::database::Host::Url(url)) = write.hosts.first()
+    {
+        return of_url(url);
+    }
+    match &config.source {
+        Source::Url(url) => of_url(url),
+        #[cfg(feature = "postgres")]
+        Source::Postgres(options) => options.password.clone(),
+        #[cfg(feature = "mysql")]
+        Source::MySql(options) | Source::MariaDb(options) => options.password.clone(),
+        _ => None,
+    }
 }
 
 /// How [`sqlite_file`] opens a file.
@@ -199,6 +292,67 @@ fn url_without_statement_cache(url: &str) -> laravel::Result<String> {
     Ok(parsed.into())
 }
 
+/// Run `sql`, one statement without parameters, exactly once, and return its rows: after a lost
+/// connection it isn't sent again, unlike every other query outside a transaction. Laravel Rust
+/// doesn't repeat a cursor, since it may have returned rows already.
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+pub(crate) async fn rows_once(
+    connection: &Connection,
+    sql: String,
+) -> laravel::Result<Vec<laravel::db::Row>> {
+    use futures_util::TryStreamExt as _;
+    connection
+        .query(laravel::db::AssertSqlSafe(sql))
+        .use_write_connection()
+        .cursor()
+        .try_collect()
+        .await
+}
+
+/// Run `sql`, the `DROP DATABASE` of `database`, exactly once. After a lost connection `exists`
+/// says whether it ran. It's never sent again: once the first has run, another process may make
+/// the tenant's database anew, and the second would delete that one.
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+pub(crate) async fn drop_database(
+    admin: &Connection,
+    database: &str,
+    sql: String,
+    exists: impl Future<Output = laravel::Result<bool>>,
+) -> laravel::Result<()> {
+    let error = match rows_once(admin, sql).await {
+        Err(error) if laravel::db::is_lost_connection(&error) => error,
+        dropped => return dropped.map(drop),
+    };
+    // The other pooled connections were probably lost with it.
+    admin.disconnect();
+    if exists.await? {
+        return Err(error.context(format!(
+            "the connection was lost while the database {database} was dropped, and it exists: \
+             it wasn't dropped, or it was made again since"
+        )));
+    }
+    Ok(())
+}
+
+/// Run `sql`, one statement without parameters that can't be in a transaction (`CREATE
+/// DATABASE`). After a lost connection it's sent once more, as the framework does, but the
+/// returned flag says so: "it already exists" is then no proof that something else made it.
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+pub(crate) async fn send(connection: &Connection, sql: String) -> (laravel::Result<()>, bool) {
+    match rows_once(connection, sql.clone()).await {
+        Err(error) if laravel::db::is_lost_connection(&error) => {
+            // The other pooled connections were probably lost with it.
+            connection.disconnect();
+            let again = connection
+                .query(laravel::db::AssertSqlSafe(sql))
+                .unprepared()
+                .await;
+            (again.map(drop), true)
+        }
+        sent => (sent.map(drop), false),
+    }
+}
+
 /// The database server's error behind `error`, if the server answered with one.
 pub(crate) fn server_error(error: &laravel::Error) -> Option<&ServerError> {
     error
@@ -235,6 +389,16 @@ pub(crate) fn message(error: &laravel::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(feature = "postgres", feature = "mysql"))]
+    #[test]
+    fn the_password_is_the_one_the_framework_logs_in_with() {
+        let password = |url: &str| login_password(&ConnectionConfig::new(url));
+        assert_eq!(password("postgres://a@h/db"), None);
+        assert_eq!(password("postgres://a:p%40ss@h/db").unwrap(), "p@ss");
+        assert_eq!(password("postgres://a:x@h/db?password=y").unwrap(), "y");
+        assert_eq!(password("mysql://a:p%25+s@h/db").unwrap(), "p%+s");
+    }
 
     #[test]
     fn the_statement_cache_is_switched_off_in_urls() {

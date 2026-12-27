@@ -1,6 +1,8 @@
-//! Laravel Rust 0.4's login throttling, `auth.attempt(..).throttle(limit)`, with tenants.
+//! Laravel's login throttling, `auth.attempt(..).throttle(limit)`, with tenants, and
+//! `auth.validate(..)` on a route without a session.
 //!
-//! The framework counts attempts under `login:{login}|{ip}` through `laravel::rate_limit`, which
+//! The framework counts attempts under `login:{login}|{ip}` (an IPv6 client's `/64` network,
+//! since 0.5) through `laravel::rate_limit`, which
 //! uses the default cache store. With a `TenantStore` default, that key is in the tenant's
 //! segment, so each tenant counts its own attempts. With a plain default store (allowed in
 //! single-database mode, and in database-per-tenant mode with `allow_shared_default_cache`), two
@@ -25,6 +27,7 @@ use laravel::auth::{Auth, Authenticatable, RememberToken};
 
 use laravel::config::{Env, cache};
 use laravel::hash::{Password, PasswordHash};
+use laravel::http::middleware::Throttle;
 use laravel::model::{self, model};
 use laravel::rate_limit::Limit;
 use laravel::routing::{Params, Router};
@@ -86,7 +89,36 @@ fn routes(route: &mut Router) {
                     Ok::<_, laravel::Error>(format!("{} of {}", user.email, user.tenant_id))
                 },
             );
+            // The HTTP limiter counts by the client's network too.
+            route
+                .get("/limited", async || "ok")
+                .middleware(Throttle::per_minute(2));
         });
+}
+
+/// Routes without a session, as an API's login endpoint is.
+fn stateless_routes(route: &mut Router) {
+    let teams = find_with(|key: TenantKey| async move { Ok(Some(Team(key.into()))) });
+    route
+        .middleware(InitializeTenancy::new(HeaderResolver::new(), teams))
+        .group(|route| {
+            route.get(
+                "/validate/{email}/{password}",
+                |auth: Auth<User>, Params((email, password)): Params<(String, String)>| async move {
+                    let user = auth.validate(&email, &Password::from(password)).await?;
+                    Ok::<_, laravel::Error>(user.map_or("nobody".to_owned(), |user| {
+                        format!("{} of {}", user.email, user.tenant_id)
+                    }))
+                },
+            );
+        });
+    route.get(
+        "/central-validate/{email}/{password}",
+        |auth: Auth<User>, Params((email, password)): Params<(String, String)>| async move {
+            let user = auth.validate(&email, &Password::from(password)).await?;
+            Ok::<_, laravel::Error>(user.map_or("nobody".to_owned(), |user| user.email))
+        },
+    );
 }
 
 fn central(test: &str) -> String {
@@ -125,6 +157,7 @@ fn app(test: &str, mode: Mode, store: Store) -> Application {
     })
     .with_routing(|routing, _config| {
         routing.web(routes);
+        routing.routes(stateless_routes);
     })
     .create()
 }
@@ -314,6 +347,132 @@ async fn known_limit_throttled_logins_are_shared_with_a_plain_store_single_datab
         let shared = shared(&app, &keys).await;
         assert!(shared.lockout);
         assert!(shared.cleared);
+    })
+    .await;
+}
+
+// --- IPv6 clients are counted by their `/64` network, in each tenant's own count. ---
+
+/// Two addresses of one network, and one of another.
+const NEIGHBOURS: [&str; 2] = ["2001:db8:1:1::1", "2001:db8:1:1:ffff::2"];
+const ELSEWHERE: &str = "2001:db8:1:2::1";
+
+async fn ipv6_networks_are_counted_per_tenant(app: &Application, [a, b]: &[String; 2]) {
+    let limited = async |tenant: &str, ip: &str| {
+        app.get("/limited")
+            .header("x-tenant", tenant)
+            .with_ip(ip.parse::<std::net::IpAddr>().unwrap())
+            .await
+            .status()
+            .as_u16()
+    };
+    // One network's addresses share a tenant's count.
+    assert_eq!(limited(a, NEIGHBOURS[0]).await, 200);
+    assert_eq!(limited(a, NEIGHBOURS[1]).await, 200);
+    assert_eq!(limited(a, NEIGHBOURS[0]).await, 429);
+    assert_eq!(limited(a, NEIGHBOURS[1]).await, 429);
+    assert_eq!(limited(a, ELSEWHERE).await, 200);
+    // The same addresses have a count of their own in another tenant.
+    assert_eq!(limited(b, NEIGHBOURS[0]).await, 200);
+    assert_eq!(limited(b, NEIGHBOURS[1]).await, 200);
+    assert_eq!(limited(b, NEIGHBOURS[0]).await, 429);
+
+    // So with login attempts.
+    let attempt = async |tenant: &str, ip: &str, password: &str| {
+        app.get(format!("/attempt/lockout@example.test/{password}"))
+            .header("x-tenant", tenant)
+            .header("accept", "application/json")
+            .with_ip(ip.parse::<std::net::IpAddr>().unwrap())
+            .await
+            .text()
+    };
+    for ip in NEIGHBOURS {
+        let failed = attempt(a, ip, "wrong").await;
+        assert!(!failed.contains(THROTTLED), "{failed}");
+    }
+    let right = attempt(a, NEIGHBOURS[0], &format!("right-{a}")).await;
+    assert!(right.contains(THROTTLED), "{right}");
+    let right = attempt(b, NEIGHBOURS[0], &format!("right-{b}")).await;
+    assert_eq!(right, format!("lockout@example.test of {b}"));
+}
+
+fn db_ipv6_app() -> Application {
+    app("d6", Mode::Database, Store::Tenant)
+}
+
+#[laravel::test(app = db_ipv6_app)]
+async fn ipv6_networks_are_counted_per_tenant_per_tenant_database(app: Application) {
+    with_users("d6", Mode::Database, |keys| async move {
+        ipv6_networks_are_counted_per_tenant(&app, &keys).await;
+    })
+    .await;
+}
+
+fn single_ipv6_app() -> Application {
+    app("s6", Mode::SingleDatabase, Store::Tenant)
+}
+
+#[laravel::test(app = single_ipv6_app)]
+async fn ipv6_networks_are_counted_per_tenant_single_database(app: Application) {
+    with_users("s6", Mode::SingleDatabase, |keys| async move {
+        ipv6_networks_are_counted_per_tenant(&app, &keys).await;
+    })
+    .await;
+}
+
+// --- `Auth::validate` without a session: the user is looked up in the tenant. ---
+
+async fn validate_finds_the_tenants_user(app: &Application, [a, b]: &[String; 2]) {
+    let validate = async |tenant: &str, password: &str| {
+        let response = app
+            .get(format!("/validate/clear@example.test/{password}"))
+            .header("x-tenant", tenant)
+            .await;
+        assert!(
+            response.headers().get("set-cookie").is_none(),
+            "a route without a session"
+        );
+        response.assert_ok().text()
+    };
+    for (tenant, other) in [(a, b), (b, a)] {
+        assert_eq!(
+            validate(tenant, &format!("right-{tenant}")).await,
+            format!("clear@example.test of {tenant}")
+        );
+        // The same address with the other tenant's password is that tenant's user, not this one's.
+        assert_eq!(validate(tenant, &format!("right-{other}")).await, "nobody");
+    }
+    // Outside a tenant there's no user to find, whoever's password it is.
+    for tenant in [a, b] {
+        let found = app
+            .get(format!(
+                "/central-validate/clear@example.test/right-{tenant}"
+            ))
+            .await;
+        assert_eq!(found.assert_ok().text(), "nobody");
+    }
+}
+
+fn db_validate_app() -> Application {
+    app("dv", Mode::Database, Store::Tenant)
+}
+
+#[laravel::test(app = db_validate_app)]
+async fn validate_without_a_session_finds_the_tenants_user_per_tenant_database(app: Application) {
+    with_users("dv", Mode::Database, |keys| async move {
+        validate_finds_the_tenants_user(&app, &keys).await;
+    })
+    .await;
+}
+
+fn single_validate_app() -> Application {
+    app("sv", Mode::SingleDatabase, Store::Tenant)
+}
+
+#[laravel::test(app = single_validate_app)]
+async fn validate_without_a_session_finds_the_tenants_user_single_database(app: Application) {
+    with_users("sv", Mode::SingleDatabase, |keys| async move {
+        validate_finds_the_tenants_user(&app, &keys).await;
     })
     .await;
 }

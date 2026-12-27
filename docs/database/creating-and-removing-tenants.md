@@ -70,7 +70,7 @@ Insert the row, then call `Tenants::provision(&tenant)`. It creates the tenant's
 
 **The database must not exist.** When it does, `provision` fails with `TenancyError::DatabaseExists` (`409`) and leaves it alone, as above: a new tenant never adopts an existing database, or the data in it.
 
-**A run that fails leaves nothing behind.** If anything fails after the run created the database (the tenant's account, its stored credentials, a migration, a grant), the run drops that database, removes the identity it stored on the tenant's row, and its error starts "provisioning tenant `acme` failed, and the database `tenant_acme` it created was dropped". The next run starts afresh. Before it lets go of the tenant's migration lock, the failed run marks the database `dropping`, so no other run continues it in the meantime; if another run had already taken it over, or its state can't be confirmed (its lock or marker can't be read), it's left as it is, with the tenant's row, and the error says so and what to check. If the drop itself fails, the error says "COULDN'T BE DROPPED", lists what remains and gives the statement that drops it; on PostgreSQL the database stays closed to `PUBLIC` meanwhile.
+**A run that fails leaves nothing behind.** If anything fails after the run created the database (the tenant's account, its stored credentials, a migration, a grant), the run drops that database, removes the identity it stored on the tenant's row, and its error starts "provisioning tenant `acme` failed, and the database `tenant_acme` it created was dropped". The next run starts afresh. Before it lets go of the tenant's migration lock, the failed run marks the database `dropping`, so no other run continues it in the meantime; if another run had already taken it over, or its state can't be confirmed (its lock or marker can't be read, or the run lost its lock with its connection), it's left as it is, with the tenant's account and row, and the error says so and what to check. If the drop itself fails, the error says "COULDN'T BE DROPPED", says what became of the tenant's row and gives the statement that drops it. The tenant's account stays too, and the next run uses it. On PostgreSQL the database stays closed to `PUBLIC` meanwhile.
 
 On SQLite the database is the tenant's file: see [SQLite](/database/sqlite). In single-database mode there are no tenant databases, and `provision`, `resume_provisioning` and `deprovision` fail with `RequiresDatabaseMode`.
 
@@ -171,7 +171,7 @@ The commands work on tenants the finder knows, so they continue with existing da
 Applications that don't want their own tenant model can enable the **`default-tenant`** feature. It adds a central `tenants` table (`id`, a unique `key`, `name`, the database identity, an optional [primary domain](/features/custom-domains#a-tenant-s-primary-domain), timestamps), its migrations, the `TenantRecord` model and the `TenantRecords` finder. Optionally, a `tenant_domains` table plugs into `DomainResolver`. Both tables are central, and work on every driver and in both modes.
 
 ```toml
-laravel-rust-tenancy = { version = "0.4.0-beta.2", features = ["default-tenant"] }
+laravel-rust-tenancy = { version = "0.5.0-beta.1", features = ["default-tenant"] }
 ```
 
 ```rust
@@ -277,8 +277,25 @@ On SQLite every scope entry also re-runs the path check and compares the file's 
 
 `Tenants::deprovision` first checks that the database's marker carries the identity stored for the tenant (for a tenant that doesn't track identities, any marker that isn't pending). Otherwise it fails with `DatabaseNotOwned`, having changed nothing. Then, in order:
 
-1. The database's marker says `dropping`, under its migration lock. From then on requests get `TenantNotReady`, and provisioning, `tenants:migrate` and `tenants:mark-ready` refuse it.
+1. The database's marker says `dropping`, under its migration lock, and only if it's still the marker that was checked. From then on requests get `TenantNotReady`, and provisioning, `tenants:migrate` and `tenants:mark-ready` refuse it.
 2. The tenant's [stored database identity](/database/database-identity) is cleared, through the finder, so every process refuses the tenant from its next request. If the row can't be written, nothing is dropped.
-3. The database is dropped, then the tenant's accounts and files.
+3. Copies of its data that a cut or killed [restore](/features/backups#how-a-restore-loads-the-backup) left are dropped (PostgreSQL and SQLite), then the database, then the tenant's accounts and files.
 
 After step 1 or 2 the database is intact and refused everywhere. Running the deprovision again completes it: a database whose marker says `dropping` is accepted with no identity stored, since only a deprovision that had checked it writes that.
+
+### The drop lock {#the-drop-lock}
+
+`DROP DATABASE` names a database, not the one that was checked. If another process dropped it meanwhile and made it anew, the new one would go. So everything that makes or drops a tenant's database holds one lock per database:
+
+- deprovisioning and `tenants:migrate-fresh`, from their check until the drop is done;
+- provisioning, from its check that there's no database until the new one has its marker, and again if a failed run removes it;
+- a claim of a pending database, and `tenants:restore`, from start to end.
+
+- **Waiting.** A command waits for the lock at most [`migration_lock_timeout`](/reference/configuration), then fails with "another process is making, dropping, restoring or claiming the database", having changed nothing. Run it again.
+- **Before each try to drop**, the command checks that it still holds the lock, and that the database's marker is the one it checked.
+- **PostgreSQL and MySQL** hold it on the session that sends the drop. A drop that reaches the server after its process has given up still holds the lock, so nobody makes the tenant's database anew before it has run. If that session is lost, the command never sends the drop on another one: it fails, or takes the lock again first. New databases are made on it too.
+- **After taking a lost lock again**, a command looks at whose the tenant is before it goes on. A restore stops if the tenant was removed or made again meanwhile, and a drop leaves the account and files of a tenant whose database is there again.
+- **With an account per tenant**, it's also a row in the central `tenant_database_user_locks` table, which no tenant can reach.
+- **SQLite** has [lock files](/database/sqlite#the-drop-lock) that stay in the tenants' directory.
+
+Your own `DROP DATABASE` or `CREATE DATABASE` doesn't take the lock, so don't run one beside these commands.

@@ -411,10 +411,6 @@ async fn sound_a_tenant_whose_drop_failed_is_refused_until_the_drop_is_finished(
         }
         for (command, says) in [
             ("tenants:migrate", "no database identity recorded"),
-            (
-                "tenants:migrate-fresh --force",
-                "no database identity recorded",
-            ),
             // A scope, like a request, checks readiness first.
             ("tenants:seed", "isn't ready"),
         ] {
@@ -433,6 +429,20 @@ async fn sound_a_tenant_whose_drop_failed_is_refused_until_the_drop_is_finished(
             None,
             "a new, empty database"
         );
+
+        // `tenants:migrate-fresh` finishes the drop too, and makes the new database (V10-3).
+        let direct = support::direct_connection(&url, &tenant_database(&key));
+        direct
+            .query("UPDATE tenant_provisioning SET status = 'dropping' WHERE id = 1")
+            .statement()
+            .await
+            .unwrap();
+        direct.close().await;
+        rows().insert(key.clone(), None);
+        app.command(&format!("tenants:migrate-fresh --force --tenant={key}"))
+            .await
+            .assert_successful();
+        assert_eq!(read_note(&load(&key)).await.unwrap(), None);
     })
     .await;
     rows().remove(&key);
@@ -2495,6 +2505,9 @@ fn slow_app() -> Application {
 /// Fixed: the identity is stored by compare-and-set against what the run loaded. The loser's
 /// delayed store finds the winner's identity on the row, writes nothing, and the loser fails
 /// with `IdentityConflict` before creating anything.
+///
+/// Since the drop lock the two don't interleave at all: the second waits until the first has
+/// stored its identity and marked its database, and then finds the database there.
 #[laravel::test(app = slow_app)]
 async fn v5_1_two_provisioning_runs_leave_a_tenant_refused_by_its_own_identity(app: Application) {
     let Some(url) = database_url("v5_1") else {
@@ -2510,14 +2523,18 @@ async fn v5_1_two_provisioning_runs_leave_a_tenant_refused_by_its_own_identity(a
             entered: std::sync::Arc::clone(&entered),
             release: std::sync::Arc::clone(&release),
         });
-        // The first run sees no database and starts to store its identity: held there.
+        // The first run sees no database and starts to store its identity: held there. The second
+        // starts meanwhile, and must not get past it.
         let slow = Box::pin(async { tenants().await.provision(&load(&key)).await });
-        // The second run does everything meanwhile; then the first is let go.
         let fast = Box::pin(async {
             entered.notified().await;
-            let provisioned = tenants().await.provision(&load(&key)).await;
+            let shop = load(&key);
+            let mut provisioning = Box::pin(async { tenants().await.provision(&shop).await });
+            let wait = std::time::Duration::from_millis(300);
+            let early = tokio::time::timeout(wait, &mut provisioning).await;
             release.notify_one();
-            provisioned
+            assert!(early.is_err(), "the second run didn't wait: {early:?}");
+            provisioning.await
         });
         let (slow, fast) = futures_util::future::join(slow, fast).await;
         let read = read_note(&load(&key)).await;
@@ -2525,22 +2542,22 @@ async fn v5_1_two_provisioning_runs_leave_a_tenant_refused_by_its_own_identity(a
             .command(&format!("tenants:record-identity --tenant={key}"))
             .await
             .exit_code();
-        let lost = slow
+        let lost = fast
             .as_ref()
             .err()
             .and_then(|error| error.downcast_ref::<TenancyError>().cloned());
-        let won = fast.is_ok();
+        let won = slow.is_ok();
         assert!(
             read.is_ok(),
             "the run that created the database returned {:?} and the one that lost returned \
              {:?}; the tenant's requests now get: {:?} (`tenants:record-identity` exits {recorded})",
-            fast.map(|_| "ready").map_err(|error| error.to_string()),
             slow.map(|_| "ready").map_err(|error| error.to_string()),
+            fast.map(|_| "ready").map_err(|error| error.to_string()),
             read.map_err(|error| error.to_string()),
         );
         assert!(
-            matches!(lost, Some(TenancyError::IdentityConflict { .. })),
-            "the run that lost should fail with IdentityConflict, got {lost:?}"
+            matches!(lost, Some(TenancyError::DatabaseExists { .. })),
+            "the run that lost should fail with DatabaseExists, got {lost:?}"
         );
         assert!(won, "the run that created the database should succeed");
     })

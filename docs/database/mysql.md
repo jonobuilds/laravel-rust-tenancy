@@ -12,8 +12,8 @@ Turn off the package's default features and enable `mysql`, with the framework's
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false, features = ["database-mysql"] }
-laravel-rust-tenancy = { version = "0.4.0-beta.2", default-features = false, features = ["mysql"] }
+laravel = { package = "laravel-rust", version = "=0.5.0", default-features = false, features = ["database-mysql"] }
+laravel-rust-tenancy = { version = "0.5.0-beta.1", default-features = false, features = ["mysql"] }
 ```
 
 CI tests MySQL 8.4. **MariaDB isn't supported**: it shares the driver but not all of MySQL's SQL, so a `mariadb://` connection refuses to boot, and a MariaDB server behind a `mysql://` URL is refused when the package first talks to it.
@@ -119,7 +119,7 @@ Rotating one tenant any number of times in one process is safe, and a rotation t
 cargo run -- tenants:db-users --rotate --repair --tenant=acme
 ```
 
-The package **locks an account** (`ACCOUNT LOCK`) when a new password doesn't log in, or the account accepts an empty password, and the command fails and says so. When the server rejects the stored password (the account is locked, or its password was changed outside the package), plain `--rotate` refuses, changing nothing, and names `--repair`.
+The package **locks an account** (`ACCOUNT LOCK`) when the server refuses a new password, or the account accepts an empty one, and the command fails and says so. If the server can't be reached to try a rotated password, the account gets its stored one back instead. When the server rejects the stored password (the account is locked, or its password was changed outside the package), plain `--rotate` refuses, changing nothing, and names `--repair`.
 
 `--repair` gives the account only a new password and **unlocks** it, and refuses when the stored password still logs in. It also unlocks an account you locked yourself, so suspend a tenant centrally, not by locking its account. An account that accepts an empty password is closed by plain `--rotate`, without `--repair`.
 
@@ -198,6 +198,8 @@ With a `PAD SPACE` collation (`utf8mb4_unicode_ci`, `utf8mb4_general_ci`), `'acm
 
 `DROP DATABASE` waits for transactions that hold locks on the database's tables, then drops it. Queries a request runs on the tenant's connection afterwards fail.
 
+Each drop holds [the drop lock](/database/creating-and-removing-tenants#the-drop-lock), a `GET_LOCK` on the session that sends it. With a user per tenant it's also a row in the central `tenant_database_user_locks` table, and the `GET_LOCK` name is a keyed digest under `APP_KEY`, so a tenant can't work out a name to hold up another's drop.
+
 A new tenant connection is checked once, with `SELECT DATABASE()`, then its [provisioning marker](/database/creating-and-removing-tenants#not-ready-tenants) is read, and checked again on an interval: see [Readiness](/database/creating-and-removing-tenants#readiness-is-per-process).
 
 ### How the central database is recognised {#how-the-central-database-is-recognised}
@@ -209,7 +211,7 @@ The package refuses a tenant whose database is the central or template database 
 - **Provisioning** creates the user before anything connects as the tenant: `tenant_user_prefix` (`tnt_` by default) plus 12 random letters and digits, with a password the server generates (`IDENTIFIED BY RANDOM PASSWORD`, `generated_random_password_length` characters, 20 by default; a server set below 20 is refused), and `GRANT ALL PRIVILEGES ON` the tenant's database only (its `_` escaped, so the grant isn't a pattern). A run that's refused (an orphaned database, say) drops the user it made.
 - **The password never appears in a statement.** The server generates it, on creation and on rotation, and returns it in a result row, so query listeners (`laravel::db::listen`), hooks and SQL logs never see it. It's stored encrypted with the application key, and hidden from `Debug`.
 - **Account statements are never prepared.** `CREATE USER`, `ALTER USER`, `DROP USER` and `GRANT` are sent as text, on a connection of their own outside the pool, so none is executed again from a cached prepared statement. MySQL 9.7.4 and 8.4.13 both mishandle one prepared `ALTER USER … IDENTIFIED BY RANDOM PASSWORD RETAIN CURRENT PASSWORD` executed a third and fourth time: it returns a password the account doesn't accept, then leaves the account accepting an **empty password**. A security review found it: see [Security reviews](/project/security-reviews).
-- **A new password is logged in with before it's stored.** After creating or rotating an account, the package opens a connection as it with the new password, and checks that an empty password is refused. If either check fails, the account is locked, the command fails and says so, and the stored password isn't changed. This needs the process to reach the server from a host `mysql_tenant_user_host` allows, as tenant connections do.
+- **A new password is logged in with before it's stored.** After creating or rotating an account, the package opens a connection as it with the new password, and checks that an empty password is refused. If the server refuses the new password or accepts an empty one, the account is locked, the command fails and says so, and the stored password isn't changed. If a rotation can't reach the server to check, the account gets the stored password back and isn't locked. This needs the process to reach the server from a host `mysql_tenant_user_host` allows, as tenant connections do.
 - **After any account statement fails**, the package checks whether the account accepts an empty password, and locks it if it does; the error says which. `tenants:doctor` lists every tenant whose account has no stored credential, an empty one, or accepts an empty password.
 - **Tenant connections** are the template connection with the database, user and password swapped.
 - **Deprovisioning** drops the database, then the user (with its grants) and its stored credentials. Dropping the user needs only its name, so it happens even when the stored password can't be decrypted (an `APP_KEY` replaced without `APP_PREVIOUS_KEYS`). If the user can't be dropped once the database has been, deprovisioning still finishes, logs an error, and says so in `DeprovisionReport::mysql_user_left`; `tenants:doctor` lists the account until deprovisioning again (`tenants:drop-database --tenant=KEY --force`) drops it. MySQL keeps a database-level grant when the database is dropped, so don't leave such an account behind.
@@ -224,6 +226,8 @@ An object the admin account defines would let the tenant's account, which holds 
 
 - Passwords aren't derived from the application key: that would need a keyed hash the framework doesn't offer publicly, and every password would change with the key.
 
+- **Before a password is set, stored or put back**, the package checks that it still holds the tenant's lock and that the stored password is the one it read. If another process has rotated it since, this one gives the account the stored password again, whichever process stored it, and fails.
+- **After `--discard-old`**, the package logs in with the stored password. If the server refuses it, the discarded password was the stored one, left behind by a rotation that lost its lock, and the account is given it again.
 - If the new password can't be stored, the stored one is made the account's password again (bound to a session variable and quoted by the server, so it never appears in a statement's text), and the command fails. The tenant keeps working on the stored password.
 - Any failure to log in other than a rejected password (too many connections, the server out of reach), or a stored password the application key can't decrypt, changes nothing.
 

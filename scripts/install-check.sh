@@ -38,7 +38,7 @@ esac
 
 if [ "$mode" = starter ]; then
     [ "$driver" = postgres ] || fail "the starter mode is PostgreSQL only"
-    ref=${STARTER_REF:-7ea488936809e5f708c9a137fec987337a674cbc}
+    ref=${STARTER_REF:-2b825621c61a6118256dcc3186a084f18ef2da4b}
     git -C "$app" init -q
     git -C "$app" fetch -q --depth 1 https://github.com/laravel/rust "$ref"
     git -C "$app" checkout -q FETCH_HEAD
@@ -46,7 +46,7 @@ if [ "$mode" = starter ]; then
     # The starter's `.cargo/config.toml` puts the build directory under Cargo's home; keep it
     # with the rest of the build.
     export CARGO_BUILD_BUILD_DIR="${CARGO_TARGET_DIR:-$app/target}"
-    grep -q '^laravel-rust = { version = "0.4"' Cargo.toml || fail "the starter isn't on laravel-rust 0.4"
+    grep -q '^laravel-rust = { version = "0.5"' Cargo.toml || fail "the starter isn't on laravel-rust 0.5"
     cp "$repo/examples/saas/Cargo.lock" Cargo.lock
     # The one Cargo.toml line the documentation gives for a starter.
     sed -i.bak "/^laravel-rust = /a\\
@@ -160,7 +160,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false, features = ["database-$driver"] }
+laravel = { package = "laravel-rust", version = "=0.5.0", default-features = false, features = ["database-$driver"] }
 laravel-rust-tenancy = { path = "$repo", default-features = false, features = ["$driver"] }
 
 [workspace]

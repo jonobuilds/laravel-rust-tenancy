@@ -119,6 +119,47 @@ pub(crate) fn left_open(error: &laravel::Error) -> bool {
         false
     }
 }
+
+/// A database that `create` may have made: the connection was lost while it was created, and it
+/// exists now. On PostgreSQL it's closed to `PUBLIC`, as a new one is.
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+#[derive(Debug)]
+struct MaybeCreated(String);
+
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+impl std::fmt::Display for MaybeCreated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the connection was lost while the database `{}` was created, and it exists now: \
+             whether this call made it can't be told",
+            self.0
+        )
+    }
+}
+
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+impl std::error::Error for MaybeCreated {}
+
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+fn maybe_created_error(database: &str) -> laravel::Error {
+    laravel::Error::new(500, MaybeCreated(database.to_owned()))
+}
+
+/// Whether `error` is from a `create` that may have made the database: the caller may know who
+/// else could have.
+pub(crate) fn maybe_created(error: &laravel::Error) -> bool {
+    #[cfg(any(feature = "postgres", feature = "mysql"))]
+    {
+        error.downcast_ref::<MaybeCreated>().is_some()
+    }
+    #[cfg(not(any(feature = "postgres", feature = "mysql")))]
+    {
+        let _ = error;
+        false
+    }
+}
+
 #[cfg(feature = "sqlite")]
 pub(crate) mod sqlite;
 
@@ -367,6 +408,91 @@ mod any {
                 _ => {
                     let _ = (from, to);
                     Ok(false)
+                }
+            }
+        }
+
+        /// Drop `database` in one attempt, sent on `session` when there is one: for
+        /// [`DropLock`](crate::drop_lock::DropLock), whose session it may be.
+        pub(crate) async fn drop_on(
+            &self,
+            session: Option<&laravel::db::Connection>,
+            database: &str,
+        ) -> laravel::Result<()> {
+            match self {
+                #[cfg(feature = "postgres")]
+                Self::Postgres(manager) => manager.drop_on(session, database).await,
+                #[cfg(feature = "mysql")]
+                Self::MySql(manager) => manager.drop_on(session, database).await,
+                #[cfg(feature = "sqlite")]
+                Self::Sqlite(manager) => {
+                    let _ = session;
+                    manager.drop(database).await
+                }
+            }
+        }
+
+        /// Make `database`, sent once, on `session`: for
+        /// [`DropLock`](crate::drop_lock::DropLock), whose session it is.
+        #[cfg(any(feature = "postgres", feature = "mysql"))]
+        pub(crate) async fn create_on(
+            &self,
+            session: &laravel::db::Connection,
+            database: &str,
+        ) -> laravel::Result<()> {
+            match self {
+                #[cfg(feature = "postgres")]
+                Self::Postgres(manager) => manager.create_on(session, database).await,
+                #[cfg(feature = "mysql")]
+                Self::MySql(manager) => manager.create_on(session, database).await,
+                #[cfg(feature = "sqlite")]
+                Self::Sqlite(manager) => {
+                    let _ = session;
+                    manager.create(database).await
+                }
+            }
+        }
+
+        /// The error for `database`, which exists after the reply to creating it was lost: see
+        /// [`maybe_created`]. On PostgreSQL it's closed first.
+        #[cfg(any(feature = "postgres", feature = "mysql"))]
+        #[cfg_attr(
+            not(feature = "postgres"),
+            allow(
+                clippy::unused_async,
+                clippy::unused_async_trait_impl,
+                reason = "only PostgreSQL has something to close"
+            )
+        )]
+        pub(crate) async fn maybe_made(&self, database: &str) -> laravel::Error {
+            match self {
+                #[cfg(feature = "postgres")]
+                Self::Postgres(manager) => manager.maybe_made(database).await,
+                #[allow(unreachable_patterns, reason = "a build with only some drivers")]
+                _ => super::maybe_created_error(database),
+            }
+        }
+
+        /// The waits between attempts at a drop that failed because the database
+        /// [is in use](Self::is_in_use).
+        pub(crate) const fn drop_backoff(&self) -> &'static [std::time::Duration] {
+            match self {
+                #[cfg(feature = "postgres")]
+                Self::Postgres(_) => &super::postgres::DROP_BACKOFF,
+                #[allow(unreachable_patterns, reason = "a build with only some drivers")]
+                _ => &[],
+            }
+        }
+
+        /// Whether `error` is the server refusing a drop because another session is connected.
+        pub(crate) fn is_in_use(&self, error: &laravel::Error) -> bool {
+            match self {
+                #[cfg(feature = "postgres")]
+                Self::Postgres(_) => super::postgres::is_in_use(error),
+                #[allow(unreachable_patterns, reason = "a build with only some drivers")]
+                _ => {
+                    let _ = error;
+                    false
                 }
             }
         }

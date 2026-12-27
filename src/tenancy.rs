@@ -30,10 +30,22 @@
 //! reporter registered with `report_all` can also call [`current_key`]: reporters run in the
 //! task that reports.
 //!
+//! # The language
+//!
+//! `laravel::lang::set_locale` changes the language of the whole request, command or job, which
+//! would hand one tenant's language to the next. So every scope has a language of its own: it
+//! starts in the language it's entered with, and a change made inside ends with the scope, also
+//! when it ends with an error or a panic. Tenants running at once never share one. In a request,
+//! the middleware that enters the scope carries the language the handler chose back to the
+//! request, so its response, error page or streamed body is in that language.
+//!
 //! # Spawned tasks
 //!
 //! Raw `tokio::spawn` **and** `laravel::task::spawn` start a task without the tenant scope.
 //! Use [`spawn`] instead.
+
+#[cfg(feature = "ai")]
+pub(crate) mod handover;
 
 use std::any::{Any, type_name};
 use std::future::Future;
@@ -57,16 +69,16 @@ tokio::task_local! {
 
 /// What a task is running as.
 #[derive(Clone)]
-enum Scope {
-    Tenant(Arc<Current>),
-    /// Central work, with the entry it holds in the context's [`Labels`], if any.
-    Central {
-        label: Option<u64>,
-    },
+struct Scope {
+    /// The tenant, or `None` for central work.
+    tenant: Option<Arc<Current>>,
+    /// The entry this scope holds in the context's [`Labels`], or `None` outside a Laravel
+    /// application.
+    label: Option<u64>,
 }
 
-/// The tenant a [`Scope::Tenant`] runs as: one value for the key, the connection its queries
-/// must use, and the mode it was entered in.
+/// The tenant a [`Scope`] runs as: one value for the key, the connection its queries must use,
+/// and the mode it was entered in.
 struct Current {
     key: TenantKey,
     tenant: Arc<dyn Any + Send + Sync>,
@@ -86,9 +98,6 @@ struct Current {
     /// authorises only the next statement its task runs, and only if that statement is the
     /// token's kind of write to the token's table. See [`authorise_write`].
     writes: std::sync::Mutex<Vec<WriteToken>>,
-    /// The entry this scope holds in the context's [`Labels`], or `None` outside a Laravel
-    /// application.
-    label: Option<u64>,
 }
 
 /// The current tenant's key, or `None` when no tenant is set.
@@ -277,22 +286,87 @@ async fn run_in_server<T: Tenant, F: Future>(
     let mirror = Mirror::set(Some(key.as_str()));
     let mode = Context::current().and_then(|_| with_config(|config| config.mode).ok());
     let (name, lease) = connection.unzip();
-    let scope = Scope::Tenant(Arc::new(Current {
-        key,
-        tenant: Arc::new(tenant.clone()),
-        identity: tenant.database_identity(),
-        connection: name.clone(),
-        mode,
-        lease,
-        writes: std::sync::Mutex::default(),
+    let scope = Scope {
+        tenant: Some(Arc::new(Current {
+            key,
+            tenant: Arc::new(tenant.clone()),
+            identity: tenant.database_identity(),
+            connection: name.clone(),
+            mode,
+            lease,
+            writes: std::sync::Mutex::default(),
+        })),
         label: mirror.as_ref().map(|mirror| mirror.entry),
-    }));
+    };
     let scoped = tracing::Instrument::instrument(SCOPE.scope(scope, future), span);
 
-    Ok(match name {
-        Some(name) => laravel::db::using_connection(name, scoped).await,
-        None => scoped.await,
+    Ok(in_own_language(async move {
+        match name {
+            Some(name) => laravel::db::using_connection(name, scoped).await,
+            None => scoped.await,
+        }
     })
+    .await)
+}
+
+/// Run `future`, a scope's work, with a language of its own, which starts as the current one.
+///
+/// The language lives on the context, which every task of a request, command or job shares. So
+/// the scope gets a copy of the context that differs only in where `set_locale` writes: the
+/// caller's language is never touched, and there's nothing to restore, however `future` ends.
+///
+/// Entering a context also restores the default connection it was copied with, so the scope's
+/// `using_connection` must be inside `future`.
+async fn in_own_language<F: Future>(future: F) -> F::Output {
+    match Context::current() {
+        Some(context) => {
+            let context = context.with_locale(Some(laravel::lang::locale()));
+            #[cfg(feature = "ai")]
+            let future = handover::without(future);
+            context.scope(future).await
+        }
+        None => future.await,
+    }
+}
+
+/// `future`, the rest of a request's stack, made to carry the language it ends in back to the
+/// request. Call it outside the scope and await it inside.
+///
+/// A response is finished after the tenant's scope has ended: outer middleware, the error page
+/// and a streamed body all run in the request's own context. A language the handler chose must
+/// still apply to them, as it does without tenancy. It's carried when `future` is dropped, so
+/// also after a panic or a timeout, and only if it changed.
+pub(crate) fn carrying_language<F: Future>(future: F) -> impl Future<Output = F::Output> {
+    let request = Context::current();
+    async move {
+        let _carried = request.zip(Context::current()).map(|(request, scope)| {
+            let entered = scope.locale();
+            CarryLanguage {
+                request,
+                scope,
+                entered,
+            }
+        });
+        future.await
+    }
+}
+
+/// Sets the request's language to its scope's when dropped. See [`carrying_language`].
+struct CarryLanguage {
+    request: Context,
+    scope: Context,
+    entered: Option<String>,
+}
+
+impl Drop for CarryLanguage {
+    fn drop(&mut self) {
+        let left = self.scope.locale();
+        if left != self.entered
+            && let Some(left) = left
+        {
+            self.request.set_locale(left);
+        }
+    }
 }
 
 /// The span every tenant scope runs in: `tenant` with the key as its `tenant` field, so log
@@ -373,16 +447,21 @@ pub async fn central<F: Future>(future: F) -> F::Output {
     let future = Box::pin(future);
     let mirror = Mirror::set(None);
     let scoped = SCOPE.scope(
-        Scope::Central {
+        Scope {
+            tenant: None,
             label: mirror.as_ref().map(|mirror| mirror.entry),
         },
         future,
     );
 
-    match central_connection() {
-        Some(name) => laravel::db::using_connection(name, scoped).await,
-        None => scoped.await,
-    }
+    let connection = central_connection();
+    in_own_language(async move {
+        match connection {
+            Some(name) => laravel::db::using_connection(name, scoped).await,
+            None => scoped.await,
+        }
+    })
+    .await
 }
 
 /// Spawn a task that keeps the caller's tenant scope, with the caller's Laravel context.
@@ -407,9 +486,9 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    match SCOPE.try_with(Clone::clone) {
-        Ok(scope) => laravel::task::spawn(SCOPE.scope(scope, future)),
-        Err(_) => laravel::task::spawn(future),
+    match scope() {
+        Some(scope) => laravel::task::spawn(SCOPE.scope(scope, future)),
+        None => laravel::task::spawn(future),
     }
 }
 
@@ -532,7 +611,7 @@ pub fn __write_tokens() -> usize {
 /// Whether a tenant or central decision has been made for this task: [`run`] or [`central`]
 /// is in effect.
 pub(crate) fn scope_decided() -> bool {
-    SCOPE.try_with(|_| ()).is_ok()
+    scope().is_some()
 }
 
 /// The current tenant scope's connection, checked as [`checked_key`] checks it: `None` outside a
@@ -563,6 +642,10 @@ fn checked_scope() -> laravel::Result<Option<Arc<Current>>> {
     let Some(current) = current_scope() else {
         if let Some(connection) = crate::connections::tenant_connection_in_use() {
             return Err(TenancyError::TenantConnectionWithoutTenant { connection }.into_error());
+        }
+        #[cfg(feature = "ai")]
+        if handover::ended() {
+            return Err(TenancyError::NoTenant.into_error());
         }
         return Ok(None);
     };
@@ -613,7 +696,7 @@ fn checked_scope() -> laravel::Result<Option<Arc<Current>>> {
 pub fn stream<S: laravel::stream::Stream>(stream: S) -> TenantStream<S> {
     TenantStream {
         inner: Box::pin(stream),
-        scope: SCOPE.try_with(Clone::clone).ok(),
+        scope: scope(),
         context: Context::current(),
         span: tracing::Span::current(),
     }
@@ -658,26 +741,22 @@ impl<S: laravel::stream::Stream> laravel::stream::Stream for TenantStream<S> {
     }
 }
 
+/// The current scope: the task's own, or the one handed to it.
+fn scope() -> Option<Scope> {
+    let own = SCOPE.try_with(Clone::clone).ok();
+    #[cfg(feature = "ai")]
+    let own = own.or_else(handover::scope);
+    own
+}
+
 /// The tenant of the current scope, if a tenant scope is current.
 fn current_scope() -> Option<Arc<Current>> {
-    SCOPE
-        .try_with(|scope| match scope {
-            Scope::Tenant(current) => Some(Arc::clone(current)),
-            Scope::Central { .. } => None,
-        })
-        .ok()
-        .flatten()
+    scope()?.tenant
 }
 
 /// The entry the current scope holds in the context's [`Labels`], if any.
 fn current_label_entry() -> Option<u64> {
-    SCOPE
-        .try_with(|scope| match scope {
-            Scope::Tenant(current) => current.label,
-            Scope::Central { label } => *label,
-        })
-        .ok()
-        .flatten()
+    scope()?.label
 }
 
 /// The scopes running in one Laravel context, which decide its `tenant` log label.

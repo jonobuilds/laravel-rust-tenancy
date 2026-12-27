@@ -12,8 +12,8 @@ Turn off the package's default features and enable `sqlite`, with the framework'
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false, features = ["database-sqlite"] }
-laravel-rust-tenancy = { version = "0.4.0-beta.2", default-features = false, features = ["sqlite"] }
+laravel = { package = "laravel-rust", version = "=0.5.0", default-features = false, features = ["database-sqlite"] }
+laravel-rust-tenancy = { version = "0.5.0-beta.1", default-features = false, features = ["sqlite"] }
 ```
 
 ## Choosing where tenant files live {#tenant-databases-are-files}
@@ -140,6 +140,10 @@ At each scope entry, every process compares the tenant file's device and inode w
 ### The migration lock {#the-migration-lock}
 
 Runs against one tenant take turns through a `BEGIN IMMEDIATE` transaction on a lock table, in a lock file beside the tenant's file (`tenant_acme.sqlite-lock`). The lock can't live in the tenant's own file: SQLite allows one writer per file, so a transaction held there would block the migrations' own writes. The lock file is checked like the database file, and the operating system releases the lock if the process dies.
+
+### The drop lock {#the-drop-lock}
+
+Making, removing, refreshing and restoring a tenant's file take turns through one more lock file in the tenants' directory (see [The drop lock](/database/creating-and-removing-tenants#the-drop-lock)). There are up to 64 of them, `{database_prefix}drops-00-lock` to `{database_prefix}drops-63-lock`, and each tenant always uses the same one. They stay: a lock file that's deleted while someone waits for it can end up with two owners, and one for every tenant there ever was would pile up. Tenants that share a file can wait for each other: for a large restore, or for a drop that waits for its own tenant's migration. They wait at most `migration_lock_timeout`.
 
 ### Counting connections {#counting-connections}
 

@@ -5,6 +5,11 @@
 //! tables that `laravel::cache::tables!()` creates, written against the public query builder. It
 //! always names its connection, so inside a tenant scope, where the default connection is the
 //! tenant's, it still reads and writes the central tables.
+//!
+//! It differs from the framework's store where a write's row count is the answer: taking a lock,
+//! adding a value, and counting. Laravel Rust sends a statement once more after a lost
+//! connection, and if the first run had committed, the second changes nothing, so our own lock
+//! would be reported as someone else's until it expired. Those writes run [`once`] instead.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -150,6 +155,12 @@ impl DatabaseStore {
         })
     }
 
+    /// The lock table for a write [`once`] runs: on the plain connection, which joins the
+    /// transaction `once` opens.
+    fn locks_in_transaction(&self) -> laravel::Result<Builder> {
+        Ok(self.connection()?.table(self.lock_table.as_str()))
+    }
+
     fn values(&self) -> laravel::Result<Builder> {
         Ok(self.connection()?.table(self.table.as_str()))
     }
@@ -180,9 +191,7 @@ impl Store for DatabaseStore {
         let row = values
             .clone()
             .select(["value", "expiration"])
-            .into_query()
-            .retry_on_lost_connection()
-            .select_one_as::<(String, Timestamp)>()
+            .first::<(String, Timestamp)>()
             .await?;
         let Some((value, expiration)) = row else {
             return Ok(None);
@@ -207,12 +216,34 @@ impl Store for DatabaseStore {
             .filter(col("key").eq(key) & col("expiration").le(now()))
             .delete()
             .await?;
-        let inserted = values
-            .insert_or_ignore(
-                values! { key: key, value: value, expiration: self.value_expiration(ttl)? },
-            )
-            .await?;
-        Ok(inserted > 0)
+        let connection = self.connection()?;
+        let precision = connection.configuration().time_precision;
+        once(
+            &connection,
+            || expiration(ttl, precision),
+            |expiration| {
+                values.clone().insert_or_ignore(
+                    values! { key: key, value: value.as_str(), expiration: expiration },
+                )
+            },
+            |expiration| {
+                let equal = values
+                    .clone()
+                    .filter(col("key").eq(key) & col("value").eq(value.as_str()))
+                    .use_write_connection();
+                async move {
+                    Ok(
+                        match is_the_one(equal.value("expiration").await?, expiration) {
+                            // Only microseconds tell our value from an equal one another process
+                            // added after ours was rolled back, and "for ever" is the same for all.
+                            Some(true) if precision < 6 || expiration == for_ever() => None,
+                            found => found,
+                        },
+                    )
+                }
+            },
+        )
+        .await
     }
 
     async fn increment(&self, key: &str, by: i64) -> laravel::Result<Option<i64>> {
@@ -236,12 +267,22 @@ impl Store for DatabaseStore {
                 return Ok(Some(value));
             }
             // Only if no one changed it since the read; otherwise read again.
-            let updated = values
-                .clone()
-                .filter(col("value").eq(current))
-                .update(values! { value: value.to_string() })
-                .await?;
-            if updated > 0 {
+            let new = value.to_string();
+            let updated = once(
+                &self.connection()?,
+                || (),
+                |()| {
+                    values
+                        .clone()
+                        .filter(col("value").eq(current.as_str()))
+                        .update(values! { value: new.as_str() })
+                },
+                // Whatever the value is now, others may have counted to it, so it doesn't say
+                // whether ours did.
+                |()| async { Ok(None) },
+            )
+            .await?;
+            if updated {
                 return Ok(Some(value));
             }
         }
@@ -279,6 +320,9 @@ impl Store for DatabaseStore {
         let Some(current) = current else {
             return self.add(key, new, ttl).await;
         };
+        // Not `once`: this runs for every rate-limited request, and its callers read the value and
+        // try again when it's refused. After a lost reply the rate limiter counts an attempt
+        // twice, so it can refuse early but never late.
         let swapped = self
             .values()?
             .filter(col("key").eq(key) & col("value").eq(current) & col("expiration").gt(now()))
@@ -308,9 +352,7 @@ impl Store for DatabaseStore {
             .values()?
             .select(["key", "value", "expiration"])
             .filter(col("key").is_in(keys))
-            .into_query()
-            .retry_on_lost_connection()
-            .select_as::<(String, String, Timestamp)>()
+            .get::<(String, String, Timestamp)>()
             .await?;
         let now = now();
         let found: HashMap<String, String> = rows
@@ -355,17 +397,37 @@ impl Store for DatabaseStore {
 
     async fn acquire_lock(&self, name: &str, owner: &str, ttl: Duration) -> laravel::Result<bool> {
         let name = checked(name)?;
-        let locks = self.locks()?;
-        let expiration = self.lock_expiration(ttl)?;
-        let inserted = locks
-            .insert_or_ignore(values! { key: name, owner: owner, expiration: expiration })
-            .await?;
-        Ok(inserted > 0
-            || locks
+        let connection = self.lock_connection()?;
+        let precision = connection.configuration().time_precision;
+        let expires = || expiration(ttl, precision);
+        let mine = self
+            .locks()?
+            .filter(col("key").eq(name) & col("owner").eq(owner))
+            .use_write_connection();
+        let is_ours = |expiration: Timestamp| {
+            let ours = mine.clone();
+            async move {
+                let found = is_the_one(ours.value("expiration").await?, expiration);
+                Ok(found.map(|ours| ours && expiration > now()))
+            }
+        };
+
+        let locks = self.locks_in_transaction()?;
+        let insert = |expiration| {
+            locks
+                .clone()
+                .insert_or_ignore(values! { key: name, owner: owner, expiration: expiration })
+        };
+        if once(&connection, expires, insert, is_ours).await? {
+            return Ok(true);
+        }
+        let take_over = |expiration| {
+            locks
+                .clone()
                 .filter(col("key").eq(name) & col("expiration").le(now()))
                 .update(values! { owner: owner, expiration: expiration })
-                .await?
-                > 0)
+        };
+        once(&connection, expires, take_over, is_ours).await
     }
 
     async fn release_lock(&self, name: &str, owner: &str) -> laravel::Result<bool> {
@@ -404,6 +466,95 @@ impl Store for DatabaseStore {
     }
 }
 
+/// Run `write`, one statement whose answer is whether it changed a row, so that it never runs
+/// twice.
+///
+/// The framework repeats a statement after a lost connection, except in a transaction. So the
+/// statement gets a transaction of its own on `connection`, and a lost connection means one of
+/// two things:
+///
+/// - before `write` answered: the server rolls it back, so it's safe to start again;
+/// - after, while committing: it may have committed. `landed` looks for it: `Some(true)` when it
+///   did, `Some(false)` when it isn't there (so start again), `None` when that can't be told,
+///   which returns the lost connection as the error.
+///
+/// `stamp` is made anew for each try, and tells the row it writes from everyone else's.
+///
+/// Because the answer is known before the commit, a write that changed nothing is never taken for
+/// one that did: a second acquire by a lock's own owner still fails.
+///
+/// It runs `write` as it is in a transaction the caller already has open, which the framework
+/// doesn't repeat, and on SQLite, which has no connection to lose.
+async fn once<T, W, L>(
+    connection: &Connection,
+    stamp: impl Fn() -> T,
+    write: impl Fn(T) -> W,
+    landed: impl Fn(T) -> L,
+) -> laravel::Result<bool>
+where
+    T: Copy,
+    W: Future<Output = laravel::Result<u64>>,
+    L: Future<Output = laravel::Result<Option<bool>>>,
+{
+    if connection.driver() == Driver::Sqlite || connection.in_transaction() {
+        return Ok(write(stamp()).await? > 0);
+    }
+    let mut retried = false;
+    // A try that changed a row, lost its commit, and wasn't there when it was looked for.
+    let mut missing = None;
+    loop {
+        // The try's stamp, and whether it changed a row, once the server has said.
+        let mut answer = None;
+        let ended = Box::pin(connection.transaction(async |_tx| {
+            // Once connected, which can take longer than a short lock lasts.
+            let this = stamp();
+            answer = Some((this, write(this).await? > 0));
+            Ok(())
+        }))
+        .await;
+        let lost = match ended {
+            Ok(()) => None,
+            Err(error) if laravel::db::is_lost_connection(&error) => Some(error),
+            Err(error) => return Err(error),
+        };
+        match (answer, lost) {
+            (Some((_, true)), None) => return Ok(true),
+            // Nothing to commit. Unless the row in the way is the first try's, whose commit was
+            // still running when it was looked for.
+            (Some((_, false)), _) => {
+                return match missing {
+                    Some((first, error)) => landed(first).await?.ok_or(error),
+                    None => Ok(false),
+                };
+            }
+            (Some((this, true)), Some(error)) => match landed(this).await? {
+                Some(true) => return Ok(true),
+                Some(false) if !retried => missing = Some((this, error)),
+                _ => return Err(error),
+            },
+            (None, Some(error)) if retried => return Err(error),
+            // Rolled back. With no answer there's always an error, so nothing else gets here.
+            (None, _) => {}
+        }
+        retried = true;
+    }
+}
+
+/// Whether a row that expires at `found` is the one written to expire at `written`: `None` when
+/// that can't be told, because the column keeps fewer digits of the seconds than the connection's
+/// `time_precision` says, and `found` could be `written` rounded.
+fn is_the_one(found: Option<Timestamp>, written: Timestamp) -> Option<bool> {
+    let Some(found) = found else {
+        return Some(false);
+    };
+    let (kept, wanted) = (found.as_nanosecond(), written.as_nanosecond());
+    let rounded = (0..6).any(|digits| {
+        let step = 10_i128.pow(9 - digits);
+        kept % step == 0 && wanted % step != 0 && (kept - wanted).abs() < step
+    });
+    if rounded { None } else { Some(kept == wanted) }
+}
+
 /// `current`, a stored integer, plus `by`. Fails when it isn't an integer, or on overflow.
 fn add_to_integer(key: &str, current: &str, by: i64) -> laravel::Result<i64> {
     let value: i64 = current.trim().parse().map_err(|_| {
@@ -423,14 +574,22 @@ fn now() -> Timestamp {
 
 /// When a value or lock with this lifetime expires, rounded up to the connection's `precision`
 /// (the fractional digits of seconds it keeps), so truncation on write never expires it early.
+///
+/// Never finer than microseconds, which is all a database keeps, so the row that's read back is
+/// equal to it.
 fn expiration(ttl: Duration, precision: u8) -> Timestamp {
     let Ok(expires) = now().checked_add(ttl) else {
-        return Timestamp::MAX;
+        return for_ever();
     };
-    let step = 10_i128.pow(9 - u32::from(precision.min(9)));
+    let step = 10_i128.pow(9 - u32::from(precision.min(6)));
     let nanoseconds = expires.as_nanosecond();
     let rounded = nanoseconds + (step - nanoseconds.rem_euclid(step)) % step;
-    Timestamp::from_nanosecond(rounded).unwrap_or(Timestamp::MAX)
+    Timestamp::from_nanosecond(rounded).unwrap_or_else(|_| for_ever())
+}
+
+/// The expiration of what never expires: the last whole second, which any column keeps exactly.
+fn for_ever() -> Timestamp {
+    Timestamp::from_second(Timestamp::MAX.as_second()).unwrap_or(Timestamp::MAX)
 }
 
 #[cfg(test)]
@@ -444,7 +603,32 @@ mod tests {
         assert!(whole >= now + Duration::from_millis(1500) && whole.subsec_nanosecond() == 0);
         let micros = expiration(Duration::from_nanos(1), 6);
         assert!(micros > now && micros.subsec_nanosecond() % 1000 == 0);
-        assert_eq!(expiration(Duration::MAX, 6), Timestamp::MAX);
+        assert_eq!(expiration(Duration::MAX, 6), for_ever());
+        assert_eq!(for_ever().subsec_nanosecond(), 0);
+        assert_eq!(
+            expiration(Duration::from_nanos(1), 9).subsec_nanosecond() % 1000,
+            0
+        );
+    }
+
+    #[test]
+    fn a_row_is_known_by_its_expiration_unless_the_column_rounded_it() {
+        let written: Timestamp = "2030-01-01T00:00:00.654321Z".parse().unwrap();
+        let at = |text: &str| Some(text.parse().unwrap());
+        assert_eq!(is_the_one(Some(written), written), Some(true));
+        assert_eq!(is_the_one(None, written), Some(false));
+        assert_eq!(
+            is_the_one(at("2030-01-01T00:00:00.654322Z"), written),
+            Some(false)
+        );
+        assert_eq!(is_the_one(at("2030-01-01T00:00:01Z"), written), None);
+        assert_eq!(is_the_one(at("2030-01-01T00:00:00Z"), written), None);
+        assert_eq!(is_the_one(at("2030-01-01T00:00:02Z"), written), Some(false));
+        assert_eq!(is_the_one(at("2030-01-01T00:00:00.654Z"), written), None);
+        assert_eq!(
+            is_the_one(at("2030-01-01T00:00:00.656Z"), written),
+            Some(false)
+        );
     }
 
     #[test]

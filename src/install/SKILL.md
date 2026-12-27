@@ -39,9 +39,11 @@ route
 The scope doesn't follow work that leaves the handler:
 
 - Streamed bodies (`Streamed`, `JsonStream`, `EventStream`, `Download::stream`): wrap in `tenancy::stream(..)`.
+- AI agents: `laravel_rust_tenancy::ai::stream(prompt)` in place of `prompt.stream()` or `prompt.broadcast(..)`, which lose the tenant (needs the package's `ai` feature). An awaited prompt keeps it. The conversation tables go in a tenant migration.
 - Spawned tasks: `tenancy::spawn(..)`, never `tokio::spawn` or `laravel::task::spawn`.
 - Jobs: give tenant jobs a `JobTenant` field and the `TenantAware` job middleware, and carry `TenantRef<M>`, not model fields.
 - Workflows: give tenant workflows a `JobTenant` field, wrap each step's work in `workflows::as_tenant(&self.tenant, &Teams, async { .. })`, start and resume outside `db::transaction`, and build links with `workflows::resume_url` / `workflows::webhook_url`. Central workflow code runs inside `tenancy::central` (its links: `workflows::central_resume_url`); with no scope at all the store refuses. Don't name an attribute `tenant` or `tenancy.segment`. See https://jonobuilds.github.io/laravel-rust-tenancy/features/workflows
+- Language: `lang::set_locale` inside a tenant's scope ends with it. Set a tenant's language in a middleware after `InitializeTenancy`, or first thing inside `tenancy::run` or a job.
 - Read the tenant with `tenancy::current_key()` or `tenancy::current::<Team>()`, never from the `tenant` context value.
 
 ```rust
@@ -69,6 +71,7 @@ let handle = tenancy::spawn(async move { rebuild_search_index().await });
 
 ## Cache
 
+- Build rate-limit keys from `request.ip_network()`, not `request.ip()`.
 - The default store is per tenant (`tenancy-database` or `tenancy-redis`): password reset tokens, rate limits and locks are kept apart per tenant and survive a restart. Tests use the in-memory store.
 - Inside a tenant, `flush` is refused; flush from central code. For another store, wrap it: `TenantCache::store("redis")?`.
 
