@@ -637,9 +637,11 @@ fn scope_response_cookies(
         let renamed = cookie.to_str().ok().and_then(|text| {
             let (name, rest) = text.split_once('=')?;
             let name = name.trim();
+            let read = crate::connections::percent_decode(name);
+            let read = read.as_deref().unwrap_or(name);
             names
                 .iter()
-                .any(|base| base == name)
+                .any(|base| base == read)
                 .then(|| format!("{}={rest}", scoped(name, key)))
         });
         let value = renamed

@@ -161,7 +161,13 @@ fn app(setup: Setup) -> Application {
             config.central_domains = vec!["central.test".into()];
         },
     )
-    .with_config(|config, _env| config.session.driver = session::Driver::Memory)
+    .with_config(move |config, _env| {
+        config.session.driver = session::Driver::Memory;
+        if setup.label.starts_with("nm") {
+            // A name the framework percent-encodes.
+            config.session.cookie = "my app:session".into();
+        }
+    })
     .replace_env(Env::from_iter([
         ("APP_ENV", "testing"),
         ("APP_KEY", APP_KEY),
@@ -888,5 +894,59 @@ async fn pruning_one_tenants_tokens_is_refused_in_a_single_database() {
             assert_eq!(value(a, COUNT).await, "2");
         },
     )
+    .await;
+}
+
+/// A session cookie whose name the framework percent-encodes, with `ScopeSessionCookies`.
+#[tokio::test]
+async fn a_name_the_framework_encodes_stays_signed_in() {
+    for (label, scoped) in [("nmno", Scoped::No), ("nmglobal", Scoped::Global)] {
+        let setup = Setup {
+            scoped,
+            ..setup(label, Mode::Database)
+        };
+        with_app(setup, None, async |app, [a, _]| {
+            let mut browser = Client::signed_in(app, a).await;
+            browser
+                .cookies
+                .retain(|name, _| !name.starts_with("remember"));
+            assert_eq!(browser.ok(a, "/me").await, format!("1 of {a}"), "{label}");
+        })
+        .await;
+    }
+}
+
+/// Spellings with malformed escapes, on the late route: the handler must see a guest.
+#[tokio::test]
+async fn malformed_escapes_never_sign_in() {
+    with_app(setup("mal", Mode::Database), None, async |app, [a, b]| {
+        let browser = Client::signed_in(app, a).await;
+        let value = &browser.cookies[&session_cookie()];
+        for name in [
+            "%6caravel_session",
+            "%6Caravel%5fsession",
+            "laravel%255Fsession",
+            "laravel%5session",
+            "laravel%5Fsession%",
+            "%zzlaravel%5Fsession",
+            "laravel%+5session",
+            "%20laravel_session",
+            "laravel%5Fsession%20",
+            "laravel%5Fsession%00",
+            "\tlaravel%5Fsession\t",
+            "laravel%C3session",
+            "x=1;laravel%5Fsession",
+            "=;laravel%5Fsession",
+            "bad%;laravel%5Fsession",
+        ] {
+            SEEN.lock().unwrap().clear();
+            let r = app
+                .get("/late/recorded")
+                .header("x-tenant", b)
+                .header("cookie", format!("{name}={value}"))
+                .await;
+            assert_eq!(*SEEN.lock().unwrap(), ["guest"], "{name:?} {}", r.status());
+        }
+    })
     .await;
 }
