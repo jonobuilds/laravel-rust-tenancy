@@ -111,6 +111,31 @@ pub struct Card {
 }
 belongs_to_tenant!(Card, tenant_id);
 
+/// `{medium}`'s plural is irregular. Since Laravel Rust 0.6 it's `media`, so the relationship of
+/// that name wins, filter and all. Before, it was `mediums`, and the one without a filter won. The
+/// child's table is `media` too.
+#[model(hooks)]
+pub struct Album {
+    pub id: i64,
+    pub tenant_id: String,
+    pub slug: String,
+    #[has_many]
+    pub everything: HasMany<Medium>,
+    #[has_many(filter = Medium::archived.eq(false))]
+    pub media: HasMany<Medium>,
+}
+belongs_to_tenant!(Album, tenant_id);
+
+#[model(hooks)]
+pub struct Medium {
+    pub id: i64,
+    pub tenant_id: String,
+    pub slug: String,
+    pub album_id: i64,
+    pub archived: bool,
+}
+belongs_to_tenant!(Medium, tenant_id);
+
 /// Related through a join table.
 #[model(hooks)]
 pub struct Player {
@@ -177,6 +202,11 @@ const TABLES: &[(&str, &str)] = &[
         "cards",
         ", board_id BIGINT NOT NULL, deck_id BIGINT NOT NULL, archived BOOLEAN NOT NULL",
     ),
+    ("albums", ""),
+    (
+        "media",
+        ", album_id BIGINT NOT NULL, archived BOOLEAN NOT NULL",
+    ),
     ("players", ""),
     ("widgets", ", theme_id BIGINT NOT NULL"),
 ];
@@ -216,6 +246,11 @@ async fn insert_rows(tenant: &str, base: i64) {
         format!(
             "INSERT INTO cards (id, tenant_id, slug, board_id, deck_id, archived) VALUES \
              ({one}, '{tenant}', 'live', {one}, {one}, FALSE), ({two}, '{tenant}', 'old', {one}, {one}, TRUE)"
+        ),
+        format!("INSERT INTO albums (id, tenant_id, slug) VALUES ({one}, '{tenant}', 'main')"),
+        format!(
+            "INSERT INTO media (id, tenant_id, slug, album_id, archived) VALUES \
+             ({one}, '{tenant}', 'live', {one}, FALSE), ({two}, '{tenant}', 'old', {one}, TRUE)"
         ),
         format!(
             "INSERT INTO players (id, tenant_id, slug) VALUES ({one}, '{tenant}', 'ada'), ({two}, '{tenant}', 'bob')"
@@ -263,6 +298,7 @@ fn routes(route: &mut Router) {
             both!(route, "/shelves/{shelf:slug}/books/{book:slug}", Book);
             both!(route, "/boards/{board:slug}/cards/{card:slug}", Card);
             both!(route, "/decks/{deck:slug}/cards/{card:slug}", Card);
+            both!(route, "/albums/{album:slug}/media/{medium:slug}", Medium);
             both!(route, "/decks/{deck:slug}/players/{player:slug}", Player);
             both!(
                 route,
@@ -288,6 +324,9 @@ const CASES: &[(&str, u16, &str)] = &[
     // The parent's relationship named after the child, though it has a filter.
     ("/decks/main/cards/live", 200, "live"),
     ("/decks/main/cards/old", 404, ""),
+    // The same, by an irregular plural.
+    ("/albums/main/media/live", 200, "live"),
+    ("/albums/main/media/old", 404, ""),
     // Through a join table.
     ("/decks/main/players/ada", 200, "ada"),
     ("/decks/main/players/bob", 404, ""),

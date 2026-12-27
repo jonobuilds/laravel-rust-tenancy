@@ -366,23 +366,25 @@ fn tenant_query<'a, M: BelongsToTenant + RouteModel>(
             .ok_or_else(|| laravel::Error::msg("a tenant's route has no model parameter"))?;
         let query: Builder<M> = match parents.split_last() {
             None => in_current_tenant(M::unscoped())?,
-            Some((parent, grandparents)) => match relationship(TypeId::of::<M>(), param, parent)? {
-                Some(scope) => {
-                    let parents =
-                        parents_in_tenant((scope.parent)(), parent, grandparents, tenant)?;
-                    let owned = (scope.query)(parent, &parents)
-                        .await?
-                        .downcast::<Builder<M>>()
-                        .map_err(|_| {
-                            laravel::Error::msg(format!("`{}` doesn't query its child", scope.name))
-                        })?;
-                    in_current_tenant(*owned)?
-                }
-                None => match bound_model(parent) {
-                    Some(model) => return Err(unrelated::<M>(param, parent, model)),
+            Some((parent, grandparents)) => {
+                match relationship(TypeId::of::<M>(), M::META.name, param, parent)? {
+                    Some(scope) => {
+                        let parents =
+                            parents_in_tenant((scope.parent)(), parent, grandparents, tenant)?;
+                        let owned = (scope.query)(parent, &parents)
+                            .await?
+                            .downcast::<Builder<M>>()
+                            .map_err(|_| {
+                                laravel::Error::msg(format!(
+                                    "`{}` doesn't query its child",
+                                    scope.name
+                                ))
+                            })?;
+                        in_current_tenant(*owned)?
+                    }
                     None => in_current_tenant(M::unscoped())?,
-                },
-            },
+                }
+            }
         };
         Ok(Box::new(query) as Box<dyn Any + Send>)
     })
@@ -413,7 +415,7 @@ fn parents_in_tenant(
     let Some((parent, grandparents)) = parents.split_last() else {
         return root();
     };
-    let mut chain = if let Some(scope) = relationship(model, param, parent)? {
+    let mut chain = if let Some(scope) = relationship(model, model_name(model), param, parent)? {
         parents_in_tenant((scope.parent)(), parent, grandparents, tenant)?
     } else {
         let mut chain = root()?;
@@ -437,7 +439,7 @@ fn is_owned(model: TypeId, param: &__Parameter, parents: &[__Parameter]) -> lara
     let Some((parent, grandparents)) = parents.split_last() else {
         return Ok(false);
     };
-    let Some(scope) = relationship(model, param, parent)? else {
+    let Some(scope) = relationship(model, model_name(model), param, parent)? else {
         return Ok(false);
     };
     let model = (scope.parent)();
@@ -548,7 +550,7 @@ fn found_in_any_tenant<'a>(
     let (mut child, mut param, mut parents) = (child, param, parents);
     let mut checked = false;
     while let Some((parent, grandparents)) = parents.split_last() {
-        let Some(scope) = relationship(child, param, parent)? else {
+        let Some(scope) = relationship(child, model_name(child), param, parent)? else {
             break;
         };
         child = (scope.parent)();
@@ -565,42 +567,38 @@ fn found_in_any_tenant<'a>(
     Ok(None)
 }
 
-/// The name of the model that the route's handler binds to `parent`, if any.
+/// The name of the model that a route's handler, which takes `extractors`, binds to `parameter`,
+/// if any.
 ///
-/// A copy of the framework's private `bound_model` (`laravel-rust-0.5.0/src/model/route.rs`).
-fn bound_model(parent: &__Parameter) -> Option<&'static str> {
+/// A copy of the framework's private `bound_model` (`laravel-rust-0.7.0/src/model/route.rs`).
+fn bound_model(parameter: &str, extractors: &[TypeId]) -> Option<&'static str> {
     inventory::iter::<__RouteBinding>
         .into_iter()
         .find(|binding| {
-            binding.parameter == parent.name
-                && parent
-                    .extractors
-                    .iter()
-                    .any(|&id| (binding.matches_extractor)(id))
+            binding.parameter == parameter
+                && extractors.iter().any(|&id| (binding.matches_extractor)(id))
         })
         .map(|binding| binding.model)
 }
 
-/// The framework's error for a scoped binding whose models have no relationship.
-fn unrelated<M: Model>(param: &__Parameter, parent: &__Parameter, model: &str) -> laravel::Error {
-    laravel::Error::msg(format!(
-        "can't scope `{{{}}}` to `{{{}}}`: no relationship connects `{}` to `{model}`. Add one, or \
-             call `without_scoped_bindings()` on the route",
-        param.name,
-        parent.name,
-        M::META.name,
-    ))
+/// The name of `model`, for [`relationship`]'s errors.
+fn model_name(model: TypeId) -> &'static str {
+    inventory::iter::<__RouteBinding>
+        .into_iter()
+        .find(|binding| (binding.matches_extractor)(model))
+        .map_or("the model", |binding| binding.model)
 }
 
 /// The relationship that scopes the `child` model, which `param` names, to the model that
-/// `parent` names, or `None` when none connects them.
+/// `parent` names, or `None` when none connects them and the handler doesn't bind the parent.
 ///
-/// A copy of the framework's private `scope` (`laravel-rust-0.5.0/src/model/route.rs`), so that a
+/// A copy of the framework's private `scope` (`laravel-rust-0.7.0/src/model/route.rs`), so that a
 /// `TenantBound` child is scoped through the same relationship as a plain one.
 /// `tests/tripwire.rs` fails when the framework changes its rules, and `tests/tenant_bound.rs`
 /// compares the two on every rule.
 fn relationship(
     child: TypeId,
+    child_name: &str,
     param: &__Parameter,
     parent: &__Parameter,
 ) -> laravel::Result<Option<&'static __RouteScope>> {
@@ -619,6 +617,17 @@ fn relationship(
             scope.parent_parameter == parent.name || field_parents.contains(&(scope.parent)())
         })
         .collect();
+    if between.is_empty() {
+        let Some(model) = bound_model(&parent.name, &param.extractors) else {
+            return Ok(None);
+        };
+        return Err(laravel::Error::msg(format!(
+            "can't scope `{{{}}}` to `{{{}}}`: no relationship connects `{child_name}` to `{model}`. Add one, or \
+             call `without_scoped_bindings()` on the route",
+            param.name, parent.name,
+        )));
+    }
+
     let plural = param.name.plural();
     let find = |side: __Side, field: &str| {
         between
@@ -648,7 +657,7 @@ fn relationship(
         .or_else(|| find(__Side::Child, &parent.name))
         .or_else(|| only(__Side::Parent))
         .or_else(|| only(__Side::Child));
-    if chosen.is_none() && !between.is_empty() {
+    if chosen.is_none() {
         let mut names: Vec<String> = between
             .iter()
             .map(|scope| format!("`{}`", scope.name))
