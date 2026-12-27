@@ -1,12 +1,16 @@
 use laravel::config::{Config, Env};
 use laravel::container::{Container, Registrar};
+use laravel::context::Context;
 use laravel::foundation::ServiceProvider;
+use laravel::routing::RouteTable;
+use laravel_workflow::context::Internals as _;
 
 use laravel::cache::MemoryStore;
 
 use crate::boot_check::{missing_central_connections, shared_default_cache_store};
 use crate::cache::TenantStore;
 use crate::connections::TenantConnections;
+use crate::middleware::BindSessionToTenant;
 use crate::{Mode, TenancyConfig, TenancyError};
 
 /// Registers the package with an application.
@@ -18,7 +22,10 @@ use crate::{Mode, TenancyConfig, TenancyError};
 /// that driver would follow the tenant connection inside tenant scopes. The error lists every
 /// missing setting. In either mode it fails with [`TenancyError::SharedDefaultCacheStore`] while
 /// the default cache store doesn't keep tenants' keys apart, unless
-/// [`allow_shared_default_cache`](TenancyConfig::allow_shared_default_cache) is set, and with
+/// [`allow_shared_default_cache`](TenancyConfig::allow_shared_default_cache) is set, with
+/// [`TenancyError::UnboundStatefulApi`] while `stateful_api()` is on and an `api` route doesn't
+/// have [`BindSessionToTenant`], unless
+/// [`allow_unbound_stateful_api`](TenancyConfig::allow_unbound_stateful_api) is set, and with
 /// [`TenancyError::WorkflowStoreNotTenantAware`] while the default workflow store isn't a
 /// [`tenancy`](crate::workflows) store.
 ///
@@ -145,6 +152,7 @@ impl ServiceProvider for TenancyServiceProvider {
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
         check_central_connections(app)?;
         check_default_cache_store(app)?;
+        check_stateful_api(app)?;
         if app.config().get::<TenancyConfig>().is_some()
             && let Some(store) = crate::workflows::untenanted_default_store(app.config())
         {
@@ -262,6 +270,53 @@ fn check_central_connections(app: &Container) -> laravel::Result<()> {
         return Err(TenancyError::CentralConnectionsUnset { settings }.into_error());
     }
     Ok(())
+}
+
+/// In either mode, fail when `stateful_api()` is on and an `api` route doesn't bind its session to
+/// the tenant, unless the application opted out with `allow_unbound_stateful_api`.
+///
+/// The framework puts its own middleware first on every such route, so the route table shows
+/// them. Its type is private, so it's found by name, as is the framework's own JSON `404` under
+/// the API's prefix, which never reads the user: `tests/api_auth.rs` fails if either changes.
+fn check_stateful_api(app: &Container) -> laravel::Result<()> {
+    let allowed = app
+        .config()
+        .get::<TenancyConfig>()
+        .is_none_or(|tenancy| tenancy.allow_unbound_stateful_api);
+    if allowed {
+        return Ok(());
+    }
+    let bound = std::any::type_name::<BindSessionToTenant>();
+    let Some(context) = Context::current() else {
+        return Err(laravel::Error::msg(
+            "the tenancy provider booted outside an application, so it can't read the routes",
+        ));
+    };
+    let routes: Vec<String> = context
+        .part::<RouteTable>()
+        .iter()
+        .filter(|route| !route.handler.ends_with("::routing::table::not_found"))
+        .filter(|route| {
+            let has = |found: fn(&str, &str) -> bool, name: &str| {
+                route
+                    .middleware
+                    .iter()
+                    .any(|middleware| found(middleware, name))
+            };
+            has(
+                |middleware, name| middleware.ends_with(name),
+                "::StatefulApi",
+            ) && !has(|middleware, name| middleware == name, bound)
+        })
+        .map(|route| {
+            let method = route.methods.first().map_or("ANY", String::as_str);
+            format!("{method} {}", route.uri)
+        })
+        .collect();
+    if routes.is_empty() {
+        return Ok(());
+    }
+    Err(TenancyError::UnboundStatefulApi { routes }.into_error())
 }
 
 /// In either mode, fail when the default cache store doesn't keep tenants' keys apart, unless the
