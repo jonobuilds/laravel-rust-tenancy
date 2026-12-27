@@ -4,7 +4,8 @@
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
-| 0.5.0-beta.1 | `=0.5.0` |
+| 0.7.0-beta.1 | `=0.7.0` |
+| 0.5.0-beta.1 | `=0.5.0` (last release for 0.5) |
 | 0.4.0-beta.2 | `=0.4.0` (last release for 0.4) |
 | 0.4.0-beta.1 | `=0.4.0` |
 | 0.3.0-beta.1 | `=0.3.0` (last release for 0.3) |
@@ -26,6 +27,40 @@
 | 0.1.0-beta.3 | `=0.1.4` |
 | 0.1.0-beta.2 | `=0.1.4` |
 | 0.1.0-beta.1 | `=0.1.4` |
+
+## Upgrading to 0.7.0-beta.1
+
+It pins `laravel-rust` and `laravel-rust-workflow` `=0.7.0`, so upgrade the framework with it. There's no release for 0.6, so follow both the v0.6.0 and v0.7.0 sections of the framework's own upgrade guide (`docs/upgrade.md` in the `laravel-rust` 0.7.0 crate), then:
+
+```toml
+laravel = { package = "laravel-rust", version = "=0.7.0", default-features = false, features = ["database-postgres"] }
+laravel-rust-tenancy = "0.7.0-beta.1"
+```
+
+If your application depends on `laravel-rust-workflow` itself, pin it `=0.7.0` too. If you're on `laravel-rust` 0.6.0, this is the release to move to.
+
+Check these points.
+
+**Table names, in every tenant's database.** The framework's plural rules changed: a `Feedback` model now reads `feedback`, not `feedbacks`. Name the old table on the model with `#[model(table = "feedbacks")]`, and in `tenant_tables` if you list tables there. Look at `.constrained()` in your tenant migrations as well: a tenant you create after the upgrade runs them all from the start.
+
+**`isolation_lock_expires_at` on commands you run with `tenants:run`.** Rename it to `isolated_for`. The old name still compiles and is ignored, so the lock would last an hour.
+
+**`stateful_api()`, if you turn it on.** Add `BindSessionToTenant` to every `api` route, after `InitializeTenancy` or `EnsureCentral`. The application refuses to boot without it. If you use `ScopeSessionCookies`, move it to the global middleware. See [API routes that use the session](https://jonobuilds.github.io/laravel-rust-tenancy/features/authentication#stateful-api).
+
+**Two-factor authentication, if you turn it on.** Put its columns in a tenant migration in database-per-tenant mode. If you use login handoff, it now asks these users for their code. When your central login has already asked, call `Handoff::two_factor_confirmed()`. See [Users with two-factor authentication](https://jonobuilds.github.io/laravel-rust-tenancy/features/login-handoff#two-factor).
+
+**Finish the deploy before you make handoffs with `two_factor_confirmed`.** A process on an older version refuses their links.
+
+**Login throttling of your own.** Laravel now limits login attempts itself, per tenant. Remove code that counts them with `rate_limit`, and expect a `429`.
+
+**`ip_address` columns on PostgreSQL.** `table.ip_address(..)` now makes an `inet` column. In tenant migrations that affects only tenants created from now on, so old and new tenants would differ. A field of type `IpAddr` reads both. For a `String` field, change the migration to `table.string("ip_address").length(45)`.
+
+**Long cache keys.** With a `tenancy-database` store, a key over 255 characters is stored under a hash, where it failed before. Nothing stored earlier changes.
+
+**What you can remove:**
+
+- The hand-written AI conversation tables for MySQL. New applications can use `laravel::ai::tables!()`. Leave a migration that has already run as it is.
+- A step that removed a PostgreSQL restore's copy by hand after the tenant was removed.
 
 ## Upgrading to 0.5.0-beta.1
 

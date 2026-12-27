@@ -4,6 +4,44 @@ All notable changes to `laravel-rust-tenancy` are recorded here. The format foll
 
 ## [Unreleased]
 
+## [0.7.0-beta.1] - Unreleased
+
+Pins `laravel-rust` and `laravel-rust-workflow` `=0.7.0` (minimum Rust still 1.99), and starts the package's 0.7 line. There's no release for `laravel-rust` 0.6: move from 0.6.0 to 0.7.0. 0.5.0-beta.1 is the last release for 0.5. See [UPGRADE.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPGRADE.md#upgrading-to-070-beta1).
+
+### Added
+
+- **API routes that use the session, kept inside the tenant.** Laravel's `stateful_api()` signs API requests in with the session cookie. If the routes didn't bind it, `acme`'s cookie could sign in on `globex`'s API as the user with the same ID, when neither had a password or one database was copied from the other. The application now refuses to boot while an `api` route lacks `BindSessionToTenant` (`UnboundStatefulApi`), unless `allow_unbound_stateful_api` is set. `BindSessionToTenant` lets a request without a session through, such as one with a bearer token, where it answered `500` before. Tests: `tests/api_auth.rs`. Docs: [API routes that use the session](https://jonobuilds.github.io/laravel-rust-tenancy/features/authentication#stateful-api).
+- **Two-factor authentication in both modes.** `TenantUsers` passes on the framework's new `update_two_factor`, with the same tenant check as its other writes. A challenge can't be finished on another tenant, and attempts are counted per tenant. Tests: `tests/two_factor.rs`. Docs: [Two-factor authentication](https://jonobuilds.github.io/laravel-rust-tenancy/features/authentication#two-factor).
+- **`Handoff::two_factor_confirmed`**, for a central application that has already asked for the user's code. Without it, a login handoff now asks a user with two-factor authentication for one.
+- **`tenants:run auth:prune-tokens`** deletes each tenant's expired personal access tokens. It needs no registering. Docs: [Personal access tokens](https://jonobuilds.github.io/laravel-rust-tenancy/features/authentication#personal-access-tokens).
+- **`TenantDisk::delete_many`**, which checks every path before it deletes any. Test: `tests/storage.rs`.
+- A new page in the docs, [Authentication](https://jonobuilds.github.io/laravel-rust-tenancy/features/authentication), covers all of this, and what to clear when you copy a tenant's database.
+
+### Fixed
+
+- **On PostgreSQL, a restore cut off while another process removed the tenant could leave a copy of its data** ([issue 40](https://github.com/jonobuilds/laravel-rust-tenancy/issues/40)). The restore now drops its copy when it finds the tenant gone. Tests: `a_restore_after_the_removal_leaves_no_copy` and `…_untracked` in `tests/review10_lifecycle.rs`.
+- **On MySQL with a user per tenant, a password rotation beside `--discard-old` could lock the tenant out** ([issue 41](https://github.com/jonobuilds/laravel-rust-tenancy/issues/41)). The rotation gives the account the password that's stored. Test: `a_password_stored_after_a_discard_logs_in`.
+- **`Tenants::provision` and `deprovision` couldn't be spawned** in some applications: the compiler overflowed while checking that the future is `Send` (E0275). Both now return a boxed future.
+
+### Changed
+
+- **Breaking, in the framework: a command's `isolation_lock_expires_at` is now `isolated_for`.** `tenants:run` uses the new method and `#[command(.., isolated_for = ..)]`. A method with the old name is ignored. Test: `tests/isolated_commands.rs`.
+- **Login attempts are limited by default**, to five a minute for each login and network, as the framework now does, and per tenant. Tests: `tests/login_throttle.rs`.
+- **`tenancy-database` stores a key of more than 255 characters under a hash**, where it refused it before, as the framework's store now does. The hash covers the tenant's segment, so two tenants' keys never meet. Tests: `tests/database_cache.rs`.
+- **`TenantBound` follows Laravel's new rules** for choosing the relationship of a nested route, including its new plurals. Tests: `tests/tenant_bound_relationships.rs`.
+- `tenancy:install`'s message says it writes for `laravel-rust` 0.7, and `scripts/install-check.sh` checks the default starter kit at `v0.7.0`.
+
+### Removed
+
+- **The MySQL version of the AI conversation tables** in the docs. `laravel::ai::tables!()` works on MySQL since Laravel Rust 0.6.
+
+### Known limits
+
+- **With the `database` and `memory` session drivers, signing out a user's other devices reaches every tenant's user with that ID**, in database-per-tenant mode. So does changing a password, or turning two-factor authentication on or off. They have to sign in again. The framework gives the driver only the user's ID. Test: `known_limit_signing_out_other_devices_reaches_the_same_id_on_every_tenant`.
+- **A database copied from another tenant's accepts the original's remember-me cookies and access tokens**, and its AI conversations read the original's files. Clear them in the copy. Tests: `known_limit_a_copied_tenant_accepts_the_originals_tokens` and `known_limit_a_copied_conversation_reads_the_originals_files`.
+- **`queue::retry` finds a failed job by its ID alone**, whichever tenant's it is. Test: `queue_retry_in_a_scope_takes_that_tenants_unique_lock`.
+- **In single-database mode, `update_from` is refused on MySQL**, and the new relationship aggregates (`with_sum` and the like) add up every tenant's related rows unless you narrow the relation. Tests: `tests/single_update_from.rs` and `tests/single_unscoped.rs`.
+
 ## [0.5.0-beta.1] - 2026-12-27
 
 Pins `laravel-rust` and `laravel-rust-workflow` `=0.5.0` (minimum Rust still 1.99), and starts the package's 0.5 line. 0.4.0-beta.2 is the last release for `laravel-rust` 0.4. See [UPGRADE.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPGRADE.md#upgrading-to-050-beta1).
