@@ -187,6 +187,12 @@ Until 0.4.0-beta.1 the package kept that record in the process's memory. Unique 
 
 `queue:retry` pushes the failed job's payload again from a console command, with no tenant scope, so the store takes the lock in the central segment. It can't tell the tenant there: the tenant travels in the job's data, which the store never sees. While the retried job waits, the tenant's own dispatches of it aren't held back, and another tenant's `queue:retry` of the same job and unique ID is refused ("another dispatch … holds its unique lock", and the job stays failed) until it finishes. The lock is released when the retried job finishes, as any central lock is. `known_limit_queue_retry_takes_a_tenants_unique_lock_centrally` in `tests/unique_jobs.rs` shows it.
 
+### Retrying a job from your own code {#retrying-from-code}
+
+`laravel::queue::retry(id)` inside a tenant scope takes the unique lock of the tenant in scope, unlike the `queue:retry` command, and the worker releases it there. While the tenant's own dispatch of that job waits, the retry is refused.
+
+It finds the failed job by its ID alone, whoever's it is. If `globex` retries `acme`'s job, the job still runs as `acme`, but holds `globex`'s lock. So if the ID comes from a request, look the failed job up first, and check that it's the current tenant's. `queue_retry_in_a_scope_takes_that_tenants_unique_lock` in `tests/unique_jobs.rs` shows both.
+
 ### Unique jobs in chains {#unique-jobs-in-chains}
 
 A chain's first job is dispatched inside your tenant scope, so its unique lock is the tenant's. The worker pushes each later job after the job before it finished, outside `TenantAware`, so a unique job later in a chain takes its lock in the central segment. Two tenants' chains that reach the same unique job with the same unique ID while the other's waits share that one lock: the second tenant's job, and the rest of its chain, is dropped without an error, as the framework drops any duplicate unique dispatch. The lock is released when the job finishes, as any central lock is.

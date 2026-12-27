@@ -100,6 +100,7 @@ export default defineConfig({
         text: 'Digging deeper',
         items: [
           { text: 'Sessions', link: '/features/sessions' },
+          { text: 'Authentication', link: '/features/authentication' },
           { text: 'Cache, locks and rate limits', link: '/features/cache' },
           { text: 'Queues', link: '/features/queued-jobs' },
           { text: 'Workflows', link: '/features/workflows' },

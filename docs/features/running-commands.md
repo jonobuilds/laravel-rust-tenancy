@@ -263,7 +263,7 @@ impl SendDigest {
 - **Isolated commands.** A command marked `#[command(isolated)]`, or `#[command(isolatable)]` and given `-- --isolated`, takes its isolation lock in the tenant's cache segment, so each tenant runs it once at a time and a tenant whose lock is held is skipped with Laravel's "already running" line and the command's isolated exit code. Run centrally, the lock is central. It needs a [`TenantStore`](/features/cache#tenantstore) as the default store, as locks always do.
 - **Failures.** A tenant fails when its scope can't be entered (a tenant that isn't ready, or whose database doesn't carry its stored identity: the command doesn't run for it), when the command returns an error, or when it exits with a non-zero status. `tenants:run` carries on with the next tenant, unless `--stop-on-failure` is given. It then prints a summary, such as ``Ran `digest:send` for 8 tenants, 1 failed. Failed: globex``, and exits with status 1 if any tenant failed.
 
-It runs only commands written in Rust and registered with `TenantCommands`, one tenant after another: see [its limits](#limits).
+It runs only commands written in Rust and registered with `TenantCommands`, one tenant after another: see [its limits](#limits). Laravel's `auth:prune-tokens` needs no registering: see [Pruning expired tokens](/features/authentication#pruning-tokens).
 
 ## Scheduled tasks for tenants {#scheduled-tasks-for-tenants}
 

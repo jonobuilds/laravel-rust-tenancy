@@ -62,8 +62,8 @@ Project::for_tenant()?                                                         /
 
 `for_tenant()` filters the rows the query starts from, and not the related rows it loads. If a task of `globex` points at a project of `acme`, `acme` sees it. These all load or count related rows of every tenant:
 
-- `with`, `with_where`, `with_required`, `with_required_where` and `with_count` on a query;
-- `load`, `load_where`, `load_missing` and `load_count` on a model or a list of models;
+- `with`, `with_where`, `with_required`, `with_required_where`, `with_count`, `with_exists`, `with_sum`, `with_avg`, `with_min` and `with_max` on a query;
+- `load`, `load_where`, `load_missing`, `load_count`, `load_exists`, `load_sum`, `load_avg`, `load_min` and `load_max` on a model or a list of models;
 - relation methods such as `project.tasks()`.
 
 Put the tenant in the condition. `with_where`, `with_required_where`, `with_count_where` and `load_where` take one:
@@ -75,6 +75,15 @@ let projects = Project::for_tenant()?
     .with_where(Project::tasks, Task::tenant_id.eq(tenant))
     .get()
     .await?;
+```
+
+For a sum, average, minimum or maximum, narrow the relation itself:
+
+```rust
+use laravel::model::Relation as _;
+
+let tasks = Project::tasks.query(|query| query.filter(Task::tenant_id.eq(tenant)));
+let projects = Project::for_tenant()?.with_sum(tasks, Task::hours).get().await?;
 ```
 
 **Linking has the same gap.** `attach_missing`, like `attach`, `sync` and `toggle`, writes whichever IDs you give it to the join table, without checking whose they are. Read them through the tenant first:
@@ -119,6 +128,17 @@ impl Hooks for Project {
 | `Project::upsert(rows, unique_by, updates)` | `Project::upsert_for_tenant([(condition, Project::create()...), ...])`: a scoped `update_or_create` per row, in one transaction |
 | `Project::first_or_create(condition, values)` | `Project::first_or_create_for_tenant(condition, values)?` |
 | `Project::update_or_create(condition, values)` | `Project::update_or_create_for_tenant(condition, values)?` |
+
+**Updating from other rows** with `update_from` works through `for_tenant()` too, on PostgreSQL and SQLite. The rows it reads aren't scoped, so add their tenant to the condition:
+
+```rust
+let ours = col("restocks.product_id").eq(Product::id) & col("restocks.tenant_id").eq(tenancy::require_key()?);
+Product::for_tenant()?
+    .update_from("restocks", ours, values! { stock: col("restocks.quantity") })
+    .await?;
+```
+
+On MySQL the guard refuses every `update_from` inside a tenant scope, because MySQL's joined update can write to each table it names. Update the rows one by one there, in a transaction.
 
 Central code isn't restricted. In single-database mode, also use `TenantUsers` for the session guard (see [below](#keep-users-inside-their-tenant) and [Sessions](/features/sessions)): the framework's own provider writes remember tokens with a bare update, which the guard refuses inside a tenant scope.
 

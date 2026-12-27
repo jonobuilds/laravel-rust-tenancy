@@ -55,6 +55,7 @@ Most errors are `500`: they mean the calling code or the configuration is wrong,
 |---|---|---|
 | `SessionTenantMismatch` | 403 | The session belongs to another tenant, or to the central application. The session was invalidated. See `BindSessionToTenant`. |
 | `NoTenancyDecision` | 500 | `BindSessionToTenant` ran before any tenant or central decision, so it couldn't tell which tenant the session belongs to. Put `InitializeTenancy` or `EnsureCentral` before it. |
+| `SessionStartedAfterBinding` | 500 | `BindSessionToTenant` ran before `StartSession`, so the session was never bound to a tenant. The request ran as a guest's. Put `StartSession` first. |
 | `UserTenantMismatch` | 403 | The signed-in user doesn't belong to the current tenant. The user was logged out and the session invalidated. See `EnsureUserBelongsToTenant`. |
 
 ## Running code as a tenant {#running-code-as-a-tenant}
@@ -85,6 +86,7 @@ Most of these stop the application booting, so you see them before any request.
 | `RequiresDatabaseMode` | 500 | A per-tenant database command or operation ran outside database-per-tenant mode. The error names the command and the mode. See [Console commands](/reference/console-commands#what-the-commands-need). |
 | `CentralConnectionsUnset` | 500 | In database-per-tenant mode, database-backed framework drivers have no explicit connection, so they would follow the tenant connection inside tenant scopes. The error lists each missing setting with how to set it. See [Pinning central drivers](/database/pinning-central-drivers). |
 | `SharedDefaultCacheStore` | 500 | In either mode, the default cache store doesn't keep tenants' keys apart, so tenants would share login throttling (a success on one resets another's count), isolated commands' locks and password resets. Make the default a `tenancy-memory`, `tenancy-database` or `tenancy-redis` store, list your own tenant-scoped driver in `tenant_cache_drivers`, or set `allow_shared_default_cache`. See [Cache, locks and rate limits](/features/cache). |
+| `UnboundStatefulApi` | 500 | Laravel's `stateful_api()` is on, and the `api` routes it names don't have `BindSessionToTenant`, so a session of one tenant would be accepted on another. The application refuses to boot, in either mode. Add the middleware after `InitializeTenancy` or `EnsureCentral`. See [API routes that use the session](/features/authentication#stateful-api). |
 | `EmptyCachePrefix` | 500 | A `tenancy-redis` cache store was configured without a key prefix, so `flush` couldn't tell its keys from others in the same Redis database. |
 | `InvalidDatabasePrefix` | 500 | The configured database prefix isn't ASCII letters, digits and `_`. |
 | `EmptyDatabasePrefix` | 500 | In database-per-tenant mode, `database_prefix` is empty, so tenant keys would name databases directly, and the database manager would have no prefix to restrict it. |

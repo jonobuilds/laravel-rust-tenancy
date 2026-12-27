@@ -60,7 +60,7 @@ fn ids(tasks: &[Task]) -> Vec<i64> {
     ids
 }
 
-/// Sums, averages, minimums and maximums over related rows, new in Laravel Rust 0.7: as the counts
+/// Sums, averages, minimums and maximums over related rows, new in Laravel Rust 0.6: as the counts
 /// do, they add up every tenant's rows, unless the relation is given the tenant.
 async fn aggregates_reach_every_tenant() {
     let projects = || Project::for_tenant().unwrap().order_by(Project::id);

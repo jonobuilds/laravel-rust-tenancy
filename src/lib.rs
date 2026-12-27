@@ -137,6 +137,9 @@ mod doc_pages {
     #[doc = include_str!("../docs/features/ai.md")]
     struct Ai;
 
+    #[doc = include_str!("../docs/features/authentication.md")]
+    struct Authentication;
+
     #[doc = include_str!("../docs/database/database-identity.md")]
     struct DatabaseIdentity;
 

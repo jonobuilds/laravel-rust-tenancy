@@ -1,4 +1,4 @@
-//! The single-database guard and the query methods Laravel Rust 0.7 added: `update_from`, which
+//! The single-database guard and the query methods Laravel Rust 0.6 added: `update_from`, which
 //! writes with values from other rows, and the locks `lock_for_no_key_update` and `lock_only`.
 
 #![allow(clippy::unused_async, clippy::large_futures, missing_docs)]

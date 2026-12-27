@@ -4,9 +4,9 @@
 
 Sessions work as they do in any Laravel Rust application: the `web` group starts them, and your handlers read and write them. The package adds two pieces. `BindSessionToTenant` ties each session to the tenant it started on, and `ScopeSessionCookies` gives each tenant its own session cookie when tenants share a host.
 
-The binding matters because Laravel's session middleware runs before `InitializeTenancy`, and one session store (or, with the default `cookie` driver, one `APP_KEY`) serves every tenant. Without it, a session cookie from `acme` is accepted on `globex`'s host, and in database-per-tenant mode it resolves to the user with the same ID in `globex`'s database.
+The binding matters because Laravel's session middleware runs before `InitializeTenancy`, and one session store (or, with the default `cookie` driver, one `APP_KEY`) serves every tenant. Without it, a session cookie from `acme` is accepted on `globex`'s host, and in database-per-tenant mode it can sign in as the user with the same ID in `globex`'s database.
 
-An application whose routes keep no session, like the [example app](https://github.com/jonobuilds/laravel-rust-tenancy/tree/main/examples/saas), doesn't need `BindSessionToTenant`, but every route in the `web` group does.
+An application whose routes keep no session, like the [example app](https://github.com/jonobuilds/laravel-rust-tenancy/tree/main/examples/saas), doesn't need `BindSessionToTenant`, but every route in the `web` group does. So does every `api` route once you turn on Laravel's `stateful_api()`: see [API routes that use the session](./authentication#stateful-api).
 
 ## Binding sessions to the tenant {#binding-sessions-to-the-tenant}
 
@@ -49,13 +49,13 @@ Order matters. The middleware needs the session and the tenant, so it goes after
 web group (StartSession) → InitializeTenancy / EnsureCentral → BindSessionToTenant → auth → handler
 ```
 
-Placed before `InitializeTenancy` or `EnsureCentral`, it can't tell which tenant the request is for, so it fails every request with a `500` (`NoTenancyDecision`) rather than protect nothing. On a route outside the `web` group, where there's no session, it fails with a `500` too.
+Placed before `InitializeTenancy` or `EnsureCentral`, it can't tell which tenant the request is for, so it fails every request with a `500` (`NoTenancyDecision`) rather than protect nothing. A request without a session, such as one with a bearer token on an `api` route, passes through as a guest's. Placed before `StartSession`, it fails with a `500` (`SessionStartedAfterBinding`), since that session would never be bound.
 
 ## Checking that the user belongs to the tenant {#checking-that-the-user-belongs-to-the-tenant}
 
 Binding the session doesn't check that the signed-in user belongs to the tenant.
 
-In database-per-tenant mode it doesn't need to, because each tenant's users live in its own database. Laravel's guard fingerprints the session with the user's password hash, and checks remember-me cookies against the user's own token, so a user ID from another tenant doesn't match.
+In database-per-tenant mode it doesn't need to, because each tenant's users live in its own database, and a bound session never leaves its tenant. Remember-me cookies aren't bound, but Laravel checks each against the user's own token, so another tenant's doesn't match. The exception is a [database copied from another tenant's](./authentication#copying-a-tenant), which has the same tokens.
 
 In single-database mode, add the two layers in [Keep users inside their tenant](/single-database#keep-users-inside-their-tenant).
 
@@ -72,6 +72,8 @@ async fn leave_till(auth: Auth<User>) -> laravel::Result<Redirect> {
     Ok(Redirect::to("/till"))
 }
 ```
+
+To sign out a user's *other* devices, see [Signing out other devices](./authentication#other-devices).
 
 ## Storing sessions in the database {#storing-sessions-in-the-database}
 
@@ -102,6 +104,8 @@ Application::configure().with_middleware(|middleware, _config| {
 - When the resolver gives a known tenant's key, such as `acme`, the browser's `{cookie}_acme` is passed on under the configured name, and the response's cookie is sent back as `{cookie}_acme`. `XSRF-TOKEN` is scoped the same way; `.also("name")` adds others.
 - An unscoped session cookie sent to a tenant's routes is dropped, so a central session never reaches a tenant.
 - A request with no key, an invalid key, or a key no tenant has keeps the configured names. That's how central paths such as `/login` stay central with `PathResolver`.
+
+With `stateful_api()`, put it in the global middleware instead, so the API reads the same cookie: see [Tenants on one host](./authentication#stateful-api-on-one-host).
 
 ::: warning Keep `BindSessionToTenant` too.
 Scoping keeps honest browsers' sessions apart, but a client can send one tenant's cookie under another tenant's name. The binding is what refuses it, so keep both.

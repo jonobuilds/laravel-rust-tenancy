@@ -33,11 +33,11 @@ async fn upload_avatar(user_id: i64, png: Vec<u8>) -> laravel::Result<String> {
 | Write | `put`, `write_stream`, `put_file`, `put_file_as` |
 | Read | `get`, `get_with_limit`, `json`, `read_stream`, `download` |
 | Ask about a file | `exists`, `missing`, `size`, `mime_type`, `last_modified`, `metadata` |
-| Copy, move and delete | `copy`, `move_to`, `delete`, `delete_all`, and [to another disk](#between-disks) |
+| Copy, move and delete | `copy`, `move_to`, `delete`, `delete_many`, `delete_all`, and [to another disk](#between-disks) |
 | Work with directories | `files`, `all_files`, `directories`, `all_directories`, `make_directory`, `directory_exists`, `delete_directory` |
 | Link to a file | [`url`, `temporary_url`](#urls) |
 
-Paths they return, such as a listing's, are relative to the prefix too, so you can pass them straight back.
+Paths they return, such as a listing's, are relative to the prefix too, so you can pass them straight back. The one exception is the error of a `delete_many` that couldn't delete some files: `DeleteFailed` names them by their full paths on the disk.
 
 - `storage::default_disk()` is the same for the default disk.
 - `storage::path("avatars/1.png")` gives the full path on the disk (`tenants/acme/avatars/1.png`), for code that talks to a disk directly.

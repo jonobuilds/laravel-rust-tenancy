@@ -103,6 +103,12 @@ There is also a hidden `tenant_temporary_tables` field. It isn't available: the 
 | `tenant_cache_drivers` | empty | Cache drivers the application registered that keep tenants' keys apart, such as its own driver that returns a `TenantStore`. The package's own `tenancy-memory`, `tenancy-database` and `tenancy-redis` drivers always count. Read by the default-cache boot check |
 | `allow_shared_default_cache` | `false` | Lets the application boot, in either mode, with a default cache store that doesn't keep tenants' keys apart. Off, the application refuses to boot with `SharedDefaultCacheStore`, because framework features that cache through the default store would be shared between tenants: login throttling (a success on one tenant resets another's count), isolated commands' locks, password resets, rate limiting and `remember`. On, it logs a warning at boot. Set it only when nothing tenant-specific uses the default store. See [Cache, locks and rate limits](/features/cache) |
 
+### Sessions {#sessions}
+
+| Field | Default | What it does |
+|---|---|---|
+| `allow_unbound_stateful_api` | `false` | Lets the application boot with Laravel's `stateful_api()` on and `api` routes that don't have `BindSessionToTenant`. Off, it refuses to boot with `UnboundStatefulApi`, because a session of one tenant would be accepted on another's API. Set it only when every such route refuses other tenants' sessions in some other way. See [API routes that use the session](/features/authentication#stateful-api) |
+
 ### Storage {#storage}
 
 | Field | Default | What it does |
@@ -127,7 +133,7 @@ The settings of a `tenancy-database` cache store. All are optional:
 | `table` | `"cache"` | The values' table |
 | `lock_table` | `"cache_locks"` | The locks' table |
 
-Keys and lock names are up to `cache::MAX_KEY_LENGTH` (255) characters with the tenant's segment and the cache prefix; longer ones are refused before anything is written.
+Keys and lock names are up to `cache::MAX_KEY_LENGTH` (255) characters with the tenant's segment and the cache prefix. Longer ones are stored as a hash.
 
 ```rust
 config.cache.add_store("tenant", StoreConfig::custom(cache::DATABASE_DRIVER).settings(DatabaseStoreSettings {
