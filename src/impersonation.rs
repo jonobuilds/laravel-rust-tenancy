@@ -111,7 +111,9 @@ pub struct ImpersonationTokenRecord {
     /// When the token was made.
     pub created_at: Timestamp,
     /// What the token is for: `impersonation`, or `handoff` for a
-    /// [login handoff](crate::handoff). Each is redeemed only by its own function.
+    /// [login handoff](crate::handoff) (`handoff_2fa` for one
+    /// [whose user already gave their second factor](crate::handoff::Handoff::two_factor_confirmed)).
+    /// Each is redeemed only by its own function.
     pub purpose: String,
 }
 
@@ -120,8 +122,12 @@ pub struct ImpersonationTokenRecord {
 pub(crate) enum Purpose {
     /// [`consume`] redeems it, and the session is marked impersonated.
     Impersonation,
-    /// [`handoff::consume`](crate::handoff::consume) redeems it: a plain sign-in.
+    /// [`handoff::consume`](crate::handoff::consume) redeems it: a plain sign-in, which asks a
+    /// user with two-factor authentication for a code.
     Handoff,
+    /// The same, for a user who gave their second factor centrally. The column holds 16
+    /// characters.
+    HandoffTwoFactor,
 }
 
 impl Purpose {
@@ -129,7 +135,14 @@ impl Purpose {
         match self {
             Self::Impersonation => "impersonation",
             Self::Handoff => "handoff",
+            Self::HandoffTwoFactor => "handoff_2fa",
         }
+    }
+
+    /// Whether the function that redeems this purpose redeems a token stored as `stored`.
+    fn redeems(self, stored: &str) -> bool {
+        stored == self.as_str()
+            || (self == Self::Handoff && stored == Self::HandoffTwoFactor.as_str())
     }
 }
 
@@ -463,7 +476,7 @@ where
     if !laravel::hash::check(verifier, &record.verifier_hash).await {
         return Err(refused("the token's secret doesn't match"));
     }
-    if record.purpose != purpose.as_str() {
+    if !purpose.redeems(&record.purpose) {
         return Err(refused("made for another purpose"));
     }
     if record.tenant_key != tenant.as_str() {
@@ -482,7 +495,7 @@ where
     // Once: a conditional update, so of two racing requests exactly one changes the row.
     let now = laravel::now().timestamp();
     let id = record.id;
-    let stored_purpose = purpose.as_str().to_owned();
+    let stored_purpose = record.purpose.clone();
     // Built inside the central scope: a query takes its connection when it's built.
     let marked = Box::pin(tenancy::central(async move {
         ImpersonationTokenRecord::query()
