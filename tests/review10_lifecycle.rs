@@ -3120,3 +3120,88 @@ async fn a_password_stored_after_a_discard_logs_in() {
     })
     .await;
 }
+
+/// As `a_password_stored_after_a_discard_logs_in`, but the late update lands between the discard's
+/// second read of the row and the statement that gives the account the password it read.
+#[tokio::test]
+async fn a_password_stored_during_a_discards_restore_logs_in() {
+    let test = "users_stored_during";
+    with_rivals(
+        test,
+        async |ours, theirs, (proxy, gate), (other, direct)| {
+            let key = unique_key("l");
+            provisioned(direct, &key).await;
+            note(direct, &key).await.unwrap();
+            let storing = proxy.hold("update tenant_database_users set password");
+            let first = started(ours, &format!("tenants:db-users --rotate --tenant={key}"));
+            assert!(storing.reached().await, "nothing was stored");
+            gate.close();
+            storing.abandon();
+            proxy.cut();
+            let restoring = other.hold("set @tenancy_password = ?");
+            let second = started(
+                theirs,
+                &format!("tenants:db-users --discard-old --tenant={key}"),
+            );
+            assert!(restoring.reached().await, "the discard restored nothing");
+            gate.open();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(20), first).await;
+            restoring.release();
+            let second = second.await.unwrap();
+            assert!(
+                stored_logs_in(test, direct, &key).await,
+                "the tenant is locked out; the discard said: {}",
+                second.1
+            );
+        },
+    )
+    .await;
+}
+
+/// The live database's `DROP` runs, its reply is lost, and another process then holds nothing: the
+/// restore can't go on, or finishes. Whatever it says, nothing else's database may go, and running
+/// it again must bring the backup back and leave no copy.
+#[tokio::test]
+async fn a_restore_that_loses_its_live_drop_can_be_run_again() {
+    if driver() != TestDriver::Postgres {
+        return;
+    }
+    let test = "lost_live_drop";
+    for shut in [false, true] {
+        with_rivals(test, async |ours, _, (proxy, gate), (_, direct)| {
+            let (key, other) = (unique_key("g"), unique_key("h"));
+            for key in [&key, &other] {
+                provisioned(direct, key).await;
+                note(direct, key).await.unwrap();
+            }
+            let (dir, restore) = backed_up(direct, &key).await;
+            proxy.lose(
+                Lose::Reply,
+                &format!("drop database {}{key}", prefixes(test)[0]),
+            );
+            proxy.lose(
+                Lose::Reply,
+                &format!("drop database if exists {}{key}", prefixes(test)[0]),
+            );
+            if shut {
+                gate.arm();
+            }
+            let first = started(ours, &restore);
+            if shut {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(10), gate.until_shut())
+                    .await;
+                gate.close();
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                gate.open();
+            }
+            let _ = first.await.unwrap();
+            let again = run(direct, &restore).await;
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert_eq!(again.0, 0, "{}", again.1);
+            assert_eq!(served_anew(test, &key).await, Ok(1));
+            assert_eq!(served_anew(test, &other).await, Ok(1));
+            assert_eq!(databases(test).await.len(), 2, "a copy was left");
+        })
+        .await;
+    }
+}

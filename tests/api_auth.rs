@@ -230,6 +230,7 @@ fn app(setup: Setup) -> Application {
                 .middleware(StartSession)
                 .group(|route| {
                     route.get("/late/me", whoami);
+                    route.get("/late/recorded", recorded);
                 });
         });
     })
@@ -778,6 +779,113 @@ async fn expired_tokens_are_pruned_for_each_tenant() {
             .await
             .assert_successful();
             assert_eq!(value(b, COUNT).await, "2");
+        },
+    )
+    .await;
+}
+
+static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// [`whoami`], recorded: the response is a `500` whoever it was.
+async fn recorded(auth: Auth<User>) -> laravel::Result<String> {
+    let who = whoami(auth).await?;
+    SEEN.lock().unwrap().push(who.clone());
+    Ok(who)
+}
+
+/// The framework trims and decodes a cookie's name, so another spelling of the session cookie is
+/// dropped as well when `StartSession` comes after the binding.
+#[tokio::test]
+async fn a_respelled_cookie_doesnt_sign_in_after_the_binding() {
+    with_app(setup("enc", Mode::Database), None, async |app, [a, b]| {
+        let browser = Client::signed_in(app, a).await;
+        for cookie in [session_cookie().as_str(), "remember_web"] {
+            for name in [
+                cookie.to_owned(),
+                cookie.replacen('_', "%5F", 1),
+                cookie.replacen('_', "%5f", 1),
+                format!("{cookie} "),
+            ] {
+                SEEN.lock().unwrap().clear();
+                let response = app
+                    .get("/late/recorded")
+                    .header("x-tenant", b)
+                    .header("cookie", format!("{name}={}", browser.cookies[cookie]))
+                    .await;
+                assert_eq!(response.status(), 500);
+                assert_eq!(*SEEN.lock().unwrap(), ["guest"], "{name:?}");
+            }
+        }
+    })
+    .await;
+}
+
+/// Respelled, or under another tenant's name, on routes in the right order: refused or a guest.
+#[tokio::test]
+async fn a_respelled_cookie_is_refused_on_a_bound_route() {
+    for (label, scoped) in [
+        ("ordn", Scoped::No),
+        ("ordw", Scoped::Web),
+        ("ordg", Scoped::Global),
+    ] {
+        let setup = Setup {
+            scoped,
+            ..setup(label, Mode::Database)
+        };
+        with_app(setup, None, async |app, [a, b]| {
+            let browser = Client::signed_in(app, a).await;
+            for (cookie, value) in &browser.cookies {
+                let plain = cookie.trim_end_matches(&format!("_{a}")).to_owned();
+                let names = [cookie.clone(), plain.clone(), format!("{plain}_{b}")];
+                for name in names
+                    .iter()
+                    .flat_map(|name| [name.replacen('_', "%5F", 1), name.clone()])
+                {
+                    for path in ["/me", "/api/me"] {
+                        let response = app
+                            .get(path)
+                            .header("accept", "application/json")
+                            .header("x-tenant", b)
+                            .header("cookie", format!("{name}={value}"))
+                            .await;
+                        let (status, body) = (response.status().as_u16(), response.text());
+                        assert!(
+                            status == 403 || body == "guest",
+                            "{path} {name}: {status} {body}"
+                        );
+                    }
+                }
+            }
+        })
+        .await;
+    }
+}
+
+/// One table holds every tenant's tokens in a single database, so pruning them for one tenant is
+/// refused.
+#[tokio::test]
+async fn pruning_one_tenants_tokens_is_refused_in_a_single_database() {
+    const COUNT: &str = "SELECT COUNT(*) FROM personal_access_tokens";
+    with_app(
+        setup("prune_s", Mode::SingleDatabase),
+        None,
+        async |app, [a, b]| {
+            for tenant in [a, b] {
+                let user = stored(tenant).await;
+                tenancy::run(&Team(tenant.to_owned()), async {
+                    PersonalAccessToken::create(&user, "old")
+                        .expires_in(1.hour())
+                        .await
+                        .unwrap();
+                })
+                .await
+                .unwrap();
+            }
+            app.travel(3.days());
+            app.command(&format!("tenants:run auth:prune-tokens --tenant={a}"))
+                .await
+                .assert_failed();
+            assert_eq!(value(a, COUNT).await, "2");
         },
     )
     .await;

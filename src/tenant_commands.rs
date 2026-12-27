@@ -142,6 +142,8 @@ struct PruneTokens {
 #[command]
 impl PruneTokens {
     async fn handle(self, console: &mut Console) -> laravel::Result<()> {
+        // In a single database the one table holds every tenant's tokens, and names no tenant.
+        crate::provisioning::require_database_mode("tenants:run auth:prune-tokens")?;
         let before = laravel::now()
             .timestamp()
             .checked_sub(std::time::Duration::from_secs(

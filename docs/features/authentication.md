@@ -92,7 +92,7 @@ cargo run -- tenants:run auth:prune-tokens
 cargo run -- tenants:run auth:prune-tokens --tenant=acme -- --hours=48
 ```
 
-You don't register it with `TenantCommands`. In single-database mode there's one table, so run Laravel's own command once.
+You don't register it with `TenantCommands`. In single-database mode one table holds every tenant's tokens, so this command is refused there: run Laravel's own `auth:prune-tokens` once.
 
 ## Two-factor authentication {#two-factor}
 
@@ -140,4 +140,4 @@ Laravel stores the user's ID in the session with a fingerprint of their password
 
 `stateful_api()` puts a middleware on every route in the `api` group. When the application boots, the package looks through the route table for routes that have it and lack `BindSessionToTenant`. It runs in both modes, and skips the framework's own `404` route.
 
-`BindSessionToTenant` drops the session and remember-me cookies from a request that reaches it without a session. If `StartSession` runs after it by mistake, the request fails with `SessionStartedAfterBinding` instead of using a session that was never bound.
+`BindSessionToTenant` drops the session and remember-me cookies from a request that reaches it without a session. If `StartSession` runs after it by mistake, the handler sees a guest and the request fails with `SessionStartedAfterBinding`. The boot check doesn't look at the order, so put the binding after whatever starts the session.

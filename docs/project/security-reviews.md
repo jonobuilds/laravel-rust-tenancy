@@ -330,6 +330,18 @@ Those last sweeps found two smaller problems, which 0.5.0-beta.1 has: a removed 
 
 It could only read two parts: PostgreSQL's role statements, which need a role with `CREATEROLE` and are tested in CI, and tenants on registered servers.
 
+## Eleventh review {#eleventh-review}
+
+A reviewer who hadn't seen the work read and attacked the port to Laravel Rust 0.7 (0.7.0-beta.1), before its release: authentication on API routes, two-factor authentication, access tokens, the write guard, and the two fixes above. It found no data loss and no stuck lock.
+
+| Finding | Severity | Status in 0.7.0-beta.1 |
+|---|---|---|
+| **V11-1**: on a route where `StartSession` came after `BindSessionToTenant`, a session cookie sent as `laravel%5Fsession` wasn't recognised, and could sign in as another tenant's user before the request failed. No release has it | Medium | **Fixed**: cookie names are read as the framework reads them. Tests: `a_respelled_cookie_doesnt_sign_in_after_the_binding`, `a_respelled_cookie_is_refused_on_a_bound_route` |
+| **V11-2** (MySQL with a user per tenant): a rotation that had lost its connection could store its password while `--discard-old` was putting the stored one back, and the tenant was locked out until `--rotate --repair`. In earlier releases too | Low to medium | **Fixed**: `--discard-old` reads the stored password again. Test: `a_password_stored_during_a_discards_restore_logs_in` |
+| V11-3: in single-database mode, `tenants:run auth:prune-tokens --tenant=acme` deleted every tenant's expired tokens. No release has it | Low | **Fixed**: refused in that mode. Test: `pruning_one_tenants_tokens_is_refused_in_a_single_database` |
+
+It could only read PostgreSQL's role statements, handoff, impersonation and login throttling, and it didn't test Redis, tenants on registered servers or a deploy with two versions running.
+
 ## Running the review tests
 
 Each review's tests run with the rest of the suite. The finding tests that are still ignored are documented limits, and fail by design with `-- --ignored`:

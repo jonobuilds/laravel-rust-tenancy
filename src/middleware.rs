@@ -584,7 +584,8 @@ enum CookieFate<'a> {
     Rename(&'a str),
 }
 
-/// Pass on the request's cookies as `fate` says, by their names.
+/// Pass on the request's cookies as `fate` says, by their names as the framework reads them: it
+/// trims a name and decodes its `%XX`, so `laravel%5Fsession` is the session cookie too.
 fn rewrite_request_cookies<'a>(
     headers: &mut laravel::http::header::HeaderMap,
     fate: impl Fn(&str) -> CookieFate<'a>,
@@ -600,7 +601,9 @@ fn rewrite_request_cookies<'a>(
                 continue;
             }
             let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-            match fate(name) {
+            // A name that doesn't decode isn't one the framework would read as another.
+            let read = crate::connections::percent_decode(name.trim());
+            match fate(read.as_deref().unwrap_or(name)) {
                 CookieFate::Keep => kept.push(pair.to_owned()),
                 CookieFate::Drop => {}
                 CookieFate::Rename(to) => kept.push(format!("{to}={value}")),

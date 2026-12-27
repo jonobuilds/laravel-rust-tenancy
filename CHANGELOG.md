@@ -13,14 +13,14 @@ Pins `laravel-rust` and `laravel-rust-workflow` `=0.7.0` (minimum Rust still 1.9
 - **API routes that use the session, kept inside the tenant.** Laravel's `stateful_api()` signs API requests in with the session cookie. If the routes didn't bind it, `acme`'s cookie could sign in on `globex`'s API as the user with the same ID, when neither had a password or one database was copied from the other. The application now refuses to boot while an `api` route lacks `BindSessionToTenant` (`UnboundStatefulApi`), unless `allow_unbound_stateful_api` is set. `BindSessionToTenant` lets a request without a session through, such as one with a bearer token, where it answered `500` before. Tests: `tests/api_auth.rs`. Docs: [API routes that use the session](https://jonobuilds.github.io/laravel-rust-tenancy/features/authentication#stateful-api).
 - **Two-factor authentication in both modes.** `TenantUsers` passes on the framework's new `update_two_factor`, with the same tenant check as its other writes. A challenge can't be finished on another tenant, and attempts are counted per tenant. Tests: `tests/two_factor.rs`. Docs: [Two-factor authentication](https://jonobuilds.github.io/laravel-rust-tenancy/features/authentication#two-factor).
 - **`Handoff::two_factor_confirmed`**, for a central application that has already asked for the user's code. Without it, a login handoff now asks a user with two-factor authentication for one.
-- **`tenants:run auth:prune-tokens`** deletes each tenant's expired personal access tokens. It needs no registering. Docs: [Personal access tokens](https://jonobuilds.github.io/laravel-rust-tenancy/features/authentication#personal-access-tokens).
+- **`tenants:run auth:prune-tokens`** deletes each tenant's expired personal access tokens, in database-per-tenant mode. It needs no registering. Docs: [Personal access tokens](https://jonobuilds.github.io/laravel-rust-tenancy/features/authentication#personal-access-tokens).
 - **`TenantDisk::delete_many`**, which checks every path before it deletes any. Test: `tests/storage.rs`.
 - A new page in the docs, [Authentication](https://jonobuilds.github.io/laravel-rust-tenancy/features/authentication), covers all of this, and what to clear when you copy a tenant's database.
 
 ### Fixed
 
 - **On PostgreSQL, a restore cut off while another process removed the tenant could leave a copy of its data** ([issue 40](https://github.com/jonobuilds/laravel-rust-tenancy/issues/40)). The restore now drops its copy when it finds the tenant gone. Tests: `a_restore_after_the_removal_leaves_no_copy` and `…_untracked` in `tests/review10_lifecycle.rs`.
-- **On MySQL with a user per tenant, a password rotation beside `--discard-old` could lock the tenant out** ([issue 41](https://github.com/jonobuilds/laravel-rust-tenancy/issues/41)). The rotation gives the account the password that's stored. Test: `a_password_stored_after_a_discard_logs_in`.
+- **On MySQL with a user per tenant, a password rotation beside `--discard-old` could lock the tenant out** ([issue 41](https://github.com/jonobuilds/laravel-rust-tenancy/issues/41)). The account now gets the password that's stored, also when it's stored while `--discard-old` runs. Tests: `a_password_stored_after_a_discard_logs_in` and `a_password_stored_during_a_discards_restore_logs_in`.
 - **`Tenants::provision` and `deprovision` couldn't be spawned** in some applications: the compiler overflowed while checking that the future is `Send` (E0275). Both now return a boxed future.
 
 ### Changed
@@ -30,6 +30,10 @@ Pins `laravel-rust` and `laravel-rust-workflow` `=0.7.0` (minimum Rust still 1.9
 - **`tenancy-database` stores a key of more than 255 characters under a hash**, where it refused it before, as the framework's store now does. The hash covers the tenant's segment, so two tenants' keys never meet. Tests: `tests/database_cache.rs`.
 - **`TenantBound` follows Laravel's new rules** for choosing the relationship of a nested route, including its new plurals. Tests: `tests/tenant_bound_relationships.rs`.
 - `tenancy:install`'s message says it writes for `laravel-rust` 0.7, and `scripts/install-check.sh` checks the default starter kit at `v0.7.0`.
+
+### Security
+
+- **Reviewed before release** by a reviewer who hadn't seen the work. Its three findings are fixed. See [Eleventh review](https://jonobuilds.github.io/laravel-rust-tenancy/project/security-reviews#eleventh-review).
 
 ### Removed
 

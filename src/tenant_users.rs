@@ -1292,15 +1292,27 @@ async fn give_stored(
         }
         _ => true,
     };
-    if works || hold_patiently(key, lock).await.is_err() {
+    if works {
         return;
     }
-    // What it holds now: the lock may have been lost.
-    if let Ok(now) = require(key).await
-        && now.username == username
-        && !now.password.is_empty()
-    {
+    // Again while the row changes meanwhile: a rotation that lost the lock may still store its
+    // password.
+    for _ in 0..3 {
+        if hold_patiently(key, lock).await.is_err() {
+            return;
+        }
+        // What it holds now: the lock may have been lost.
+        let Ok(now) = require(key).await else {
+            return;
+        };
+        if now.username != username || now.password.is_empty() {
+            return;
+        }
         let _ = admin.restore(account, &now.password).await;
+        match require(key).await {
+            Ok(after) if after.password != now.password => {}
+            _ => return,
+        }
     }
 }
 
