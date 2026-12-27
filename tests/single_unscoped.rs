@@ -7,7 +7,7 @@
 mod support;
 
 use laravel::Application;
-use laravel::model::{BelongsToMany, HasMany, ModelList as _, model};
+use laravel::model::{BelongsToMany, HasMany, ModelList as _, Relation as _, model};
 use laravel_rust_tenancy::models::TenantModel as _;
 use laravel_rust_tenancy::{Mode, belongs_to_tenant, tenancy};
 use support::{
@@ -58,6 +58,40 @@ fn ids(tasks: &[Task]) -> Vec<i64> {
     let mut ids: Vec<i64> = tasks.iter().map(|task| task.id).collect();
     ids.sort_unstable();
     ids
+}
+
+/// Sums, averages, minimums and maximums over related rows, new in Laravel Rust 0.7: as the counts
+/// do, they add up every tenant's rows, unless the relation is given the tenant.
+async fn aggregates_reach_every_tenant() {
+    let projects = || Project::for_tenant().unwrap().order_by(Project::id);
+    let project = projects()
+        .with_sum(Project::tasks, Task::id)
+        .with_avg(Project::tasks, Task::id)
+        .with_min(Project::tasks, Task::id)
+        .with_max(Project::tasks, Task::id)
+        .first()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(project.tasks.sum(Task::id), 21);
+    assert_eq!(project.tasks.avg(Task::id), Some(10.5));
+    assert_eq!(project.tasks.min(Task::id), Some(10));
+    assert_eq!(project.tasks.max(Task::id), Some(11));
+    let mut project = projects().first().await.unwrap().unwrap();
+    project.load_sum(Project::tasks, Task::id).await.unwrap();
+    assert_eq!(project.tasks.sum(Task::id), 21);
+
+    let ours = Project::tasks.query(|tasks| tasks.filter(Task::tenant_id.eq("acme")));
+    let project = projects()
+        .with_sum(ours, Task::id)
+        .first()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(project.tasks.sum(Task::id), 10);
+    // The rows the query starts from are the tenant's.
+    let own = Task::for_tenant().unwrap().sum(Task::id).await.unwrap();
+    assert_eq!(own, Some(10));
 }
 
 #[laravel::test(app = app)]
@@ -124,6 +158,8 @@ async fn framework_query_helpers_reach_every_tenant(_app: Application) {
             let mut project = projects().first().await.unwrap().unwrap();
             project.load_missing(Project::tasks).await.unwrap();
             assert_eq!(ids(&project.tasks), [10, 11]);
+
+            Box::pin(aggregates_reach_every_tenant()).await;
 
             // With the tenant in the condition.
             let ours = || Task::tenant_id.eq("acme");

@@ -504,6 +504,10 @@ fn retry_app() -> Application {
     build("retry", Store::Database)
 }
 
+fn again_app() -> Application {
+    build("again", Store::Database)
+}
+
 /// Known limit: `queue:retry` pushes a failed job's payload again from a console command, with
 /// no tenant scope, so the store takes the job's unique lock in the central segment. While the
 /// retried job waits, a dispatch inside its tenant isn't held back by it, and a second tenant's
@@ -573,6 +577,92 @@ async fn known_limit_queue_retry_takes_a_tenants_unique_lock_centrally(app: Appl
                 .await
                 .assert_successful();
             assert_eq!(queued().await, 1);
+        })
+        .await;
+    })
+    .await;
+}
+
+/// `queue::retry` from application code runs in a scope, so unlike `queue:retry` it takes the
+/// lock of the tenant in scope, and the worker frees it there. It finds a failed job by its ID
+/// alone, whoever's it is, so called for another tenant's job it takes the caller's lock.
+#[laravel::test(app = again_app)]
+async fn queue_retry_in_a_scope_takes_that_tenants_unique_lock(app: Application) {
+    let Some(url) = database_url("queue_retry_in_a_scope_takes_that_tenants_unique_lock") else {
+        return;
+    };
+    with_database(&url, &central("again"), async {
+        prepare(&app).await;
+        let worker = build("again", Store::Database);
+        let keys = vec![process_key("uq_again_a"), process_key("uq_again_b")];
+        with_keys(&url, keys.clone(), |_| async {
+            let (a, b) = (&keys[0], &keys[1]);
+            let dispatch = async |key: &str, label: &str| {
+                as_tenant(key, async {
+                    laravel::queue::dispatch(ReindexFails {
+                        tenant: tenant_job(),
+                        id: 7,
+                        label: label.into(),
+                    })
+                    .await
+                    .unwrap()
+                })
+                .await
+            };
+            let retry = async |key: &str, id| {
+                as_tenant(key, async { laravel::queue::retry(id).await }).await
+            };
+            let a_id = dispatch(a, "a1").await.expect("queued");
+            let b_id = dispatch(b, "b1").await.expect("queued");
+            work(&worker).await;
+            assert_eq!(unique_locks().await, Vec::<String>::new());
+
+            // Both tenants' retries go through, each with its own lock, and each holds back only
+            // its own tenant's dispatches.
+            assert!(retry(a, a_id).await.unwrap());
+            let locks = unique_locks().await;
+            assert!(
+                locks.len() == 1 && locks[0].starts_with(&format!("tenant:{a}:")),
+                "{locks:?}"
+            );
+            assert!(dispatch(a, "a2").await.is_none());
+            assert!(retry(b, b_id).await.unwrap());
+            assert_eq!(unique_locks().await.len(), 2);
+            assert_eq!(queued().await, 2);
+
+            // The worker frees both.
+            work(&worker).await;
+            assert_eq!(unique_locks().await, Vec::<String>::new());
+
+            // While a tenant's own dispatch waits, its retry is refused, and the job stays failed.
+            assert!(dispatch(a, "a3").await.is_some());
+            let error = retry(a, a_id).await.unwrap_err();
+            assert!(
+                error.to_string().contains("holds its unique lock"),
+                "{error}"
+            );
+            work(&worker).await;
+
+            // b, given a's job ID, retries a's job, with b's lock: b's next dispatch is held back.
+            assert!(retry(b, a_id).await.unwrap());
+            let locks = unique_locks().await;
+            assert!(
+                locks.len() == 1 && locks[0].starts_with(&format!("tenant:{b}:")),
+                "{locks:?}"
+            );
+            assert!(dispatch(b, "b2").await.is_none());
+            // It runs as a's, and the lock is freed.
+            work(&worker).await;
+            assert_eq!(unique_locks().await, Vec::<String>::new());
+
+            // Outside a scope the lock is central, as `queue:retry`'s is.
+            assert!(laravel::queue::retry(a_id).await.unwrap());
+            let locks = unique_locks().await;
+            assert!(
+                locks.len() == 1 && locks[0].starts_with("central:"),
+                "{locks:?}"
+            );
+            work(&worker).await;
         })
         .await;
     })
