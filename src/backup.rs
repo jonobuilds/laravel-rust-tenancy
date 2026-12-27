@@ -896,6 +896,14 @@ async fn restore_locked(
         let undone = granted.err().map_or_else(String::new, |undone| {
             format!("; and its account's preparation couldn't be undone ({undone})")
         });
+        // Gone before this restore's drop, or with it: either way nothing is as it was, and the
+        // tenant may have been removed.
+        if replaced == Replaced::Unknown
+            && scratch.is_some()
+            && matches!(manager.exists(database).await, Ok(false))
+        {
+            replaced = Replaced::Overtaken;
+        }
         // Its failed load drops its copy, unless the connection is what failed.
         let unfinished = match &scratch {
             Some((_, scratch))
@@ -913,7 +921,7 @@ async fn restore_locked(
         let copy = match scratch {
             Some((_, scratch))
                 if replaced != Replaced::Overtaken
-                    || drop_copy(target, &scratch, lock).await.is_err() =>
+                    || drop_copy(target, &scratch).await.is_err() =>
             {
                 format!(
                     ". The backup is loaded in the scratch database `{scratch}`, which the next \
@@ -1240,13 +1248,20 @@ async fn may_be_anothers(target: Target<'_>) -> bool {
     }
 }
 
-/// Drop `scratch`, the copy a restore loaded and couldn't put in place (PostgreSQL), if the lock
-/// is held.
-async fn drop_copy(target: Target<'_>, scratch: &str, lock: &mut DropLock) -> laravel::Result<()> {
-    lock.check().await?;
+/// Drop `scratch`, the copy a restore loaded and couldn't put in place (PostgreSQL).
+#[cfg_attr(
+    not(feature = "postgres"),
+    allow(
+        clippy::unused_async,
+        reason = "awaits only with the `postgres` feature"
+    )
+)]
+async fn drop_copy(target: Target<'_>, scratch: &str) -> laravel::Result<()> {
+    // Without the lock, which may be what was lost: the name is this restore's own, and another
+    // command could only drop it too.
     #[cfg(feature = "postgres")]
     if target.manager.exists(scratch).await? {
-        lock.drop_scratch(target.manager, scratch).await?;
+        target.manager.drop(scratch).await?;
     }
     let _ = (target, scratch);
     Ok(())

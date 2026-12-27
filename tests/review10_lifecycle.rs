@@ -3042,3 +3042,81 @@ async fn a_late_drop_of_postgres_roles_leaves_the_next_tenants() {
     })
     .await;
 }
+
+/// A restore loses its connections as it makes its copy (PostgreSQL). Another process removes the
+/// tenant, and says so. The restore goes on, and fails: nothing of the removed tenant may be left.
+async fn a_restore_after_the_removal(test: &'static str) {
+    with_rivals(test, async |ours, _, (proxy, gate), (_, direct)| {
+        let key = unique_key(if is_untracked(test) { "loose" } else { "g" });
+        provisioned(direct, &key).await;
+        note(direct, &key).await.unwrap();
+        let (dir, restore) = backed_up(direct, &key).await;
+        let copying = proxy.hold(&format!("create database {}restore_", prefixes(test)[0]));
+        let first = started(ours, &restore);
+        assert!(copying.reached().await, "no copy was made");
+        gate.close();
+        copying.abandon();
+        proxy.cut();
+        let drop = format!("tenants:drop-database --tenant={key} --force");
+        let removed = run(direct, &drop).await;
+        gate.open();
+        let first = first.await.unwrap();
+        let left = databases(test).await;
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(removed.0, 0, "{}", removed.1);
+        assert_ne!(first.0, 0, "{}", first.1);
+        assert_eq!(
+            left,
+            Vec::<String>::new(),
+            "the removed tenant's data is still there: {}",
+            first.1
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_restore_after_the_removal_leaves_no_copy() {
+    if driver() == TestDriver::Postgres {
+        Box::pin(a_restore_after_the_removal("aftercopy")).await;
+    }
+}
+
+#[tokio::test]
+async fn a_restore_after_the_removal_leaves_no_copy_untracked() {
+    if driver() == TestDriver::Postgres {
+        Box::pin(a_restore_after_the_removal("looseaftercopy")).await;
+    }
+}
+
+/// A rotation loses its connections with the update that stores its new password (MySQL). Another
+/// process discards the old one, which gives the account its stored password back. The update is
+/// sent again, and changes the row: the account must log in with what's stored then.
+#[tokio::test]
+async fn a_password_stored_after_a_discard_logs_in() {
+    let test = "users_latestore";
+    with_rivals(test, async |ours, _, (proxy, gate), (_, direct)| {
+        let key = unique_key("l");
+        provisioned(direct, &key).await;
+        note(direct, &key).await.unwrap();
+        let storing = proxy.hold("update tenant_database_users set password");
+        let first = started(ours, &format!("tenants:db-users --rotate --tenant={key}"));
+        assert!(storing.reached().await, "nothing was stored");
+        gate.close();
+        storing.abandon();
+        proxy.cut();
+        let discard = format!("tenants:db-users --discard-old --tenant={key}");
+        let second = run(direct, &discard).await;
+        assert_eq!(second.0, 0, "{}", second.1);
+        assert_eq!(served_anew(test, &key).await, Ok(1), "{}", second.1);
+        gate.open();
+        let first = first.await.unwrap();
+        assert!(
+            stored_logs_in(test, direct, &key).await,
+            "the tenant is locked out: {}",
+            first.1
+        );
+        assert_eq!(served_anew(test, &key).await, Ok(1), "{}", first.1);
+    })
+    .await;
+}

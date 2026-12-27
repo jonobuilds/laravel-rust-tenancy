@@ -326,7 +326,7 @@ The rest were mistakes in the fixes, and no release has them:
 
 The reviewer ran its connection-loss sweeps against the fixes above, with tracked and untracked tenants and with MySQL users. All six fixes of the second pass hold: V10-3, V10-5, V10-6, V10-7 and V10-8, and V10-9 as documented. It found no way left to lose data, to reach another tenant's, or to leave a lock held. The last six sweeps, of restores, removals and rotations, lost the connection at every statement; the earlier ones skipped some.
 
-Those last sweeps found two smaller problems, which 0.5.0-beta.1 has and [Known limits](/project/known-limits) describes: a removed tenant's data left in a restore's copy on PostgreSQL, and a rotation beside `--discard-old` on MySQL.
+Those last sweeps found two smaller problems, which 0.5.0-beta.1 has: a removed tenant's data left in a restore's copy on PostgreSQL ([issue 40](https://github.com/jonobuilds/laravel-rust-tenancy/issues/40)), and a rotation beside `--discard-old` that locks the tenant out on MySQL ([issue 41](https://github.com/jonobuilds/laravel-rust-tenancy/issues/41)). Both are fixed in 0.7.0-beta.1, with the reviewer's tests.
 
 It could only read two parts: PostgreSQL's role statements, which need a role with `CREATEROLE` and are tested in CI, and tenants on registered servers.
 

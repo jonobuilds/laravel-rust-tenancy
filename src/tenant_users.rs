@@ -1022,6 +1022,9 @@ async fn rotate_locked(
         return Err(error);
     }
     let Err((error, held)) = store_rotated(key, &before, &password).await else {
+        // Sent again after a lost connection, it may be stored after `--discard-old` gave the
+        // account the previous one back, which the row held until then.
+        give_stored(&mut admin, (key, lock), &account, &database, &username).await;
         admin.close().await;
         prove(key, &database).await?;
         let report = if retain {
@@ -1273,6 +1276,34 @@ async fn restore_stored(
     )
 }
 
+/// Unless the stored password logs in, give the account the one its row holds now, under the lock.
+/// Not only when it's refused: giving the account the stored one again does no harm. If that
+/// doesn't help either, the caller's [`prove`] says so.
+async fn give_stored(
+    admin: &mut Admin,
+    (key, lock): (&TenantKey, &mut crate::tenant_lock::CentralLock),
+    account: &str,
+    database: &str,
+    username: &str,
+) {
+    let works = match require(key).await {
+        Ok(stored) if stored.username == username && !stored.password.is_empty() => {
+            logs_in(database, username, &stored.password).await.is_ok()
+        }
+        _ => true,
+    };
+    if works || hold_patiently(key, lock).await.is_err() {
+        return;
+    }
+    // What it holds now: the lock may have been lost.
+    if let Ok(now) = require(key).await
+        && now.username == username
+        && !now.password.is_empty()
+    {
+        let _ = admin.restore(account, &now.password).await;
+    }
+}
+
 /// [`hold`], tried a few times: until what follows is done, the tenant can't log in.
 async fn hold_patiently(
     key: &TenantKey,
@@ -1310,20 +1341,8 @@ pub(crate) async fn discard_old(key: &TenantKey) -> laravel::Result<()> {
             return Err(failed(&error, key, &state, &account));
         }
         let username = credentials.username.as_str();
-        // Unless it logs in, not only when it's refused: it may have been the old password, which
-        // is gone now, and giving the account the stored one again does no harm.
-        let works = credentials.password.is_empty()
-            || logs_in(&database, username, &credentials.password)
-                .await
-                .is_ok();
-        if !works && hold_patiently(key, &mut lock).await.is_ok() {
-            // What it holds now: the lock may have been lost.
-            let now = require(key).await?;
-            if now.username == username {
-                // If that doesn't help either, the login below says so.
-                let _ = admin.restore(&account, &now.password).await;
-            }
-        }
+        // It may have been the old password, which is gone now.
+        give_stored(&mut admin, (key, &mut lock), &account, &database, username).await;
         admin.close().await;
         prove(key, &database).await
     }
