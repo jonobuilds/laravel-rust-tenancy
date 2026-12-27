@@ -88,6 +88,44 @@ impl Isolatable {
     }
 }
 
+/// Its lock lasts a second, by the attribute's option, and it runs for longer.
+#[derive(clap::Parser)]
+#[command(name = "probe:brief")]
+struct Brief;
+
+#[command(isolated, isolated_for = 1.seconds())]
+impl Brief {
+    async fn handle(self, _console: &mut Console) -> laravel::Result<u8> {
+        outlive_the_lock("probe:brief").await
+    }
+}
+
+/// Its lock lasts as long as its own method says, from its arguments.
+#[derive(clap::Parser)]
+#[command(name = "probe:chosen")]
+struct Chosen {
+    #[arg(long)]
+    seconds: i64,
+}
+
+#[command(isolated)]
+impl Chosen {
+    fn isolated_for(&self) -> laravel::time::Span {
+        self.seconds.seconds()
+    }
+
+    async fn handle(self, _console: &mut Console) -> laravel::Result<u8> {
+        outlive_the_lock("probe:chosen").await
+    }
+}
+
+/// Records whether the lock is held as the command starts, and again after a second and a half.
+async fn outlive_the_lock(name: &str) -> laravel::Result<u8> {
+    record(name).await?;
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    record(name).await
+}
+
 /// A directory of exactly `keys`, enumerated in key order.
 fn directory(mut keys: Vec<String>) -> Tenants {
     keys.sort();
@@ -144,7 +182,13 @@ fn app_with(label: &str, mode: Mode, plain: bool) -> Application {
     })
     .with_services(move |app| {
         app.instance(directory(keys));
-        app.instance(TenantCommands::new().add::<Isolated>().add::<Isolatable>());
+        app.instance(
+            TenantCommands::new()
+                .add::<Isolated>()
+                .add::<Isolatable>()
+                .add::<Brief>()
+                .add::<Chosen>(),
+        );
     })
     .with_commands(|commands, _config| {
         commands.add::<Isolated>();
@@ -338,4 +382,58 @@ async fn known_limit_a_plain_default_store_shares_isolation_locks_single_databas
         ));
     release(held, None).await;
     assert_eq!(runs_for(&[&a, &b]), Vec::new());
+}
+
+/// `tenants:run` takes the lock for as long as the command says, by `isolated_for` in its
+/// attribute or a method of its own. Without that, the lock would last the default hour, and a
+/// run whose process died would keep the tenant's next ones out for as long.
+async fn the_lock_lasts_as_long_as_the_command_says(app: &Application, [a, b]: &[String; 2]) {
+    let ran = |name: &str, at: &String, held| (name.to_owned(), at.clone(), held);
+    for (name, command) in [
+        ("probe:brief", "tenants:run probe:brief"),
+        ("probe:chosen", "tenants:run probe:chosen -- --seconds=1"),
+    ] {
+        app.command(command).await.assert_successful();
+        let runs: Vec<_> = runs_for(&[a, b])
+            .into_iter()
+            .filter(|(ran, _, _)| ran == name)
+            .collect();
+        assert_eq!(
+            runs,
+            [
+                ran(name, a, false),
+                ran(name, a, true),
+                ran(name, b, false),
+                ran(name, b, true)
+            ],
+            "{name}: held as it starts, and free again before it ends"
+        );
+    }
+    // The method's own answer is used, not one second for every command.
+    app.command("tenants:run probe:chosen -- --seconds=30")
+        .await
+        .assert_successful();
+    let free = runs_for(&[a, b])
+        .into_iter()
+        .filter(|(ran, _, held)| ran == "probe:chosen" && !held)
+        .count();
+    assert_eq!(free, 2, "a longer lock is still held at the end");
+}
+
+fn db_lasts_app() -> Application {
+    app("db_lasts", Mode::Database)
+}
+
+#[laravel::test(app = db_lasts_app)]
+async fn an_isolation_lock_lasts_as_long_as_the_command_says_per_tenant_database(app: Application) {
+    the_lock_lasts_as_long_as_the_command_says(&app, &keys("db_lasts")).await;
+}
+
+fn single_lasts_app() -> Application {
+    app("single_lasts", Mode::SingleDatabase)
+}
+
+#[laravel::test(app = single_lasts_app)]
+async fn an_isolation_lock_lasts_as_long_as_the_command_says_single_database(app: Application) {
+    the_lock_lasts_as_long_as_the_command_says(&app, &keys("single_lasts")).await;
 }

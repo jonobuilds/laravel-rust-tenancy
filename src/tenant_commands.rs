@@ -163,7 +163,7 @@ async fn run<C: Command>(
         key.push(':');
         key.push_str(&id);
     }
-    let lock = laravel::cache::lock(&key, command.isolation_lock_expires_at())?;
+    let lock = laravel::cache::lock(&key, command.isolated_for())?;
     if let Some(code) = lock.get(|| Command::handle(command, &mut *console)).await? {
         return Ok(Outcome::Ran(code));
     }
