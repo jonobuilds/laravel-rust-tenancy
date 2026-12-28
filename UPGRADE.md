@@ -28,6 +28,16 @@
 | 0.1.0-beta.2 | `=0.1.4` |
 | 0.1.0-beta.1 | `=0.1.4` |
 
+## Upgrading from 0.7.0-beta.1
+
+For the next release. Nothing to change in your code.
+
+**Finish the deploy before you create, remove or restore tenants.** An older version reads a database marked `failed` as one it can go on with. On SQLite the two versions also use different lock files, so they don't wait for each other.
+
+**On SQLite, delete the old lock files** once every process is upgraded: `{database_prefix}drops-00-lock` to `{database_prefix}drops-63-lock` in the tenants' directory, with any `-wal` and `-shm` beside them. Nothing uses them any more. See [The drop lock](https://jonobuilds.github.io/laravel-rust-tenancy/database/sqlite#the-drop-lock).
+
+**If your finder has its own `store_database_identity`,** check that it writes through the central connection, as a model does. Removing a tenant now calls it inside a transaction there.
+
 ## Upgrading to 0.7.0-beta.1
 
 It pins `laravel-rust` and `laravel-rust-workflow` `=0.7.0`, so upgrade the framework with it. There's no release for 0.6, so follow both the v0.6.0 and v0.7.0 sections of the framework's own upgrade guide (`docs/upgrade.md` in the `laravel-rust` 0.7.0 crate), then:

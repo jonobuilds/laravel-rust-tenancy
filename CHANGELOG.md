@@ -4,6 +4,19 @@ All notable changes to `laravel-rust-tenancy` are recorded here. The format foll
 
 ## [Unreleased]
 
+Fixes for commands that lose their connection, or their lock, at the wrong moment, and for old MySQL backups. See [UPGRADE.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPGRADE.md#upgrading-from-070-beta1).
+
+### Fixed
+
+- **Removing a tenant could drop the account of the one made next under its key** (PostgreSQL and MySQL, with an account per tenant). A `DROP USER` or `DROP ROLE` that reached the server late took the new tenant's account, and its requests failed. The old account's row is now retired before the account is dropped, so a tenant made again always has a new name. An account that couldn't be dropped is listed by `tenants:doctor`, also when the tenant has been made again. ([#42](https://github.com/jonobuilds/laravel-rust-tenancy/issues/42))
+- **A row could miss a trigger that `tenants:db-users` was making again** (MySQL), if the connection was lost between its drop and its creation. Such a write is now refused until the trigger is back. `tenants:doctor` lists a trigger that wasn't made again, and running the command again makes it. ([#43](https://github.com/jonobuilds/laravel-rust-tenancy/issues/43))
+- **A rotation could lock an account that another process had just repaired** (MySQL), and the tenant couldn't log in. A rotation that lost the tenant's lock now gives the account its stored password and unlocks it. ([#44](https://github.com/jonobuilds/laravel-rust-tenancy/issues/44))
+- **A database that a failed provisioning run couldn't drop had to be removed by hand.** It's now marked `failed`, not `dropping`, and the next run that creates the tenant's database drops it and makes it anew. ([#45](https://github.com/jonobuilds/laravel-rust-tenancy/issues/45))
+- **Removing a tenant could clear the identity of one restored since** (PostgreSQL and MySQL), when the write arrived late, and the tenant was refused. The identity is now cleared in a transaction that's committed only while the removal holds its lock. ([#46](https://github.com/jonobuilds/laravel-rust-tenancy/issues/46))
+- **A restore that stopped after its drop forgot whether the tenant was down for maintenance** (MySQL, and PostgreSQL between its drop and its rename). The next restore now finds the state, and what's restored has it before it's served, on every driver. ([#47](https://github.com/jonobuilds/laravel-rust-tenancy/issues/47))
+- **One tenant's removal could wait for another's** (SQLite), since they shared 64 lock files. Each tenant now has its own, which is deleted when it's released. ([#48](https://github.com/jonobuilds/laravel-rust-tenancy/issues/48))
+- **A MySQL backup from before 0.5.0-beta.1 could be loaded wrongly** if a stored routine held the same lines as the backup's marker in a string or a comment. The backup is now read as the `mysql` client reads it. ([#49](https://github.com/jonobuilds/laravel-rust-tenancy/issues/49))
+
 ## [0.7.0-beta.1] - 2026-12-28
 
 Pins `laravel-rust` and `laravel-rust-workflow` `=0.7.0` (minimum Rust still 1.99), and starts the package's 0.7 line. There's no release for `laravel-rust` 0.6: move from 0.6.0 to 0.7.0. 0.5.0-beta.1 is the last release for 0.5. See [UPGRADE.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPGRADE.md#upgrading-to-070-beta1).
