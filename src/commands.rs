@@ -1027,6 +1027,7 @@ impl TenantDatabaseUsers {
         } else {
             let database = database_name(key)?;
             let made = Box::pin(crate::tenant_users::create(key, &database)).await?;
+            Box::pin(crate::tenant_users::drop_retired(key)).await?;
             let message = if made {
                 "created its user"
             } else {
@@ -1054,6 +1055,7 @@ impl TenantDatabaseUsers {
         } else {
             let database = database_name(key)?;
             let made = Box::pin(crate::postgres_roles::create(key, &database)).await?;
+            Box::pin(crate::postgres_roles::drop_retired(key)).await?;
             if made {
                 return Ok("created its roles and granted them its database".to_owned());
             }
@@ -1824,6 +1826,11 @@ async fn report_leftover_roles(
         }
         stored.push(login);
     }
+    for (key, login) in crate::tenant_users::retired::all().await? {
+        let advice = retired_advice(&key, manager).await?;
+        left.push([login.clone(), key, advice]);
+        stored.push(login);
+    }
     for role in crate::postgres_roles::leftover_roles(&stored).await? {
         left.push([
             role,
@@ -1938,6 +1945,23 @@ async fn report_connectable_databases(console: &mut Console) -> laravel::Result<
     Ok(())
 }
 
+/// How to drop an account that a removal of tenant `key` left, which may have been made again since.
+async fn retired_advice(key: &str, manager: &AnyDatabaseManager) -> laravel::Result<String> {
+    let again = match TenantKey::parse(key) {
+        Ok(parsed) => manager.exists(&database_name(&parsed)?).await?,
+        Err(_) => false,
+    };
+    Ok(if again {
+        format!(
+            "a removal of the tenant left it, and the tenant has been made again with another: drop this one with `tenants:db-users --tenant={key}`"
+        )
+    } else {
+        format!(
+            "its database is gone: drop the account with `tenants:drop-database --tenant={key} --force` (add `--orphan` if no tenant has the key)"
+        )
+    })
+}
+
 /// With per-tenant MySQL users: list credentials rows whose tenant database is gone, the
 /// accounts a deprovisioning couldn't drop. Returns whether any was found.
 async fn report_leftover_mysql_users(
@@ -1963,6 +1987,10 @@ async fn report_leftover_mysql_users(
                 ),
             ]);
         }
+    }
+    for (key, username) in crate::tenant_users::retired::all().await? {
+        let advice = retired_advice(&key, manager).await?;
+        left.push([username, key, advice]);
     }
     if left.is_empty() {
         return Ok(false);

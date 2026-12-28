@@ -2730,11 +2730,10 @@ async fn a_discard_that_cant_connect_doesnt_lock_the_tenant() {
     .await;
 }
 
-/// Documented, not fixed: a removal's `DROP USER` that is on its way when both its locks go takes
-/// the account of a tenant made again under the key. Its data stays, and `tenants:db-users` makes
-/// the account again. If this fails, the limit is gone: update `known-limits.md`.
+/// A removal's `DROP USER` is on its way when both its locks go, and the tenant is made again under
+/// its key: the new tenant has an account of its own, which that statement doesn't name.
 #[tokio::test]
-async fn known_limit_a_late_drop_user_takes_the_next_tenants() {
+async fn a_late_drop_user_leaves_the_next_tenants() {
     let test = "users_lateuser";
     with_rivals(test, async |ours, _, (proxy, gate), (_, direct)| {
         let key = unique_key("d");
@@ -2756,13 +2755,138 @@ async fn known_limit_a_late_drop_user_takes_the_next_tenants() {
         dropping.release();
         let first = first.await.unwrap();
         assert!(
-            !stored_logs_in(test, direct, &key).await,
-            "the next tenant kept its account: {}",
+            stored_logs_in(test, direct, &key).await,
+            "the next tenant's account is gone: {}",
             first.1
         );
-        let mended = run(direct, &format!("tenants:db-users --tenant={key}")).await;
-        assert_eq!(mended.0, 0, "{}", mended.1);
-        assert_eq!(served_anew(test, &key).await, Ok(1), "its data went too");
+        assert_eq!(served_anew(test, &key).await, Ok(1), "{}", first.1);
+    })
+    .await;
+}
+
+/// The same on PostgreSQL, where roles that have been granted something can't be dropped: the
+/// next tenant's haven't been yet.
+#[tokio::test]
+async fn a_late_drop_role_leaves_the_next_tenants() {
+    let test = "roles_laterole";
+    with_rivals(test, async |ours, theirs, (proxy, _), (behind, direct)| {
+        let key = unique_key("d");
+        provisioned(direct, &key).await;
+        let dropping = proxy.hold("drop role if exists");
+        let drop = format!("tenants:drop-database --tenant={key} --force");
+        let first = started(ours, &drop);
+        assert!(dropping.reached().await, "no role was dropped");
+        proxy.cut_where("tenant_database_user_locks where name");
+        proxy.cut_where("set_config('application_name'");
+        // Its database is there, and nothing has been granted on it.
+        let granting = behind.hold("revoke all on database");
+        let create = format!("tenants:create-database --tenant={key} --migrate");
+        let second = started(theirs, &create);
+        assert!(granting.reached().await, "nothing was granted");
+        dropping.release();
+        let first = first.await.unwrap();
+        granting.release();
+        let second = second.await.unwrap();
+        assert_eq!(second.0, 0, "{} after {}", second.1, first.1);
+        note(direct, &key).await.unwrap();
+        assert!(
+            stored_logs_in(test, direct, &key).await,
+            "the next tenant's roles are gone: {}",
+            first.1
+        );
+    })
+    .await;
+}
+
+/// An account that couldn't be dropped with its tenant, which has been made again since: the
+/// doctor names it, and the tenant's own is left alone when it's dropped.
+#[tokio::test]
+async fn an_account_left_by_a_removal_is_reported_beside_the_next_tenants() {
+    let test = "users_leftbehind";
+    with_rivals(test, async |ours, _, (proxy, _), (_, direct)| {
+        let key = unique_key("b");
+        provisioned(direct, &key).await;
+        proxy.lose_times(Lose::Request, "drop user if exists", 2);
+        let drop = format!("tenants:drop-database --tenant={key} --force");
+        let first = run(ours, &drop).await;
+        assert!(first.1.contains("NOT dropped"), "{}", first.1);
+        proxy.lose_no_more();
+        let create = format!("tenants:create-database --tenant={key} --migrate");
+        let made = run(direct, &create).await;
+        assert_eq!(made.0, 0, "{}", made.1);
+        note(direct, &key).await.unwrap();
+        let left = || async {
+            let admin = support::admin_manager(&server_of(test).unwrap()).1.unwrap();
+            let users = support::leftover_mysql_users(&admin).await;
+            admin.close().await;
+            users
+                .into_iter()
+                .filter(|(user, _)| user.starts_with(&user_prefix(test)))
+                .count()
+        };
+        assert_eq!(left().await, 2);
+        let doctor = run(direct, "tenants:doctor").await;
+        assert_ne!(doctor.0, 0, "{}", doctor.1);
+        assert!(doctor.1.contains("Leftover MySQL account"), "{}", doctor.1);
+        assert_eq!(served_anew(test, &key).await, Ok(1));
+        // It goes with the tenant's next removal.
+        let again = run(direct, &drop).await;
+        assert_eq!(again.0, 0, "{}", again.1);
+        assert_eq!(left().await, 0, "{}", again.1);
+    })
+    .await;
+}
+
+/// The server refuses a rotation's new password, so the rotation locks the account. Before that
+/// statement arrives the lock is lost, and another process repairs the account.
+#[tokio::test]
+async fn a_late_account_lock_leaves_the_next_password_working() {
+    let test = "users_latelock";
+    with_rivals(test, async |ours, _, (proxy, gate), (_, direct)| {
+        let key = unique_key("k");
+        provisioned(direct, &key).await;
+        let setting = proxy.hold("retain current password");
+        let first = started(ours, &format!("tenants:db-users --rotate --tenant={key}"));
+        assert!(setting.reached().await, "no password was set");
+        // It can't log in with the new one until somebody has changed the account by hand.
+        gate.close();
+        setting.release();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let admin = support::admin_manager(&server_of(test).unwrap()).1.unwrap();
+        let users = support::leftover_mysql_users(&admin).await;
+        let (user, host) = users
+            .into_iter()
+            .find(|(user, _)| user.starts_with(&user_prefix(test)))
+            .expect("the tenant's user");
+        for change in [
+            "IDENTIFIED BY 'set-by-hand-1234567890'",
+            "DISCARD OLD PASSWORD",
+        ] {
+            admin
+                .query(laravel::db::AssertSqlSafe(format!(
+                    "ALTER USER `{user}`@`{host}` {change}"
+                )))
+                .unprepared()
+                .await
+                .unwrap();
+        }
+        admin.close().await;
+        let locking = proxy.hold("account lock");
+        gate.open();
+        assert!(locking.reached().await, "the account wasn't locked");
+        assert_eq!(proxy.cut_number(lock_connection(proxy)), 1);
+        let repair = format!("tenants:db-users --rotate --repair --tenant={key}");
+        let second = run(direct, &repair).await;
+        assert_eq!(second.0, 0, "{}", second.1);
+        assert!(stored_logs_in(test, direct, &key).await, "{}", second.1);
+        locking.release();
+        let first = first.await.unwrap();
+        assert_ne!(first.0, 0, "{}", first.1);
+        assert!(
+            stored_logs_in(test, direct, &key).await,
+            "the tenant is locked out: {}",
+            first.1
+        );
     })
     .await;
 }

@@ -2670,10 +2670,17 @@ async fn drop_guarded(
                 Some(error.to_string())
             }
         }
-    } else if let Some(roles) = roles {
-        // After the database: its grants went with it, so the roles can be dropped.
-        match Box::pin(roles.finish(true)).await {
-            Ok(()) => None,
+    } else if crate::postgres_roles::enabled(config) {
+        // After the database: its grants went with it, so the roles can be dropped. And any an
+        // earlier removal couldn't drop.
+        let finished = async {
+            if let Some(roles) = roles {
+                roles.finish(true).await?;
+            }
+            crate::postgres_roles::drop_retired(key).await
+        };
+        match Box::pin(finished).await {
+            Ok(_) => None,
             Err(error) => {
                 tracing::error!(
                     target: "laravel_rust_tenancy",

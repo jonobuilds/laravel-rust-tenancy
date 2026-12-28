@@ -332,7 +332,21 @@ pub(crate) async fn acquire(name: String) -> Result<CentralLock, LockError> {
 impl CentralLock {
     /// Release the lock.
     pub(crate) async fn release(self) {
-        self.end(&[]).await;
+        let _ = self.end(&[]).await;
+    }
+
+    /// The transaction that holds the lock: what's written in it is written only if the lock is
+    /// still held when it's [committed](Self::commit_forgetting).
+    pub(crate) fn transaction(&mut self) -> &mut laravel::db::Transaction<'static> {
+        &mut self.transaction
+    }
+
+    /// [`release_forgetting`](Self::release_forgetting), failing when nothing was committed, or
+    /// when that isn't known.
+    pub(crate) async fn commit_forgetting(self, also: &[String]) -> laravel::Result<()> {
+        let mut names = also.to_vec();
+        names.push(self.name.clone());
+        self.end(&names).await
     }
 
     /// Fail unless the lock's session and transaction are still alive. A transaction never moves
@@ -348,14 +362,12 @@ impl CentralLock {
     /// Delete the rows `also` names and this lock's own, then release it: the tenant is gone.
     /// Best effort: a row left behind is only a row.
     pub(crate) async fn release_forgetting(self, also: &[String]) {
-        let mut names = also.to_vec();
-        names.push(self.name.clone());
-        self.end(&names).await;
+        let _ = self.commit_forgetting(also).await;
     }
 
     /// Delete the rows `forget` names, all or none, and commit, which releases the lock; then
     /// close the session.
-    async fn end(self, forget: &[String]) {
+    async fn end(self, forget: &[String]) -> laravel::Result<()> {
         let Self {
             connection,
             mut transaction,
@@ -378,12 +390,14 @@ impl CentralLock {
                 break;
             }
         }
-        let _ = if deleted.is_ok() {
+        let ended = if deleted.is_ok() {
             transaction.commit().await
         } else {
-            transaction.rollback().await
+            let _ = transaction.rollback().await;
+            deleted
         };
         connection.close().await;
+        ended
     }
 }
 
