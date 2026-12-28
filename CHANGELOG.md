@@ -4,7 +4,9 @@ All notable changes to `laravel-rust-tenancy` are recorded here. The format foll
 
 ## [Unreleased]
 
-Fixes for commands that lose their connection, or their lock, at the wrong moment, and for old MySQL backups. See [UPGRADE.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPGRADE.md#upgrading-from-070-beta1).
+## [0.7.0-beta.2] - 2026-12-28
+
+Fixes for commands that lose their connection, or their lock, at the wrong moment, and for old MySQL backups. It still pins `laravel-rust` and `laravel-rust-workflow` `=0.7.0`. See [UPGRADE.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPGRADE.md#upgrading-to-070-beta2).
 
 ### Fixed
 

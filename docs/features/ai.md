@@ -10,7 +10,7 @@ A prompt you await does that already: it runs in your handler's task, so it runs
 
 ```toml
 laravel = { package = "laravel-rust", version = "=0.7.0", default-features = false, features = ["ai", "database-postgres"] }
-laravel-rust-tenancy = { version = "0.7.0-beta.1", features = ["ai"] }
+laravel-rust-tenancy = { version = "0.7.0-beta.2", features = ["ai"] }
 ```
 
 The package's `ai` feature adds the `laravel_rust_tenancy::ai` module, and turns on the framework's `ai` feature. It's off by default.

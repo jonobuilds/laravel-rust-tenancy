@@ -4,6 +4,7 @@
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.7.0-beta.2 | `=0.7.0` |
 | 0.7.0-beta.1 | `=0.7.0` |
 | 0.5.0-beta.1 | `=0.5.0` (last release for 0.5) |
 | 0.4.0-beta.2 | `=0.4.0` (last release for 0.4) |
@@ -28,9 +29,9 @@
 | 0.1.0-beta.2 | `=0.1.4` |
 | 0.1.0-beta.1 | `=0.1.4` |
 
-## Upgrading from 0.7.0-beta.1
+## Upgrading to 0.7.0-beta.2
 
-For the next release. Nothing to change in your code.
+It pins the same framework, `laravel-rust` `=0.7.0`. There's nothing to change in your code.
 
 **Finish the deploy before you create, remove or restore tenants.** An older version reads a database marked `failed` as one it can go on with. On SQLite the two versions also use different lock files, so they don't wait for each other.
 
