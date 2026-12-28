@@ -13,7 +13,7 @@ Turn off the package's default features and enable `sqlite`, with the framework'
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.7.0", default-features = false, features = ["database-sqlite"] }
-laravel-rust-tenancy = { version = "0.7.0-beta.1", default-features = false, features = ["sqlite"] }
+laravel-rust-tenancy = { version = "0.7.0-beta.2", default-features = false, features = ["sqlite"] }
 ```
 
 ## Choosing where tenant files live {#tenant-databases-are-files}
@@ -143,7 +143,7 @@ Runs against one tenant take turns through a `BEGIN IMMEDIATE` transaction on a 
 
 ### The drop lock {#the-drop-lock}
 
-Making, removing, refreshing and restoring a tenant's file take turns through one more lock file in the tenants' directory (see [The drop lock](/database/creating-and-removing-tenants#the-drop-lock)). There are up to 64 of them, `{database_prefix}drops-00-lock` to `{database_prefix}drops-63-lock`, and each tenant always uses the same one. They stay: a lock file that's deleted while someone waits for it can end up with two owners, and one for every tenant there ever was would pile up. Tenants that share a file can wait for each other: for a large restore, or for a drop that waits for its own tenant's migration. They wait at most `migration_lock_timeout`.
+Making, removing, refreshing and restoring a tenant's file take turns through a lock on another file beside it, `tenant_acme.sqlite-drop-lock` (see [The drop lock](/database/creating-and-removing-tenants#the-drop-lock)). Each tenant has its own, so one never waits for another. On Linux and macOS the file is there only while the lock is held, or after a process was killed holding it; the next command uses it and deletes it. On Windows it stays. The operating system releases the lock if the process dies.
 
 ### Counting connections {#counting-connections}
 

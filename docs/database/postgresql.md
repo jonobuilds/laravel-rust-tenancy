@@ -13,7 +13,7 @@ The `postgres` feature is on by default, so the package's dependency line needs 
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.7.0", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.7.0-beta.1"
+laravel-rust-tenancy = "0.7.0-beta.2"
 ```
 
 If you turn the package's default features off, add `features = ["postgres"]`.
@@ -347,7 +347,7 @@ PostgreSQL grants `CONNECT` on every new database to `PUBLIC`, which includes ev
 The admin account holds no standing privileges of a tenant's roles. Having created them, it holds the `ADMIN`-only membership PostgreSQL 16 and later give a role's creator, which lets it change their passwords and drop them, and nothing else. To end a login role's sessions (`--discard-old`, the `--repair` rotation, dropping a tenant's database, undoing a half-made tenant), it grants itself membership in that role (`INHERIT TRUE, SET FALSE`), ends them, and revokes it.
 
 - **A per-tenant lock** surrounds each of these, and creating, rotating, repairing, making missing roles again and dropping its roles. It's a row in the central `tenant_database_user_locks` table, locked with `SELECT … FOR UPDATE` in a transaction on a connection of its own. Tenant roles can't reach it: they can't connect to the central database once it's [closed](#databases-every-role-can-connect-to), and hold no privilege on the table.
-- Two processes acting on one tenant wait for each other, at most `migration_lock_timeout` (30 seconds by default), then fail with `PostgresTenantRoles`, naming the session that holds the lock, and change nothing. Each reads the tenant's stored role inside the lock, and finishes by logging in with what's stored. Deprovisioning removes the tenant's row.
+- Two processes acting on one tenant wait for each other, at most `migration_lock_timeout` (30 seconds by default), then fail with `PostgresTenantRoles`, naming the session that holds the lock, and change nothing. Each reads the tenant's stored role inside the lock, and finishes by logging in with what's stored. Deprovisioning retires the tenant's row before it drops the roles, so a tenant made again under the key always gets new role names, and a `DROP ROLE` that reaches the server late can't take its roles. If they can't be dropped, `tenants:doctor` lists them until the tenant is deprovisioned again, or until `tenants:db-users --tenant=KEY` if it has been made again.
 - The lock's session exempts itself from `idle_in_transaction_session_timeout`. Its connection is taken out of the central pool, which opens another in its place, so **lock connections aren't bounded by the central pool's size**: see [Known limits](/project/known-limits).
 - **A membership a crash leaves behind**, between the grant and the revoke, is cleared by the next of these on that tenant. `tenants:doctor` lists every one and fails; `tenants:doctor --revoke-admin-memberships` revokes them.
 

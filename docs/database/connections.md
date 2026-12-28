@@ -75,7 +75,7 @@ What each of the package's operations does when a write commits and its reply is
 | Rotating a tenant's PostgreSQL role | Finishes if the new password was stored. If it wasn't, the previous role stays the tenant's, and the command fails |
 | Discarding a pending database | If it isn't dropped, its row stays, and [`tenants:pending-clear --stale=MINUTES`](/database/pending-databases#checking-and-clearing) drops both |
 | Rotating a tenant's MySQL password | Never repeated. The rotation fails and restores the password it had, trying twice, so the tenant still logs in. If another process has rotated it since, the account gets the password that one stored |
-| Making a tenant's MySQL trigger again with its own account | Starts again from locking the table, so the trigger is never dropped without the lock. If its connection is lost between the drop and the creation, a row written then can [miss the trigger](/project/known-limits#database-per-tenant) |
+| Making a tenant's MySQL trigger again with its own account | Starts again from locking the table, so the trigger is never dropped without the lock. A row written in between is [refused](/database/mysql#how-definers-are-changed), and never misses the trigger |
 | Impersonation and login handoff tokens | The token is spent and the login fails. Issue another |
 | Claiming a scheduled deletion | That tenant is skipped until the claim times out, and the next run finishes it |
 

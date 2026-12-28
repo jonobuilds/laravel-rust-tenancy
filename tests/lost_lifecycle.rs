@@ -527,12 +527,19 @@ async fn deprovisioning_with_postgres_roles_survives_every_lost_reply() {
     deprovisioning("roles_deprovision").await;
 }
 
+#[tokio::test]
+async fn deprovisioning_with_mysql_users_survives_every_lost_reply() {
+    if driver() == TestDriver::MySql {
+        deprovisioning("accounts_deprovision").await;
+    }
+}
+
 async fn deprovisioning(test: &'static str) {
     with_app(
         test,
         false,
         move |config| {
-            if has_roles(test) {
+            if has_roles(test) || test == "accounts_deprovision" {
                 with_accounts(config, test);
             }
         },
@@ -550,7 +557,23 @@ async fn deprovisioning(test: &'static str) {
                 let after = lost.as_deref().unwrap_or("nothing");
                 sweep.ran(after, &result);
                 match result {
-                    Ok(report) => assert!(report.dropped, "after `{after}`: {report:?}"),
+                    Ok(report) => {
+                        assert!(report.dropped, "after `{after}`: {report:?}");
+                        if let Some(why) = report.mysql_user_left {
+                            // Said, and the next removal drops it: the account's lock or a
+                            // connection for it couldn't be had. Never once it's under way.
+                            assert!(
+                                test == "accounts_deprovision"
+                                    && ["select @@", "set ", "select name from"]
+                                        .iter()
+                                        .any(|taking| after.starts_with(taking)),
+                                "after `{after}`: {why}"
+                            );
+                            Box::pin(tenants().await.deprovision(&record(&key).await))
+                                .await
+                                .unwrap_or_else(|error| panic!("again, after `{after}`: {error}"));
+                        }
+                    }
                     Err(_) => {
                         Box::pin(tenants().await.deprovision(&record(&key).await))
                             .await
@@ -1168,10 +1191,10 @@ async fn a_trigger_made_again_keeps_its_table_locked() {
     .await;
 }
 
-/// The trigger is dropped, and then both tries to make it lose their connection. It's gone, and
-/// the error is the only thing that says so: it must hold the trigger's text.
+/// The trigger is dropped, and then both tries to make it lose their connection. Until it's made,
+/// no row is written without it, the doctor names it, and the same command makes it.
 #[tokio::test]
-async fn a_trigger_that_couldnt_be_made_again_is_named_as_missing() {
+async fn a_trigger_that_couldnt_be_made_again_keeps_rows_out_until_it_is() {
     if driver() != TestDriver::MySql {
         return;
     }
@@ -1181,19 +1204,43 @@ async fn a_trigger_that_couldnt_be_made_again_is_named_as_missing() {
         |config| with_accounts(config, "gone"),
         async |app, proxy| {
             let (key, admin) = with_a_trigger().await;
+            let (user, _) = credentials(&key).await;
             proxy.lose_times(Lose::Request, "create trigger tidy before", 2);
-            let ran = app
-                .command(&format!("tenants:db-users --tenant={key}"))
-                .await;
+            let command = format!("tenants:db-users --tenant={key}");
+            let ran = app.command(&command).await;
             let said = format!("{}{}", ran.output(), ran.error_output());
             assert_ne!(ran.exit_code(), 0, "{said}");
             assert_eq!(definer(&admin).await, None, "it's there: change the text");
             assert!(said.contains("MISSING"), "{said}");
-            assert!(
-                said.contains("run this there as the tenant's account: CREATE TRIGGER"),
-                "{said}"
-            );
+            assert!(said.contains(&command), "{said}");
             assert!(said.contains("SET NEW.body = TRIM(NEW.body)"), "{said}");
+            let refused = admin.run("INSERT INTO notes VALUES (1, '  x  ')").await;
+            assert!(refused.is_err(), "a row missed the trigger");
+            let doctor = app.command("tenants:doctor").await;
+            let doctor = (
+                doctor.exit_code(),
+                format!("{}{}", doctor.output(), doctor.error_output()),
+            );
+            assert_ne!(doctor.0, 0, "{}", doctor.1);
+            assert!(doctor.1.contains("trigger `tidy`"), "{}", doctor.1);
+            let ran = app.command(&command).await;
+            let said = format!("{}{}", ran.output(), ran.error_output());
+            assert_eq!(ran.exit_code(), 0, "{said}");
+            assert_eq!(definer(&admin).await, Some(format!("{user}@%")));
+            admin
+                .run("INSERT INTO notes VALUES (1, '  x  ')")
+                .await
+                .unwrap();
+            let body = admin.text("SELECT body FROM notes").await.unwrap();
+            assert_eq!(body.as_deref(), Some("x"));
+            let triggers = admin
+                .text(
+                    "SELECT CAST(COUNT(*) AS CHAR) FROM information_schema.TRIGGERS \
+                     WHERE TRIGGER_SCHEMA = DATABASE()",
+                )
+                .await
+                .unwrap();
+            assert_eq!(triggers.as_deref(), Some("1"));
         },
     )
     .await;
@@ -1201,9 +1248,9 @@ async fn a_trigger_that_couldnt_be_made_again_is_named_as_missing() {
 
 /// A row that waits for the table while its trigger is made again, whose connection is lost once
 /// the trigger is dropped: the lock goes with it, and MySQL lets the row in before the next try
-/// has the table. MySQL has no way to replace a trigger, so the row isn't touched by it.
+/// has the table. It's refused, or touched by the trigger, and never stored without it.
 #[tokio::test]
-async fn known_limit_a_row_misses_a_trigger_whose_connection_is_lost() {
+async fn a_row_never_misses_a_trigger_whose_connection_is_lost() {
     if driver() != TestDriver::MySql {
         return;
     }
@@ -1217,7 +1264,7 @@ async fn known_limit_a_row_misses_a_trigger_whose_connection_is_lost() {
             for lost in [false, true] {
                 admin.run("DELETE FROM notes").await.unwrap();
                 make_trigger(&admin).await;
-                let held = proxy.hold("drop trigger");
+                let held = proxy.hold("drop trigger if exists tidy");
                 if lost {
                     proxy.lose(Lose::Request, "create trigger tidy before");
                 }
@@ -1234,14 +1281,11 @@ async fn known_limit_a_row_misses_a_trigger_whose_connection_is_lost() {
                 assert!(!writing.is_finished(), "the table isn't locked");
                 held.release();
                 assert_eq!(making.await.unwrap(), 0);
-                writing.await.unwrap().unwrap();
+                let wrote = writing.await.unwrap();
+                assert!(lost || wrote.is_ok(), "nothing was lost, and it's refused");
                 let body = admin.text("SELECT body FROM notes").await.unwrap();
-                let expected = if lost { "  x  " } else { "x" };
-                assert_eq!(
-                    body.as_deref(),
-                    Some(expected),
-                    "lost {lost}: change docs/project/known-limits.md if no row misses it now"
-                );
+                let expected = wrote.is_ok().then_some("x");
+                assert_eq!(body.as_deref(), expected, "lost {lost}");
             }
         },
     )

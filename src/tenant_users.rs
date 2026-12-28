@@ -57,6 +57,7 @@ pub fn migrations() -> laravel::db::Migrations {
 laravel::db::migrations!(fn user_table_migrations = "src/tenant_users/migrations");
 
 pub(crate) mod definers;
+pub(crate) mod retired;
 
 /// Make every view, routine, trigger and event in tenant `key`'s `database` whose definer isn't
 /// its own account again as that account, under the tenant's lock (R8-1). For a tenant adopted
@@ -286,8 +287,9 @@ pub(crate) async fn listed() -> laravel::Result<Vec<(String, String)>> {
     let server = crate::servers::current_name();
     let mut listed = Vec::new();
     for row in &rows {
-        if row.try_get::<Option<String>>("server")? == server {
-            listed.push((row.try_get("tenant_key")?, row.try_get("username")?));
+        let key = row.try_get::<String>("tenant_key")?;
+        if row.try_get::<Option<String>>("server")? == server && !retired::is_retired(&key) {
+            listed.push((key, row.try_get("username")?));
         }
     }
     Ok(listed)
@@ -609,6 +611,9 @@ enum Secured {
     Closed,
     /// It accepted an empty password, and is now locked.
     Locked,
+    /// It accepted an empty password, and another process may have changed it since: how it was
+    /// left.
+    Overtaken(String),
     /// It accepted an empty password and couldn't be locked.
     Open,
 }
@@ -620,6 +625,7 @@ impl Secured {
             Self::Locked => {
                 format!("{account} accepted an empty password and has been locked")
             }
+            Self::Overtaken(state) => state.clone(),
             Self::Open => format!(
                 "{account} ACCEPTS AN EMPTY PASSWORD and couldn't be locked: lock it now with \
                  `ALTER USER {account} ACCOUNT LOCK`"
@@ -630,17 +636,91 @@ impl Secured {
 
 /// After an account statement failed, the account's state is unknown: if it accepts an empty
 /// password, lock it. An account is never left open with no password.
-async fn secure(admin: &mut Admin, account: &str, database: &str, username: &str) -> Secured {
+async fn secure(
+    admin: &mut Admin,
+    held: Option<(&TenantKey, &mut crate::tenant_lock::CentralLock)>,
+    account: &str,
+    database: &str,
+    username: &str,
+) -> Secured {
     if !accepts_empty_password(database, username).await {
         return Secured::Closed;
     }
-    match admin
-        .run(format!("ALTER USER {account} ACCOUNT LOCK"))
-        .await
-    {
-        Ok(()) => Secured::Locked,
+    match lock_account(admin, held, account, database, username).await {
+        Ok(None) => Secured::Locked,
+        Ok(Some(state)) => Secured::Overtaken(state),
         Err(_) => Secured::Open,
     }
+}
+
+/// Lock `account`. While the tenant's lock is `held` throughout, nobody else has changed the
+/// account, and it stays locked. When it was lost, another process may have given the account a
+/// password that works before this statement got to the server: then the account is given what its
+/// row holds now and unlocked, and what's returned says so. `None` for an account that no row
+/// names, which no other process knows.
+async fn lock_account(
+    admin: &mut Admin,
+    held: Option<(&TenantKey, &mut crate::tenant_lock::CentralLock)>,
+    account: &str,
+    database: &str,
+    username: &str,
+) -> laravel::Result<Option<String>> {
+    let locking = format!("ALTER USER {account} ACCOUNT LOCK");
+    let locked = admin.run(locking.clone()).await;
+    let Some((key, lock)) = held else {
+        return locked.map(|()| None);
+    };
+    if lock.check().await.is_ok() {
+        return locked.map(|()| None);
+    }
+    let given = async {
+        hold_patiently(key, lock).await?;
+        let now = require(key).await.map_err(|error| error.to_string())?;
+        if now.username != username || now.password.is_empty() {
+            return Err("the tenant has another account, or no password, now".to_owned());
+        }
+        let said = |error: laravel::Error| error.to_string();
+        admin.restore(account, &now.password).await.map_err(said)?;
+        unlock_closed(admin, account, database, username)
+            .await
+            .map_err(said)?;
+        logs_in(database, username, &now.password)
+            .await
+            .map_err(|failure| failure.to_string())
+    }
+    .await;
+    match given {
+        Ok(()) => Ok(Some(format!(
+            "the tenant's lock was lost meanwhile, so {account} was given its stored password \
+             again, and logs in with it"
+        ))),
+        Err(why) => locked.map(|()| {
+            Some(format!(
+                "{account} has been locked. The tenant's lock was lost meanwhile, and whether \
+                 another process has changed the account since couldn't be settled ({why}): if the \
+                 tenant can't log in, run `tenants:db-users --rotate --repair --tenant={key}`"
+            ))
+        }),
+    }
+}
+
+/// Unlock `account`, unless it accepts an empty password, which only an unlocked one shows.
+async fn unlock_closed(
+    admin: &mut Admin,
+    account: &str,
+    database: &str,
+    username: &str,
+) -> laravel::Result<()> {
+    admin
+        .run(format!("ALTER USER {account} ACCOUNT UNLOCK"))
+        .await?;
+    if accepts_empty_password(database, username).await {
+        admin
+            .run(format!("ALTER USER {account} ACCOUNT LOCK"))
+            .await?;
+        return Err(refusal(&format!("{account} accepts an empty password")));
+    }
+    Ok(())
 }
 
 /// `error` from an account statement, with what [`secure`] found.
@@ -671,7 +751,7 @@ async fn check_new_password(
     account: &str,
     database: &str,
     (username, password): (&str, &str),
-    rotating: Option<(&mut crate::tenant_lock::CentralLock, &str)>,
+    mut rotating: Option<(&mut crate::tenant_lock::CentralLock, &str)>,
 ) -> laravel::Result<()> {
     let (problem, refused) = match logs_in(database, username, password).await {
         Err(failure) if failure.rejected => {
@@ -687,8 +767,8 @@ async fn check_new_password(
         ),
         Ok(()) => return Ok(()),
     };
-    if let Some((lock, before)) = rotating {
-        let ours = (key, lock, before);
+    if let Some((lock, before)) = &mut rotating {
+        let ours = (key, &mut **lock, *before);
         let state = if refused {
             overtaken(admin, ours, account, database, username).await
         } else {
@@ -701,16 +781,21 @@ async fn check_new_password(
             .into_error());
         }
     }
-    let lock = admin
-        .run(format!("ALTER USER {account} ACCOUNT LOCK"))
-        .await;
+    let held = rotating.map(|(lock, _)| (key, lock));
+    let locked = lock_account(admin, held, account, database, username).await;
+    if let Ok(Some(state)) = locked {
+        return Err(TenancyError::MySqlTenantUsers {
+            reason: format!("tenant `{key}`'s account was changed but {problem}; {state}"),
+        }
+        .into_error());
+    }
     Err(TenancyError::MySqlTenantUsers {
         reason: format!(
             "tenant `{key}`'s account was changed but {problem}; {}, and the stored password \
              wasn't changed. Run `tenants:db-users --rotate --repair --tenant={key}` to give it a \
              new one",
-            match lock {
-                Ok(()) => format!("{account} has been locked"),
+            match locked {
+                Ok(_) => format!("{account} has been locked"),
                 Err(error) => format!("{account} COULDN'T BE LOCKED ({error}): lock it now"),
             }
         ),
@@ -858,47 +943,72 @@ async fn abandon(
 ) -> laravel::Error {
     let state = match admin.run(format!("DROP USER IF EXISTS {account}")).await {
         Ok(()) => Secured::Closed,
-        Err(_) => secure(admin, account, database, username).await,
+        Err(_) => secure(admin, None, account, database, username).await,
     };
     failed(error, key, &state, account)
 }
 
 /// Drop `key`'s user, if it has one, with its grants, and forget its credentials and its lock
-/// rows. Reads only the user name, so a password that can't be decrypted doesn't keep the
-/// account. Under the tenant's lock, reading the row inside it.
+/// rows; and any an earlier removal of the tenant couldn't drop. Reads only the user name, so a
+/// password that can't be decrypted doesn't keep the account.
+///
+/// Its row is [retired](retired) first, under the tenant's lock: a tenant made again from then on
+/// has an account of its own, however late the server gets to the `DROP USER`.
 ///
 /// `dropped_on` is where the tenant's database was dropped, when it was. Then the account goes only
 /// while there's no database: one that's there was made since, by a process that found this account
-/// and kept it. Whoever makes one later finds none, since it looks under this same lock.
+/// and kept it.
 pub(crate) async fn drop(
     key: &TenantKey,
     dropped_on: Option<&crate::database::AnyDatabaseManager>,
 ) -> laravel::Result<bool> {
     let config = with_config(Clone::clone)?;
     let database = crate::driver::database_name(&config, key)?;
-    let mut lock = lock(key).await?;
-    let dropped = drop_locked(key, &config, &database, dropped_on, &mut lock).await;
-    match dropped {
-        Ok(true) => {
-            lock.release_forgetting(&[crate::tenant_lock::migrate(&database)])
-                .await;
+    let mut lost = false;
+    let had = loop {
+        let mut lock = lock(key).await?;
+        let username = match droppable(key, &database, dropped_on, &mut lock).await {
+            Ok(Some(username)) => username,
+            Ok(None) => {
+                lock.release().await;
+                break false;
+            }
+            Err(error) => {
+                lock.release().await;
+                return Err(error);
+            }
+        };
+        let also = [crate::tenant_lock::migrate(&database)];
+        match retired::retire(lock, key, &username, &also).await {
+            Ok(()) => break true,
+            // Nothing was written. Once more, looking again at whose the account is, which only a
+            // database that's shown to be gone tells.
+            Err(error)
+                if !lost && dropped_on.is_some() && laravel::db::is_lost_connection(&error) =>
+            {
+                lost = true;
+            }
+            Err(error) => {
+                return Err(refusal(&format!(
+                    "tenant `{key}`'s user `{username}` wasn't dropped ({error})"
+                )));
+            }
         }
-        _ => lock.release().await,
-    }
-    dropped
+    };
+    Ok(drop_retired(key).await? || had)
 }
 
-async fn drop_locked(
+/// `key`'s user, when it's to be dropped: see [`drop`].
+async fn droppable(
     key: &TenantKey,
-    config: &crate::TenancyConfig,
     database: &str,
     dropped_on: Option<&crate::database::AnyDatabaseManager>,
     lock: &mut crate::tenant_lock::CentralLock,
-) -> laravel::Result<bool> {
+) -> laravel::Result<Option<String>> {
     use crate::database::TenantDatabaseManager as _;
 
     let Some(username) = username(key).await? else {
-        return Ok(false);
+        return Ok(None);
     };
     // Whoever makes the tenant again looks for its account under this lock, so a database that
     // isn't there now won't be there with this account.
@@ -911,23 +1021,36 @@ async fn drop_locked(
              the user `{username}` was left to it"
         )));
     }
-    let account = account(&username, &config.mysql_tenant_user_host);
-    let mut admin = Admin::open().await?;
-    // `DROP USER` removes the account's privileges with it.
-    let dropped = admin.run(format!("DROP USER IF EXISTS {account}")).await;
-    if let Err(error) = dropped {
-        let state = secure(&mut admin, &account, database, &username).await;
-        admin.close().await;
-        return Err(failed(&error, key, &state, &account));
+    Ok(Some(username))
+}
+
+/// Drop the users that removals of `key` retired and that are still there. Returns whether there
+/// was one. Without the tenant's lock: they're no tenant's any more, and nobody else's names.
+pub(crate) async fn drop_retired(key: &TenantKey) -> laravel::Result<bool> {
+    let left = retired::of(key).await?;
+    if left.is_empty() {
+        return Ok(false);
     }
+    let config = with_config(Clone::clone)?;
+    let database = crate::driver::database_name(&config, key)?;
+    let mut admin = Admin::open().await?;
+    let dropped = async {
+        for username in &left {
+            let username = checked_username(username.clone())?;
+            let account = account(&username, &config.mysql_tenant_user_host);
+            // `DROP USER` removes the account's privileges with it.
+            let dropped = admin.run(format!("DROP USER IF EXISTS {account}")).await;
+            if let Err(error) = dropped {
+                let state = secure(&mut admin, None, &account, &database, &username).await;
+                return Err(failed(&error, key, &state, &account));
+            }
+            retired::forget(&username).await?;
+        }
+        Ok(())
+    }
+    .await;
     admin.close().await;
-    central()?
-        .query("DELETE FROM tenant_database_users WHERE tenant_key = ? AND username = ?")
-        .bind(key.as_str())
-        .bind(username)
-        .statement()
-        .await?;
-    Ok(true)
+    dropped.map(|()| true)
 }
 
 /// Give `key`'s user a new password, log in with it, and store it, under the tenant's lock,
@@ -1002,12 +1125,15 @@ async fn rotate_locked(
             .into_error());
         }
         Err(error) => {
-            let ours = (key, lock, before.as_str());
-            let state = match overtaken(&mut admin, ours, &account, &database, &username).await {
-                Some(state) => state,
-                None => secure(&mut admin, &account, &database, &username)
+            let ours = (key, &mut *lock, before.as_str());
+            let taken = overtaken(&mut admin, ours, &account, &database, &username).await;
+            let state = if let Some(state) = taken {
+                state
+            } else {
+                let held = Some((key, lock));
+                secure(&mut admin, held, &account, &database, &username)
                     .await
-                    .describe(&account),
+                    .describe(&account)
             };
             admin.close().await;
             return Err(failed_leaving(&error, key, &state));
@@ -1025,8 +1151,15 @@ async fn rotate_locked(
         // Sent again after a lost connection, it may be stored after `--discard-old` gave the
         // account the previous one back, which the row held until then.
         give_stored(&mut admin, (key, lock), &account, &database, &username).await;
+        let mut proved = prove(key, &database).await;
+        // It logged in before it was stored. A rotation that had lost its lock may have locked the
+        // account since, for a password of its own.
+        if proved.is_err() && hold(key, lock).await.is_ok() {
+            let _ = unlock_closed(&mut admin, &account, &database, &username).await;
+            proved = prove(key, &database).await;
+        }
         admin.close().await;
-        prove(key, &database).await?;
+        proved?;
         let report = if retain {
             "rotated its password".to_owned()
         } else if open {
@@ -1264,13 +1397,12 @@ async fn restore_stored(
     if !refused {
         return left(format!("the stored password: {problem}"));
     }
-    let lock = admin
-        .run(format!("ALTER USER {account} ACCOUNT LOCK"))
-        .await;
+    let locked = lock_account(admin, Some((key, lock)), account, database, username).await;
     format!(
         "the stored password couldn't be made the account's again: {problem}; {}",
-        match lock {
-            Ok(()) => format!("{account} has been locked"),
+        match locked {
+            Ok(Some(state)) => state,
+            Ok(None) => format!("{account} has been locked"),
             Err(lock) => format!("{account} COULDN'T BE LOCKED ({lock}): lock it now"),
         }
     )
@@ -1348,7 +1480,8 @@ pub(crate) async fn discard_old(key: &TenantKey) -> laravel::Result<()> {
             .run(format!("ALTER USER {account} DISCARD OLD PASSWORD"))
             .await;
         if let Err(error) = discarded {
-            let state = secure(&mut admin, &account, &database, &credentials.username).await;
+            let held = Some((key, &mut lock));
+            let state = secure(&mut admin, held, &account, &database, &credentials.username).await;
             admin.close().await;
             return Err(failed(&error, key, &state, &account));
         }

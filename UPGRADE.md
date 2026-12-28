@@ -4,6 +4,7 @@
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.7.0-beta.2 | `=0.7.0` |
 | 0.7.0-beta.1 | `=0.7.0` |
 | 0.5.0-beta.1 | `=0.5.0` (last release for 0.5) |
 | 0.4.0-beta.2 | `=0.4.0` (last release for 0.4) |
@@ -27,6 +28,16 @@
 | 0.1.0-beta.3 | `=0.1.4` |
 | 0.1.0-beta.2 | `=0.1.4` |
 | 0.1.0-beta.1 | `=0.1.4` |
+
+## Upgrading to 0.7.0-beta.2
+
+It pins the same framework, `laravel-rust` `=0.7.0`. There's nothing to change in your code.
+
+**Finish the deploy before you create, remove or restore tenants.** An older version reads a database marked `failed` as one it can go on with. On SQLite the two versions also use different lock files, so they don't wait for each other.
+
+**On SQLite, delete the old lock files** once every process is upgraded: `{database_prefix}drops-00-lock` to `{database_prefix}drops-63-lock` in the tenants' directory, with any `-wal` and `-shm` beside them. Nothing uses them any more. See [The drop lock](https://jonobuilds.github.io/laravel-rust-tenancy/database/sqlite#the-drop-lock).
+
+**If your finder has its own `store_database_identity`,** check that it writes through the central connection, as a model does. Removing a tenant now calls it inside a transaction there.
 
 ## Upgrading to 0.7.0-beta.1
 

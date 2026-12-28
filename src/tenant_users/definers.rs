@@ -13,8 +13,18 @@
 //! that account: the body read as the admin account (which may read it), the object dropped
 //! and created again on a connection logged in as the tenant. A trigger is dropped and made
 //! again with its table locked, so no row is written meanwhile without it.
+//!
+//! The lock goes when its connection is lost, and MySQL then lets in the rows that waited for it.
+//! So before a trigger is dropped its table gets a [guard](GUARD): a trigger that refuses every
+//! write the other would have seen, and holds that one's statement. It's dropped once the other is
+//! there again; left behind, it's reported like a trigger with another definer, and [`recreate`]
+//! makes the trigger from it.
 
 use crate::TenantKey;
+
+/// How a guard's name begins; the rest is a digest of its trigger's name.
+#[cfg(feature = "mysql")]
+const GUARD: &str = "tenancy_remaking_";
 
 /// A stored object whose definer isn't the tenant's account.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,15 +34,32 @@ pub(crate) struct Foreign {
     pub(crate) name: String,
     /// As the server records it, `user@host`.
     pub(crate) definer: String,
+    /// A trigger whose guard is on its table.
+    pub(crate) guarded: Option<Guarded>,
+}
+
+/// A trigger that was being made again: its guard refuses writes to its table until it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Guarded {
+    table: String,
+    /// `INSERT`, `UPDATE` or `DELETE`.
+    event: String,
+    /// Its `CREATE` statement, when it isn't there.
+    missing: Option<String>,
 }
 
 impl std::fmt::Display for Foreign {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{} `{}` (definer `{}`)",
-            self.kind, self.name, self.definer
-        )
+        let (kind, name) = (self.kind, &self.name);
+        match &self.guarded {
+            Some(guarded) => write!(
+                f,
+                "{kind} `{name}` (it was being made again, and until it is, each {} on `{}` is \
+                 refused)",
+                guarded.event, guarded.table
+            ),
+            None => write!(f, "{kind} `{name}` (definer `{}`)", self.definer),
+        }
     }
 }
 
@@ -52,7 +79,7 @@ pub(crate) async fn foreign(key: &TenantKey, database: &str) -> laravel::Result<
     admin.close().await;
     Ok(found?
         .into_iter()
-        .filter(|object| Some(&object.definer) != own.as_ref())
+        .filter(|object| object.guarded.is_some() || Some(&object.definer) != own.as_ref())
         .collect())
 }
 
@@ -92,10 +119,103 @@ async fn listed(admin: &mut super::Admin, database: &str) -> laravel::Result<Vec
                 kind,
                 name: text(&row, "name")?,
                 definer: text(&row, "definer")?,
+                guarded: None,
+            });
+        }
+    }
+    let guards = admin
+        .0
+        .query(
+            "SELECT TRIGGER_NAME AS name, EVENT_OBJECT_TABLE AS tbl, EVENT_MANIPULATION AS event, \
+             ACTION_STATEMENT AS body, DEFINER AS definer FROM information_schema.TRIGGERS \
+             WHERE TRIGGER_SCHEMA = ? AND LEFT(TRIGGER_NAME, CHAR_LENGTH(?)) = ?",
+        )
+        .bind(database.to_owned())
+        .bind(GUARD)
+        .bind(GUARD)
+        .select()
+        .await?;
+    for row in guards {
+        // One that isn't the package's stays an object like any other.
+        let guard = text(&row, "name")?;
+        let Some((name, create)) = guarded(&text(&row, "body")?) else {
+            continue;
+        };
+        if guard != guard_name(&name) {
+            continue;
+        }
+        let mut guarded = Guarded {
+            table: text(&row, "tbl")?,
+            event: text(&row, "event")?,
+            missing: None,
+        };
+        found.retain(|object| object.kind != "trigger" || object.name != guard);
+        let trigger = found
+            .iter_mut()
+            .find(|object| object.kind == "trigger" && object.name == name);
+        if let Some(trigger) = trigger {
+            trigger.guarded = Some(guarded);
+        } else {
+            guarded.missing = Some(create);
+            found.push(Foreign {
+                kind: "trigger",
+                name,
+                definer: text(&row, "definer")?,
+                guarded: Some(guarded),
             });
         }
     }
     Ok(found)
+}
+
+/// The name of the guard of the trigger `name`.
+#[cfg(feature = "mysql")]
+fn guard_name(name: &str) -> String {
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(name.as_bytes());
+    format!("{GUARD}{}", hex(&digest[..12]))
+}
+
+/// The statement that makes the guard of the trigger `name`, which `create` makes, on `table`.
+/// It's `BEFORE`, whatever the trigger is, so nothing is written. The trigger's text is in a string
+/// of hexadecimal digits, which a backup keeps as it is.
+#[cfg(feature = "mysql")]
+fn guard(name: &str, event: &str, table: &str, create: &str) -> String {
+    let held = hex(format!("{name}\0{create}").as_bytes());
+    format!(
+        "CREATE TRIGGER IF NOT EXISTS {} BEFORE {event} ON {} FOR EACH ROW BEGIN \
+         DECLARE remade LONGTEXT DEFAULT '{held}'; \
+         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = \
+         'A trigger of this table is missing: run tenants:db-users for the tenant'; END",
+        quote(&guard_name(name)),
+        quote(table)
+    )
+}
+
+/// The trigger's name and `CREATE` statement in a guard's `body`.
+#[cfg(feature = "mysql")]
+fn guarded(body: &str) -> Option<(String, String)> {
+    let (_, held) = body.split_once("DECLARE remade LONGTEXT DEFAULT '")?;
+    let (held, _) = held.split_once('\'')?;
+    if held.len() % 2 != 0 || !held.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let bytes = (0..held.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&held[at..at + 2], 16).ok())
+        .collect::<Option<Vec<u8>>>()?;
+    let text = String::from_utf8(bytes).ok()?;
+    let (name, create) = text.split_once('\0')?;
+    Some((name.to_owned(), create.to_owned()))
+}
+
+/// `bytes` in hexadecimal digits.
+#[cfg(feature = "mysql")]
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut hex, byte| {
+        let _ = write!(hex, "{byte:02x}");
+        hex
+    })
 }
 
 /// A text column, which `information_schema` may return as binary.
@@ -146,16 +266,23 @@ pub(crate) async fn recreate(key: &TenantKey, database: &str) -> laravel::Result
     let mut done = Vec::new();
     let mut result = Ok(());
     for (object, (table, create)) in objects.iter().zip(&statements) {
-        let ran = again(&tenant, object, table.as_deref(), create).await;
+        let ran = again(&tenant, object, table.as_ref(), create).await;
         if let Err(error) = ran {
             // A view is replaced in one statement; the others are dropped first.
-            let missing = if object.kind == "view" {
-                String::new()
-            } else {
-                format!(
+            let missing = match (object.kind, table) {
+                ("view", _) => String::new(),
+                (_, Some((table, event))) => format!(
+                    ". It may be MISSING now, and until it's made again each {event} on `{table}` \
+                     is refused, so no row misses it: run `tenants:db-users --tenant={key}` again. \
+                     The trigger `{}` refuses them, and goes once `{}` is there. It's made with: \
+                     {create}",
+                    guard_name(&object.name),
+                    object.name
+                ),
+                _ => format!(
                     ". It was dropped first, so it may be MISSING now: look for it in `{database}`, \
                      and if it's gone run this there as the tenant's account: {create}"
-                )
+                ),
             };
             result = Err(super::refusal(&format!(
                 "tenant `{key}`'s {object} couldn't be made again with its own account as \
@@ -170,13 +297,22 @@ pub(crate) async fn recreate(key: &TenantKey, database: &str) -> laravel::Result
     result.map(|()| done)
 }
 
-/// `object`'s `CREATE` statement without its `DEFINER` clause, and for a trigger its table.
+/// `object`'s `CREATE` statement without its `DEFINER` clause, and for a trigger its table and
+/// event.
 #[cfg(feature = "mysql")]
 async fn created(
     admin: &mut super::Admin,
     database: &str,
     object: &Foreign,
-) -> laravel::Result<(Option<String>, String)> {
+) -> laravel::Result<(Option<(String, String)>, String)> {
+    if let Some(Guarded {
+        table,
+        event,
+        missing: Some(create),
+    }) = &object.guarded
+    {
+        return Ok((Some((table.clone(), event.clone())), create.clone()));
+    }
     let name = quote(&object.name);
     let (show, column) = match object.kind {
         "view" => ("VIEW", "Create View"),
@@ -209,7 +345,8 @@ async fn created(
         let rows = admin
             .0
             .query(
-                "SELECT EVENT_OBJECT_TABLE AS name FROM information_schema.TRIGGERS \
+                "SELECT EVENT_OBJECT_TABLE AS name, EVENT_MANIPULATION AS event \
+                 FROM information_schema.TRIGGERS \
                  WHERE TRIGGER_SCHEMA = ? AND TRIGGER_NAME = ?",
             )
             .bind(database.to_owned())
@@ -217,7 +354,7 @@ async fn created(
             .select_one()
             .await?
             .ok_or_else(|| laravel::Error::msg(format!("{object}'s table wasn't found")))?;
-        Some(self::text(&rows, "name")?)
+        Some((self::text(&rows, "name")?, self::text(&rows, "event")?))
     } else {
         None
     };
@@ -230,7 +367,7 @@ async fn created(
 async fn again(
     tenant: &laravel::db::Connection,
     object: &Foreign,
-    table: Option<&str>,
+    table: Option<&(String, String)>,
     create: &str,
 ) -> laravel::Result<()> {
     // As text, on the tenant session's one connection: `LOCK TABLES` holds for the session.
@@ -247,18 +384,26 @@ async fn again(
     match object.kind {
         "view" => run(create.to_owned()).await?,
         "trigger" => {
-            let table = quote(table.unwrap_or_default());
+            let (table, event) =
+                table.ok_or_else(|| laravel::Error::msg("a trigger without a table"))?;
+            let guard = guard(&object.name, event, table, create);
+            let table = quote(table);
             let locked = || async {
                 // In a transaction for its connection only (these statements commit by
                 // themselves): it stays on one, and nothing in it is sent again. Repeated on a
-                // new session they'd run without the lock, and a row written in between would
-                // miss the trigger.
+                // new session they'd run without the lock.
                 let mut session = tenant.begin().await?;
                 let mut made = Ok(());
                 for sql in [
                     format!("LOCK TABLES {table} WRITE"),
+                    // From here to its drop no row gets in without the trigger, lock or no lock.
+                    guard.clone(),
                     format!("DROP TRIGGER IF EXISTS {name}"),
                     create.to_owned(),
+                    format!(
+                        "DROP TRIGGER IF EXISTS {}",
+                        quote(&guard_name(&object.name))
+                    ),
                 ] {
                     let ran = session.query(laravel::db::AssertSqlSafe(sql)).unprepared();
                     made = ran.await.map(drop);
@@ -364,6 +509,26 @@ pub(crate) async fn recreate(_key: &TenantKey, _database: &str) -> laravel::Resu
 #[cfg(test)]
 mod tests {
     use super::{parse_definer, without_definer};
+
+    #[cfg(feature = "mysql")]
+    #[test]
+    fn a_guard_holds_its_triggers_statement() {
+        use super::{GUARD, guard, guard_name, guarded};
+
+        let (name, create) = (
+            "tid`y é",
+            "CREATE TRIGGER `tid``y é` BEFORE INSERT ON `n` …'\\'",
+        );
+        let statement = guard(name, "INSERT", "n`", create);
+        assert!(statement.contains(" BEFORE INSERT ON `n``` FOR EACH ROW"));
+        assert_eq!(
+            guarded(&statement),
+            Some((name.to_owned(), create.to_owned()))
+        );
+        assert!(guard_name(name).starts_with(GUARD));
+        assert!(guard_name(&"x".repeat(64)).len() <= 64);
+        assert_eq!(guarded("BEGIN END"), None);
+    }
 
     #[test]
     fn definers_are_read_in_every_quoting() {

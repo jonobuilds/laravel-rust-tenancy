@@ -386,8 +386,11 @@ pub(crate) async fn listed() -> laravel::Result<Vec<(String, String)>> {
     let server = crate::servers::current_name();
     let mut listed = Vec::new();
     for row in &rows {
-        if row.try_get::<Option<String>>("server")? == server {
-            listed.push((row.try_get("tenant_key")?, row.try_get("username")?));
+        let key = row.try_get::<String>("tenant_key")?;
+        if row.try_get::<Option<String>>("server")? == server
+            && !crate::tenant_users::retired::is_retired(&key)
+        {
+            listed.push((key, row.try_get("username")?));
         }
     }
     Ok(listed)
@@ -1787,32 +1790,68 @@ async fn abandon(admin: &mut Admin, database: Option<&str>, group: &str) -> lara
 /// for a database it then refused. Deprovisioning uses [`before_drop`].
 /// Reads only the role name, so a password that can't be decrypted doesn't keep the roles.
 pub(crate) async fn drop(key: &TenantKey) -> laravel::Result<bool> {
-    let config = with_config(Clone::clone)?;
-    let database = crate::driver::database_name(&config, key)?;
     let lock = lock(key).await?;
-    let dropped = async {
-        let Some((login, _)) = row(key).await? else {
-            return Ok(false);
-        };
-        let (group, _) = group_and_sibling(&login)?;
-        let mut admin = Admin::open().await?;
-        let dropped = abandon(&mut admin, Some(&database), &group).await;
-        admin.close().await;
-        dropped.map_err(|error| {
+    let login = match row(key).await {
+        Ok(Some((login, _))) => login,
+        other => {
+            lock.release().await;
+            other?;
+            return drop_retired(key).await;
+        }
+    };
+    retire(lock, key, &login).await?;
+    drop_retired(key).await
+}
+
+/// `login`'s row stops being `key`'s, and its lock is released: see
+/// [`retired`](crate::tenant_users::retired).
+async fn retire(lock: CentralLock, key: &TenantKey, login: &str) -> laravel::Result<()> {
+    crate::tenant_users::retired::retire(lock, key, login, &[])
+        .await
+        .map_err(|error| {
             refusal(format!(
-                "tenant `{key}`'s roles `{group}`, `{group}_1` and `{group}_2` weren't dropped \
-                 ({error}); its credentials are kept, so `tenants:doctor` keeps listing them"
+                "tenant `{key}`'s roles weren't dropped, `{login}` among them ({error})"
             ))
-        })?;
-        forget(key, &group).await?;
-        Ok(true)
+        })
+}
+
+/// Drop the roles that removals of `key` retired and that are still there, with what they were
+/// granted in the tenant's database when there is one. Returns whether there were any. Without the
+/// tenant's lock: they're no tenant's any more.
+pub(crate) async fn drop_retired(key: &TenantKey) -> laravel::Result<bool> {
+    let left = crate::tenant_users::retired::of(key).await?;
+    if left.is_empty() {
+        return Ok(false);
+    }
+    let database = with_config(|config| crate::driver::database_name(config, key))??;
+    let mut admin = Admin::open().await?;
+    let dropped = async {
+        for login in &left {
+            let (group, _) = group_and_sibling(&checked_role(login.clone())?)?;
+            drop_group(&mut admin, key, Some(&database), &group, login).await?;
+        }
+        Ok(())
     }
     .await;
-    match dropped {
-        Ok(true) => lock.release_forgetting(&[]).await,
-        _ => lock.release().await,
-    }
-    dropped
+    admin.close().await;
+    dropped.map(|()| true)
+}
+
+/// Drop the retired `group` and its login roles, and forget `login`, whose row it was.
+async fn drop_group(
+    admin: &mut Admin,
+    key: &TenantKey,
+    database: Option<&str>,
+    group: &str,
+    login: &str,
+) -> laravel::Result<()> {
+    abandon(admin, database, group).await.map_err(|error| {
+        refusal(format!(
+            "tenant `{key}`'s roles `{group}`, `{group}_1` and `{group}_2` weren't dropped \
+             ({error}); `tenants:doctor` lists them until they are"
+        ))
+    })?;
+    crate::tenant_users::retired::forget(login).await
 }
 
 /// A tenant's roles between [`before_drop`] and its database's forced drop: the tenant's lock
@@ -1822,6 +1861,8 @@ pub(crate) struct Dropping {
     lock: CentralLock,
     key: TenantKey,
     group: String,
+    /// The one its row names.
+    login: String,
     logins: Vec<String>,
 }
 
@@ -1845,7 +1886,7 @@ pub(crate) async fn before_drop(key: &TenantKey) -> laravel::Result<Option<Dropp
         }
         .await;
         match granted {
-            Ok(logins) => Ok(Some((admin, group, logins))),
+            Ok(logins) => Ok(Some((admin, group, login, logins))),
             Err(error) => {
                 admin.close().await;
                 Err(refusal(format!(
@@ -1857,11 +1898,12 @@ pub(crate) async fn before_drop(key: &TenantKey) -> laravel::Result<Option<Dropp
     }
     .await;
     match found {
-        Ok(Some((admin, group, logins))) => Ok(Some(Dropping {
+        Ok(Some((admin, group, login, logins))) => Ok(Some(Dropping {
             admin,
             lock,
             key: key.clone(),
             group,
+            login,
             logins,
         })),
         Ok(None) => {
@@ -1926,68 +1968,85 @@ impl Dropping {
         granted
     }
 
+    /// Under the tenant's lock, taken again if it was lost: the tenant still has no database. One
+    /// that's there was made since, by a process that found these roles and kept them. Whoever
+    /// makes one later finds none, since it looks under this same lock.
+    async fn still_gone(&mut self) -> Result<(), String> {
+        let database = with_config(|config| crate::driver::database_name(config, &self.key))
+            .and_then(|name| name)
+            .map_err(|error| error.to_string())?;
+        hold(&self.key, &mut self.lock).await?;
+        let there = self
+            .admin
+            .texts(
+                "SELECT datname::text FROM pg_catalog.pg_database WHERE datname = $1::text",
+                &database,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        if there.is_empty() {
+            Ok(())
+        } else {
+            Err("another process has made its database again since it was dropped".into())
+        }
+    }
+
     /// After the drop: when the database went, drop the roles, forget the credentials and the
     /// tenant's lock row; otherwise revoke the membership [`before_drop`] granted. Releases the
     /// lock.
     pub(crate) async fn finish(mut self, database_dropped: bool) -> laravel::Result<()> {
-        let names: Vec<&str> = self.logins.iter().map(String::as_str).collect();
+        let logins = std::mem::take(&mut self.logins);
+        let names: Vec<&str> = logins.iter().map(String::as_str).collect();
         if !database_dropped {
             let revoked = self.admin.disinherit(&names).await;
             self.admin.close().await;
             self.lock.release().await;
             return revoked;
         }
-        let finished = async {
-            let database = with_config(|config| crate::driver::database_name(config, &self.key))??;
-            // A database that's there was made since, by a process that found these roles and
-            // kept them. Whoever makes one later finds none, since it looks under this same lock.
-            let made_again = async {
-                hold(&self.key, &mut self.lock).await?;
-                let there = self
-                    .admin
-                    .texts(
-                        "SELECT datname::text FROM pg_catalog.pg_database \
-                         WHERE datname = $1::text",
-                        &database,
-                    )
-                    .await
-                    .map_err(|error| error.to_string())?;
-                if there.is_empty() {
-                    Ok(())
-                } else {
-                    Err("another process has made its database again since it was dropped".into())
-                }
+        let mut lost = false;
+        let retired = loop {
+            if let Err(why) = self.still_gone().await {
+                self.lock.release().await;
+                break Err(why);
             }
-            .await;
-            if let Err(why) = made_again {
-                let why: String = why;
+            // From here a tenant made again has roles of its own.
+            let error =
+                match crate::tenant_users::retired::retire(self.lock, &self.key, &self.login, &[])
+                    .await
+                {
+                    Ok(()) => break Ok(()),
+                    Err(error) => error,
+                };
+            // Nothing was written. Once more, if the connection was lost, looking again at whose
+            // the roles are.
+            if lost || !laravel::db::is_lost_connection(&error) {
+                break Err(error.to_string());
+            }
+            lost = true;
+            self.lock = match lock(&self.key).await {
+                Ok(again) => again,
+                Err(error) => break Err(error.to_string()),
+            };
+        };
+        let finished = match retired {
+            Ok(()) => Ok(()),
+            Err(why) => {
                 let _ = self.admin.disinherit(&names).await;
-                return Err(refusal(format!(
+                Err(refusal(format!(
                     "tenant `{}`'s roles `{}`, `{}_1` and `{}_2` weren't dropped: {why}",
                     self.key, self.group, self.group, self.group
-                )));
+                )))
             }
-            // Not told which database: it's gone, and if one has its name by now, after the lock
-            // was lost, these are that one's roles. What they've been granted in it keeps them;
-            // before they've been granted anything they still go.
-            let dropped = abandon(&mut self.admin, None, &self.group).await;
-            let group = &self.group;
-            dropped.map_err(|error| {
-                refusal(format!(
-                    "tenant `{}`'s roles `{group}`, `{group}_1` and `{group}_2` weren't dropped \
-                     ({error}); its credentials are kept, so `tenants:doctor` keeps listing them",
-                    self.key
-                ))
-            })?;
-            forget(&self.key, &self.group).await
-        }
-        .await;
+        };
+        let finished = match finished {
+            // Not told which database: it's gone, and what they were granted with it.
+            Ok(()) => {
+                let (key, group) = (&self.key, &self.group);
+                drop_group(&mut self.admin, key, None, group, &self.login).await
+            }
+            failed => failed,
+        };
         self.admin.close().await;
-        if finished.is_ok() {
-            self.lock.release_forgetting(&[]).await;
-        } else {
-            self.lock.release().await;
-        }
         finished
     }
 }

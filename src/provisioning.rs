@@ -60,6 +60,10 @@ pub(crate) const PENDING: &str = "pending";
 /// tenant's identity is cleared, so a deprovision that stops after that can be run again.
 pub(crate) const DROPPING: &str = "dropping";
 
+/// The marker status of a database a provisioning run made and then failed on, which it's dropping
+/// or couldn't. It never was ready, so whichever run comes next drops it and makes it anew.
+pub(crate) const FAILED: &str = "failed";
+
 /// The marker table as PostgreSQL statements name it, schema-qualified, so a temporary table of
 /// the same name (searched before every other schema) is never read or written in its place.
 pub(crate) const QUALIFIED_TABLE: &str = "public.tenant_provisioning";
@@ -108,8 +112,18 @@ pub(crate) enum Readiness {
     /// A deprovision started dropping it: never ready, never continued. Only a deprovision of
     /// the tenant, run again, finishes it.
     Dropping,
+    /// The provisioning run that made it failed: never ready, never continued. The next run drops
+    /// it, and makes the tenant's database anew.
+    Failed,
     /// Neither a marker nor tenant migrations.
     Unprovisioned,
+}
+
+impl Readiness {
+    /// Whether the database is about to go: its drop has begun, or may be run by whoever comes.
+    pub(crate) fn is_going(self) -> bool {
+        matches!(self, Self::Dropping | Self::Failed)
+    }
 }
 
 /// A tenant database's marker: its readiness, and the random identity provisioning gave it.
@@ -150,6 +164,7 @@ pub(crate) async fn marker(connection: &Connection) -> laravel::Result<Marker> {
                 Some("ready") => Readiness::Ready,
                 Some(PENDING) => Readiness::Pending,
                 Some(DROPPING) => Readiness::Dropping,
+                Some(FAILED) => Readiness::Failed,
                 _ => Readiness::Provisioning,
             },
             identity,
@@ -530,7 +545,7 @@ async fn write_ready(connection: &Connection, never: &[&str]) -> laravel::Result
 /// be dropping it, when this one lost the lock that keeps them apart: it would go with whatever a
 /// tenant told it's ready writes.
 async fn write_finished(connection: &Connection) -> laravel::Result<()> {
-    write_ready(connection, &[PENDING, DROPPING]).await
+    write_ready(connection, &[PENDING, DROPPING, FAILED]).await
 }
 
 /// Fail when `marker` is a pending database's: nothing but a claim continues one.
@@ -547,6 +562,14 @@ fn dropping_refusal(key: &TenantKey, database: &str) -> laravel::Error {
         "`{database}`'s marker says a deprovision of tenant `{key}` started dropping it, so it \
          isn't continued: run the deprovision again (`Tenants::deprovision`, or \
          `tenants:drop-database --tenant={key} --force`) to finish it, then provision the tenant"
+    ))
+}
+
+/// A database whose marker says the run that made it failed.
+fn failed_refusal(key: &TenantKey, database: &str) -> laravel::Error {
+    laravel::Error::msg(format!(
+        "`{database}`'s marker says the run that made it for tenant `{key}` failed, so it isn't \
+         continued: `tenants:create-database --migrate --tenant={key}` drops it and makes it anew"
     ))
 }
 
@@ -875,6 +898,8 @@ impl Owner {
 /// doesn't say who made it. For a tracked tenant it was this run ([`Owner::made`]); for an
 /// untracked one it's treated as something else's.
 ///
+/// One an earlier run made and failed on, and couldn't drop, is dropped first ([`drop_failed`]).
+///
 /// Under `lock`, the database's [drop lock](crate::drop_lock): looked at before the identity is
 /// stored, which would make a restore's backup another database's, and held by the session that
 /// makes the database.
@@ -891,11 +916,15 @@ async fn prepare_database(
         .into_error()
     };
     if manager.exists(database).await? {
-        return if steps.existing == Existing::Refuse {
-            Err(exists())
-        } else {
-            Ok(None)
-        };
+        let gone =
+            steps.create && Box::pin(drop_failed((config, manager, lock), database, owner)).await?;
+        if !gone {
+            return if steps.existing == Existing::Refuse {
+                Err(exists())
+            } else {
+                Ok(None)
+            };
+        }
     }
     if !steps.create {
         return Err(laravel::Error::msg(format!(
@@ -947,6 +976,49 @@ async fn prepare_database(
             }
         }
     }
+}
+
+/// Drop `database` when its marker says that the run that made it failed, and it isn't shown to be
+/// something else's: no run continues it, and nothing was ever served from it. Returns whether it's
+/// gone.
+///
+/// The tenant's row has its identity only if that run couldn't take it back. Under the drop lock,
+/// so that run isn't dropping it now, and one that lost the lock can't any more.
+async fn drop_failed(
+    (config, manager, lock): (&crate::TenancyConfig, &AnyDatabaseManager, &mut DropLock),
+    database: &str,
+    owner: &Owner,
+) -> laravel::Result<bool> {
+    let connection = crate::connections::pending_connection(database)?;
+    let found = Box::pin(marker(&connection)).await;
+    connection.close().await;
+    // One that can't be read is refused by what comes next, as it always was.
+    let Ok(found) = found else {
+        return Ok(false);
+    };
+    let ours = match &owner.stored {
+        StoredIdentity::Stored(stored) => found.identity.as_deref() == Some(stored.as_str()),
+        StoredIdentity::NotStored | StoredIdentity::Untracked => true,
+    };
+    if found.readiness != Readiness::Failed || !ours {
+        return Ok(false);
+    }
+    // As for a deprovision: the forced drop ends the sessions of the tenant's login roles, which
+    // stay for the database this run makes.
+    let roles = if crate::postgres_roles::enabled(config) {
+        Box::pin(crate::postgres_roles::before_drop(&owner.key)).await?
+    } else {
+        None
+    };
+    let shown = Shown {
+        identity: found.identity,
+        dropping: true,
+    };
+    let dropped = Box::pin(lock.drop_database(manager, &shown)).await;
+    if let Some(roles) = roles {
+        Box::pin(roles.finish(false)).await?;
+    }
+    dropped.map(|()| true)
 }
 
 /// [`prepare_database`] under the database's drop lock, which is returned with a database this run
@@ -1011,6 +1083,9 @@ async fn write_start(
     owner.check(&was)?;
     if was.readiness == Readiness::Dropping {
         return Err(dropping_refusal(&owner.key, database));
+    }
+    if was.readiness == Readiness::Failed {
+        return Err(failed_refusal(&owner.key, database));
     }
     if refuse_ready && was.readiness == Readiness::Ready {
         return Err(TenancyError::AlreadyProvisioned {
@@ -1357,7 +1432,7 @@ async fn discard_created(
         ),
         (Err(drop), restored) => format!(
             "provisioning tenant `{key}` failed, and the database `{database}` it created \
-             COULDN'T BE DROPPED ({drop}). It remains, closed to PUBLIC, {}. Drop it as the admin account with {}",
+             COULDN'T BE DROPPED ({drop}). It remains, closed to PUBLIC, {}.{} Drop it as the admin account with {}",
             match (&restored, untracked) {
                 (_, true) => "and no tenant's row stores its identity".to_owned(),
                 (Ok(()), false) => "and the tenant's row no longer stores its identity".to_owned(),
@@ -1365,6 +1440,14 @@ async fn discard_created(
                     "and the tenant's row still stores its identity, which couldn't be removed \
                      ({restore}); the next `tenants:create-database --tenant={key}` replaces it"
                 ),
+            },
+            if lost {
+                String::new()
+            } else {
+                format!(
+                    " `tenants:create-database --migrate --tenant={key}` drops it and makes it \
+                     anew. Or:"
+                )
             },
             drop_statement(database)
         ),
@@ -1452,10 +1535,10 @@ async fn drop_created_held(
         Ok(true) => {}
         Err(error) => return Ok(Dropped::Unknown(error.to_string())),
     }
-    // Checked and marked `dropping` under the tenant's migration lock, so a run that continues
+    // Checked and marked `failed` under the tenant's migration lock, so a run that continues
     // the database (an untracked tenant, or one whose row holds this identity) either finished
     // first, and the database is left to it, or refuses it from now on. Only a database that
-    // shows no run (no marker) or this run's `dropping` mark is dropped: `provisioning` with
+    // shows no run (no marker) or this run's `failed` mark is dropped: `provisioning` with
     // this identity may be another run that continued it after this run's mark failed.
     let checked = async {
         let connection = crate::connections::pending_connection(database)?;
@@ -1466,7 +1549,7 @@ async fn drop_created_held(
                 let ours = found.identity.as_deref() == Some(identity);
                 let verdict = match found.readiness {
                     Readiness::Unprovisioned => None,
-                    Readiness::Dropping if ours => None,
+                    Readiness::Dropping | Readiness::Failed if ours => None,
                     Readiness::Provisioning if ours => Some(Dropped::Unknown(
                         "its marker still shows a run in progress, which may be another run \
                          that continued it"
@@ -1477,11 +1560,10 @@ async fn drop_created_held(
                 if let Some(verdict) = verdict {
                     return Ok(Ok(verdict));
                 }
-                write_own_dropping(&connection, identity).await?;
+                write_own_failed(&connection, identity).await?;
                 // Read again: it changes nothing that another run has written since.
                 let now = Box::pin(marker(&connection)).await?;
-                let ours = now.readiness == Readiness::Dropping
-                    && now.identity.as_deref() == Some(identity);
+                let ours = now.readiness.is_going() && now.identity.as_deref() == Some(identity);
                 Ok::<_, laravel::Error>(if ours {
                     Err(Shown {
                         identity: now.identity,
@@ -1504,7 +1586,7 @@ async fn drop_created_held(
     match checked {
         Ok(Ok(verdict)) => Ok(verdict),
         Err(error) => Ok(Dropped::Unknown(error.to_string())),
-        // Marked `dropping`: from here no run continues it, and a failed drop is reported as
+        // Marked `failed`: from here no run continues it, and a failed drop is reported as
         // what remains.
         Ok(Err(shown)) => Box::pin(lock.drop_database(manager, &shown))
             .await
@@ -1827,8 +1909,8 @@ where
 }
 
 /// The maintenance state in `tenant`'s own `database`, for a command about to drop it: also in
-/// one whose marker says `dropping`, which a drop that failed leaves, so the command can be run
-/// again. No tenant scope opens that one, so it's read as the template's account.
+/// one whose marker says `dropping` or `failed`, which a drop that failed leaves, so the command can
+/// be run again. No tenant scope opens that one, so it's read as the template's account.
 pub(crate) async fn maintenance_before_drop(
     tenant: &TenantEntry,
     database: &str,
@@ -1836,7 +1918,7 @@ pub(crate) async fn maintenance_before_drop(
 ) -> laravel::Result<Option<crate::maintenance::Maintenance>> {
     let connection = crate::connections::pending_connection(database)?;
     let read = async {
-        if Box::pin(marker(&connection)).await?.readiness != Readiness::Dropping {
+        if !Box::pin(marker(&connection)).await?.readiness.is_going() {
             return Ok(None);
         }
         let stored = Some(tenant.database_identity());
@@ -2192,7 +2274,7 @@ pub(crate) async fn check_owned(
 /// deprovision that stopped after clearing the identity leaves, so running it again finishes the
 /// drop. Its marker must still carry the stored identity when one is stored; with none stored,
 /// the `dropping` marker is the proof (only a deprovision writes it, after checking the database
-/// was the tenant's).
+/// was the tenant's). So is `failed`, which only the run that made the database writes.
 pub(crate) async fn check_droppable(
     key: &TenantKey,
     database: &str,
@@ -2218,6 +2300,7 @@ async fn owned(
         Readiness::Provisioning => Some("provisioning"),
         Readiness::Pending => Some(PENDING),
         Readiness::Dropping => Some(DROPPING),
+        Readiness::Failed => Some(FAILED),
         Readiness::Unprovisioned => None,
     };
     let owned = match found.readiness {
@@ -2228,13 +2311,15 @@ async fn owned(
             Some(StoredIdentity::NotStored) => false,
             Some(StoredIdentity::Untracked) | None => true,
         },
-        Readiness::Dropping if dropping => match stored {
+        Readiness::Dropping | Readiness::Failed if dropping => match stored {
             Some(StoredIdentity::Stored(stored)) => {
                 found.identity.as_deref() == Some(stored.as_str())
             }
             Some(StoredIdentity::NotStored | StoredIdentity::Untracked) | None => true,
         },
-        Readiness::Dropping | Readiness::Pending | Readiness::Unprovisioned => false,
+        Readiness::Dropping | Readiness::Failed | Readiness::Pending | Readiness::Unprovisioned => {
+            false
+        }
     };
     if owned {
         return Ok(found.identity);
@@ -2343,7 +2428,7 @@ async fn write_dropping(
     Err(laravel::Error::msg(problem))
 }
 
-/// A database this run created with `identity`, and failed: marked `dropping` before its
+/// A database this run created with `identity`, and failed: marked `failed` before its
 /// migration `lock` goes, so no other run continues it before [`conclude`] drops it.
 ///
 /// Only while it's this run's. Once the lock was lost another run may have continued it, so it's
@@ -2357,35 +2442,35 @@ async fn mark_failed(connection: &Connection, mut lock: Lock, identity: &str) {
             Err(_) => return,
         };
     }
-    let _ = write_own_dropping(connection, identity).await;
+    let _ = write_own_failed(connection, identity).await;
     let _ = lock.release().await;
 }
 
-/// Write `dropping` to the marker of a database this run created with `identity`: a marker that
+/// Write `failed` to the marker of a database this run created with `identity`: a marker that
 /// carries `identity` and says `provisioning`, or a new one with it when the run failed before
 /// writing any. A marker with another identity, or none, is another run's, and one that says
 /// `ready` is a tenant's that another run finished: both are left as they are.
-async fn write_own_dropping(connection: &Connection, identity: &str) -> laravel::Result<()> {
+async fn write_own_failed(connection: &Connection, identity: &str) -> laravel::Result<()> {
     create_table(connection).await?;
     let sql = match connection.driver() {
         Driver::Postgres => {
             "INSERT INTO public.tenant_provisioning (id, status, identity) \
-             VALUES (1, 'dropping', $1) \
-             ON CONFLICT (id) DO UPDATE SET status = 'dropping', updated_at = now() \
+             VALUES (1, 'failed', $1) \
+             ON CONFLICT (id) DO UPDATE SET status = 'failed', updated_at = now() \
              WHERE public.tenant_provisioning.identity COLLATE \"C\" = excluded.identity \
              AND public.tenant_provisioning.status = 'provisioning'"
         }
         Driver::MySql | Driver::MariaDb => {
-            "INSERT INTO tenant_provisioning (id, status, identity) VALUES (1, 'dropping', ?) \
+            "INSERT INTO tenant_provisioning (id, status, identity) VALUES (1, 'failed', ?) \
              ON DUPLICATE KEY UPDATE \
              updated_at = IF(identity = VALUES(identity) AND status = 'provisioning', \
              CURRENT_TIMESTAMP, updated_at), \
              status = IF(identity = VALUES(identity) AND status = 'provisioning', \
-             'dropping', status)"
+             'failed', status)"
         }
         Driver::Sqlite => {
-            "INSERT INTO tenant_provisioning (id, status, identity) VALUES (1, 'dropping', ?) \
-             ON CONFLICT (id) DO UPDATE SET status = 'dropping', updated_at = CURRENT_TIMESTAMP \
+            "INSERT INTO tenant_provisioning (id, status, identity) VALUES (1, 'failed', ?) \
+             ON CONFLICT (id) DO UPDATE SET status = 'failed', updated_at = CURRENT_TIMESTAMP \
              WHERE tenant_provisioning.identity = excluded.identity \
              AND tenant_provisioning.status = 'provisioning'"
         }
@@ -2495,8 +2580,8 @@ async fn check_and_clear(
         // Without the lock another process may have restored the tenant, with the same identity.
         lock.check().await?;
         // By compare-and-set against what the row held: a concurrent change is refused rather
-        // than overwritten, and nothing is dropped.
-        let cleared = tenants.swap_identity(key, Some(stored), None).await;
+        // than overwritten, and nothing is dropped. And only if the lock is held after it.
+        let cleared = Box::pin(clear_identity(tenants, key, stored, config, lock)).await;
         // Whatever that said: it may have been written, and only its answer lost.
         if lock.check().await.is_err() {
             let drops = (config, manager, lock);
@@ -2507,9 +2592,34 @@ async fn check_and_clear(
     Ok(shown)
 }
 
+/// Clear tenant `key`'s `stored` identity, in a transaction that's committed only while the drop
+/// `lock` is held.
+///
+/// A statement on its way when its connection is lost can reach the server after another process
+/// has restored the tenant. In a transaction it changes nothing by then: nobody commits it. A commit
+/// on its way is of a statement that has run, and holds the row until then: [`put_back_if_restored`]
+/// waits for it.
+///
+/// That's so for a finder that writes through the central connection, as a model does. One that
+/// writes through another isn't in the transaction.
+async fn clear_identity(
+    tenants: &Tenants,
+    key: &TenantKey,
+    stored: &str,
+    config: &crate::TenancyConfig,
+    lock: &mut DropLock,
+) -> laravel::Result<()> {
+    let central = laravel::db::connection(&crate::driver::central_connection_name(config))?;
+    central
+        .transaction(async |_| {
+            Box::pin(tenants.swap_identity(key, Some(stored), None)).await?;
+            lock.check().await
+        })
+        .await
+}
+
 /// The drop lock was lost around the statement that cleared tenant `key`'s `stored` identity.
-/// That statement may have been sent a second time, after another process restored the tenant: a
-/// restored database has the same identity, and isn't `dropping`. So the lock is taken again, and
+/// It may have been committed after another process restored the tenant: a restored database has the same identity, and isn't `dropping`. So the lock is taken again, and
 /// such a tenant gets its identity back, and the deprovision fails.
 async fn put_back_if_restored(
     key: &TenantKey,
@@ -2527,8 +2637,7 @@ async fn put_back_if_restored(
         let found = Box::pin(marker(&connection)).await;
         connection.close().await;
         let found = found?;
-        let restored =
-            found.identity.as_deref() == Some(stored) && found.readiness != Readiness::Dropping;
+        let restored = found.identity.as_deref() == Some(stored) && !found.readiness.is_going();
         if restored {
             let identity = Some(stored.to_owned());
             tenants.swap_identity(key, None, identity).await?;
@@ -2670,10 +2779,17 @@ async fn drop_guarded(
                 Some(error.to_string())
             }
         }
-    } else if let Some(roles) = roles {
-        // After the database: its grants went with it, so the roles can be dropped.
-        match Box::pin(roles.finish(true)).await {
-            Ok(()) => None,
+    } else if crate::postgres_roles::enabled(config) {
+        // After the database: its grants went with it, so the roles can be dropped. And any an
+        // earlier removal couldn't drop.
+        let finished = async {
+            if let Some(roles) = roles {
+                roles.finish(true).await?;
+            }
+            crate::postgres_roles::drop_retired(key).await
+        };
+        match Box::pin(finished).await {
+            Ok(_) => None,
             Err(error) => {
                 tracing::error!(
                     target: "laravel_rust_tenancy",

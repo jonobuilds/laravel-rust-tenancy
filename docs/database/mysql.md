@@ -13,7 +13,7 @@ Turn off the package's default features and enable `mysql`, with the framework's
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.7.0", default-features = false, features = ["database-mysql"] }
-laravel-rust-tenancy = { version = "0.7.0-beta.1", default-features = false, features = ["mysql"] }
+laravel-rust-tenancy = { version = "0.7.0-beta.2", default-features = false, features = ["mysql"] }
 ```
 
 CI tests MySQL 8.4. **MariaDB isn't supported**: it shares the driver but not all of MySQL's SQL, so a `mariadb://` connection refuses to boot, and a MariaDB server behind a `mysql://` URL is refused when the package first talks to it.
@@ -214,11 +214,13 @@ The package refuses a tenant whose database is the central or template database 
 - **A new password is logged in with before it's stored.** After creating or rotating an account, the package opens a connection as it with the new password, and checks that an empty password is refused. If the server refuses the new password or accepts an empty one, the account is locked, the command fails and says so, and the stored password isn't changed. If a rotation can't reach the server to check, the account gets the stored password back and isn't locked. This needs the process to reach the server from a host `mysql_tenant_user_host` allows, as tenant connections do.
 - **After any account statement fails**, the package checks whether the account accepts an empty password, and locks it if it does; the error says which. `tenants:doctor` lists every tenant whose account has no stored credential, an empty one, or accepts an empty password.
 - **Tenant connections** are the template connection with the database, user and password swapped.
-- **Deprovisioning** drops the database, then the user (with its grants) and its stored credentials. Dropping the user needs only its name, so it happens even when the stored password can't be decrypted (an `APP_KEY` replaced without `APP_PREVIOUS_KEYS`). If the user can't be dropped once the database has been, deprovisioning still finishes, logs an error, and says so in `DeprovisionReport::mysql_user_left`; `tenants:doctor` lists the account until deprovisioning again (`tenants:drop-database --tenant=KEY --force`) drops it. MySQL keeps a database-level grant when the database is dropped, so don't leave such an account behind.
+- **Deprovisioning** drops the database, then the user (with its grants) and its stored credentials. First it retires the credentials row, so a tenant made again under the key always gets a new user name, and a `DROP USER` that reaches the server late can't take its account. Dropping the user needs only its name, so it happens even when the stored password can't be decrypted (an `APP_KEY` replaced without `APP_PREVIOUS_KEYS`). If the user can't be dropped once the database has been, deprovisioning still finishes, logs an error, and says so in `DeprovisionReport::mysql_user_left`; `tenants:doctor` lists the account until deprovisioning again (`tenants:drop-database --tenant=KEY --force`) drops it, or `tenants:db-users --tenant=KEY` if the tenant has been made again. MySQL keeps a database-level grant when the database is dropped, so don't leave such an account behind.
 
 ### How definers are changed {#how-definers-are-changed}
 
-`tenants:db-users` makes each view, routine, trigger and event in a tenant's database whose definer isn't the tenant's account again as that account: the definition is read as the admin account, and the object dropped and created again on a connection logged in as the tenant. A view is replaced in one statement, and a trigger's table is locked for writing meanwhile.
+`tenants:db-users` makes each view, routine, trigger and event in a tenant's database whose definer isn't the tenant's account again as that account: the definition is read as the admin account, and the object dropped and created again on a connection logged in as the tenant. A view is replaced in one statement. A trigger is dropped and made again with its table locked for writing.
+
+**No row misses a trigger that's being made again.** The lock goes if the connection is lost, so the table first gets a second trigger, `tenancy_remaking_` and a digest, which refuses each write the first would have seen. It's dropped once the first is back. If making it fails twice, the command fails, and those writes are refused with "A trigger of this table is missing". Run `tenants:db-users --tenant=KEY` again: the second trigger holds the first one's statement. `tenants:doctor` lists it until then.
 
 An object the admin account defines would let the tenant's account, which holds `ALL` on its own database, put a function of its own under it and read other tenants' databases with the admin account's rights, as a security review found: see [Security reviews](/project/security-reviews).
 

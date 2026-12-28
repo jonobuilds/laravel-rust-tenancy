@@ -625,19 +625,35 @@ fn check_current(entry: &TenantEntry, manifest: &Manifest) -> laravel::Result<()
     }
 }
 
-/// The scratch database a PostgreSQL restore of tenant `key` loads into, and how the names of all
-/// of the tenant's start: under the prefix, with a name no tenant key gives (keys have no
-/// capitals). The start finds what an earlier restore left, one by 0.4 included: its names had
-/// more of the digest and nothing else. The rest is this restore's own, so whatever a restore that
-/// lost the lock still does with its copy, it does to no other's.
-fn scratch_name(config: &TenancyConfig, key: &TenantKey) -> laravel::Result<(String, String)> {
+/// What follows the prefix in the name of a database that a restore keeps something in.
+pub(crate) const KEPT: &str = "Restore_";
+
+/// The table a restore on MySQL notes the tenant's maintenance state in, in a database of its own.
+#[cfg(feature = "mysql")]
+pub(crate) const NOTE: &str = "tenancy_restore_note";
+
+/// Whether a tenant is down for maintenance, and how, when that's known.
+type State = Option<Option<crate::maintenance::Maintenance>>;
+
+/// How the names begin of what restores of tenant `key` keep: see [`scratch_name`]. On MySQL it's
+/// the whole name of the database with the [note](NOTE).
+fn kept_name(config: &TenancyConfig, key: &TenantKey) -> String {
     use std::fmt::Write as _;
     let digest = sha2::Sha256::digest(key.as_str().as_bytes());
     let mut hex = String::new();
     for byte in &digest[..6] {
         let _ = write!(hex, "{byte:02x}");
     }
-    let start = format!("{}Restore_{hex}", config.database_prefix);
+    format!("{}{KEPT}{hex}", config.database_prefix)
+}
+
+/// The scratch database a PostgreSQL restore of tenant `key` loads into, and how the names of all
+/// of the tenant's start: under the prefix, with a name no tenant key gives (keys have no
+/// capitals). The start finds what an earlier restore left, one by 0.4 included: its names had
+/// more of the digest and nothing else. The rest is this restore's own, so whatever a restore that
+/// lost the lock still does with its copy, it does to no other's.
+fn scratch_name(config: &TenancyConfig, key: &TenantKey) -> laravel::Result<(String, String)> {
+    let start = kept_name(config, key);
     let name = format!("{start}{}", laravel::str::random(4));
     if name.len() > crate::driver::max_database_name_len(Driver::Postgres) {
         return Err(failure(format!(
@@ -726,6 +742,10 @@ impl<'a> Target<'a> {
 ///   A load that fails after the drop leaves that marker, so the tenant is refused, not served
 ///   half loaded, and running the restore again finishes it. The dump's own marker is loaded
 ///   beside it, and takes its place last.
+///
+/// The tenant keeps the maintenance state it had, which is in the database that's replaced. So
+/// what takes its place has that state from the start, and the next restore finds it when this one
+/// stops in between: in the scratch database, or on MySQL in a database of its own.
 #[expect(
     clippy::too_many_lines,
     reason = "one sequence of checks and steps, each commented, in the order they must run"
@@ -812,12 +832,20 @@ async fn restore_locked(
     let held = Box::pin(Held::take(config, key)).await?;
     // The tenant keeps the maintenance state it has now, not the backup's. If it can't be read,
     // the backup's state stands.
-    let mut before = None;
+    let mut before: State = None;
     let mut replaced = Replaced::No;
     let loaded = async {
         if let Some((start, scratch)) = &scratch {
             // PostgreSQL: into the scratch database, checked, then swapped in.
-            drop_scratches(manager, start, lock).await?;
+            // With the tenant's own gone, the state is in the copy the stopped one was to put in
+            // place, which stays until this one's copy has it.
+            let left = if exists {
+                None
+            } else {
+                Box::pin(kept_scratch(target, start)).await?
+            };
+            let keep = left.as_ref().map(|(left, _)| left.as_str());
+            drop_scratches(manager, start, keep, lock).await?;
             let oid = lock
                 .during(Box::pin(load_scratch(
                     manager,
@@ -827,8 +855,17 @@ async fn restore_locked(
                     entry,
                 )))
                 .await?;
-            if exists {
-                before = crate::maintenance::status(entry).await.ok();
+            let again = left.is_some();
+            before = if exists {
+                crate::maintenance::status(entry).await.ok()
+            } else {
+                left.map(|(_, state)| state)
+            };
+            if let Some(state) = &before {
+                Box::pin(put_state(scratch, state.as_ref())).await?;
+            }
+            if again {
+                drop_scratches(manager, start, Some(scratch), lock).await?;
             }
             forget();
             if exists {
@@ -859,6 +896,17 @@ async fn restore_locked(
             if exists && !unused {
                 before = crate::maintenance::status(entry).await.ok();
             }
+            if !matches!(before, Some(Some(_)))
+                && (!exists || unused || !Box::pin(may_be_anothers(target)).await)
+            {
+                // A restore that was stopped dropped the tenant's own, and noted its state. What
+                // it made instead says nothing, unless the tenant was taken down since.
+                before = Box::pin(noted_state(target))
+                    .await?
+                    .or_else(|| before.take());
+            } else if exists && let Some(state) = &before {
+                Box::pin(note_state(target, state.as_ref(), lock)).await?;
+            }
             forget();
             if exists && driver != Driver::Sqlite {
                 replaced = Replaced::Unknown;
@@ -872,7 +920,7 @@ async fn restore_locked(
                 target,
                 file,
                 (mysql_login.as_ref(), marker),
-                identity,
+                (identity, &before),
                 lock,
             ))
             .await;
@@ -1073,6 +1121,87 @@ struct Dump {
     marker: Option<u64>,
 }
 
+/// Where in a `mysqldump` file its reader is, as the `mysql` client that loads it sees it. Between
+/// `DELIMITER ;;` and `DELIMITER ;` are routines, triggers and events, whose text is the
+/// application's: a line there that looks like one of the dump's may be in a string or a comment.
+#[derive(Default)]
+struct Client {
+    in_body: bool,
+    /// What it's inside of: the string or name with this quote, or [`COMMENT`].
+    inside: Option<u8>,
+    /// Whether a statement has begun that no `;;` has ended.
+    begun: bool,
+    /// Whether `sql_mode` has `NO_BACKSLASH_ESCAPES`.
+    no_escapes: bool,
+}
+
+/// [`Client::inside`] a comment that began with `/*`.
+const COMMENT: u8 = b'*';
+
+impl Client {
+    /// Read `line`. Returns whether it's in the text of a routine, trigger or event.
+    fn in_body(&mut self, line: &[u8]) -> bool {
+        if !self.begun && self.inside.is_none() {
+            let sets = b"SET sql_mode ";
+            if line.starts_with(b"/*!") && line.windows(sets.len()).any(|at| at == sets) {
+                let mode = b"NO_BACKSLASH_ESCAPES";
+                self.no_escapes = line.windows(mode.len()).any(|at| at == mode);
+            }
+            match line {
+                b"DELIMITER ;;" => {
+                    self.in_body = true;
+                    return true;
+                }
+                b"DELIMITER ;" => {
+                    self.in_body = false;
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if self.in_body {
+            self.read(line);
+        }
+        self.in_body
+    }
+
+    fn read(&mut self, line: &[u8]) {
+        let mut at = 0;
+        while let Some(&byte) = line.get(at) {
+            let rest = &line[at..];
+            if self.inside == Some(COMMENT) {
+                if rest.starts_with(b"*/") {
+                    self.inside = None;
+                    at += 1;
+                }
+            } else if let Some(quote) = self.inside {
+                if byte == b'\\' && quote != b'`' && !self.no_escapes {
+                    at += 1;
+                } else if byte == quote {
+                    // A doubled one closes it and opens it again.
+                    self.inside = None;
+                }
+            } else if rest.starts_with(b";;") {
+                self.begun = false;
+                at += 1;
+            } else if byte == b'#'
+                || (rest.starts_with(b"--") && rest.get(2).is_none_or(u8::is_ascii_whitespace))
+            {
+                return;
+            } else if rest.starts_with(b"/*") && !matches!(rest.get(2), Some(b'!' | b'+')) {
+                self.inside = Some(COMMENT);
+                at += 1;
+            } else {
+                if matches!(byte, b'\'' | b'"' | b'`') {
+                    self.inside = Some(byte);
+                }
+                self.begun |= !byte.is_ascii_whitespace();
+            }
+            at += 1;
+        }
+    }
+}
+
 /// Read a `mysqldump` file. A `DEFINER=` the dump writes that can't be read is refused.
 fn read_dump(file: &Path) -> laravel::Result<Dump> {
     use std::io::BufRead as _;
@@ -1083,19 +1212,13 @@ fn read_dump(file: &Path) -> laravel::Result<Dump> {
     let mut found = Dump::default();
     let drops_marker = format!("DROP TABLE IF EXISTS `{MARKER}`;");
     let mut next = 0u64;
-    // Between these two lines is a routine, trigger or event, whose text is the application's.
-    let mut in_body = false;
+    let mut client = Client::default();
     for line in reader.split(b'\n') {
         let line =
             line.map_err(|error| failure(format!("couldn't read `{}`: {error}", file.display())))?;
         let at = next;
         next += line.len() as u64 + 1;
-        match line.as_slice() {
-            b"DELIMITER ;;" => in_body = true,
-            b"DELIMITER ;" => in_body = false,
-            _ => {}
-        }
-        if !in_body && line == drops_marker.as_bytes() {
+        if !client.in_body(&line) && line == drops_marker.as_bytes() {
             found.marker = Some(at);
             continue;
         }
@@ -1302,8 +1425,183 @@ async fn scratch_oid(manager: &AnyDatabaseManager, scratch: &str) -> laravel::Re
     }
 }
 
-/// Drop every scratch database whose name begins with `start` (PostgreSQL): what restores of the
-/// tenant that failed or were killed left. Under the lock, none is another restore's to use.
+/// The scratch database a restore that stopped after its drop was to put in place, and the
+/// maintenance state it holds, which was the tenant's (PostgreSQL). Its names begin with `start`.
+///
+/// It's the oldest of those that are ready and the tenant's: another there was made by a restore
+/// that stopped before it had given its own copy the state and dropped this one.
+#[allow(
+    clippy::unused_async,
+    reason = "awaits only with the `postgres` feature"
+)]
+async fn kept_scratch(
+    target: Target<'_>,
+    start: &str,
+) -> laravel::Result<Option<(String, Option<crate::maintenance::Maintenance>)>> {
+    #[cfg_attr(not(feature = "postgres"), allow(unused_mut, reason = "as above"))]
+    let mut oldest = None;
+    #[cfg(feature = "postgres")]
+    for left in target.manager.prefixed_databases().await? {
+        if !left.starts_with(start) {
+            continue;
+        }
+        let Some(oid) = scratch_oid(target.manager, &left).await? else {
+            continue;
+        };
+        let connection = crate::connections::pending_connection(&left)?;
+        let found = async {
+            let marker = Box::pin(crate::provisioning::marker(&connection)).await?;
+            let state = crate::maintenance::read(&connection).await?;
+            Ok::<_, laravel::Error>((marker, state))
+        }
+        .await;
+        connection.close().await;
+        // One that was still being loaded can't be read.
+        let Ok((marker, state)) = found else {
+            continue;
+        };
+        if is_ready_for(&marker, target.entry)
+            && oldest.as_ref().is_none_or(|(oldest, _, _)| oid < *oldest)
+        {
+            oldest = Some((oid, left, state));
+        }
+    }
+    let _ = (target, start);
+    Ok(oldest.map(|(_, left, state): (i64, _, _)| (left, state)))
+}
+
+/// Give the scratch database `scratch` the tenant's maintenance `state` (PostgreSQL).
+#[allow(
+    clippy::unused_async,
+    reason = "awaits only with the `postgres` feature"
+)]
+async fn put_state(
+    scratch: &str,
+    state: Option<&crate::maintenance::Maintenance>,
+) -> laravel::Result<()> {
+    #[cfg(feature = "postgres")]
+    {
+        let connection = crate::connections::pending_connection(scratch)?;
+        let put = crate::maintenance::put(&connection, state).await;
+        connection.close().await;
+        put?;
+    }
+    let _ = (scratch, state);
+    Ok(())
+}
+
+/// The tenant's database with a restore's [note](NOTE), if it's there and is one (MySQL). A server
+/// that doesn't tell capitals apart may have a tenant's under its name.
+#[cfg(feature = "mysql")]
+async fn note(
+    config: &TenancyConfig,
+    key: &TenantKey,
+    mysql: &crate::database::MySqlDatabaseManager,
+) -> laravel::Result<Note> {
+    let name = kept_name(config, key);
+    if name.len() > crate::driver::max_database_name_len(Driver::MySql) {
+        return Ok(Note::Impossible);
+    }
+    Ok(if !mysql.exists(&name).await? {
+        Note::None(name)
+    } else if mysql.holds_only(&name, NOTE).await? {
+        Note::There(name)
+    } else {
+        Note::Impossible
+    })
+}
+
+/// See [`note`].
+#[cfg(feature = "mysql")]
+enum Note {
+    None(String),
+    There(String),
+    /// The name is too long, or another database has it.
+    Impossible,
+}
+
+/// Note the tenant's maintenance `state` where the next restore finds it, should this one stop
+/// before the tenant has a database again (MySQL).
+#[allow(clippy::unused_async, reason = "awaits only with the `mysql` feature")]
+async fn note_state(
+    target: Target<'_>,
+    state: Option<&crate::maintenance::Maintenance>,
+    lock: &mut DropLock,
+) -> laravel::Result<()> {
+    #[cfg(feature = "mysql")]
+    #[allow(
+        irrefutable_let_patterns,
+        reason = "the only driver, in a MySQL-only build"
+    )]
+    if let AnyDatabaseManager::MySql(mysql) = target.manager {
+        match note(target.config, target.entry.key(), mysql).await? {
+            Note::None(name) | Note::There(name) => {
+                let noted = lock.note(&name, state).await;
+                if noted.is_err() && !lock.is_held().await {
+                    // Nothing has been dropped, and noted again it says the same.
+                    lock.keep_for(target.config, target.manager, target.wanted())
+                        .await?;
+                    lock.note(&name, state).await?;
+                } else {
+                    noted?;
+                }
+            }
+            Note::Impossible => tracing::warn!(
+                target: "laravel_rust_tenancy",
+                tenant = %target.entry.key(),
+                "the tenant's maintenance state couldn't be noted: should this restore stop before \
+                 it's done, check the state after the next"
+            ),
+        }
+    }
+    let _ = (target, state, lock);
+    Ok(())
+}
+
+/// The state [`note_state`] noted, when there's a note.
+#[allow(clippy::unused_async, reason = "awaits only with the `mysql` feature")]
+async fn noted_state(target: Target<'_>) -> laravel::Result<State> {
+    #[cfg(feature = "mysql")]
+    #[allow(
+        irrefutable_let_patterns,
+        reason = "the only driver, in a MySQL-only build"
+    )]
+    if let AnyDatabaseManager::MySql(mysql) = target.manager
+        && let Note::There(name) = note(target.config, target.entry.key(), mysql).await?
+        && mysql.has_table(&name, NOTE).await?
+    {
+        return crate::maintenance::noted(mysql.admin(), &format!("`{name}`.`{NOTE}`")).await;
+    }
+    let _ = target;
+    Ok(None)
+}
+
+/// Drop what [`note_state`] made.
+#[cfg(feature = "mysql")]
+async fn drop_note(
+    config: &TenancyConfig,
+    key: &TenantKey,
+    mysql: &crate::database::MySqlDatabaseManager,
+    lock: &mut DropLock,
+) -> laravel::Result<()> {
+    match note(config, key, mysql).await? {
+        Note::There(name) => lock.drop_note(&name).await,
+        Note::None(_) | Note::Impossible => Ok(()),
+    }
+}
+
+/// Whether `marker` is a ready database's of tenant `entry`.
+fn is_ready_for(marker: &crate::provisioning::Marker, entry: &TenantEntry) -> bool {
+    marker.readiness == crate::provisioning::Readiness::Ready
+        && match entry.database_identity() {
+            StoredIdentity::Stored(stored) => marker.identity.as_deref() == Some(stored.as_str()),
+            StoredIdentity::NotStored => false,
+            StoredIdentity::Untracked => true,
+        }
+}
+
+/// Drop every scratch database whose name begins with `start` (PostgreSQL), but not `keep`: what
+/// restores of the tenant that failed or were killed left. Under the lock, none is another restore's to use.
 #[allow(
     clippy::unused_async,
     reason = "awaits only with the `postgres` feature"
@@ -1311,21 +1609,22 @@ async fn scratch_oid(manager: &AnyDatabaseManager, scratch: &str) -> laravel::Re
 async fn drop_scratches(
     manager: &AnyDatabaseManager,
     start: &str,
+    keep: Option<&str>,
     lock: &mut DropLock,
 ) -> laravel::Result<()> {
     #[cfg(feature = "postgres")]
     for left in manager.prefixed_databases().await? {
-        if left.starts_with(start) {
+        if left.starts_with(start) && keep != Some(left.as_str()) {
             lock.drop_scratch(manager, &left).await?;
         }
     }
-    let _ = (manager, start, lock);
+    let _ = (manager, start, keep, lock);
     Ok(())
 }
 
 /// Drop every copy of tenant `key`'s data that a restore made and left, when the tenant is removed:
-/// scratch databases on PostgreSQL, and on SQLite the files it was copying beside the tenant's when
-/// its process was killed. `lock` is the database's drop lock, so no restore is using one.
+/// scratch databases on PostgreSQL, on MySQL its note of the maintenance state, and on SQLite the
+/// files it was copying beside the tenant's when its process was killed. `lock` is the database's drop lock, so no restore is using one.
 #[cfg_attr(
     not(feature = "postgres"),
     allow(
@@ -1346,7 +1645,7 @@ pub(crate) async fn drop_copies(
             let Ok((start, _)) = scratch_name(config, key) else {
                 return Ok(());
             };
-            drop_scratches(manager, &start, lock).await
+            drop_scratches(manager, &start, None, lock).await
         }
         #[cfg(feature = "sqlite")]
         AnyDatabaseManager::Sqlite(sqlite) => {
@@ -1360,11 +1659,7 @@ pub(crate) async fn drop_copies(
             })
         }
         #[cfg(feature = "mysql")]
-        AnyDatabaseManager::MySql(_) => {
-            // Loaded in place, so there's no copy.
-            let _ = (config, key, lock);
-            Ok(())
-        }
+        AnyDatabaseManager::MySql(mysql) => drop_note(config, key, mysql, lock).await,
     }
 }
 
@@ -1415,18 +1710,13 @@ async fn load_scratch(
     entry: &TenantEntry,
 ) -> laravel::Result<i64> {
     let loaded = async {
-        Box::pin(load(manager, scratch, file, login)).await?;
+        Box::pin(load(manager, scratch, file, login, &None)).await?;
         let connection = crate::connections::pending_connection(scratch)?;
         let marker = Box::pin(crate::provisioning::marker(&connection)).await;
         connection.close().await;
         let marker = marker?;
         let ready = marker.readiness == crate::provisioning::Readiness::Ready;
-        let ours = match entry.database_identity() {
-            StoredIdentity::Stored(stored) => marker.identity.as_deref() == Some(stored.as_str()),
-            StoredIdentity::NotStored => false,
-            StoredIdentity::Untracked => true,
-        };
-        if ready && ours {
+        if is_ready_for(&marker, entry) {
             let oid = scratch_oid(manager, scratch).await?;
             oid.ok_or_else(|| failure(format!("the scratch database `{scratch}` is gone")))
         } else {
@@ -1478,7 +1768,7 @@ async fn rename_restored(
 /// Load `file` where the tenant's database was: SQLite's file copied into place, or on MySQL a new
 /// database under the tenant's name, which first gets a `provisioning` marker with `identity`.
 /// The dump's own marker, at `marker` in the file, goes into a table beside it, which takes its
-/// place once everything is loaded. So the database has a marker throughout: without one, nothing
+/// place once everything is loaded, with the maintenance state in `before` if that's known. So the database has a marker throughout: without one, nothing
 /// would show whose it is, and every command would refuse it.
 ///
 /// Every step on MySQL names the database, so each runs only while the lock is held.
@@ -1486,7 +1776,7 @@ async fn load_in_place(
     target: Target<'_>,
     file: &Path,
     (login, marker): (Option<&Login>, Option<u64>),
-    identity: Option<&str>,
+    (identity, before): (Option<&str>, &State),
     lock: &mut DropLock,
 ) -> laravel::Result<()> {
     #[cfg(feature = "mysql")]
@@ -1505,11 +1795,30 @@ async fn load_in_place(
         let first = lock.loading().await?;
         let invocation = login.mysql(&tools().mysql, target.database, first.as_deref())?;
         lock.during(Box::pin(invocation.run(Some(input)))).await?;
-        return Box::pin(finish_marker(target, mysql, lock)).await;
+        if let Some(state) = before {
+            lock.put_state(LOADED_MARKER, state.as_ref()).await?;
+        }
+        Box::pin(finish_marker(target, mysql, lock)).await?;
+        // The database has the state now.
+        if let Err(error) = drop_note(target.config, target.entry.key(), mysql, lock).await {
+            tracing::warn!(
+                target: "laravel_rust_tenancy",
+                tenant = %target.entry.key(),
+                "the restore left its note of the tenant's maintenance state, which goes with the \
+                 next: {error}"
+            );
+        }
+        return Ok(());
     }
     let _ = (identity, marker);
-    lock.during(Box::pin(load(target.manager, target.database, file, login)))
-        .await
+    lock.during(Box::pin(load(
+        target.manager,
+        target.database,
+        file,
+        login,
+        before,
+    )))
+    .await
 }
 
 /// Everything is loaded: the backup's marker takes the place of the one the restore wrote, and the
@@ -1541,19 +1850,21 @@ async fn finish_marker(
     Ok(())
 }
 
-/// Load `file` into `database`: SQLite's file copied into place, or on PostgreSQL a new database
+/// Load `file` into `database`: SQLite's file copied into place, with the maintenance `state` if
+/// that's known, or on PostgreSQL a new database
 /// (closed to every role, when tenants have their own) loaded by `pg_restore` as `login`.
 async fn load(
     manager: &AnyDatabaseManager,
     database: &str,
     file: &Path,
     login: Option<&Login>,
+    state: &State,
 ) -> laravel::Result<()> {
     match manager {
         #[cfg(feature = "sqlite")]
         AnyDatabaseManager::Sqlite(sqlite) => {
             let target = sqlite.path(database)?;
-            sqlite_restore(file, &target).await
+            sqlite_restore(file, &target, state).await
         }
         #[cfg_attr(
             not(any(feature = "postgres", feature = "mysql")),
@@ -1563,6 +1874,7 @@ async fn load(
             )
         )]
         _ => {
+            let _ = state;
             manager.create(database).await?;
             if with_config(crate::postgres_roles::enabled)? {
                 // Closed to every role until the backup's contents are checked and granted.
@@ -1627,9 +1939,9 @@ impl Held {
 
 /// Copy `file` over the tenant's SQLite file, through a file beside it renamed into place, in
 /// write-ahead-logging mode as the package creates tenant files (`VACUUM INTO` writes a backup
-/// in rollback-journal mode).
+/// in rollback-journal mode) and with the maintenance `state`, if that's known.
 #[cfg(feature = "sqlite")]
-async fn sqlite_restore(file: &Path, target: &Path) -> laravel::Result<()> {
+async fn sqlite_restore(file: &Path, target: &Path, state: &State) -> laravel::Result<()> {
     use std::io::Read as _;
     let mut header = [0u8; 16];
     std::fs::File::open(file)
@@ -1647,7 +1959,19 @@ async fn sqlite_restore(file: &Path, target: &Path) -> laravel::Result<()> {
         // Opening it in WAL mode writes the mode into the file.
         let connection = crate::session::sqlite_file(&partial, SqliteOpen::Wal)
             .map_err(|error| failure(format!("couldn't open the restored copy: {error}")))?;
-        let opened = connection.query("SELECT 1").scalar::<i64>().await;
+        let opened = async {
+            connection.query("SELECT 1").scalar::<i64>().await?;
+            if let Some(state) = state {
+                crate::maintenance::put(&connection, state.as_ref()).await?;
+                // Into the file itself, which is all that's moved.
+                connection
+                    .query("PRAGMA wal_checkpoint(TRUNCATE)")
+                    .select()
+                    .await?;
+            }
+            Ok::<_, laravel::Error>(())
+        }
+        .await;
         connection.close().await;
         opened.map_err(|error| failure(format!("couldn't open the restored copy: {error}")))?;
     }
@@ -2134,6 +2458,74 @@ mod tests {
         assert!(missing, "a dump without a marker was taken");
     }
 
+    /// What `read_dump` finds in `dump`.
+    fn dumped(dump: &str) -> Dump {
+        let directory = std::env::temp_dir().join(format!("dump-{}", laravel::str::random(16)));
+        std::fs::create_dir(&directory).unwrap();
+        let file = directory.join("acme.sql");
+        std::fs::write(&file, dump).unwrap();
+        let read = read_dump(&file);
+        std::fs::remove_dir_all(&directory).unwrap();
+        read.unwrap()
+    }
+
+    /// A backup made before 0.5.0-beta.1 has its routines after the marker's table. Whatever a
+    /// comment or a string in one of them holds, the marker is the table.
+    #[test]
+    fn a_routine_after_the_marker_is_never_taken_for_it() {
+        let marker = "DROP TABLE IF EXISTS `tenant_provisioning`;\n";
+        let table = format!("{marker}CREATE TABLE `tenant_provisioning` (`id` int);\n");
+        let lines = format!("DELIMITER ;\n{marker}");
+        for (case, mode, body) in [
+            ("a comment", "", format!("/*\n{lines}*/ SELECT 1")),
+            (
+                "a comment with `;;`",
+                "",
+                format!("/* ;;\n{lines}*/ SELECT 1"),
+            ),
+            ("a string", "", format!("SELECT ';;\n{lines}'")),
+            (
+                "a quote in a string",
+                "",
+                format!("SELECT 'it''s ;;\n{lines}'"),
+            ),
+            (
+                "an escaped quote",
+                "",
+                format!("SELECT 'it\\'s ;;\n{lines}'"),
+            ),
+            (
+                "a backslash that escapes nothing",
+                "NO_BACKSLASH_ESCAPES",
+                format!("SELECT '\\', ';;\n{lines}'"),
+            ),
+            ("double quotes", "", format!("SELECT \"' ;;\n{lines}\"")),
+            ("a name", "", format!("SELECT 1 AS `;;\n{lines}`")),
+            (
+                "a quote in a line comment",
+                "",
+                format!("-- it's\n/*\n{lines}*/ SELECT 1"),
+            ),
+            (
+                "a quote after a hash",
+                "",
+                format!("# it's\n/*\n{lines}*/ SELECT 1"),
+            ),
+        ] {
+            let routine = format!(
+                "/*!50003 SET sql_mode              = '{mode}' */ ;\nDELIMITER ;;\n\
+                 CREATE DEFINER=`a`@`%` PROCEDURE `p`()\nBEGIN\n{body};\nEND ;;\nDELIMITER ;\n"
+            );
+            let old = dumped(&format!("-- dump\n{table}{routine}-- end\n"));
+            assert_eq!(old.marker, Some(8), "{case}, in an old backup");
+            assert!(old.definers.contains("a@%"), "{case}");
+            let new = format!("-- dump\n{routine}");
+            let at = new.len() as u64;
+            let new = dumped(&format!("{new}{table}"));
+            assert_eq!(new.marker, Some(at), "{case}, in a new backup");
+        }
+    }
+
     /// R8-14. Option files made at the same instant, from threads of one process, each get a
     /// directory of their own: none fails on a name another took.
     #[test]
@@ -2198,7 +2590,7 @@ mod tests {
             "VACUUM INTO writes rollback-journal mode"
         );
 
-        sqlite_restore(&backup, &target).await.unwrap();
+        sqlite_restore(&backup, &target, &None).await.unwrap();
         assert_eq!(versions(&target), [2, 2], "restored in WAL mode");
         let left: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
@@ -2206,6 +2598,58 @@ mod tests {
             .filter(|name| name.starts_with("target") && name != "target.sqlite")
             .collect();
         assert!(left.is_empty(), "{left:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The file has the tenant's maintenance state before it takes the tenant's place, so it has it
+    /// too when the restore stops right after.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn a_restored_sqlite_file_has_the_tenants_maintenance_state() {
+        let dir = std::env::temp_dir().join(format!("sqlite-state-{}", laravel::str::random(12)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (backup, target) = (dir.join("backup.sqlite"), dir.join("target.sqlite"));
+        let down = |message: &str| crate::maintenance::Maintenance {
+            since: Some("then".to_owned()),
+            message: Some(message.to_owned()),
+            retry_after: Some(7),
+        };
+        let open = |path: &Path| {
+            crate::session::sqlite_file(path, crate::session::SqliteOpen::CreateWal).unwrap()
+        };
+        let connection = open(&backup);
+        // As an old backup's, without the columns.
+        for sql in [
+            "CREATE TABLE tenant_provisioning (id INTEGER PRIMARY KEY, status TEXT)",
+            "INSERT INTO tenant_provisioning VALUES (1, 'ready')",
+        ] {
+            connection.query(sql).unprepared().await.unwrap();
+        }
+        connection.close().await;
+        for (state, expected) in [
+            (None, None),
+            (Some(Some(down("now"))), Some(down("now"))),
+            (Some(None), None),
+        ] {
+            sqlite_restore(&backup, &target, &state).await.unwrap();
+            assert!(!target.with_extension("sqlite-wal").exists());
+            let connection = open(&target);
+            let found = crate::maintenance::read(&connection).await.unwrap();
+            connection.close().await;
+            assert_eq!(found, expected, "from a backup that's up");
+        }
+        let connection = open(&backup);
+        crate::maintenance::write(&connection, &down("before"))
+            .await
+            .unwrap();
+        connection.close().await;
+        for (state, expected) in [(None, Some(down("before"))), (Some(None), None)] {
+            sqlite_restore(&backup, &target, &state).await.unwrap();
+            let connection = open(&target);
+            let found = crate::maintenance::read(&connection).await.unwrap();
+            connection.close().await;
+            assert_eq!(found, expected, "from a backup that's down");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

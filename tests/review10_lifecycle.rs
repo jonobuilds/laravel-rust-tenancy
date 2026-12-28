@@ -2730,11 +2730,10 @@ async fn a_discard_that_cant_connect_doesnt_lock_the_tenant() {
     .await;
 }
 
-/// Documented, not fixed: a removal's `DROP USER` that is on its way when both its locks go takes
-/// the account of a tenant made again under the key. Its data stays, and `tenants:db-users` makes
-/// the account again. If this fails, the limit is gone: update `known-limits.md`.
+/// A removal's `DROP USER` is on its way when both its locks go, and the tenant is made again under
+/// its key: the new tenant has an account of its own, which that statement doesn't name.
 #[tokio::test]
-async fn known_limit_a_late_drop_user_takes_the_next_tenants() {
+async fn a_late_drop_user_leaves_the_next_tenants() {
     let test = "users_lateuser";
     with_rivals(test, async |ours, _, (proxy, gate), (_, direct)| {
         let key = unique_key("d");
@@ -2756,14 +2755,222 @@ async fn known_limit_a_late_drop_user_takes_the_next_tenants() {
         dropping.release();
         let first = first.await.unwrap();
         assert!(
-            !stored_logs_in(test, direct, &key).await,
-            "the next tenant kept its account: {}",
+            stored_logs_in(test, direct, &key).await,
+            "the next tenant's account is gone: {}",
             first.1
         );
-        let mended = run(direct, &format!("tenants:db-users --tenant={key}")).await;
-        assert_eq!(mended.0, 0, "{}", mended.1);
-        assert_eq!(served_anew(test, &key).await, Ok(1), "its data went too");
+        assert_eq!(served_anew(test, &key).await, Ok(1), "{}", first.1);
     })
+    .await;
+}
+
+/// The same on PostgreSQL, where roles that have been granted something can't be dropped: the
+/// next tenant's haven't been yet.
+#[tokio::test]
+async fn a_late_drop_role_leaves_the_next_tenants() {
+    let test = "roles_laterole";
+    with_rivals(test, async |ours, theirs, (proxy, _), (behind, direct)| {
+        let key = unique_key("d");
+        provisioned(direct, &key).await;
+        let dropping = proxy.hold("drop role if exists");
+        let drop = format!("tenants:drop-database --tenant={key} --force");
+        let first = started(ours, &drop);
+        assert!(dropping.reached().await, "no role was dropped");
+        proxy.cut_where("tenant_database_user_locks where name");
+        proxy.cut_where("set_config('application_name'");
+        // Its database is there, and nothing has been granted on it.
+        let granting = behind.hold("revoke all on database");
+        let create = format!("tenants:create-database --tenant={key} --migrate");
+        let second = started(theirs, &create);
+        assert!(granting.reached().await, "nothing was granted");
+        dropping.release();
+        let first = first.await.unwrap();
+        granting.release();
+        let second = second.await.unwrap();
+        assert_eq!(second.0, 0, "{} after {}", second.1, first.1);
+        note(direct, &key).await.unwrap();
+        assert!(
+            stored_logs_in(test, direct, &key).await,
+            "the next tenant's roles are gone: {}",
+            first.1
+        );
+    })
+    .await;
+}
+
+/// An account that couldn't be dropped with its tenant, which has been made again since: the
+/// doctor names it, and the tenant's own is left alone when it's dropped.
+#[tokio::test]
+async fn an_account_left_by_a_removal_is_reported_beside_the_next_tenants() {
+    let test = "users_leftbehind";
+    with_rivals(test, async |ours, _, (proxy, _), (_, direct)| {
+        let key = unique_key("b");
+        provisioned(direct, &key).await;
+        proxy.lose_times(Lose::Request, "drop user if exists", 2);
+        let drop = format!("tenants:drop-database --tenant={key} --force");
+        let first = run(ours, &drop).await;
+        assert!(first.1.contains("NOT dropped"), "{}", first.1);
+        proxy.lose_no_more();
+        let create = format!("tenants:create-database --tenant={key} --migrate");
+        let made = run(direct, &create).await;
+        assert_eq!(made.0, 0, "{}", made.1);
+        note(direct, &key).await.unwrap();
+        let left = || async {
+            let admin = support::admin_manager(&server_of(test).unwrap()).1.unwrap();
+            let users = support::leftover_mysql_users(&admin).await;
+            admin.close().await;
+            users
+                .into_iter()
+                .filter(|(user, _)| user.starts_with(&user_prefix(test)))
+                .count()
+        };
+        assert_eq!(left().await, 2);
+        let doctor = run(direct, "tenants:doctor").await;
+        assert_ne!(doctor.0, 0, "{}", doctor.1);
+        assert!(doctor.1.contains("Leftover MySQL account"), "{}", doctor.1);
+        assert_eq!(served_anew(test, &key).await, Ok(1));
+        // It goes with the tenant's next removal.
+        let again = run(direct, &drop).await;
+        assert_eq!(again.0, 0, "{}", again.1);
+        assert_eq!(left().await, 0, "{}", again.1);
+    })
+    .await;
+}
+
+/// The server refuses a rotation's new password, so the rotation locks the account. Before that
+/// statement arrives the lock is lost, and another process repairs the account.
+#[tokio::test]
+async fn a_late_account_lock_leaves_the_next_password_working() {
+    let test = "users_latelock";
+    with_rivals(test, async |ours, _, (proxy, gate), (_, direct)| {
+        let key = unique_key("k");
+        provisioned(direct, &key).await;
+        let setting = proxy.hold("retain current password");
+        let first = started(ours, &format!("tenants:db-users --rotate --tenant={key}"));
+        assert!(setting.reached().await, "no password was set");
+        // It can't log in with the new one until somebody has changed the account by hand.
+        gate.close();
+        setting.release();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let admin = support::admin_manager(&server_of(test).unwrap()).1.unwrap();
+        let users = support::leftover_mysql_users(&admin).await;
+        let (user, host) = users
+            .into_iter()
+            .find(|(user, _)| user.starts_with(&user_prefix(test)))
+            .expect("the tenant's user");
+        for change in [
+            "IDENTIFIED BY 'set-by-hand-1234567890'",
+            "DISCARD OLD PASSWORD",
+        ] {
+            admin
+                .query(laravel::db::AssertSqlSafe(format!(
+                    "ALTER USER `{user}`@`{host}` {change}"
+                )))
+                .unprepared()
+                .await
+                .unwrap();
+        }
+        admin.close().await;
+        let locking = proxy.hold("account lock");
+        gate.open();
+        assert!(locking.reached().await, "the account wasn't locked");
+        assert_eq!(proxy.cut_number(lock_connection(proxy)), 1);
+        let repair = format!("tenants:db-users --rotate --repair --tenant={key}");
+        let second = run(direct, &repair).await;
+        assert_eq!(second.0, 0, "{}", second.1);
+        assert!(stored_logs_in(test, direct, &key).await, "{}", second.1);
+        locking.release();
+        let first = first.await.unwrap();
+        assert_ne!(first.0, 0, "{}", first.1);
+        assert!(
+            stored_logs_in(test, direct, &key).await,
+            "the tenant is locked out: {}",
+            first.1
+        );
+    })
+    .await;
+}
+
+/// A failed provisioning run has marked its database and can't drop it, as when it lost its lock.
+/// The next run makes the tenant, with nobody dropping anything first.
+async fn a_run_after_a_failed_one(test: &'static str) {
+    with_rivals(test, async |ours, _, (proxy, _), (_, direct)| {
+        let key = unique_key(if is_untracked(test) { "loose" } else { "a" });
+        registered(direct, &key).await;
+        let create = format!("tenants:create-database --tenant={key} --migrate");
+        fail_migrating(proxy);
+        proxy.lose_times(Lose::Request, "drop database", 20);
+        let first = run(ours, &create).await;
+        proxy.lose_no_more();
+        assert_ne!(first.0, 0, "{}", first.1);
+        assert_eq!(databases(test).await.len(), 1, "{}", first.1);
+        let second = run(direct, &create).await;
+        assert_eq!(second.0, 0, "{} after {}", second.1, first.1);
+        note(direct, &key).await.unwrap();
+        assert_eq!(served_anew(test, &key).await, Ok(1));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_database_a_failed_run_marked_is_made_anew() {
+    if driver() != TestDriver::Sqlite {
+        Box::pin(a_run_after_a_failed_one("markleft")).await;
+    }
+}
+
+/// With an account of its own, which the next run makes or finds.
+#[tokio::test]
+async fn a_database_a_failed_run_marked_is_made_anew_with_its_account() {
+    if driver() == TestDriver::MySql {
+        Box::pin(a_run_after_a_failed_one("users_markleft")).await;
+    } else if driver() == TestDriver::Postgres {
+        Box::pin(a_run_after_a_failed_one("roles_markleft")).await;
+    }
+}
+
+#[tokio::test]
+async fn an_untracked_database_a_failed_run_marked_is_made_anew() {
+    if driver() != TestDriver::Sqlite {
+        Box::pin(a_run_after_a_failed_one("loosemarkleft")).await;
+    }
+}
+
+/// Both runs lose their locks. The second is migrating when the first marks the database as
+/// failed, and loses its connections too. A third makes the tenant.
+#[tokio::test]
+async fn a_run_after_two_that_lost_their_locks_makes_the_tenant() {
+    if driver() == TestDriver::Sqlite {
+        return;
+    }
+    let test = "twolost";
+    with_rivals(
+        test,
+        async |ours, theirs, (proxy, gate), (behind, direct)| {
+            let key = unique_key("w");
+            registered(direct, &key).await;
+            let create = format!("tenants:create-database --tenant={key} --migrate");
+            fail_migrating(proxy);
+            gate.arm();
+            let first = started(ours, &create);
+            gate.until_shut().await;
+            proxy.cut();
+            let ready = behind.hold("(1, 'ready')");
+            let second = started(theirs, &create);
+            assert!(ready.reached().await, "the second never wrote `ready`");
+            behind.cut_where("pg_advisory_lock(");
+            behind.cut_where("tenancy_migrate:");
+            proxy.lose_times(Lose::Request, "drop database", 20);
+            gate.open();
+            let first = first.await.unwrap();
+            ready.release();
+            let second = second.await.unwrap();
+            proxy.lose_no_more();
+            let third = run(direct, &create).await;
+            assert_eq!(third.0, 0, "{} after {} and {}", third.1, first.1, second.1);
+            assert_eq!(served_anew(test, &key).await, Ok(0));
+        },
+    )
     .await;
 }
 
@@ -3204,4 +3411,172 @@ async fn a_restore_that_loses_its_live_drop_can_be_run_again() {
         })
         .await;
     }
+}
+
+/// As `a_late_clear_leaves_the_restored_tenant`, and the server gets to the first statement only
+/// once the removal has finished: it must not clear the restored tenant's identity then either.
+#[tokio::test]
+async fn a_clear_that_runs_after_the_removal_leaves_the_restored_tenant() {
+    if driver() == TestDriver::Sqlite {
+        return;
+    }
+    let test = "lastclear";
+    with_rivals(test, async |ours, _, (proxy, gate), (_, direct)| {
+        let key = unique_key("c");
+        provisioned(direct, &key).await;
+        note(direct, &key).await.unwrap();
+        let (dir, restore) = backed_up(direct, &key).await;
+        dropped_by_hand(test, &format!("{}{key}", prefixes(test)[0])).await;
+        let clearing = proxy.hold("update tenants set");
+        let drop = format!("tenants:drop-database --tenant={key} --force");
+        let first = started(ours, &drop);
+        assert!(clearing.reached().await, "the identity was never cleared");
+        gate.close();
+        clearing.abandon();
+        // Not the abandoned statement's: that one is still on its way.
+        let locks = if driver() == TestDriver::Postgres {
+            "pg_advisory_lock("
+        } else {
+            "get_lock('tenancy_drop"
+        };
+        assert!(proxy.cut_where(locks) >= 1);
+        let restored = run(direct, &restore).await;
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(restored.0, 0, "{}", restored.1);
+        gate.open();
+        let first = first.await.unwrap();
+        assert_eq!(served_anew(test, &key).await, Ok(1), "{}", first.1);
+        clearing.release();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            served_anew(test, &key).await,
+            Ok(1),
+            "the restored tenant's identity was cleared: {}",
+            first.1
+        );
+    })
+    .await;
+}
+
+/// A restore stops after it dropped the tenant's database, at each of its later steps. The one
+/// run next leaves the tenant down, or up, as it was before the first, whatever the backup says.
+#[tokio::test]
+async fn a_restore_run_again_keeps_the_maintenance_state() {
+    if driver() == TestDriver::Sqlite {
+        return;
+    }
+    let steps: &[(&str, &str)] = if driver() == TestDriver::MySql {
+        &[
+            ("create", "create database {db}"),
+            ("mark", "insert into {db}.tenant_provisioning"),
+            ("load", "lock tables tenant_provisioning_loaded"),
+            ("swap", "rename table"),
+        ]
+    } else {
+        &[("rename", "rename to {db}")]
+    };
+    let test = "keepsdown";
+    for (step, needle) in steps {
+        for was_down in [true, false] {
+            with_rivals(test, async |ours, _, (proxy, gate), (_, direct)| {
+                let key = unique_key("k");
+                provisioned(direct, &key).await;
+                note(direct, &key).await.unwrap();
+                let (down, up) = (
+                    format!("tenants:down --tenant={key} --message=Moving --retry=77"),
+                    format!("tenants:up --tenant={key}"),
+                );
+                let (before, after) = if was_down { (&up, &down) } else { (&down, &up) };
+                let ran = run(direct, before).await;
+                assert_eq!(ran.0, 0, "{}", ran.1);
+                let (dir, restore) = backed_up(direct, &key).await;
+                let ran = run(direct, after).await;
+                assert_eq!(ran.0, 0, "{}", ran.1);
+                let database = format!("{}{key}", prefixes(test)[0]);
+                let stopping = proxy.hold(&needle.replace("{db}", &database));
+                let first = started(ours, &restore);
+                assert!(stopping.reached().await, "{step}: it never got there");
+                // The process is gone, and nothing it sent is left.
+                first.abort();
+                let _ = first.await;
+                gate.close();
+                proxy.cut();
+                stopping.abandon();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let again = run(direct, &restore).await;
+                std::fs::remove_dir_all(&dir).unwrap();
+                assert_eq!(again.0, 0, "{step}: {}", again.1);
+                assert_eq!(
+                    is_down(direct, &key).await,
+                    was_down,
+                    "{step}: it was down: {was_down}: {}",
+                    again.1
+                );
+                if !was_down {
+                    assert_eq!(served_anew(test, &key).await, Ok(1), "{step}");
+                }
+                let left = databases(test).await;
+                assert_eq!(left, [database], "{step}: something was left");
+                gate.open();
+            })
+            .await;
+        }
+    }
+}
+
+/// Two tenants whose names fell on one lock file until 0.7.0-beta.2. One's removal waits for its
+/// migration, and the other is made and removed meanwhile.
+#[tokio::test]
+async fn tenants_never_share_a_drop_lock_file() {
+    if driver() != TestDriver::Sqlite {
+        return;
+    }
+    let test = "liteshared";
+    with_rivals(test, async |ours, _, _, (_, direct)| {
+        let number = |key: &str| {
+            let name = format!("{}{key}", prefixes(test)[0]);
+            <sha2::Sha256 as sha2::Digest>::digest(name.as_bytes())[0] % 64
+        };
+        let key = unique_key("x");
+        let other = std::iter::repeat_with(|| unique_key("y"))
+            .find(|other| number(other) == number(&key))
+            .unwrap();
+        provisioned(direct, &key).await;
+        let file = format!("{}{key}.sqlite-lock", prefixes(test)[0]);
+        let file = support::sqlite_dir().join(file);
+        let url = format!("sqlite://{}?mode=rwc", file.display());
+        let config = laravel::config::database::ConnectionConfig::new(url);
+        let connection = laravel::db::manager().connect(config).unwrap();
+        let mut migrating = connection.begin().await.unwrap();
+        migrating
+            .query("CREATE TABLE IF NOT EXISTS held (id INTEGER)")
+            .statement()
+            .await
+            .unwrap();
+        let drop = |key: &str| format!("tenants:drop-database --tenant={key} --force");
+        let waiting = started(ours, &drop(&key));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!waiting.is_finished());
+        registered(direct, &other).await;
+        let create = format!("tenants:create-database --tenant={other} --migrate");
+        for command in [create, drop(&other)] {
+            let started = std::time::Instant::now();
+            let ran = run(direct, &command).await;
+            assert_eq!(ran.0, 0, "{}", ran.1);
+            assert!(started.elapsed() < Duration::from_secs(5), "it waited");
+        }
+        assert!(!waiting.is_finished(), "nothing was held");
+        migrating.rollback().await.unwrap();
+        connection.close().await;
+        let waited = waiting.await.unwrap();
+        assert_eq!(waited.0, 0, "{}", waited.1);
+        // And they leave no file behind.
+        let left: Vec<_> = std::fs::read_dir(support::sqlite_dir())
+            .unwrap()
+            .filter_map(|file| file.ok()?.file_name().into_string().ok())
+            .filter(|name| name.starts_with(&prefixes(test)[0]))
+            .collect();
+        assert_eq!(left, Vec::<String>::new());
+    })
+    .await;
 }
