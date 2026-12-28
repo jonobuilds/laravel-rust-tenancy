@@ -527,12 +527,19 @@ async fn deprovisioning_with_postgres_roles_survives_every_lost_reply() {
     deprovisioning("roles_deprovision").await;
 }
 
+#[tokio::test]
+async fn deprovisioning_with_mysql_users_survives_every_lost_reply() {
+    if driver() == TestDriver::MySql {
+        deprovisioning("accounts_deprovision").await;
+    }
+}
+
 async fn deprovisioning(test: &'static str) {
     with_app(
         test,
         false,
         move |config| {
-            if has_roles(test) {
+            if has_roles(test) || test == "accounts_deprovision" {
                 with_accounts(config, test);
             }
         },
@@ -550,7 +557,23 @@ async fn deprovisioning(test: &'static str) {
                 let after = lost.as_deref().unwrap_or("nothing");
                 sweep.ran(after, &result);
                 match result {
-                    Ok(report) => assert!(report.dropped, "after `{after}`: {report:?}"),
+                    Ok(report) => {
+                        assert!(report.dropped, "after `{after}`: {report:?}");
+                        if let Some(why) = report.mysql_user_left {
+                            // Said, and the next removal drops it: the account's lock or a
+                            // connection for it couldn't be had. Never once it's under way.
+                            assert!(
+                                test == "accounts_deprovision"
+                                    && ["select @@", "set ", "select name from"]
+                                        .iter()
+                                        .any(|taking| after.starts_with(taking)),
+                                "after `{after}`: {why}"
+                            );
+                            Box::pin(tenants().await.deprovision(&record(&key).await))
+                                .await
+                                .unwrap_or_else(|error| panic!("again, after `{after}`: {error}"));
+                        }
+                    }
                     Err(_) => {
                         Box::pin(tenants().await.deprovision(&record(&key).await))
                             .await

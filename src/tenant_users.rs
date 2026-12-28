@@ -964,27 +964,35 @@ pub(crate) async fn drop(
 ) -> laravel::Result<bool> {
     let config = with_config(Clone::clone)?;
     let database = crate::driver::database_name(&config, key)?;
-    let mut lock = lock(key).await?;
-    let found = droppable(key, &database, dropped_on, &mut lock).await;
-    let had = match found {
-        Ok(Some(username)) => {
-            let also = [crate::tenant_lock::migrate(&database)];
-            retired::retire(lock, key, &username, &also)
-                .await
-                .map_err(|error| {
-                    refusal(&format!(
-                        "tenant `{key}`'s user `{username}` wasn't dropped ({error})"
-                    ))
-                })?;
-            true
-        }
-        Ok(None) => {
-            lock.release().await;
-            false
-        }
-        Err(error) => {
-            lock.release().await;
-            return Err(error);
+    let mut lost = false;
+    let had = loop {
+        let mut lock = lock(key).await?;
+        let username = match droppable(key, &database, dropped_on, &mut lock).await {
+            Ok(Some(username)) => username,
+            Ok(None) => {
+                lock.release().await;
+                break false;
+            }
+            Err(error) => {
+                lock.release().await;
+                return Err(error);
+            }
+        };
+        let also = [crate::tenant_lock::migrate(&database)];
+        match retired::retire(lock, key, &username, &also).await {
+            Ok(()) => break true,
+            // Nothing was written. Once more, looking again at whose the account is, which only a
+            // database that's shown to be gone tells.
+            Err(error)
+                if !lost && dropped_on.is_some() && laravel::db::is_lost_connection(&error) =>
+            {
+                lost = true;
+            }
+            Err(error) => {
+                return Err(refusal(&format!(
+                    "tenant `{key}`'s user `{username}` wasn't dropped ({error})"
+                )));
+            }
         }
     };
     Ok(drop_retired(key).await? || had)

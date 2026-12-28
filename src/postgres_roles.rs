@@ -1968,62 +1968,74 @@ impl Dropping {
         granted
     }
 
+    /// Under the tenant's lock, taken again if it was lost: the tenant still has no database. One
+    /// that's there was made since, by a process that found these roles and kept them. Whoever
+    /// makes one later finds none, since it looks under this same lock.
+    async fn still_gone(&mut self) -> Result<(), String> {
+        let database = with_config(|config| crate::driver::database_name(config, &self.key))
+            .and_then(|name| name)
+            .map_err(|error| error.to_string())?;
+        hold(&self.key, &mut self.lock).await?;
+        let there = self
+            .admin
+            .texts(
+                "SELECT datname::text FROM pg_catalog.pg_database WHERE datname = $1::text",
+                &database,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        if there.is_empty() {
+            Ok(())
+        } else {
+            Err("another process has made its database again since it was dropped".into())
+        }
+    }
+
     /// After the drop: when the database went, drop the roles, forget the credentials and the
     /// tenant's lock row; otherwise revoke the membership [`before_drop`] granted. Releases the
     /// lock.
     pub(crate) async fn finish(mut self, database_dropped: bool) -> laravel::Result<()> {
-        let names: Vec<&str> = self.logins.iter().map(String::as_str).collect();
+        let logins = std::mem::take(&mut self.logins);
+        let names: Vec<&str> = logins.iter().map(String::as_str).collect();
         if !database_dropped {
             let revoked = self.admin.disinherit(&names).await;
             self.admin.close().await;
             self.lock.release().await;
             return revoked;
         }
-        let finished = async {
-            let database = with_config(|config| crate::driver::database_name(config, &self.key))??;
-            // A database that's there was made since, by a process that found these roles and
-            // kept them. Whoever makes one later finds none, since it looks under this same lock.
-            let made_again = async {
-                hold(&self.key, &mut self.lock).await?;
-                let there = self
-                    .admin
-                    .texts(
-                        "SELECT datname::text FROM pg_catalog.pg_database \
-                         WHERE datname = $1::text",
-                        &database,
-                    )
-                    .await
-                    .map_err(|error| error.to_string())?;
-                if there.is_empty() {
-                    Ok(())
-                } else {
-                    Err("another process has made its database again since it was dropped".into())
-                }
+        let mut lost = false;
+        let retired = loop {
+            if let Err(why) = self.still_gone().await {
+                self.lock.release().await;
+                break Err(why);
             }
-            .await;
-            if let Err(why) = made_again {
-                let why: String = why;
+            // From here a tenant made again has roles of its own.
+            let error =
+                match crate::tenant_users::retired::retire(self.lock, &self.key, &self.login, &[])
+                    .await
+                {
+                    Ok(()) => break Ok(()),
+                    Err(error) => error,
+                };
+            // Nothing was written. Once more, if the connection was lost, looking again at whose
+            // the roles are.
+            if lost || !laravel::db::is_lost_connection(&error) {
+                break Err(error.to_string());
+            }
+            lost = true;
+            self.lock = match lock(&self.key).await {
+                Ok(again) => again,
+                Err(error) => break Err(error.to_string()),
+            };
+        };
+        let finished = match retired {
+            Ok(()) => Ok(()),
+            Err(why) => {
                 let _ = self.admin.disinherit(&names).await;
-                return Err(refusal(format!(
+                Err(refusal(format!(
                     "tenant `{}`'s roles `{}`, `{}_1` and `{}_2` weren't dropped: {why}",
                     self.key, self.group, self.group, self.group
-                )));
-            }
-            Ok(())
-        }
-        .await;
-        let finished = match finished {
-            Ok(()) => {
-                // From here a tenant made again has roles of its own.
-                let retired = retire(self.lock, &self.key, &self.login).await;
-                if retired.is_err() {
-                    let _ = self.admin.disinherit(&names).await;
-                }
-                retired
-            }
-            Err(error) => {
-                self.lock.release().await;
-                Err(error)
+                )))
             }
         };
         let finished = match finished {
