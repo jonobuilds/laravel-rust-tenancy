@@ -1796,7 +1796,7 @@ fn report_definers(console: &mut Console, problems: Vec<[String; 2]>) -> bool {
     });
     console.table(["Tenant", "Objects with another definer", "Advice"], rows);
     console.error(format!(
-        "{count} tenant(s) have views, routines, triggers or events whose definer isn't their own account."
+        "{count} tenant(s) have views, routines, triggers or events whose definer isn't their own account, or a trigger that wasn't made again."
     ));
     true
 }
