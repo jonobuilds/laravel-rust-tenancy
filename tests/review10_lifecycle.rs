@@ -3523,3 +3523,60 @@ async fn a_restore_run_again_keeps_the_maintenance_state() {
         }
     }
 }
+
+/// Two tenants whose names fell on one lock file until 0.7.0-beta.2. One's removal waits for its
+/// migration, and the other is made and removed meanwhile.
+#[tokio::test]
+async fn tenants_never_share_a_drop_lock_file() {
+    if driver() != TestDriver::Sqlite {
+        return;
+    }
+    let test = "liteshared";
+    with_rivals(test, async |ours, _, _, (_, direct)| {
+        let number = |key: &str| {
+            let name = format!("{}{key}", prefixes(test)[0]);
+            <sha2::Sha256 as sha2::Digest>::digest(name.as_bytes())[0] % 64
+        };
+        let key = unique_key("x");
+        let other = std::iter::repeat_with(|| unique_key("y"))
+            .find(|other| number(other) == number(&key))
+            .unwrap();
+        provisioned(direct, &key).await;
+        let file = format!("{}{key}.sqlite-lock", prefixes(test)[0]);
+        let file = support::sqlite_dir().join(file);
+        let url = format!("sqlite://{}?mode=rwc", file.display());
+        let config = laravel::config::database::ConnectionConfig::new(url);
+        let connection = laravel::db::manager().connect(config).unwrap();
+        let mut migrating = connection.begin().await.unwrap();
+        migrating
+            .query("CREATE TABLE IF NOT EXISTS held (id INTEGER)")
+            .statement()
+            .await
+            .unwrap();
+        let drop = |key: &str| format!("tenants:drop-database --tenant={key} --force");
+        let waiting = started(ours, &drop(&key));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!waiting.is_finished());
+        registered(direct, &other).await;
+        let create = format!("tenants:create-database --tenant={other} --migrate");
+        for command in [create, drop(&other)] {
+            let started = std::time::Instant::now();
+            let ran = run(direct, &command).await;
+            assert_eq!(ran.0, 0, "{}", ran.1);
+            assert!(started.elapsed() < Duration::from_secs(5), "it waited");
+        }
+        assert!(!waiting.is_finished(), "nothing was held");
+        migrating.rollback().await.unwrap();
+        connection.close().await;
+        let waited = waiting.await.unwrap();
+        assert_eq!(waited.0, 0, "{}", waited.1);
+        // And they leave no file behind.
+        let left: Vec<_> = std::fs::read_dir(support::sqlite_dir())
+            .unwrap()
+            .filter_map(|file| file.ok()?.file_name().into_string().ok())
+            .filter(|name| name.starts_with(&prefixes(test)[0]))
+            .collect();
+        assert_eq!(left, Vec::<String>::new());
+    })
+    .await;
+}

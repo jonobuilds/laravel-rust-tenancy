@@ -27,8 +27,8 @@
 //!   every role the locks that are held, so there the session is marked instead, by its
 //!   `application_name`, and the next process waits until the admin account has no session with
 //!   that mark. A tenant can copy the mark, but not to a session of the admin account's.
-//! - **SQLite**: a lock file in the tenants' directory, one of [`LOCK_FILES`]. It's never
-//!   removed: a lock file that is can have two owners.
+//! - **SQLite**: a lock on a file of the database's own in the tenants' directory, there only while
+//!   it's held: see [`LockFile`].
 //!
 //! Lock order: a claim's lock, then this, then the tenant's `roles:{key}` and migration locks.
 
@@ -103,9 +103,9 @@ enum Held {
         name: Name,
         row: Option<Box<crate::tenant_lock::CentralLock>>,
     },
-    /// A writer lock on a file.
+    /// A lock on a file.
     #[cfg(feature = "sqlite")]
-    File(crate::session::SqliteFileLock),
+    File(LockFile),
     /// Released to be taken again, which failed.
     Nothing,
 }
@@ -150,9 +150,7 @@ impl DropLock {
                 session_lock(mysql.admin(), database, accounts).await?
             }
             #[cfg(feature = "sqlite")]
-            AnyDatabaseManager::Sqlite(sqlite) => {
-                file(sqlite.directory(), &config.database_prefix, database).await?
-            }
+            AnyDatabaseManager::Sqlite(sqlite) => file(sqlite.directory(), database).await?,
         };
         #[cfg(not(any(feature = "postgres", feature = "mysql")))]
         let _ = config;
@@ -174,7 +172,7 @@ impl DropLock {
         allow(
             clippy::unused_async,
             clippy::unused_async_trait_impl,
-            reason = "a lock file is held as long as its connection, which nothing else ends"
+            reason = "a lock on a file is held as long as the file is open"
         )
     )]
     pub(crate) async fn check(&mut self) -> laravel::Result<()> {
@@ -647,6 +645,14 @@ impl DropLock {
 }
 
 impl Held {
+    #[cfg_attr(
+        not(any(feature = "postgres", feature = "mysql")),
+        allow(
+            clippy::unused_async,
+            clippy::unused_async_trait_impl,
+            reason = "a lock on a file goes with the file"
+        )
+    )]
     async fn release(self) {
         match self {
             #[cfg(any(feature = "postgres", feature = "mysql"))]
@@ -658,9 +664,7 @@ impl Held {
                 }
             }
             #[cfg(feature = "sqlite")]
-            Held::File(lock) => {
-                let _ = lock.release().await;
-            }
+            Held::File(lock) => drop(lock),
             Held::Nothing => {}
         }
     }
@@ -970,42 +974,139 @@ impl Name {
     }
 }
 
-/// How many lock files the tenants in one directory share. One would let a tenant whose migration
-/// runs, and whose drop waits for it, hold up every other tenant's drop, and every new tenant. One
-/// each would leave a file for every tenant there ever was: a lock file can't be deleted, or it
-/// can have two owners, one of the deleted file and one of the next.
+/// The lock file of `database` in `directory`, its own: a tenant whose migration runs, and whose
+/// drop waits for it, holds up nobody else.
 #[cfg(feature = "sqlite")]
-const LOCK_FILES: u8 = 64;
-
-/// The lock file, one of [`LOCK_FILES`], that `database` in `directory` has.
-#[cfg(feature = "sqlite")]
-async fn file(directory: &std::path::Path, prefix: &str, database: &str) -> laravel::Result<Held> {
+async fn file(directory: &std::path::Path, database: &str) -> laravel::Result<Held> {
     use crate::database::sqlite;
 
-    let digest = <sha2::Sha256 as sha2::Digest>::digest(database.as_bytes());
-    let number = digest[0] % LOCK_FILES;
-    let name = format!("{prefix}drops-{number:02}{}", sqlite::LOCK_SUFFIX);
-    let path = sqlite::checked_file(directory, &name)?;
+    let name = format!("{database}{LOCK_FILE}");
     let timeout = crate::tenant_lock::timeout();
-    let lock = crate::session::SqliteFileLock::acquire(
-        &path,
-        &[
-            "CREATE TABLE IF NOT EXISTS drop_lock (id INTEGER PRIMARY KEY CHECK (id = 1), acquired_at TEXT NOT NULL)",
-            "INSERT OR REPLACE INTO drop_lock (id, acquired_at) VALUES (1, CURRENT_TIMESTAMP)",
-        ],
-        std::time::Instant::now() + timeout,
-    )
-    .await?;
-    let lock = lock.ok_or_else(|| {
-        let file = format!("the lock file {} (SQLite doesn't say who)", path.display());
-        busy(database, &file, timeout)
-    })?;
-    // The file may have been swapped between the check and the open.
-    if let Err(error) = sqlite::checked_file(directory, &name) {
-        let _ = lock.release().await;
-        return Err(error);
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        // Each time: a link may have been put there since.
+        let path = sqlite::checked_file(directory, &name)?;
+        let taken = LockFile::take(&path).map_err(|error| {
+            laravel::Error::msg(format!("the lock file {}: {error}", path.display()))
+        })?;
+        if let Some(lock) = taken {
+            return Ok(Held::File(lock));
+        }
+        if std::time::Instant::now() >= deadline {
+            let file = format!("the lock file {}", path.display());
+            return Err(busy(database, &file, timeout));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    Ok(Held::File(lock))
+}
+
+/// What follows the database's name in its lock file's.
+#[cfg(feature = "sqlite")]
+const LOCK_FILE: &str = ".sqlite-drop-lock";
+
+/// A lock on a file, which the system releases with the process at the latest.
+///
+/// On Unix the file is deleted by whoever holds the lock, before it lets go. Another process may
+/// have opened it by then and get the lock on what is no file any more, so a lock counts only while
+/// its file still has the name. Elsewhere that can't be told, so the file stays.
+#[cfg(feature = "sqlite")]
+struct LockFile {
+    file: std::fs::File,
+    #[cfg_attr(not(unix), allow(dead_code, reason = "the file stays"))]
+    path: std::path::PathBuf,
+}
+
+#[cfg(feature = "sqlite")]
+impl LockFile {
+    /// Take the lock on the file at `path`, made if missing. `None` while another has it.
+    fn take(path: &std::path::Path) -> std::io::Result<Option<Self>> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+        Ok(is_named(&file, path)?.then(|| Self {
+            file,
+            path: path.to_owned(),
+        }))
+    }
+}
+
+#[cfg(feature = "sqlite")]
+impl Drop for LockFile {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if is_named(&self.file, &self.path).unwrap_or(false) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+        let _ = self.file.unlock();
+    }
+}
+
+/// Whether `path` is still the name of `file`, itself and not through a link.
+#[cfg(all(feature = "sqlite", unix))]
+fn is_named(file: &std::fs::File, path: &std::path::Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+    let named = match std::fs::symlink_metadata(path) {
+        Ok(named) => named,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let held = file.metadata()?;
+    Ok((named.dev(), named.ino()) == (held.dev(), held.ino()))
+}
+
+/// The file is never deleted here, so it is.
+#[cfg(all(feature = "sqlite", not(unix)))]
+#[allow(clippy::unnecessary_wraps, reason = "the Unix build's signature")]
+fn is_named(_file: &std::fs::File, _path: &std::path::Path) -> std::io::Result<bool> {
+    Ok(true)
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod file_tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use super::LockFile;
+
+    /// Threads that take and let go of one lock as fast as they can, each time deleting its file,
+    /// never have it together.
+    #[test]
+    fn a_lock_file_that_is_deleted_never_has_two_owners() {
+        let dir = std::env::temp_dir().join(format!("drop-lock-{}", laravel::str::random(12)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("acme.sqlite-drop-lock");
+        let (inside, taken) = (AtomicU32::new(0), AtomicU32::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let mut own = 0;
+                    while own < 500 {
+                        let Some(lock) = LockFile::take(&path).unwrap() else {
+                            std::thread::yield_now();
+                            continue;
+                        };
+                        assert_eq!(inside.fetch_add(1, Ordering::SeqCst), 0, "two owners");
+                        std::thread::yield_now();
+                        inside.fetch_sub(1, Ordering::SeqCst);
+                        drop(lock);
+                        own += 1;
+                        taken.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert_eq!(taken.load(Ordering::SeqCst), 4000);
+        #[cfg(unix)]
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "it's left");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 #[cfg(all(test, any(feature = "postgres", feature = "mysql")))]
