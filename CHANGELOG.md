@@ -4,7 +4,7 @@ All notable changes to `laravel-rust-tenancy` are recorded here. The format foll
 
 ## [Unreleased]
 
-## [0.7.0-beta.1] - Unreleased
+## [0.7.0-beta.1] - 2026-12-28
 
 Pins `laravel-rust` and `laravel-rust-workflow` `=0.7.0` (minimum Rust still 1.99), and starts the package's 0.7 line. There's no release for `laravel-rust` 0.6: move from 0.6.0 to 0.7.0. 0.5.0-beta.1 is the last release for 0.5. See [UPGRADE.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPGRADE.md#upgrading-to-070-beta1).
 
