@@ -66,27 +66,37 @@ struct Server {
     address: String,
 }
 
+/// Build the server, and return its path.
+fn build_server() -> String {
+    let root = env!("CARGO_MANIFEST_DIR");
+    let target = format!("{root}/target/reverb-server");
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let built = Command::new(cargo)
+        .current_dir(root)
+        .env("CARGO_TARGET_DIR", &target)
+        .args([
+            "build",
+            "--locked",
+            "--example",
+            "reverb_server",
+            "--all-features",
+        ])
+        .status()
+        .expect("cargo runs");
+    assert!(built.success(), "building the Reverb server failed");
+    format!("{target}/debug/examples/reverb_server")
+}
+
 /// Build the server binary and start it once for this test process. The build uses its own
-/// target directory, so it never waits on the lock of the `cargo test` that runs this.
+/// target directory, so it never waits on the lock of the `cargo test` that runs this. CI has built
+/// it already, and names it in `TENANCY_TEST_REVERB_SERVER`.
 fn server() -> &'static str {
     static SERVER: OnceLock<Mutex<Server>> = OnceLock::new();
     let server = SERVER.get_or_init(|| {
-        let root = env!("CARGO_MANIFEST_DIR");
-        let target = format!("{root}/target/reverb-server");
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-        let built = Command::new(cargo)
-            .current_dir(root)
-            .env("CARGO_TARGET_DIR", &target)
-            .args([
-                "build",
-                "--locked",
-                "--example",
-                "reverb_server",
-                "--all-features",
-            ])
-            .status()
-            .expect("cargo runs");
-        assert!(built.success(), "building the Reverb server failed");
+        let binary = std::env::var("TENANCY_TEST_REVERB_SERVER")
+            .ok()
+            .filter(|path| !path.is_empty())
+            .unwrap_or_else(build_server);
 
         // A free port, chosen here: the server's startup line is buffered when its output is a
         // pipe, so it can't be read from there.
@@ -96,7 +106,7 @@ fn server() -> &'static str {
             .port();
         let address = format!("127.0.0.1:{port}");
         // A clean environment: no `.env`, no inherited `REVERB_*`.
-        let mut process = Command::new(format!("{target}/debug/examples/reverb_server"))
+        let mut process = Command::new(binary)
             .current_dir(std::env::temp_dir())
             .env_clear()
             .env("PATH", std::env::var("PATH").unwrap_or_default())
