@@ -24,6 +24,7 @@ const REVIEWED: &[&str] = &[
     "fn find_by_email",
     "fn update_password",
     "fn update_remember_token",
+    "fn update_two_factor",
     "fn mark_email_as_verified",
     "fn __id_column",
     "fn __resolve",

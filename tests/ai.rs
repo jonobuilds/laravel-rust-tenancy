@@ -41,59 +41,9 @@ use support::{
     with_database, with_database_name,
 };
 
-/// The SDK's conversation tables, as a tenant migration file has them.
+/// The SDK's conversation tables, as a tenant migration file has them, on every driver.
 mod conversations {
     laravel::ai::tables!();
-}
-
-/// The same tables with shorter index names. `ai::tables!()` names two indexes with more than the
-/// 64 characters MySQL allows, so there the migration is written out, as the documentation shows.
-mod conversations_on_mysql {
-    pub async fn migrate(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
-        tx.schema()
-            .create("agent_conversations", |table| {
-                table.string("id").length(36).primary();
-                table.string("participant_type");
-                table.string("participant_id");
-                table.string("title");
-                table.long_text("meta").nullable();
-                table.timestamp("created_at");
-                table.timestamp("updated_at");
-
-                table
-                    .index(["participant_type", "participant_id", "updated_at"])
-                    .name("agent_conversations_participant_index");
-                table.index(["updated_at"]);
-            })
-            .await?;
-        tx.schema()
-            .create("agent_conversation_messages", |table| {
-                table.id();
-                table.string("conversation_id").length(36);
-                table.string("agent");
-                table.string("role").length(32);
-                table.string("status").length(32);
-                table.long_text("content");
-                table.long_text("payload");
-                table.long_text("usage").nullable();
-                table.long_text("meta").nullable();
-                table.timestamp("created_at");
-
-                table.index(["conversation_id", "id"]);
-                table
-                    .index(["conversation_id", "status", "created_at"])
-                    .name("agent_conversation_messages_status_index");
-            })
-            .await
-    }
-}
-
-async fn create_conversations(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
-    if driver() == TestDriver::MySql {
-        conversations_on_mysql::migrate(tx).await
-    } else {
-        conversations::migrate(tx).await
-    }
 }
 
 #[model(hooks, table = "notes")]
@@ -314,7 +264,7 @@ fn app(url: &str, central: &str, mode: Mode) -> Application {
             TenantMigrations::new()
                 .add(
                     "0001_conversations",
-                    tenant_migration!(create_conversations),
+                    tenant_migration!(conversations::migrate),
                 )
                 .add("0002_notes", tenant_migration!(create_notes)),
         );
@@ -373,7 +323,7 @@ async fn with_two_tenants(
                 laravel::db::connection(CENTRAL)
                     .unwrap()
                     .transaction(async |tx| {
-                        create_conversations(tx).await?;
+                        conversations::migrate(tx).await?;
                         create_notes(tx).await
                     })
                     .await
@@ -814,6 +764,43 @@ in_both_modes! {
         }
     }
 
+    /// A conversation keeps a reference to a file attached from a disk, and reads the file again on
+    /// each later turn. The reference is the path it was given, so with `storage::path` it stays
+    /// the tenant's: neither tenant is ever shown the other's file, and a deleted one is a note.
+    a_conversations_files_are_read_again_from_the_tenants_storage(_app, a, b) {
+        let _disk = laravel::storage::fake("local");
+        let mut conversations = Vec::new();
+        for team in [a, b] {
+            conversations.push((team, as_tenant(team, async {
+                write_brief(&format!("first brief of {}", team.0)).await;
+                let brief = laravel_rust_tenancy::storage::path("brief.txt").unwrap();
+                let (sent, conversation) = turn(None, Some(brief)).await;
+                assert!(shows(&sent, &format!("first brief of {}", team.0)), "{sent}");
+                conversation
+            }).await));
+        }
+        for (team, _) in &conversations {
+            as_tenant(team, write_brief(&format!("other brief of {}", team.0))).await;
+        }
+        for (team, conversation) in &conversations {
+            let other = if team.0 == a.0 { b } else { a };
+            as_tenant(team, async {
+                let (sent, _) = turn(Some(conversation), None).await;
+                assert!(shows(&sent, &format!("other brief of {}", team.0)), "{sent}");
+                for tried in ["first", "other"] {
+                    assert!(!shows(&sent, &format!("{tried} brief of {}", other.0)), "{sent}");
+                }
+                // Streamed, after the handler has returned.
+                let sent = streamed_turn(conversation).await;
+                assert!(shows(&sent, &format!("other brief of {}", team.0)), "{sent}");
+                // Deleted with the tenant's files.
+                laravel_rust_tenancy::storage::disk("local").unwrap().delete_all().await.unwrap();
+                let (sent, _) = turn(Some(conversation), None).await;
+                assert!(sent.contains("`brief.txt` is no longer available"), "{sent}");
+            }).await;
+        }
+    }
+
     /// Cached embeddings are the tenant's when they're cached in a tenant store, as the default
     /// store is. In a store of the framework's own every tenant shares them.
     cached_embeddings_are_kept_apart_by_a_tenant_store(_app, a, b) {
@@ -841,6 +828,53 @@ in_both_modes! {
         assert_eq!(cached, [false, true, false, false, true, true]);
         assert_eq!(http.recorded().len(), 3);
     }
+}
+
+/// Write the current tenant's `brief.txt`.
+async fn write_brief(text: &str) {
+    let disk = laravel_rust_tenancy::storage::disk("local").unwrap();
+    disk.put("brief.txt", text.to_owned()).await.unwrap();
+}
+
+/// Whether `sent`, a request to the provider, has a file with this text in it.
+fn shows(sent: &str, text: &str) -> bool {
+    sent.contains(text) || sent.contains(&base64(text))
+}
+
+/// A turn of a stored conversation with a real provider, with `file` attached from the default
+/// disk. Returns what the provider was sent, and the conversation's ID.
+async fn turn(conversation: Option<&str>, file: Option<String>) -> (String, String) {
+    let http = client::fake().with(
+        "*",
+        client::response().json(json!({
+            "output": [{ "type": "message", "content": [{ "type": "output_text", "text": "noted" }] }],
+        })),
+    );
+    let owner = tenant_ai::participant(OWNER).unwrap();
+    let mut prompt = ai::agent("Take notes.")
+        .conversation(conversation, owner)
+        .prompt("Read this")
+        .provider("openai");
+    if let Some(file) = file {
+        prompt = prompt.attach(ai::Attachment::from_storage(file));
+    }
+    let reply = prompt.await.unwrap();
+    let sent = String::from_utf8_lossy(http.recorded()[0].0.body()).into_owned();
+    let conversation = reply.conversation_id.expect("a stored conversation");
+    (sent, conversation.as_str().to_owned())
+}
+
+/// The next turn of `conversation`, as an [`ai::stream`](tenant_ai::stream).
+async fn streamed_turn(conversation: &str) -> String {
+    let http = client::fake().with("*", client::response().status(500));
+    let owner = tenant_ai::participant(OWNER).unwrap();
+    let prompt = ai::agent("Take notes.")
+        .conversation(Some(conversation), owner)
+        .prompt("Go on")
+        .provider("openai");
+    let mut events = tenant_ai::stream(prompt);
+    while events.next().await.is_some() {}
+    String::from_utf8_lossy(http.recorded()[0].0.body()).into_owned()
 }
 
 fn base64(text: &str) -> String {
@@ -977,27 +1011,56 @@ async fn pruning_goes_through_every_page_and_matches_the_tenant_exactly() {
     .await;
 }
 
-/// The framework's own table macro on MySQL. Fixed upstream after 0.5.0 (laravel/rust-framework
-/// #1406): when this fails, drop it, and the written-out migration here and in the documentation.
+/// A tenant's database copied for another tenant, as a template or a staging copy, still names the
+/// first one's files in its conversations. The next turn there sends the first tenant's file to
+/// the model.
 #[tokio::test]
-async fn known_limit_the_sdks_tables_macro_fails_on_mysql() {
-    if driver() != TestDriver::MySql {
-        return;
-    }
-    let test = "macro_on_mysql";
-    let Some(url) = database_url(test) else {
-        return;
-    };
-    let central = format!("{PREFIX}{}", unique_key("ai"));
-    let app = app(&url, &central, Mode::SingleDatabase);
-    app.scope(async move || {
-        with_database(&url, &central, async {
-            let error = laravel::db::connection(CENTRAL)
-                .unwrap()
-                .transaction(async |tx| conversations::migrate(tx).await)
+async fn known_limit_a_copied_conversation_reads_the_originals_files() {
+    with_two_tenants("copied_files", Mode::Database, async |_app, a, b| {
+        let _disk = laravel::storage::fake("local");
+        let (conversation, rows, messages) = as_tenant(a, async {
+            write_brief("a's own brief").await;
+            let brief = laravel_rust_tenancy::storage::path("brief.txt").unwrap();
+            let (_, conversation) = turn(None, Some(brief)).await;
+            let rows: Vec<(String, String, String)> = laravel::db::table("agent_conversations")
+                .select(["participant_type", "participant_id", "title"])
+                .get()
                 .await
-                .unwrap_err();
-            assert!(error.to_string().contains("is too long"), "{error}");
+                .unwrap();
+            let messages: Vec<(String, String, String, String, String)> =
+                laravel::db::table("agent_conversation_messages")
+                    .select(["agent", "role", "status", "content", "payload"])
+                    .order_by("id")
+                    .get()
+                    .await
+                    .unwrap();
+            (conversation, rows, messages)
+        })
+        .await;
+        as_tenant(b, async {
+            write_brief("b's own brief").await;
+            let now = laravel::now().timestamp();
+            // As the copy holds it.
+            for (kind, id, title) in rows {
+                laravel::db::table("agent_conversations")
+                    .insert(laravel::db::values! {
+                        id: conversation.as_str(), participant_type: kind, participant_id: id,
+                        title: title, created_at: now, updated_at: now
+                    })
+                    .await
+                    .unwrap();
+            }
+            for (agent, role, status, content, payload) in messages {
+                laravel::db::table("agent_conversation_messages")
+                    .insert(laravel::db::values! {
+                        conversation_id: conversation.as_str(), agent: agent, role: role,
+                        status: status, content: content, payload: payload, created_at: now
+                    })
+                    .await
+                    .unwrap();
+            }
+            let (sent, _) = turn(Some(&conversation), None).await;
+            assert!(shows(&sent, "a's own brief"), "{sent}");
         })
         .await;
     })

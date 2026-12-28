@@ -117,9 +117,45 @@ impl TenantCommands {
         self
     }
 
+    /// The commands `tenants:run` runs without being told: ones of the framework's, whose types
+    /// are private, that act on the default connection.
+    fn always() -> Self {
+        Self::new().add::<PruneTokens>()
+    }
+
     /// The registered commands' names, in order.
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.commands.keys().map(String::as_str)
+    }
+}
+
+/// Delete the tenant's expired personal access tokens: the framework's `auth:prune-tokens`, for
+/// `tenants:run`.
+#[derive(Debug, clap::Parser)]
+#[command(name = "auth:prune-tokens")]
+struct PruneTokens {
+    /// Delete tokens that expired more than this many hours ago.
+    #[arg(long, default_value_t = 24, value_name = "HOURS")]
+    hours: u32,
+}
+
+#[command]
+impl PruneTokens {
+    async fn handle(self, console: &mut Console) -> laravel::Result<()> {
+        // In a single database the one table holds every tenant's tokens, and names no tenant.
+        crate::provisioning::require_database_mode("tenants:run auth:prune-tokens")?;
+        let before = laravel::now()
+            .timestamp()
+            .checked_sub(std::time::Duration::from_secs(
+                u64::from(self.hours) * 60 * 60,
+            ))
+            .unwrap_or(laravel::time::Timestamp::MIN);
+        let deleted = laravel::db::table("personal_access_tokens")
+            .filter(laravel::db::col("expires_at").lt(before))
+            .delete()
+            .await?;
+        console.line(format!("{deleted} expired personal access tokens deleted."));
+        Ok(())
     }
 }
 
@@ -163,7 +199,7 @@ async fn run<C: Command>(
         key.push(':');
         key.push_str(&id);
     }
-    let lock = laravel::cache::lock(&key, command.isolation_lock_expires_at())?;
+    let lock = laravel::cache::lock(&key, command.isolated_for())?;
     if let Some(code) = lock.get(|| Command::handle(command, &mut *console)).await? {
         return Ok(Outcome::Ran(code));
     }
@@ -213,13 +249,19 @@ impl RunForTenants {
             ));
             return Ok(1);
         }
-        let Ok(registry) = laravel::resolve::<TenantCommands>().await else {
-            console.error(
-                "No tenant commands are registered. Register a `TenantCommands` service with the commands `tenants:run` may run.",
-            );
-            return Ok(1);
-        };
-        let Some(registered) = registry.commands.get(&self.command) else {
+        let registry = laravel::resolve::<TenantCommands>().await.ok();
+        let always = TenantCommands::always();
+        let registered = registry
+            .as_deref()
+            .and_then(|registry| registry.commands.get(&self.command))
+            .or_else(|| always.commands.get(&self.command));
+        let Some(registered) = registered else {
+            let Some(registry) = &registry else {
+                console.error(
+                    "No tenant commands are registered. Register a `TenantCommands` service with the commands `tenants:run` may run.",
+                );
+                return Ok(1);
+            };
             let names: Vec<&str> = registry.names().collect();
             console.error(format!(
                 "`{}` isn't registered with `TenantCommands`, so it can't run as a tenant. Registered: {}",

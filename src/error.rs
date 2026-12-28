@@ -175,6 +175,20 @@ pub enum TenancyError {
         store: String,
     },
 
+    /// `stateful_api()` is on, and `api` routes don't have `BindSessionToTenant`.
+    #[error(
+        "`stateful_api()` lets API routes sign in with the session, and these don't bind it to the \
+         tenant, so a session of one tenant would be accepted on another: {}. Add \
+         `BindSessionToTenant` to them, after `InitializeTenancy` or `EnsureCentral`. If they \
+         refuse other tenants' sessions in some other way, set `allow_unbound_stateful_api = \
+         true` on the tenancy config",
+        routes.join(", ")
+    )]
+    UnboundStatefulApi {
+        /// The routes, such as `GET /api/projects`.
+        routes: Vec<String>,
+    },
+
     /// The default workflow store isn't a `tenancy` store, so every tenant would share one set of
     /// wait tokens and unique keys, and could find, resume and cancel each other's runs. The
     /// provider wraps the default itself; this means the application's config chose another
@@ -467,6 +481,11 @@ pub enum TenancyError {
         "`BindSessionToTenant` ran before `InitializeTenancy` or `EnsureCentral`; put one of them first"
     )]
     NoTenancyDecision,
+
+    /// `BindSessionToTenant` ran before `StartSession`, so the session wasn't bound to a tenant.
+    /// The request ran without the browser's session.
+    #[error("`BindSessionToTenant` ran before `StartSession`; put `StartSession` first")]
+    SessionStartedAfterBinding,
 
     /// An operation for one driver was given a connection to another.
     #[error("connection `{connection}` isn't {expected}; {operation} needs {expected}")]
@@ -982,6 +1001,7 @@ impl TenancyError {
             | Self::NotConfigured
             | Self::CentralConnectionsUnset { .. }
             | Self::SharedDefaultCacheStore { .. }
+            | Self::UnboundStatefulApi { .. }
             | Self::SignedUrlParameterReserved
             | Self::PendingDatabases { .. }
             | Self::DatabaseServers { .. }
@@ -1000,6 +1020,7 @@ impl TenancyError {
             | Self::ConnectionNameTaken { .. }
             | Self::NotEnumerable
             | Self::NoTenancyDecision
+            | Self::SessionStartedAfterBinding
             | Self::TenantTableOnCentral { .. }
             | Self::OutsideTenantDatabase { .. }
             | Self::MigrationLockTimeout { .. }

@@ -1,9 +1,9 @@
 //! Laravel's login throttling, `auth.attempt(..).throttle(limit)`, with tenants, and
-//! `auth.validate(..)` on a route without a session.
+//! `auth.validate(..)` on a route without a session. Since 0.6 the framework limits both without
+//! being told to, to five attempts a minute.
 //!
-//! The framework counts attempts under `login:{login}|{ip}` (an IPv6 client's `/64` network,
-//! since 0.5) through `laravel::rate_limit`, which
-//! uses the default cache store. With a `TenantStore` default, that key is in the tenant's
+//! The framework counts attempts under the login and the client's address (an IPv6 client's `/64`
+//! network, since 0.5) through `laravel::rate_limit`, which uses the default cache store. With a `TenantStore` default, that key is in the tenant's
 //! segment, so each tenant counts its own attempts. With a plain default store (allowed in
 //! single-database mode, and in database-per-tenant mode with `allow_shared_default_cache`), two
 //! tenants' users with the same login share one count: failures on one tenant lock the other
@@ -32,6 +32,7 @@ use laravel::model::{self, model};
 use laravel::rate_limit::Limit;
 use laravel::routing::{Params, Router};
 use laravel::testing::MakesHttpRequests;
+use laravel::time::Timestamp;
 use laravel_rust_tenancy::auth::{TenantUser, TenantUsers};
 use laravel_rust_tenancy::middleware::InitializeTenancy;
 use laravel_rust_tenancy::resolvers::{HeaderResolver, find_with};
@@ -86,6 +87,14 @@ fn routes(route: &mut Router) {
                         .attempt(&email, &Password::from(password))
                         .throttle(Limit::per_minute(2))
                         .await?;
+                    Ok::<_, laravel::Error>(format!("{} of {}", user.email, user.tenant_id))
+                },
+            );
+            // The same, with the framework's own limit.
+            route.get(
+                "/default/{email}/{password}",
+                |auth: Auth<User>, Params((email, password)): Params<(String, String)>| async move {
+                    let user = auth.attempt(&email, &Password::from(password)).await?;
                     Ok::<_, laravel::Error>(format!("{} of {}", user.email, user.tenant_id))
                 },
             );
@@ -349,6 +358,92 @@ async fn known_limit_throttled_logins_are_shared_with_a_plain_store_single_datab
         assert!(shared.cleared);
     })
     .await;
+}
+
+// --- The framework's own limit, five attempts a minute, on `attempt` and `validate`. ---
+
+/// Whether five failures on `a` through `route` lock out `b`'s user, and whether `b`'s login
+/// clears `a`'s count.
+async fn shared_by_default(app: &Application, [a, b]: &[String; 2], route: &str) -> Shared {
+    let attempt = async |tenant: &str, email: &str, password: &str| {
+        let response = app
+            .get(format!("/{route}/{email}/{password}"))
+            .header("x-tenant", tenant)
+            .header("accept", "application/json")
+            .await;
+        (response.status().as_u16(), response.text())
+    };
+    let right = format!("right-{b}");
+    for _ in 0..5 {
+        let (status, body) = attempt(a, "lockout@example.test", "wrong").await;
+        assert_ne!(status, 429, "{body}");
+    }
+    let (status, _) = attempt(a, "lockout@example.test", &format!("right-{a}")).await;
+    assert_eq!(status, 429);
+    let (status, body) = attempt(b, "lockout@example.test", &right).await;
+    let lockout = status == 429;
+    assert!(
+        lockout || body == format!("lockout@example.test of {b}"),
+        "{body}"
+    );
+
+    for _ in 0..4 {
+        attempt(a, "clear@example.test", "wrong").await;
+    }
+    let (status, body) = attempt(b, "clear@example.test", &right).await;
+    assert_eq!(status, 200, "{body}");
+    attempt(a, "clear@example.test", "wrong").await;
+    let (status, _) = attempt(a, "clear@example.test", "wrong").await;
+    let cleared = status != 429;
+    Shared { lockout, cleared }
+}
+
+/// Each tenant has its own count with a `TenantStore`, and with the shared-store opt-out they
+/// share one.
+async fn the_frameworks_own_limit(route: &str, mode: Mode) {
+    for (store, own) in [(Store::Tenant, true), (Store::Plain, false)] {
+        let letter = if mode == Mode::Database { "d" } else { "s" };
+        let test = format!("own_{}{letter}{}", &route[..1], u8::from(own));
+        let app = &app(&test, mode, store);
+        // The limit gives an attempt back every 12 seconds, and hashing is slow in a debug build.
+        app.travel_to("2026-12-27T09:00:00Z".parse::<Timestamp>().unwrap());
+        let shared = app
+            .scope(async || {
+                let mut found = None;
+                with_users(&test, mode, |keys| {
+                    let found = &mut found;
+                    async move { *found = Some(shared_by_default(app, &keys, route).await) }
+                })
+                .await;
+                found
+            })
+            .await;
+        // `None` when the test has no database.
+        if let Some(shared) = shared {
+            assert_eq!(shared.lockout, !own, "{test}");
+            assert_eq!(shared.cleared, !own, "{test}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn attempts_are_limited_per_tenant_by_default_per_tenant_database() {
+    the_frameworks_own_limit("default", Mode::Database).await;
+}
+
+#[tokio::test]
+async fn attempts_are_limited_per_tenant_by_default_single_database() {
+    the_frameworks_own_limit("default", Mode::SingleDatabase).await;
+}
+
+#[tokio::test]
+async fn validations_are_limited_per_tenant_by_default_per_tenant_database() {
+    the_frameworks_own_limit("validate", Mode::Database).await;
+}
+
+#[tokio::test]
+async fn validations_are_limited_per_tenant_by_default_single_database() {
+    the_frameworks_own_limit("validate", Mode::SingleDatabase).await;
 }
 
 // --- IPv6 clients are counted by their `/64` network, in each tenant's own count. ---

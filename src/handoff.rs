@@ -60,7 +60,7 @@
 
 use std::time::Duration;
 
-use laravel::auth::{Auth, Authenticatable};
+use laravel::auth::{Auth, Authenticatable, TwoFactorRequired};
 use laravel::axum::extract::FromRequestParts as _;
 use laravel::http::{Redirect, Request};
 use laravel::time::Timestamp;
@@ -73,6 +73,10 @@ use crate::tenancy;
 
 /// What [`Handoff::create`] records as who started a handoff.
 pub const STARTED_BY: &str = "handoff";
+
+/// The session key `Redirect::intended` reads. Private in the framework: `tests/two_factor.rs`
+/// checks that a handoff's path arrives.
+const INTENDED: &str = "url.intended";
 
 /// A login handoff about to be started: see [the module](self).
 #[derive(Debug, Clone)]
@@ -116,6 +120,19 @@ impl Handoff {
         self
     }
 
+    /// Say that the central application already asked this user for their second factor, so that
+    /// [`consume`] doesn't ask again.
+    ///
+    /// Without it, a user with two-factor authentication enabled is sent to the tenant's
+    /// challenge page, since a central sign-in by password alone would otherwise get around their
+    /// second factor. Call it only after the user entered a code (or a recovery code) in this
+    /// central session, for the account the tenant's user stands for. It changes nothing for a
+    /// user without two-factor authentication.
+    pub fn two_factor_confirmed(mut self) -> Self {
+        self.inner = self.inner.for_purpose(Purpose::HandoffTwoFactor);
+        self
+    }
+
     /// Store the token's hash centrally and return the token. Refused inside any tenant scope,
     /// as [`Impersonation::create`] is, with the same error.
     ///
@@ -127,8 +144,8 @@ impl Handoff {
     }
 }
 
-/// Dispatched, centrally, when a handoff token is redeemed, before the user is signed in. A
-/// listener that fails stops the sign-in.
+/// Dispatched, centrally, when a handoff token is redeemed, before the user is signed in, or asked
+/// for a two-factor code. A listener that fails stops the sign-in.
 #[derive(Debug, Clone, laravel::event::Event)]
 #[non_exhaustive]
 pub struct HandoffCompleted {
@@ -156,13 +173,20 @@ pub struct HandoffCompleted {
 /// `Auth::<U>::login`, which gives the session a new ID, and redirects to the stored path. If the
 /// login fails, the session keeps the impersonation.
 ///
+/// A user with two-factor authentication enabled isn't signed in yet: as with a password login,
+/// the framework sends them to the page marked `#[laravel::auth::page(two_factor_challenge)]`
+/// (a client that expects JSON gets `{"two_factor": true}`), and signs them in there once they
+/// enter a code. The stored path is where `Redirect::intended` then goes. The token is used up,
+/// and the session is a guest's meanwhile. A handoff made with
+/// [`two_factor_confirmed`](Handoff::two_factor_confirmed) signs them in at once.
+///
 /// The login dispatches the framework's `LoggedIn` and `UserAuthenticated` events, as a user's own
 /// does. Their listeners can tell with [`login_origin`](crate::auth::login_origin).
 ///
 /// # Errors
 ///
-/// As above, a failing [`HandoffCompleted`] listener, and the errors of the queries, the session
-/// and the guard.
+/// As above, a failing [`HandoffCompleted`] listener, `laravel::auth::TwoFactorRequired` for a
+/// user who has to enter a code, and the errors of the queries, the session and the guard.
 pub async fn consume<U, F, Fut>(
     request: Request,
     token: &str,
@@ -190,10 +214,21 @@ where
     let session = request.session()?.clone();
     let (mut parts, _body) = request.into_http().into_parts();
     let auth = Auth::<U>::from_request_parts(&mut parts, &()).await?;
-    // Before the login, which dispatches the framework's events; taken back if it fails.
-    let login = MarkedLogin::handoff(&session);
-    auth.login(&user).await?;
-    drop(login);
+    // Before the login, which dispatches the framework's events; taken back if it fails. A login
+    // that asks for a code gives the session a new ID and signs out whoever it held, so an
+    // impersonation it recorded stays removed then too.
+    let marked = MarkedLogin::handoff(&session);
+    let mut login = auth.login(&user);
+    if record.purpose != Purpose::HandoffTwoFactor.as_str() {
+        login = login.with_two_factor();
+    }
+    if let Err(error) = login.await {
+        if error.downcast_ref::<TwoFactorRequired>().is_some() {
+            session.put(INTENDED, &record.redirect_path);
+        }
+        return Err(error);
+    }
+    drop(marked);
 
     Ok(Redirect::to(record.redirect_path))
 }

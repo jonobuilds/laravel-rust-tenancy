@@ -48,8 +48,8 @@ For any other application, add both crates:
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "=0.5.0", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.5.0-beta.1"
+laravel = { package = "laravel-rust", version = "=0.7.0", default-features = false, features = ["database-postgres"] }
+laravel-rust-tenancy = "0.7.0-beta.1"
 ```
 
 Skip the `laravel` line when your app already depends on `laravel-rust`. Then follow the [Quick start](https://jonobuilds.github.io/laravel-rust-tenancy/guide/quick-start). For MySQL or SQLite, see [Installation](https://jonobuilds.github.io/laravel-rust-tenancy/guide/installation). The [example app](examples/saas) is a complete, runnable application.
@@ -58,6 +58,7 @@ Each release supports exactly one `laravel-rust` version, so upgrade the two tog
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.7.0-beta.x | 0.7.0 (0.6.0 has no release: move to 0.7.0) |
 | 0.5.0-beta.x | 0.5.0 |
 | 0.4.0-beta.x | 0.4.0 |
 | 0.3.0-beta.x | 0.3.0 |

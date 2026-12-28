@@ -403,6 +403,29 @@ impl TenantDisk {
         self.disk.delete(&self.path(relative)?).await
     }
 
+    /// Delete several files, in as few requests as the disk allows. A file that isn't there is
+    /// skipped. Every path is checked before any file is deleted.
+    ///
+    /// When some files can't be deleted, the others still are, and the error is the framework's
+    /// [`DeleteFailed`](laravel::storage::DeleteFailed). Its paths are the disk's, with the
+    /// tenant's [`prefix`](Self::prefix).
+    ///
+    /// # Errors
+    ///
+    /// As [`put`](Self::put) for any of the paths, and `DeleteFailed`.
+    pub async fn delete_many(
+        &self,
+        paths: impl IntoIterator<Item: AsRef<str>>,
+    ) -> laravel::Result<()> {
+        // Even with no paths, as every other method.
+        self.check_scope()?;
+        let paths = paths
+            .into_iter()
+            .map(|relative| self.path(relative.as_ref()))
+            .collect::<laravel::Result<Vec<_>>>()?;
+        self.disk.delete_many(paths).await
+    }
+
     /// Copy `from` to `to`, both inside the tenant's prefix.
     ///
     /// # Errors

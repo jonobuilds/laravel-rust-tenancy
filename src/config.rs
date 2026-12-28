@@ -104,6 +104,13 @@ pub struct TenancyConfig {
     /// application logs a warning at boot and `tenants:run` warns before an isolated command.
     /// Set it only when nothing tenant-specific uses the default store.
     pub allow_shared_default_cache: bool,
+    /// Lets the application boot with `stateful_api()` on and `api` routes that don't bind their
+    /// session to the tenant. The default is `false`: the application refuses to boot with
+    /// [`TenancyError::UnboundStatefulApi`](crate::TenancyError::UnboundStatefulApi), because a
+    /// session of one tenant would be accepted on another's API. In database-per-tenant mode it
+    /// signs in the user with the same ID there, if neither has a password. Set it only when
+    /// every such route refuses other tenants' sessions in some other way.
+    pub allow_unbound_stateful_api: bool,
     /// In database-per-tenant mode, how long a registered tenant connection is trusted before
     /// the package checks again, at the next scope entry, that its database is still the one it
     /// registered: still ready, with the same identity in its marker. A query that fails on the
@@ -273,6 +280,7 @@ impl Default for TenancyConfig {
             not_ready_status: laravel::http::StatusCode::SERVICE_UNAVAILABLE,
             tenant_cache_drivers: Vec::new(),
             allow_shared_default_cache: false,
+            allow_unbound_stateful_api: false,
             readiness_revalidate_interval: std::time::Duration::from_secs(30),
             migration_lock_timeout: std::time::Duration::from_secs(30),
             reserved_keys: [

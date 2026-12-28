@@ -68,6 +68,10 @@ let handle = tenancy::spawn(async move { rebuild_search_index().await });
 - Users belong in each tenant's database (`tenancy:install --users`): the same email can sign up on two tenants, and each account signs in on its own tenant only.
 - A central users table means one account signs in on every tenant: the package doesn't check membership in database-per-tenant mode.
 - `BindSessionToTenant` refuses a session from another tenant with `403`. Sessions are stored centrally (`SESSION_CONNECTION`).
+- API routes with `stateful_api()` need `BindSessionToTenant` too; the application refuses to boot without it. Requests with a bearer token pass through it.
+- Personal access tokens (`laravel::auth::tokens_table!()`) and two-factor columns go in a tenant migration. Prune tokens with `tenants:run auth:prune-tokens`.
+- `impersonation::consume` asks for no two-factor code. `handoff::consume` does, unless the token was made with `two_factor_confirmed()`.
+- Laravel limits login attempts itself, per tenant: don't count them with `rate_limit`.
 
 ## Cache
 

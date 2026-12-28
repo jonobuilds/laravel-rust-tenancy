@@ -9,8 +9,8 @@ A prompt you await does that already: it runs in your handler's task, so it runs
 ## Turning it on {#turning-it-on}
 
 ```toml
-laravel = { package = "laravel-rust", version = "=0.5.0", default-features = false, features = ["ai", "database-postgres"] }
-laravel-rust-tenancy = { version = "0.5.0-beta.1", features = ["ai"] }
+laravel = { package = "laravel-rust", version = "=0.7.0", default-features = false, features = ["ai", "database-postgres"] }
+laravel-rust-tenancy = { version = "0.7.0-beta.1", features = ["ai"] }
 ```
 
 The package's `ai` feature adds the `laravel_rust_tenancy::ai` module, and turns on the framework's `ai` feature. It's off by default.
@@ -95,53 +95,9 @@ Then use `for_user(&user)` as the framework documents. A conversation's ID from 
 
 Don't create them centrally in this mode: a tenant's prompt looks in the tenant's database.
 
-### On MySQL {#mysql}
+<a id="mysql"></a>
 
-`laravel::ai::tables!()` fails on MySQL with Laravel Rust 0.5.0: two of its index names are longer than the 64 characters MySQL allows. It's [fixed](https://github.com/laravel/rust-framework/pull/1406) for the next release. Until then, write the migration out, with shorter names. This one is for tenant and central migrations alike:
-
-```rust no_run
-use laravel::db::Transaction;
-
-pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
-    tx.schema()
-        .create("agent_conversations", |table| {
-            table.string("id").length(36).primary();
-            table.string("participant_type");
-            table.string("participant_id");
-            table.string("title");
-            table.long_text("meta").nullable();
-            table.timestamp("created_at");
-            table.timestamp("updated_at");
-
-            table
-                .index(["participant_type", "participant_id", "updated_at"])
-                .name("agent_conversations_participant_index");
-            table.index(["updated_at"]);
-        })
-        .await?;
-    tx.schema()
-        .create("agent_conversation_messages", |table| {
-            table.id();
-            table.string("conversation_id").length(36);
-            table.string("agent");
-            table.string("role").length(32);
-            table.string("status").length(32);
-            table.long_text("content");
-            table.long_text("payload");
-            table.long_text("usage").nullable();
-            table.long_text("meta").nullable();
-            table.timestamp("created_at");
-
-            table.index(["conversation_id", "id"]);
-            table
-                .index(["conversation_id", "status", "created_at"])
-                .name("agent_conversation_messages_status_index");
-        })
-        .await
-}
-```
-
-If you already ran the macro there, MySQL kept the first table, since it can't roll back a `CREATE TABLE`. Drop `agent_conversations`, and for a tenant migration, [clear its partial record](/database/mysql#migrations-mysql-can-t-roll-back-schema-changes).
+The macro works on MySQL too, since Laravel Rust 0.6. If you wrote the tables out for MySQL on 0.5, leave that migration as it is.
 
 ### In a single database {#single-database}
 
@@ -215,7 +171,7 @@ The framework's own `prune_conversations` deletes every old conversation in the 
 
 ## Files, embeddings and search {#files-embeddings-and-search}
 
-- **Files.** The SDK reads and writes files at the path you give it, on the disk itself. Pass the tenant's path from [`storage::path`](/features/storage#using-a-tenant-s-disk): `image.store(storage::path("generated")?)`, and `Attachment::from_storage(storage::path("brief.pdf")?)`. A plain path is shared by every tenant.
+- **Files.** The SDK reads and writes files at the path you give it, on the disk itself. Pass the tenant's path from [`storage::path`](/features/storage#using-a-tenant-s-disk): `image.store(storage::path("generated")?)`, and `Attachment::from_storage(storage::path("brief.pdf")?)`. A plain path is shared by every tenant. A conversation keeps the path, not the file, and Laravel reads it again on every later turn, from the tenant's directory if you passed `storage::path`. So keep the file as long as the conversation may continue. A conversation [copied to another tenant](./authentication#copying-a-tenant) still names the original's files: delete copied conversations.
 - **Cached embeddings** go to your default cache store, so with a [`TenantStore`](/features/cache#tenantstore) each tenant has its own. A store you name with `AI_EMBEDDINGS_CACHE_STORE` or `.cache_store(..)` must be a `TenantStore` too. In a shared one, whether a text was already embedded, and so how fast the reply is, says that some tenant has used it.
 - **Similarity search.** In single-database mode, `tools::similarity_search` searches every tenant's rows. Use `tools::similarity_search_using`, and start its query with the model's `for_tenant()`:
 

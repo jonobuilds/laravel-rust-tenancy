@@ -169,6 +169,12 @@ async fn log_out<U: Authenticatable>(auth: Auth<U>, session: Session) -> laravel
 ```
 :::
 
+### What an impersonator can't do {#password-and-two-factor}
+
+Signing in asks for no two-factor code, even if the user has two-factor authentication turned on: your support staff don't have the user's device, and the link has already been authorised centrally.
+
+In return, the session never counts as having confirmed the user's password. Laravel's `RequirePassword` sends the impersonator to the confirmation page (or answers `423` to a client that expects JSON), whatever that browser confirmed before. So put what they mustn't reach behind it: the two-factor settings, the recovery codes, and changing the password or email. If they enter the user's password there, they do get through.
+
 The session stays bound to its tenant by `BindSessionToTenant`, and in single-database mode `EnsureUserBelongsToTenant` keeps checking the user, as for any login.
 
 ## Sign-in emails and last-login times {#login-events}

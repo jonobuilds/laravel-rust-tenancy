@@ -1042,17 +1042,22 @@ pub(crate) async fn may_change(
 
 /// Provision `tenant`: see [`Tenants::provision`](crate::Tenants::provision). Dispatches
 /// [`TenantProvisioned`](crate::lifecycle::TenantProvisioned) when the run made the tenant ready.
-pub(crate) async fn provision(
-    tenant: &TenantEntry,
+///
+/// The future's type is erased, as [`deprovision`]'s is.
+pub(crate) fn provision<'a>(
+    tenant: &'a TenantEntry,
     steps: Steps,
     operation: &'static str,
-    tenants: Option<&Tenants>,
-) -> laravel::Result<ProvisionReport> {
-    let (report, made_ready) = provision_keeping(tenant, steps, operation, tenants, None).await?;
-    if made_ready {
-        announce_provisioned(tenant, &report).await;
-    }
-    Ok(report)
+    tenants: Option<&'a Tenants>,
+) -> std::pin::Pin<Box<dyn Future<Output = laravel::Result<ProvisionReport>> + Send + 'a>> {
+    Box::pin(async move {
+        let (report, made_ready) =
+            provision_keeping(tenant, steps, operation, tenants, None).await?;
+        if made_ready {
+            announce_provisioned(tenant, &report).await;
+        }
+        Ok(report)
+    })
 }
 
 /// [`provision`] without the event: for a pending database's claim, which dispatches it itself
@@ -2117,7 +2122,20 @@ enum NewIdentity {
 
 /// Deprovision the tenant `key` with connection `connection`: see
 /// [`Tenants::deprovision`](crate::Tenants::deprovision).
-pub(crate) async fn deprovision(
+///
+/// The future's type is erased: applications spawn it, alone or inside a scheduled deletion, and
+/// the compiler follows its type only so far (`recursion_limit`).
+pub(crate) fn deprovision<'a>(
+    key: &'a TenantKey,
+    server: Option<&'a str>,
+    connection: &'a str,
+    operation: &'static str,
+    tenants: Option<&'a Tenants>,
+) -> std::pin::Pin<Box<dyn Future<Output = laravel::Result<DeprovisionReport>> + Send + 'a>> {
+    Box::pin(deprovision_now(key, server, connection, operation, tenants))
+}
+
+async fn deprovision_now(
     key: &TenantKey,
     server: Option<&str>,
     connection: &str,

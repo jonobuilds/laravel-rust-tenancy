@@ -53,7 +53,7 @@ impl TenantUser for User {
 }
 
 /// An application's API-token guard: `Authorization: Bearer <token>` looked up in `api_tokens`.
-/// Laravel Rust has no token guard of its own, so this stands in for the typical one.
+/// A guard the package doesn't know, unlike the framework's own tokens in `tests/api_auth.rs`.
 #[derive(Debug, Clone, Copy)]
 struct TokenGuard;
 

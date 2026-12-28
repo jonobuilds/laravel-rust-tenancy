@@ -82,6 +82,32 @@ On success the user is signed in with `Auth::<U>::login`, which gives the sessio
 
 Laravel's own `LoggedIn` and `UserAuthenticated` events are dispatched too, since the user really does sign in to the tenant. If your central login already sent a "new sign-in" email, a listener can skip the second one: during a handoff, `login_origin()` is `LoginOrigin::Handoff`. See [Sign-in emails and last-login times](./impersonation#login-events).
 
+## Users with two-factor authentication {#two-factor}
+
+A user who has two-factor authentication turned on in the tenant isn't signed in at once. As after a password, Laravel sends them to your challenge page (or answers `{"two_factor": true}` to a client that expects JSON), and signs them in when they enter a code. Otherwise a central login with only a password would get around it. End the challenge with `Redirect::intended`, as Laravel's guide does, and they arrive at the path the token named.
+
+If your central application already asked for a code, say so, and they aren't asked twice:
+
+```rust no_run
+use laravel::auth::Authenticatable;
+use laravel_rust_tenancy::Tenant;
+use laravel_rust_tenancy::handoff::Handoff;
+
+async fn after_the_central_code<User: Authenticatable>(team: &impl Tenant, tenant_user_id: i64) -> laravel::Result<String> {
+    let token = Handoff::new::<User>(team, tenant_user_id)
+        .two_factor_confirmed()
+        .create()
+        .await?;
+    Ok(token.secret().to_owned())
+}
+```
+
+::: warning Call `two_factor_confirmed` only after a code was entered in this session.
+It turns off the tenant user's second factor for this sign-in. A central login by password, or by a "remember me" cookie, isn't enough.
+:::
+
+`HandoffCompleted` is dispatched when the link is used, before the code is entered, so it doesn't mean that the user got in. When they enter the code, `LoggedIn` is dispatched in a request of its own, where `login_origin()` is `Direct`.
+
 ## When a link is refused {#what-consume-refuses}
 
 Every refusal is `ImpersonationRefused` (`403`), and the reason is logged at `info` level under `laravel_rust_tenancy`. `handoff::consume` refuses exactly what [`impersonation::consume` refuses](./impersonation#what-consume-refuses): a central domain or no tenant in scope; a malformed, unknown or tampered token; a token for another tenant, guard or database of this tenant; an expired or used token (of two racing requests, one gets through); and a user the loader doesn't find in this tenant.
@@ -90,4 +116,4 @@ Every refusal is `ImpersonationRefused` (`403`), and the reason is logged at `in
 
 ## Under the hood
 
-The purpose is stored in the `purpose` column of `tenant_impersonation_tokens`, and checked before the token is marked used, so a token presented at the wrong route still works at the right one. Tokens made before the `purpose` column existed are impersonation tokens.
+The purpose (`handoff`, or `handoff_2fa` after `two_factor_confirmed`) is stored in the `purpose` column of `tenant_impersonation_tokens`, and checked before the token is marked used, so a token presented at the wrong route still works at the right one. Tokens made before the `purpose` column existed are impersonation tokens.

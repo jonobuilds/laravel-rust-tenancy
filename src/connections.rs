@@ -536,7 +536,7 @@ fn sqlite_url_path(url: &str) -> Option<std::path::PathBuf> {
 /// `text` with `%XX` escapes decoded, as an SQLite URL's file name is decoded; `None` when the
 /// result isn't UTF-8 or an escape is malformed, where Laravel Rust would substitute characters:
 /// such a template is never matched.
-fn percent_decode(text: &str) -> Option<String> {
+pub(crate) fn percent_decode(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;

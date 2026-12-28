@@ -30,7 +30,7 @@
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use laravel::auth::{Auth, Authenticatable, UserProvider};
+use laravel::auth::{Auth, Authenticatable, TwoFactorUpdate, UserProvider};
 use laravel::axum::extract::FromRequestParts as _;
 use laravel::container::Container;
 use laravel::hash::PasswordHash;
@@ -181,6 +181,22 @@ where
             // model hook's included, when the write completes or fails.
             let _guard = vouched?;
             self.inner.update_remember_token(user, token).await
+        }
+    }
+
+    // The inner provider's result is the row as it now is. Compare-and-write is the inner
+    // provider's rule, so a conflict's `Ok(None)` goes back as it is.
+    fn update_two_factor(
+        &self,
+        user: &Self::User,
+        update: TwoFactorUpdate<'_>,
+    ) -> impl Future<Output = laravel::Result<Option<Self::User>>> + Send {
+        let vouched = vouch_for_write(user);
+        async move {
+            // Held across the inner provider's write, and removed unused when it wrote nothing.
+            let _guard = vouched?;
+            let updated = self.inner.update_two_factor(user, update).await?;
+            Ok(updated.filter(TenantUser::belongs_to_current_tenant))
         }
     }
 

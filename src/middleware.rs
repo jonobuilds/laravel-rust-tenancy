@@ -330,6 +330,36 @@ impl Middleware for EnsureCentral {
     }
 }
 
+/// The framework's remember-me cookie. Private there: `tests/api_auth.rs` checks it's this one.
+const REMEMBER_COOKIE: &str = "remember_web";
+
+/// The rest of a request that has no session, such as one with a bearer token on a route with
+/// `stateful_api()`, without the cookies that would sign a browser in. If a `StartSession` still
+/// comes, it finds a guest: the request fails, since that session would never be bound.
+async fn without_session(request: Request, next: Next) -> laravel::Result<Response> {
+    let names = [
+        laravel::config().session.cookie.clone(),
+        REMEMBER_COOKIE.to_owned(),
+    ];
+    let mut http = request.into_http();
+    rewrite_request_cookies(http.headers_mut(), |name| {
+        if names.iter().any(|dropped| dropped == name) {
+            CookieFate::Drop
+        } else {
+            CookieFate::Keep
+        }
+    });
+    let response = next.run(Request::from_http(http)).await;
+    if response
+        .extensions()
+        .get::<laravel::session::Session>()
+        .is_some()
+    {
+        return Err(TenancyError::SessionStartedAfterBinding.into_error());
+    }
+    Ok(response)
+}
+
 /// Binds the session to the tenant it was first used with, and rejects it anywhere else.
 ///
 /// Without this, a session started on one tenant's host is accepted on every other tenant's
@@ -354,9 +384,16 @@ impl Middleware for EnsureCentral {
 /// ```
 ///
 /// Add it to central routes too, so that a tenant's session isn't accepted centrally. It fails
-/// with a `500` rather than pass the request through unchecked when there's no session, such as on
-/// a route outside the `web` group, and when neither [`InitializeTenancy`] nor [`EnsureCentral`]
-/// ran before it ([`TenancyError::NoTenancyDecision`]).
+/// with a `500` rather than pass the request through unchecked when neither [`InitializeTenancy`]
+/// nor [`EnsureCentral`] ran before it ([`TenancyError::NoTenancyDecision`]), and when a session
+/// starts after it ([`TenancyError::SessionStartedAfterBinding`]).
+///
+/// # API routes
+///
+/// With Laravel's `stateful_api()`, routes in the `api` group sign a browser in with its session,
+/// so they need this middleware as well. The application refuses to boot without it
+/// ([`TenancyError::UnboundStatefulApi`]). A request without a session, such as one with a bearer
+/// token, passes through: there's nothing to bind.
 ///
 /// ```no_run
 /// use laravel::routing::Router;
@@ -397,7 +434,9 @@ impl Middleware for BindSessionToTenant {
         if !tenancy::scope_decided() {
             return Err(TenancyError::NoTenancyDecision.into_error());
         }
-        let session = request.session()?.clone();
+        let Ok(session) = request.session().cloned() else {
+            return without_session(request, next).await;
+        };
         crate::login::remember_session(&session);
         let current = tenancy::current_key();
 
@@ -527,6 +566,30 @@ fn scope_request_cookies(
     names: &[String],
     key: &str,
 ) {
+    rewrite_request_cookies(headers, |name| {
+        if names.iter().any(|scoped_name| scoped_name == name) {
+            return CookieFate::Drop;
+        }
+        match names.iter().find(|base| scoped(base, key) == name) {
+            Some(base) => CookieFate::Rename(base),
+            None => CookieFate::Keep,
+        }
+    });
+}
+
+/// What [`rewrite_request_cookies`] does with a cookie.
+enum CookieFate<'a> {
+    Keep,
+    Drop,
+    Rename(&'a str),
+}
+
+/// Pass on the request's cookies as `fate` says, by their names as the framework reads them: it
+/// trims a name and decodes its `%XX`, so `laravel%5Fsession` is the session cookie too.
+fn rewrite_request_cookies<'a>(
+    headers: &mut laravel::http::header::HeaderMap,
+    fate: impl Fn(&str) -> CookieFate<'a>,
+) {
     let mut kept = Vec::new();
     for value in headers.get_all(laravel::http::header::COOKIE) {
         let Ok(value) = value.to_str() else {
@@ -537,16 +600,13 @@ fn scope_request_cookies(
             if pair.is_empty() {
                 continue;
             }
-            let name = pair.split_once('=').map_or(pair, |(name, _)| name);
-            if names.iter().any(|scoped_name| scoped_name == name) {
-                continue;
-            }
-            match names.iter().find(|base| scoped(base, key) == name) {
-                Some(base) => {
-                    let value = pair.split_once('=').map_or("", |(_, value)| value);
-                    kept.push(format!("{base}={value}"));
-                }
-                None => kept.push(pair.to_owned()),
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            // A name that doesn't decode isn't one the framework would read as another.
+            let read = crate::connections::percent_decode(name.trim());
+            match fate(read.as_deref().unwrap_or(name)) {
+                CookieFate::Keep => kept.push(pair.to_owned()),
+                CookieFate::Drop => {}
+                CookieFate::Rename(to) => kept.push(format!("{to}={value}")),
             }
         }
     }
@@ -577,9 +637,11 @@ fn scope_response_cookies(
         let renamed = cookie.to_str().ok().and_then(|text| {
             let (name, rest) = text.split_once('=')?;
             let name = name.trim();
+            let read = crate::connections::percent_decode(name);
+            let read = read.as_deref().unwrap_or(name);
             names
                 .iter()
-                .any(|base| base == name)
+                .any(|base| base == read)
                 .then(|| format!("{}={rest}", scoped(name, key)))
         });
         let value = renamed

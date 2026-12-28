@@ -51,7 +51,7 @@ The tables are the framework's: a central migration containing `laravel::cache::
 schedule.command("cache:prune").hourly().on_one_runner();
 ```
 
-Keys are up to 255 characters, the length of the tables' `key` columns, counted with the tenant's segment and the cache prefix (`tenant:acme:laravel_cache_…`). A longer key or lock name is refused with an error before anything is written, on every driver. Without that, MySQL would cut it to fit, and two long keys sharing their first 255 characters would be one.
+Keys are up to 255 characters, the length of the tables' `key` columns, counted with the tenant's segment and the cache prefix (`tenant:acme:laravel_cache_…`). A longer key or lock name is stored as a SHA-256 hash of all of it, tenant's segment included, as Laravel's own store does. Two long keys never meet, whichever tenants they're from. If you read the `cache` table yourself, look for `sha256:…`.
 
 ### Keys on MySQL {#keys-on-mysql}
 
@@ -103,10 +103,12 @@ Set `allow_shared_default_cache = true` only if nothing tenant-specific uses the
 
 ## Throttling logins {#throttling-logins}
 
-`auth.attempt(..).throttle(limit)` counts failed logins in the default store, keyed by the login and the IP address. With a `TenantStore` default store each tenant has its own count.
+Laravel allows five login attempts a minute for each login and client network, in `auth.attempt(..)` and `auth.validate(..)` alike, and answers `429` after that. You don't have to call anything. `.throttle(limit)` changes the limit. The counts are in the default store, so with a `TenantStore` each tenant has its own.
+
+Two-factor codes are limited in the same way, by user. Password confirmation isn't limited by Laravel: put a `Throttle` on its route, as Laravel's guide does. If you counted login attempts yourself with `rate_limit`, remove that code.
 
 ::: danger With `allow_shared_default_cache`, login throttling is shared by every tenant.
-The same email on two tenants shares one count: failures on `acme` lock the address out of `globex`, and a successful login on `globex` clears `acme`'s count, so an attacker who has an account on any tenant can reset the throttle on another tenant's account. Without the opt-out the application refuses to boot with a shared default store, in either mode.
+The same email on two tenants shares one count: failures on `acme` lock the address out of `globex`, and a successful login on `globex` clears `acme`'s count, so an attacker who has an account on any tenant can reset the throttle on another tenant's account. In database-per-tenant mode, attempts at a two-factor code are shared by the users with the same ID too. Without the opt-out the application refuses to boot with a shared default store, in either mode.
 :::
 
 Laravel counts every address of an IPv6 `/64` network as one client, here and in HTTP `Throttle`, since one customer usually has a whole network. Each tenant still has its own count. If you build a rate-limit key from the client's address yourself, use `request.ip_network()`, not `request.ip()`:

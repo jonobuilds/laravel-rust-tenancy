@@ -11,6 +11,7 @@
 //! connection, and if the first run had committed, the second changes nothing, so our own lock
 //! would be reported as someone else's until it expired. Those writes run [`once`] instead.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -91,22 +92,32 @@ fn is_table_name(name: &str) -> bool {
     first && second && parts.next().is_none()
 }
 
-/// The longest key the framework's `cache` and `cache_locks` tables hold: `string("key")`, 255
-/// characters. Keys are counted with the tenant's segment and the cache prefix.
+/// The longest key stored as it is: the length of the framework's `cache` and `cache_locks`
+/// tables' `string("key")`, 255 characters. Keys are counted with the tenant's segment and the
+/// cache prefix. A longer one is stored as a hash.
 pub const MAX_KEY_LENGTH: usize = 255;
 
-/// `key`, unless it's longer than the key columns hold. MySQL without strict mode would cut it to
-/// fit, so two long keys that share their first 255 characters would be one; PostgreSQL would
-/// refuse the write with a database error. Refused before any query, on every driver.
-fn checked(key: &str) -> laravel::Result<&str> {
-    let length = key.chars().count();
-    if length > MAX_KEY_LENGTH {
-        return Err(laravel::Error::msg(format!(
-            "the cache key `{}…` is {length} characters with its tenant segment and prefix; the tenancy-database store holds keys of up to {MAX_KEY_LENGTH}",
-            key.chars().take(48).collect::<String>()
-        )));
+/// What the key of a hashed key starts with.
+const HASHED: &str = "sha256:";
+
+/// What `key` is stored as: itself, or if it's longer than the key columns hold, a hash of all of
+/// it, as the framework's own store does. MySQL without strict mode would cut it to fit, so two
+/// long keys that share their first 255 characters would be one.
+///
+/// The hash covers the tenant's segment, which starts the key, so two tenants' long keys stay
+/// apart. A short key that's spelled like a hash is hashed too, so it's never a long key's.
+fn stored(key: &str) -> Cow<'_, str> {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+    let fits = key.len() <= MAX_KEY_LENGTH || key.chars().count() <= MAX_KEY_LENGTH;
+    if fits && !key.starts_with(HASHED) {
+        return Cow::Borrowed(key);
     }
-    Ok(key)
+    let mut hashed = String::from(HASHED);
+    for byte in sha2::Sha256::digest(key.as_bytes()) {
+        let _ = write!(hashed, "{byte:02x}");
+    }
+    Cow::Owned(hashed)
 }
 
 impl DatabaseStore {
@@ -186,7 +197,8 @@ impl DatabaseStore {
 
 impl Store for DatabaseStore {
     async fn get(&self, key: &str) -> laravel::Result<Option<String>> {
-        let key = checked(key)?;
+        let stored = stored(key);
+        let key = &*stored;
         let values = self.values()?.filter(col("key").eq(key));
         let row = values
             .clone()
@@ -209,7 +221,8 @@ impl Store for DatabaseStore {
     }
 
     async fn add(&self, key: &str, value: String, ttl: Duration) -> laravel::Result<bool> {
-        let key = checked(key)?;
+        let stored = stored(key);
+        let key = &*stored;
         let values = self.values()?;
         values
             .clone()
@@ -247,8 +260,7 @@ impl Store for DatabaseStore {
     }
 
     async fn increment(&self, key: &str, by: i64) -> laravel::Result<Option<i64>> {
-        let key = checked(key)?;
-        let values = self.values()?.filter(col("key").eq(key));
+        let values = self.values()?.filter(col("key").eq(&*stored(key)));
         loop {
             let row = values
                 .clone()
@@ -289,7 +301,8 @@ impl Store for DatabaseStore {
     }
 
     async fn forget(&self, key: &str) -> laravel::Result<bool> {
-        let key = checked(key)?;
+        let stored = stored(key);
+        let key = &*stored;
         let values = self.values()?.filter(col("key").eq(key));
         let now = now();
         let removed = values
@@ -316,10 +329,11 @@ impl Store for DatabaseStore {
         new: String,
         ttl: Duration,
     ) -> laravel::Result<bool> {
-        let key = checked(key)?;
         let Some(current) = current else {
             return self.add(key, new, ttl).await;
         };
+        let stored = stored(key);
+        let key = &*stored;
         // Not `once`: this runs for every rate-limited request, and its callers read the value and
         // try again when it's refused. After a lost reply the rate limiter counts an attempt
         // twice, so it can refuse early but never late.
@@ -332,7 +346,8 @@ impl Store for DatabaseStore {
     }
 
     async fn touch(&self, key: &str, ttl: Duration) -> laravel::Result<bool> {
-        let key = checked(key)?;
+        let stored = stored(key);
+        let key = &*stored;
         let touched = self
             .values()?
             .filter(col("key").eq(key) & col("expiration").gt(now()))
@@ -345,13 +360,12 @@ impl Store for DatabaseStore {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
-        for key in keys {
-            checked(key)?;
-        }
+        let keys: Vec<Cow<'_, str>> = keys.iter().map(|key| stored(key)).collect();
+        let lookup: Vec<&str> = keys.iter().map(Cow::as_ref).collect();
         let rows = self
             .values()?
             .select(["key", "value", "expiration"])
-            .filter(col("key").is_in(keys))
+            .filter(col("key").is_in(&lookup))
             .get::<(String, String, Timestamp)>()
             .await?;
         let now = now();
@@ -360,7 +374,7 @@ impl Store for DatabaseStore {
             .filter(|(_, _, expiration)| *expiration > now)
             .map(|(key, value, _)| (key, value))
             .collect();
-        Ok(keys.iter().map(|key| found.get(key).cloned()).collect())
+        Ok(lookup.iter().map(|key| found.get(*key).cloned()).collect())
     }
 
     async fn put_many(&self, values: Vec<(String, String)>, ttl: Duration) -> laravel::Result<()> {
@@ -368,7 +382,7 @@ impl Store for DatabaseStore {
         let mut unique: Vec<(String, String)> = Vec::with_capacity(values.len());
         let mut positions = HashMap::new();
         for (key, value) in values {
-            checked(&key)?;
+            let key = stored(&key).into_owned();
             if let Some(&position) = positions.get(&key) {
                 unique[position] = (key, value);
             } else {
@@ -396,7 +410,8 @@ impl Store for DatabaseStore {
     }
 
     async fn acquire_lock(&self, name: &str, owner: &str, ttl: Duration) -> laravel::Result<bool> {
-        let name = checked(name)?;
+        let stored = stored(name);
+        let name = &*stored;
         let connection = self.lock_connection()?;
         let precision = connection.configuration().time_precision;
         let expires = || expiration(ttl, precision);
@@ -431,7 +446,8 @@ impl Store for DatabaseStore {
     }
 
     async fn release_lock(&self, name: &str, owner: &str) -> laravel::Result<bool> {
-        let name = checked(name)?;
+        let stored = stored(name);
+        let name = &*stored;
         let released = self
             .locks()?
             .filter(col("key").eq(name) & col("owner").eq(owner) & col("expiration").gt(now()))
@@ -441,13 +457,15 @@ impl Store for DatabaseStore {
     }
 
     async fn force_release_lock(&self, name: &str) -> laravel::Result<()> {
-        let name = checked(name)?;
+        let stored = stored(name);
+        let name = &*stored;
         self.locks()?.filter(col("key").eq(name)).delete().await?;
         Ok(())
     }
 
     async fn refresh_lock(&self, name: &str, owner: &str, ttl: Duration) -> laravel::Result<bool> {
-        let name = checked(name)?;
+        let stored = stored(name);
+        let name = &*stored;
         let refreshed = self
             .locks()?
             .filter(col("key").eq(name) & col("owner").eq(owner) & col("expiration").gt(now()))
@@ -457,7 +475,8 @@ impl Store for DatabaseStore {
     }
 
     async fn lock_owner(&self, name: &str) -> laravel::Result<Option<String>> {
-        let name = checked(name)?;
+        let stored = stored(name);
+        let name = &*stored;
         self.locks()?
             .filter(col("key").eq(name) & col("expiration").gt(now()))
             .use_write_connection()
@@ -629,6 +648,21 @@ mod tests {
             is_the_one(at("2030-01-01T00:00:00.656Z"), written),
             Some(false)
         );
+    }
+
+    #[test]
+    fn only_a_key_that_fits_is_stored_as_it_is() {
+        let fits = "é".repeat(MAX_KEY_LENGTH);
+        assert_eq!(stored(&fits), fits);
+        let long = "k".repeat(MAX_KEY_LENGTH + 1);
+        let hashed = stored(&long).into_owned();
+        assert_eq!(hashed.len(), HASHED.len() + 64);
+        assert_ne!(hashed, stored(&format!("{long}2")));
+        // The two tenants' segments are in the hash.
+        let of = |tenant: &str| stored(&format!("tenant:{tenant}:{long}")).into_owned();
+        assert_ne!(of("acme"), of("globex"));
+        // A short key can't be spelled to meet a long key's row.
+        assert_ne!(stored(&hashed), hashed);
     }
 
     #[test]

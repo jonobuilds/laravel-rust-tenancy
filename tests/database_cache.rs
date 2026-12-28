@@ -414,57 +414,64 @@ async fn a_cancelled_lock_get_frees_that_tenants_lock_on_every_store(app: Applic
     .await;
 }
 
-/// Keys longer than the key columns hold are refused before anything is written, on every
-/// driver: MySQL would otherwise cut `add` and lock keys to 255 characters, so two long keys
-/// would be one.
+/// Keys longer than the key columns hold are stored under a hash of the whole key, tenant's
+/// segment included, as the framework's own store does since 0.7: two that share their first 255
+/// characters stay two, and so do two tenants'. On every driver, for values and locks.
 #[laravel::test(app = long_keys_app)]
-async fn keys_longer_than_the_column_are_refused(app: Application) {
-    let Some(url) = database_url("keys_longer_than_the_column_are_refused") else {
+async fn keys_longer_than_the_column_stay_apart(app: Application) {
+    let Some(url) = database_url("keys_longer_than_the_column_stay_apart") else {
         return;
     };
     with_database(&url, &central("long"), async {
         app.command("migrate").await.assert_successful();
-        let keys = vec![process_key("dblong")];
+        let keys = vec![process_key("dblong_a"), process_key("dblong_b")];
         with_keys(&url, keys, |teams| async move {
-            let acme = teams[0].0.clone();
             let store = laravel::cache::manager().default_store().unwrap();
             let long = |tail: &str| format!("{}{tail}", "k".repeat(300));
-            let s = store.clone();
-            let errors = inside(&acme, async move {
-                let refused = |result: laravel::Result<_>| match result {
-                    Ok(value) => format!("accepted: {value:?}"),
-                    Err(error) => error.to_string(),
-                };
-                vec![
-                    refused(s.put(&long("a"), "v", 1.minutes()).await.map(|()| true)),
-                    refused(s.add(&long("b"), "v", 1.minutes()).await),
-                    refused(s.lock(&long("c"), 1.minutes()).acquire().await),
-                    refused(s.get::<String>(&long("a")).await.map(|v| v.is_some())),
-                ]
-            })
-            .await;
-            for error in &errors {
-                assert!(error.contains("holds keys of up to 255"), "{errors:?}");
+            let (one, two, upper) = (long("a"), long("b"), long("A"));
+            for team in &teams {
+                let (s, team) = (store.clone(), team.0.clone());
+                let (one, two, upper) = (one.clone(), two.clone(), upper.clone());
+                inside(&team.clone(), async move {
+                    assert_eq!(s.get::<String>(&one).await.unwrap(), None);
+                    s.put(&one, format!("one of {team}"), 1.minutes())
+                        .await
+                        .unwrap();
+                    assert!(s.add(&two, 1_i64, 1.minutes()).await.unwrap());
+                    assert!(!s.add(&two, 7_i64, 1.minutes()).await.unwrap());
+                    assert_eq!(s.increment(&two, 1).await.unwrap(), Some(2));
+                    // A hash tells cases apart, whatever the column's collation.
+                    assert_eq!(s.get::<String>(&upper).await.unwrap(), None);
+                    let lock = s.lock(&one, 1.minutes());
+                    assert!(lock.acquire().await.unwrap());
+                    assert!(!s.lock(&one, 1.minutes()).acquire().await.unwrap());
+                    assert!(s.lock(&two, 1.minutes()).acquire().await.unwrap());
+                    assert!(lock.release().await.unwrap());
+                })
+                .await;
             }
-            for table in ["cache", "cache_locks"] {
-                let rows: u64 = laravel::db::connection(CENTRAL)
-                    .unwrap()
-                    .table(table)
-                    .filter(col("key").is_not_null())
-                    .count()
-                    .await
-                    .unwrap();
-                assert_eq!(rows, 0, "{table}");
+            assert_eq!(store.get::<String>(&one).await.unwrap(), None);
+            for team in &teams {
+                let (s, key, team) = (store.clone(), one.clone(), team.0.clone());
+                inside(&team.clone(), async move {
+                    let read = s.get::<String>(&key).await.unwrap();
+                    assert_eq!(read, Some(format!("one of {team}")));
+                    assert!(s.forget(&key).await.unwrap());
+                    assert_eq!(s.get::<String>(&key).await.unwrap(), None);
+                    // A key that fits is stored as it is.
+                    s.put(&"k".repeat(200), "v", 1.minutes()).await.unwrap();
+                })
+                .await;
             }
-            // A key that fits is stored whole.
-            let s = store.clone();
-            let fits = "k".repeat(200);
-            let read = inside(&acme, async move {
-                s.put(&fits, "v", 1.minutes()).await.unwrap();
-                s.get::<String>(&fits).await.unwrap()
-            })
-            .await;
-            assert_eq!(read.as_deref(), Some("v"));
+            let stored: Vec<String> = laravel::db::connection(CENTRAL)
+                .unwrap()
+                .table("cache")
+                .pluck("key")
+                .await
+                .unwrap();
+            let hashed = stored.iter().filter(|key| key.starts_with("sha256:"));
+            assert_eq!(hashed.count(), 2, "{stored:?}");
+            assert_eq!(stored.len(), 4, "{stored:?}");
             store.flush().await.unwrap();
         })
         .await;

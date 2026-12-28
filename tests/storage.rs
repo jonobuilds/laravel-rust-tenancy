@@ -381,6 +381,21 @@ async fn every_disk_method_stays_inside_the_prefix(app: Application) {
         assert!(in_archive("old/contract.pdf").exists());
         assert!(!disk.exists("2026/contract.pdf").await.unwrap());
 
+        // Several files at once: the ones that aren't there are skipped, and one path out of the
+        // prefix deletes none of them.
+        for path in ["many/1", "many/2", "many/3"] {
+            disk.put(path, "x").await.unwrap();
+        }
+        let error = disk.delete_many(["many/1", "../x"]).await.unwrap_err();
+        assert!(outside(&error), "{error:?}");
+        assert!(disk.exists("many/1").await.unwrap());
+        disk.delete_many(vec!["many/1".to_owned(), "many/2".into(), "many/9".into()])
+            .await
+            .unwrap();
+        assert!(!on_disk("many/1").exists() && !on_disk("many/2").exists());
+        assert!(on_disk("many/3").exists());
+        disk.delete_many([""; 0]).await.unwrap();
+
         // Paths out of the prefix, in each argument that takes one.
         for path in [
             "../x",
@@ -405,6 +420,7 @@ async fn every_disk_method_stays_inside_the_prefix(app: Application) {
                 disk.last_modified(path).await.err(),
                 disk.directory_exists(path).await.err(),
                 disk.make_directory(path).await.err(),
+                disk.delete_many(["many/3", path]).await.err(),
                 disk.all_directories(path).err(),
                 disk.local_path(path).err(),
                 disk.copy_to_disk(&archive, path).await.err(),
@@ -426,6 +442,8 @@ async fn every_disk_method_stays_inside_the_prefix(app: Application) {
         // The whole prefix isn't a file, or a directory to make.
         assert!(outside(&disk.make_directory("").await.unwrap_err()));
         assert!(outside(&disk.directory_exists("").await.unwrap_err()));
+        assert!(outside(&disk.delete_many([""]).await.unwrap_err()));
+        assert!(disk.exists("many/3").await.unwrap());
         assert!(outside(
             &disk.put_file_as("docs", file, "").await.unwrap_err()
         ));
@@ -451,6 +469,8 @@ async fn every_disk_method_stays_inside_the_prefix(app: Application) {
             a_disk.last_modified("settings.json").await.err(),
             a_disk.directory_exists("empty").await.err(),
             a_disk.make_directory("x").await.err(),
+            a_disk.delete_many(["settings.json"]).await.err(),
+            a_disk.delete_many([""; 0]).await.err(),
             a_disk.all_directories("").err(),
             a_disk.local_path("settings.json").err(),
             a_disk.local_path("").err(),

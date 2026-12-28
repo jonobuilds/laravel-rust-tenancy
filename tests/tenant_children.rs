@@ -412,14 +412,18 @@ fn unowned_app() -> Application {
 #[laravel::test(app = unowned_app)]
 async fn a_tenant_child_with_no_tenant_parent_is_refused(app: Application) {
     with_orders("unowned", First::Globex, async {
-        for path in [
-            "/lines/A1",
-            "/unscoped/1001/lines/10",
-            "/orders/1001/strays/cat",
+        for (path, expected) in [
+            ("/lines/A1", "no tenant column"),
+            ("/unscoped/1001/lines/10", "no tenant column"),
+            // A parent the handler binds, and no relationship to it: the framework's own error.
+            (
+                "/orders/1001/strays/cat",
+                "no relationship connects `Stray` to `Order`",
+            ),
         ] {
             let (status, message) = get(&app, "acme", path).await;
             assert_eq!(status, 500, "{path}: {message}");
-            assert!(message.contains("no tenant column"), "{path}: {message}");
+            assert!(message.contains(expected), "{path}: {message}");
         }
     })
     .await;
