@@ -192,6 +192,25 @@ impl MySqlDatabaseManager {
         Ok(found != Some(0))
     }
 
+    /// Whether `database` holds no table, view, routine or event but the table `table`.
+    pub(crate) async fn holds_only(&self, database: &str, table: &str) -> laravel::Result<bool> {
+        let others = self
+            .admin
+            .query(
+                "SELECT (SELECT COUNT(*) FROM information_schema.TABLES \
+                 WHERE TABLE_SCHEMA = ? AND TABLE_NAME <> ?) \
+                 + (SELECT COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ?) \
+                 + (SELECT COUNT(*) FROM information_schema.EVENTS WHERE EVENT_SCHEMA = ?)",
+            )
+            .bind(database)
+            .bind(table)
+            .bind(database)
+            .bind(database)
+            .scalar::<i64>()
+            .await?;
+        Ok(others == Some(0))
+    }
+
     /// Drop `database`'s table `table`, whose name no other has ever had: sent again, or late, it
     /// drops nothing else.
     pub(crate) async fn drop_own_table(&self, database: &str, table: &str) -> laravel::Result<()> {

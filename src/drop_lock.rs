@@ -459,6 +459,97 @@ impl DropLock {
         crate::provisioning::write_new_marker_in(session, &self.database, identity).await
     }
 
+    /// `statements`, once each, on the lock's session: when that's lost, none runs any more.
+    #[cfg(feature = "mysql")]
+    async fn run(&mut self, statements: Vec<String>) -> laravel::Result<()> {
+        self.check().await?;
+        let Held::Session { session, .. } = &self.held else {
+            return Err(laravel::Error::msg("the lock has no session"));
+        };
+        for sql in statements {
+            crate::session::rows_once(session, sql).await?;
+        }
+        Ok(())
+    }
+
+    /// Note the tenant's maintenance `state` in the database `note` (MySQL), of the package's own,
+    /// while its database is replaced.
+    #[cfg(feature = "mysql")]
+    pub(crate) async fn note(
+        &mut self,
+        note: &str,
+        state: Option<&crate::maintenance::Maintenance>,
+    ) -> laravel::Result<()> {
+        crate::database::check_database_name(note, laravel::db::Driver::MySql)?;
+        let table = format!("`{note}`.`{}`", crate::backup::NOTE);
+        let columns = crate::maintenance::COLUMNS
+            .map(|(column, definition)| format!("{column} {definition} NULL"))
+            .join(", ");
+        let values = crate::maintenance::values(state).join(", ");
+        self.run(vec![
+            format!("CREATE DATABASE IF NOT EXISTS `{note}`"),
+            format!(
+                "CREATE TABLE IF NOT EXISTS {table} (id INT NOT NULL PRIMARY KEY, {columns}) \
+                 DEFAULT CHARACTER SET utf8mb4"
+            ),
+            format!("REPLACE INTO {table} VALUES (1, {values})"),
+        ])
+        .await
+    }
+
+    /// Drop the database `note`.
+    #[cfg(feature = "mysql")]
+    pub(crate) async fn drop_note(&mut self, note: &str) -> laravel::Result<()> {
+        crate::database::check_database_name(note, laravel::db::Driver::MySql)?;
+        self.run(vec![format!("DROP DATABASE IF EXISTS `{note}`")])
+            .await
+    }
+
+    /// Give the marker a restore loaded into `table` the maintenance `state`, before
+    /// [`swap_marker`](Self::swap_marker). A backup from before 0.1.0-beta.4 has no columns for it.
+    #[cfg(feature = "mysql")]
+    pub(crate) async fn put_state(
+        &mut self,
+        table: &str,
+        state: Option<&crate::maintenance::Maintenance>,
+    ) -> laravel::Result<()> {
+        let there = {
+            self.check().await?;
+            let Held::Session { session, .. } = &self.held else {
+                return Err(laravel::Error::msg("the lock has no session"));
+            };
+            let rows = session
+                .query(
+                    "SELECT LOWER(CONVERT(COLUMN_NAME USING utf8mb4)) AS name \
+                     FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
+                )
+                .bind(self.database.clone())
+                .bind(table.to_owned())
+                .select()
+                .await?;
+            rows.iter()
+                .map(|row| row.try_get::<String>("name"))
+                .collect::<laravel::Result<Vec<_>>>()?
+        };
+        let table = format!("`{}`.`{table}`", self.database);
+        let mut statements = Vec::new();
+        let mut set = Vec::new();
+        let values = crate::maintenance::values(state);
+        for ((column, definition), value) in crate::maintenance::COLUMNS.into_iter().zip(values) {
+            if !there.iter().any(|there| there == column) {
+                statements.push(format!(
+                    "ALTER TABLE {table} ADD COLUMN {column} {definition}"
+                ));
+            }
+            set.push(format!("{column} = {value}"));
+        }
+        statements.push(format!(
+            "UPDATE {table} SET {} WHERE id = 1",
+            set.join(", ")
+        ));
+        self.run(statements).await
+    }
+
     /// Put the marker a restore loaded into `table` in the place of the database's own, which
     /// becomes `old`. On the lock's session, once: it's what makes the tenant's database ready.
     #[cfg(feature = "mysql")]

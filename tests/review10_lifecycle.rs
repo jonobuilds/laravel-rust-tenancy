@@ -3329,3 +3329,69 @@ async fn a_restore_that_loses_its_live_drop_can_be_run_again() {
         .await;
     }
 }
+
+/// A restore stops after it dropped the tenant's database, at each of its later steps. The one
+/// run next leaves the tenant down, or up, as it was before the first, whatever the backup says.
+#[tokio::test]
+async fn a_restore_run_again_keeps_the_maintenance_state() {
+    if driver() == TestDriver::Sqlite {
+        return;
+    }
+    let steps: &[(&str, &str)] = if driver() == TestDriver::MySql {
+        &[
+            ("create", "create database {db}"),
+            ("mark", "insert into {db}.tenant_provisioning"),
+            ("load", "lock tables tenant_provisioning_loaded"),
+            ("swap", "rename table"),
+        ]
+    } else {
+        &[("rename", "rename to {db}")]
+    };
+    let test = "keepsdown";
+    for (step, needle) in steps {
+        for was_down in [true, false] {
+            with_rivals(test, async |ours, _, (proxy, gate), (_, direct)| {
+                let key = unique_key("k");
+                provisioned(direct, &key).await;
+                note(direct, &key).await.unwrap();
+                let (down, up) = (
+                    format!("tenants:down --tenant={key} --message=Moving --retry=77"),
+                    format!("tenants:up --tenant={key}"),
+                );
+                let (before, after) = if was_down { (&up, &down) } else { (&down, &up) };
+                let ran = run(direct, before).await;
+                assert_eq!(ran.0, 0, "{}", ran.1);
+                let (dir, restore) = backed_up(direct, &key).await;
+                let ran = run(direct, after).await;
+                assert_eq!(ran.0, 0, "{}", ran.1);
+                let database = format!("{}{key}", prefixes(test)[0]);
+                let stopping = proxy.hold(&needle.replace("{db}", &database));
+                let first = started(ours, &restore);
+                assert!(stopping.reached().await, "{step}: it never got there");
+                // The process is gone, and nothing it sent is left.
+                first.abort();
+                let _ = first.await;
+                gate.close();
+                proxy.cut();
+                stopping.abandon();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let again = run(direct, &restore).await;
+                std::fs::remove_dir_all(&dir).unwrap();
+                assert_eq!(again.0, 0, "{step}: {}", again.1);
+                assert_eq!(
+                    is_down(direct, &key).await,
+                    was_down,
+                    "{step}: it was down: {was_down}: {}",
+                    again.1
+                );
+                if !was_down {
+                    assert_eq!(served_anew(test, &key).await, Ok(1), "{step}");
+                }
+                let left = databases(test).await;
+                assert_eq!(left, [database], "{step}: something was left");
+                gate.open();
+            })
+            .await;
+        }
+    }
+}

@@ -1620,7 +1620,13 @@ async fn report_orphans_here(
             // Not a key any tenant could have, so no tenant owns it.
             Err(_) => (rest.to_owned(), false),
         };
-        if let Some(place) = elsewhere {
+        if key.starts_with(crate::backup::KEPT) {
+            orphans.push([
+                database,
+                key,
+                "a restore that didn't finish left it: it goes with the tenant's next restore, or with the tenant. Don't drop it while the tenant has no database: it may hold the tenant's data or maintenance state".to_owned(),
+            ]);
+        } else if let Some(place) = elsewhere {
             orphans.push([
                 database,
                 key.clone(),

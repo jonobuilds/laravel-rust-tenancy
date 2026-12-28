@@ -41,6 +41,14 @@ const SINCE: &str = "maintenance_since";
 const MESSAGE: &str = "maintenance_message";
 const RETRY: &str = "maintenance_retry_after";
 
+/// The marker's maintenance columns.
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
+pub(crate) const COLUMNS: [(&str, &str); 3] = [
+    (SINCE, "VARCHAR(64)"),
+    (MESSAGE, "VARCHAR(1000)"),
+    (RETRY, "BIGINT"),
+];
+
 /// A tenant's maintenance: when it started, an optional message and an optional hint of how many
 /// seconds to wait.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -138,11 +146,7 @@ pub(crate) async fn refuse_if_down() -> laravel::Result<()> {
 /// under a connection that has already read them.
 pub(crate) async fn add_columns(connection: &Connection) -> laravel::Result<()> {
     #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
-    for (column, definition) in [
-        (SINCE, "VARCHAR(64)"),
-        (MESSAGE, "VARCHAR(1000)"),
-        (RETRY, "BIGINT"),
-    ] {
+    for (column, definition) in COLUMNS {
         crate::provisioning::add_column_if_missing(connection, column, definition).await?;
     }
     #[cfg(not(any(feature = "postgres", feature = "mysql", feature = "sqlite")))]
@@ -175,13 +179,13 @@ pub(crate) async fn read(connection: &Connection) -> laravel::Result<Option<Main
             };
         }
     };
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let Some(since) = row.try_get::<Option<String>>(SINCE).ok().flatten() else {
-        return Ok(None);
-    };
-    Ok(Some(Maintenance {
+    Ok(row.as_ref().and_then(from_row))
+}
+
+/// The maintenance a marker's or a restore's note's `row` records.
+fn from_row(row: &laravel::db::Row) -> Option<Maintenance> {
+    let since = row.try_get::<Option<String>>(SINCE).ok().flatten()?;
+    Some(Maintenance {
         since: Some(since),
         message: row.try_get::<Option<String>>(MESSAGE).ok().flatten(),
         retry_after: row
@@ -189,7 +193,7 @@ pub(crate) async fn read(connection: &Connection) -> laravel::Result<Option<Main
             .ok()
             .flatten()
             .and_then(|seconds| u64::try_from(seconds).ok()),
-    }))
+    })
 }
 
 /// Whether the marker table has the maintenance columns.
@@ -264,6 +268,82 @@ pub(crate) async fn write(
     Ok(())
 }
 
+/// End the maintenance the marker `connection` reaches records. Returns whether there was any.
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
+async fn clear(connection: &Connection) -> laravel::Result<bool> {
+    if read(connection).await?.is_none() {
+        return Ok(false);
+    }
+    connection
+        .query(if connection.driver() == laravel::db::Driver::Postgres {
+            "UPDATE public.tenant_provisioning SET maintenance_since = NULL WHERE id = 1"
+        } else {
+            "UPDATE tenant_provisioning SET maintenance_since = NULL WHERE id = 1"
+        })
+        .statement()
+        .await?;
+    Ok(true)
+}
+
+/// Make the marker `connection` reaches record `state`: down, or not. A restore gives the backup it
+/// has loaded the state the tenant has, before it takes the place of the tenant's database.
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
+pub(crate) async fn put(
+    connection: &Connection,
+    state: Option<&Maintenance>,
+) -> laravel::Result<()> {
+    match state {
+        Some(maintenance) => write(connection, maintenance).await,
+        None => clear(connection).await.map(drop),
+    }
+}
+
+/// `state` as the SQL of its three columns' values, in the order of [`COLUMNS`], for statements
+/// that a restore's lock session sends (MySQL).
+#[cfg(feature = "mysql")]
+pub(crate) fn values(state: Option<&Maintenance>) -> [String; 3] {
+    let text = |text: Option<&str>| {
+        text.map_or_else(
+            || "NULL".to_owned(),
+            |text| {
+                // Hexadecimal digits, which nothing in the text can close.
+                let hex = crate::tenant_users::definers::hex(text.as_bytes());
+                format!("CONVERT(X'{hex}' USING utf8mb4)")
+            },
+        )
+    };
+    let Some(state) = state else {
+        return [text(None), text(None), text(None)];
+    };
+    let since = state
+        .since
+        .clone()
+        .unwrap_or_else(|| laravel::now().timestamp().to_string());
+    [
+        text(Some(&since)),
+        text(state.message.as_deref()),
+        state.retry_after.map_or_else(
+            || "NULL".to_owned(),
+            |seconds| i64::try_from(seconds).unwrap_or(i64::MAX).to_string(),
+        ),
+    ]
+}
+
+/// The state a restore noted in `table` (MySQL), quoted: `None` when it didn't get to its row.
+#[cfg(feature = "mysql")]
+pub(crate) async fn noted(
+    connection: &Connection,
+    table: &str,
+) -> laravel::Result<Option<Option<Maintenance>>> {
+    let row = connection
+        .query(laravel::db::AssertSqlSafe(format!(
+            "SELECT {SINCE}, {MESSAGE}, {RETRY} FROM {table} WHERE id = 1"
+        )))
+        .select_one()
+        .await?;
+    Ok(row.as_ref().map(from_row))
+}
+
 /// Bring `tenant` out of maintenance. Returns whether it was down.
 ///
 /// # Errors
@@ -276,16 +356,8 @@ pub async fn up(tenant: &crate::TenantEntry) -> laravel::Result<bool> {
     let noted = std::sync::Arc::clone(&was);
     crate::provisioning::with_tenant_database(tenant, "tenants:up", move |connection| {
         Box::pin(async move {
-            if read(&connection).await?.is_some() {
+            if clear(&connection).await? {
                 noted.store(true, std::sync::atomic::Ordering::SeqCst);
-                connection
-                    .query(if connection.driver() == laravel::db::Driver::Postgres {
-                        "UPDATE public.tenant_provisioning SET maintenance_since = NULL WHERE id = 1"
-                    } else {
-                        "UPDATE tenant_provisioning SET maintenance_since = NULL WHERE id = 1"
-                    })
-                    .statement()
-                    .await?;
             }
             Ok(())
         })
