@@ -115,7 +115,7 @@ enum Held {
 pub(crate) struct Shown {
     /// The identity it was checked to have.
     pub(crate) identity: Option<String>,
-    /// Whether its marker was set to `dropping` first.
+    /// Whether its marker was set to `dropping`, or `failed`, first.
     pub(crate) dropping: bool,
 }
 
@@ -627,7 +627,7 @@ impl DropLock {
         let found = Box::pin(crate::provisioning::marker(&connection)).await;
         connection.close().await;
         let found = found?;
-        let dropping = found.readiness == crate::provisioning::Readiness::Dropping;
+        let dropping = found.readiness.is_going();
         if found.identity == shown.identity && (dropping || !shown.dropping) {
             return Ok(());
         }

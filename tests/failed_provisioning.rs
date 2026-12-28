@@ -554,14 +554,14 @@ async fn when_the_cleanup_fails_the_error_lists_what_remains(app: Application) {
             // The tenant's roles go after its database, never before it, so they're still there.
             assert_eq!(credentials_rows(&key).await, "1");
             if let Some(session) = HELD.lock().await.take() {
-                // Marked `dropping` under the migration lock before the run let go of it, so no
+                // Marked `failed` under the migration lock before the run let go of it, so no
                 // other run continues it (as one would, for an untracked tenant, before the
                 // cleanup dropped it).
                 let status = session
                     .text("SELECT status FROM public.tenant_provisioning")
                     .await
                     .unwrap();
-                assert_eq!(status.as_deref(), Some("dropping"));
+                assert_eq!(status.as_deref(), Some("failed"));
                 session.close().await;
             }
             // Once it's dropped by hand, the next run finishes the tenant with those roles.
