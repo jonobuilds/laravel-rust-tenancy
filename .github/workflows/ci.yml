@@ -134,68 +134,35 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
-  # Gated step by step, not with a job-level `if:`: a skipped matrix job reports one check named
-  # `Tests (${{ matrix.name }})`, so the required `Tests (postgres 16)` and the rest would wait
-  # forever. Each entry runs and passes in seconds instead, and its services (an empty image)
-  # don't start.
-  tests:
-    name: Tests (${{ matrix.name }})
+  # The test files run one after another, since each drops every leftover test database when it
+  # starts. So each driver's are shared between jobs with servers of their own:
+  # `scripts/ci_test_shard.py` decides which files a job runs.
+  test-shards:
+    name: Test files (${{ matrix.name }}, ${{ matrix.shard }} of ${{ matrix.of }})
     needs: changes
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && needs.changes.outputs.tests != 'false' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
+        # SQLite needs no server: the tests use a fresh temporary directory.
         include:
-          # PostgreSQL tests connect as `tenancy_admin`, an ordinary role with CREATEDB and
-          # CREATEROLE (not a superuser), which is what per-tenant roles
-          # (`tenant_database_users`) need; they need PostgreSQL 16 or later.
-          - name: postgres 16
-            driver: postgres
-            postgres: "16"
-            database_url: postgres://tenancy_admin:tenancy@127.0.0.1:5432/postgres
-            roles_url: postgres://tenancy_admin:tenancy@127.0.0.1:5432/postgres
-            superuser_url: postgres://tenancy:tenancy@127.0.0.1:5432/postgres
-            other_role_url: postgres://tenancy_other:tenancy@127.0.0.1:5432/postgres
-            server_url: postgres://tenancy_admin@127.0.0.1:5433/postgres
-            server_password: second-admin-4d9b20e6f1
-            server_superuser_url: postgres://tenancy@127.0.0.1:5433/postgres
-            server_superuser_password: second-superuser-c81f4e2a9b
-          - name: postgres 18
-            driver: postgres
-            postgres: "18"
-            database_url: postgres://tenancy_admin:tenancy@127.0.0.1:5432/postgres
-            roles_url: postgres://tenancy_admin:tenancy@127.0.0.1:5432/postgres
-            superuser_url: postgres://tenancy:tenancy@127.0.0.1:5432/postgres
-            other_role_url: postgres://tenancy_other:tenancy@127.0.0.1:5432/postgres
-            server_url: postgres://tenancy_admin@127.0.0.1:5433/postgres
-            server_password: second-admin-4d9b20e6f1
-            server_superuser_url: postgres://tenancy@127.0.0.1:5433/postgres
-            server_superuser_password: second-superuser-c81f4e2a9b
-          - name: mysql
-            driver: mysql
-            postgres: "18"
-            database_url: mysql://tenancy:tenancy@127.0.0.1:3306/information_schema
-            roles_url: ""
-            server_url: mysql://tenancy@127.0.0.1:3307/information_schema
-            server_password: second-admin-4d9b20e6f1
-            server_superuser_url: mysql://root@127.0.0.1:3307/information_schema
-            server_superuser_password: second-root-5e0a77d1c3
-          # SQLite needs no server: the tests use a fresh temporary directory.
-          - name: sqlite
-            driver: sqlite
-            postgres: "18"
-            database_url: ""
-            roles_url: ""
-            server_url: ""
-            server_password: ""
-            server_superuser_url: ""
-            server_superuser_password: ""
+          - { name: postgres 16, driver: postgres, postgres: "16", shard: 1, of: 3 }
+          - { name: postgres 16, driver: postgres, postgres: "16", shard: 2, of: 3 }
+          - { name: postgres 16, driver: postgres, postgres: "16", shard: 3, of: 3 }
+          - { name: postgres 18, driver: postgres, postgres: "18", shard: 1, of: 3 }
+          - { name: postgres 18, driver: postgres, postgres: "18", shard: 2, of: 3 }
+          - { name: postgres 18, driver: postgres, postgres: "18", shard: 3, of: 3 }
+          - { name: mysql, driver: mysql, shard: 1, of: 2 }
+          - { name: mysql, driver: mysql, shard: 2, of: 2 }
+          - { name: sqlite, driver: sqlite, shard: 1, of: 2 }
+          - { name: sqlite, driver: sqlite, shard: 2, of: 2 }
 
+    # An empty image is a service that doesn't start: each job has only its own driver's servers.
     services:
       postgres:
-        image: ${{ needs.changes.outputs.tests != 'false' && format('postgres:{0}', matrix.postgres) || '' }}
+        image: ${{ matrix.driver == 'postgres' && format('postgres:{0}', matrix.postgres) || '' }}
         env:
           POSTGRES_USER: tenancy
           POSTGRES_PASSWORD: tenancy
@@ -212,7 +179,7 @@ jobs:
       # Its passwords are long and distinctive, unlike the first server's: the tests check that
       # they never appear in a command's output, which only means something for such a password.
       postgres_second:
-        image: ${{ needs.changes.outputs.tests != 'false' && format('postgres:{0}', matrix.postgres) || '' }}
+        image: ${{ matrix.driver == 'postgres' && format('postgres:{0}', matrix.postgres) || '' }}
         env:
           POSTGRES_USER: tenancy
           POSTGRES_PASSWORD: second-superuser-c81f4e2a9b
@@ -225,7 +192,7 @@ jobs:
           --health-timeout 5s
           --health-retries 15
       mysql_second:
-        image: ${{ needs.changes.outputs.tests != 'false' && 'mysql:8.4' || '' }}
+        image: ${{ matrix.driver == 'mysql' && 'mysql:8.4' || '' }}
         env:
           MYSQL_ROOT_PASSWORD: second-root-5e0a77d1c3
         ports:
@@ -236,7 +203,7 @@ jobs:
           --health-timeout 5s
           --health-retries 30
       mysql:
-        image: ${{ needs.changes.outputs.tests != 'false' && 'mysql:8.4' || '' }}
+        image: ${{ matrix.driver == 'mysql' && 'mysql:8.4' || '' }}
         env:
           MYSQL_ROOT_PASSWORD: root
         ports:
@@ -247,7 +214,7 @@ jobs:
           --health-timeout 5s
           --health-retries 30
       redis:
-        image: ${{ needs.changes.outputs.tests != 'false' && 'redis:8' || '' }}
+        image: redis:8
         ports:
           - 6379:6379
         options: >-
@@ -259,28 +226,26 @@ jobs:
     env:
       # GitHub sets CI=true, so database and Redis tests fail rather than skip if these are missing.
       TENANCY_TEST_DRIVER: ${{ matrix.driver }}
-      TENANCY_TEST_DATABASE_URL: ${{ matrix.database_url }}
-      TENANCY_TEST_ROLES_URL: ${{ matrix.roles_url }}
+      # PostgreSQL tests connect as `tenancy_admin`, an ordinary role with CREATEDB and CREATEROLE
+      # (not a superuser), which is what per-tenant roles (`tenant_database_users`) need; they need
+      # PostgreSQL 16 or later.
+      TENANCY_TEST_DATABASE_URL: ${{ matrix.driver == 'postgres' && 'postgres://tenancy_admin:tenancy@127.0.0.1:5432/postgres' || matrix.driver == 'mysql' && 'mysql://tenancy:tenancy@127.0.0.1:3306/information_schema' || '' }}
+      TENANCY_TEST_ROLES_URL: ${{ matrix.driver == 'postgres' && 'postgres://tenancy_admin:tenancy@127.0.0.1:5432/postgres' || '' }}
       # The image's bootstrap superuser, for the test that hands the admin a routine.
-      TENANCY_TEST_POSTGRES_SUPERUSER_URL: ${{ matrix.superuser_url }}
+      TENANCY_TEST_POSTGRES_SUPERUSER_URL: ${{ matrix.driver == 'postgres' && 'postgres://tenancy:tenancy@127.0.0.1:5432/postgres' || '' }}
       # An ordinary role whose sessions the admin may not end, for the drop that waits for one.
-      TENANCY_TEST_POSTGRES_OTHER_ROLE_URL: ${{ matrix.other_role_url }}
+      TENANCY_TEST_POSTGRES_OTHER_ROLE_URL: ${{ matrix.driver == 'postgres' && 'postgres://tenancy_other:tenancy@127.0.0.1:5432/postgres' || '' }}
       TENANCY_TEST_REDIS_URL: redis://127.0.0.1:6379/15
       # The second server's admin account; `tenants:server-add --password-env` reads the password.
-      TENANCY_TEST_SERVER_URL: ${{ matrix.server_url }}
-      TENANCY_TEST_SERVER_PASSWORD: ${{ matrix.server_password }}
+      TENANCY_TEST_SERVER_URL: ${{ matrix.driver == 'postgres' && 'postgres://tenancy_admin@127.0.0.1:5433/postgres' || matrix.driver == 'mysql' && 'mysql://tenancy@127.0.0.1:3307/information_schema' || '' }}
+      TENANCY_TEST_SERVER_PASSWORD: ${{ matrix.driver == 'postgres' && 'second-admin-4d9b20e6f1' || matrix.driver == 'mysql' && 'second-admin-4d9b20e6f1' || '' }}
       # The second server's superuser, for the one test that registers it on purpose
       # (`--insecure-superuser-admin-account`). Every other test uses the ordinary admin above.
-      TENANCY_TEST_SERVER_SUPERUSER_URL: ${{ matrix.server_superuser_url }}
-      TENANCY_TEST_SERVER_SUPERUSER_PASSWORD: ${{ matrix.server_superuser_password }}
+      TENANCY_TEST_SERVER_SUPERUSER_URL: ${{ matrix.driver == 'postgres' && 'postgres://tenancy@127.0.0.1:5433/postgres' || matrix.driver == 'mysql' && 'mysql://root@127.0.0.1:3307/information_schema' || '' }}
+      TENANCY_TEST_SERVER_SUPERUSER_PASSWORD: ${{ matrix.driver == 'postgres' && 'second-superuser-c81f4e2a9b' || matrix.driver == 'mysql' && 'second-root-5e0a77d1c3' || '' }}
 
     steps:
-      - name: Nothing here can change the tests
-        if: needs.changes.outputs.tests == 'false'
-        run: echo "Only documentation the tests don't read changed (see the What changed job); skipped."
-
       - name: Free disk space
-        if: needs.changes.outputs.tests != 'false'
         run: sudo nohup rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL >/dev/null 2>&1 &
 
       # Per-tenant MySQL users (`mysql_tenant_users`) need it to create accounts and pass on its
@@ -288,7 +253,7 @@ jobs:
       # has binary logging on, so without `log_bin_trust_function_creators` a user without SUPER
       # can't create the triggers some tests use to make a write fail.
       - name: A MySQL user that can only touch tenancy_test_ databases, on both servers
-        if: needs.changes.outputs.tests != 'false' && matrix.driver == 'mysql'
+        if: matrix.driver == 'mysql'
         run: |
           for port in 3306 3307; do
             if [ "$port" = 3306 ]; then root=root admin=tenancy; else root=second-root-5e0a77d1c3 admin=second-admin-4d9b20e6f1; fi
@@ -313,7 +278,7 @@ jobs:
       # The image's own user is a superuser; the tests use this one instead, on both servers,
       # and the step fails if it is one. The second server's superuser is used by one test only.
       - name: A PostgreSQL admin with CREATEDB and CREATEROLE, not a superuser, on both servers
-        if: needs.changes.outputs.tests != 'false' && matrix.driver == 'postgres'
+        if: matrix.driver == 'postgres'
         run: |
           for port in 5432 5433; do
             if [ "$port" = 5432 ]; then root=tenancy admin=tenancy; else root=second-superuser-c81f4e2a9b admin=second-admin-4d9b20e6f1; fi
@@ -332,7 +297,7 @@ jobs:
       # The tests create and drop hundreds of databases, and PostgreSQL flushes each to disk. These
       # servers are thrown away with the job, so nothing is lost by not waiting for the disk.
       - name: Don't make PostgreSQL wait for the disk
-        if: needs.changes.outputs.tests != 'false' && matrix.driver == 'postgres'
+        if: matrix.driver == 'postgres'
         run: |
           for port in 5432 5433; do
             if [ "$port" = 5432 ]; then export PGPASSWORD=tenancy; else export PGPASSWORD=second-superuser-c81f4e2a9b; fi
@@ -348,7 +313,7 @@ jobs:
       # server newer than themselves: the runner's own client is older than PostgreSQL 18, so
       # the tests use the PGDG client matching the server. MySQL's tests use the runner's client.
       - name: PostgreSQL client tools matching the server
-        if: needs.changes.outputs.tests != 'false' && matrix.driver == 'postgres'
+        if: matrix.driver == 'postgres'
         run: |
           sudo install -d /usr/share/postgresql-common/pgdg
           sudo curl -fsSLo /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
@@ -360,34 +325,70 @@ jobs:
           "/usr/lib/postgresql/${{ matrix.postgres }}/bin/pg_dump" --version
 
       - uses: actions/checkout@v7
-        if: needs.changes.outputs.tests != 'false'
 
       - uses: dtolnay/rust-toolchain@stable
-        if: needs.changes.outputs.tests != 'false'
 
       - uses: Swatinem/rust-cache@v2
-        if: needs.changes.outputs.tests != 'false'
         with:
-          # The four jobs build the same thing. One cache each (3.4 GB) went over GitHub's 10 GB for a
+          # These jobs build the same dependencies. One cache each (3.4 GB) went over GitHub's 10 GB for a
           # repository, and the PostgreSQL jobs, which finish last, built from nothing.
           shared-key: tests
-          save-if: ${{ matrix.driver == 'sqlite' }}
+          save-if: ${{ matrix.driver == 'sqlite' && matrix.shard == 1 }}
 
-      # Every binary, whatever fails: some tests run only here, and one run should show them all.
+      - name: This job's test files
+        run: |
+          scripts/ci_test_shard.py --check
+          echo "SHARD=$(scripts/ci_test_shard.py "$DRIVER" ${{ matrix.shard }} ${{ matrix.of }})" | tee -a "$GITHUB_ENV"
+        env:
+          DRIVER: ${{ matrix.driver }}
+
+      # `tests/broadcast_reverb.rs` starts it. Left to itself, it builds the server and every
+      # dependency again in a directory of its own.
+      - name: The Reverb server a test starts
+        if: contains(env.SHARD, 'broadcast_reverb')
+        run: |
+          cargo build --locked --all-features --example reverb_server
+          echo "TENANCY_TEST_REVERB_SERVER=$PWD/target/debug/examples/reverb_server" >> "$GITHUB_ENV"
+
+      # Every file, whatever fails: some tests run only here, and one run should show them all.
       - name: Tests
-        if: needs.changes.outputs.tests != 'false'
-        run: cargo test --all-features --tests --no-fail-fast
+        run: |
+          read -ra shard <<<"$SHARD"
+          cargo test --all-features --no-fail-fast "${shard[@]}"
 
       # V5-2: whether this MySQL mishandles one prepared `ALTER USER … RETAIN CURRENT PASSWORD`
       # executed again. Client only; it reports and always succeeds. The package doesn't depend
       # on the answer: it never prepares account statements.
       - name: MySQL server behaviour (V5-2 reproduction)
-        if: always() && needs.changes.outputs.tests != 'false' && matrix.driver == 'mysql'
+        if: always() && matrix.driver == 'mysql' && matrix.shard == 1
         env:
           ADMIN_USER: tenancy
           ADMIN_PASSWORD: tenancy
           PROBE_USER: tenancy_test_uprobe
         run: scripts/mysql-retain-prepared-repro.sh
+
+  # The checks `main` requires, by these names. Each passes only when every job above did, or when
+  # nothing that changed can affect the tests. It runs even if they were cancelled: a skipped check
+  # would count as passing.
+  tests:
+    name: Tests (${{ matrix.name }})
+    needs: [changes, test-shards]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [postgres 16, postgres 18, mysql, sqlite]
+    steps:
+      - name: Every test job passed, or none was needed
+        env:
+          SHARDS: ${{ needs.test-shards.result }}
+          CHANGES: ${{ needs.changes.result }}
+          NEEDED: ${{ needs.changes.outputs.tests }}
+        run: |
+          echo "test jobs: $SHARDS; what changed: $CHANGES, tests needed: $NEEDED"
+          [ "$SHARDS" = success ] || { [ "$SHARDS" = skipped ] && [ "$CHANGES" = success ] && [ "$NEEDED" = false ]; }
 
   example:
     name: Example app (fresh clone, documented steps)
