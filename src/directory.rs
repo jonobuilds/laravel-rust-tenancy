@@ -199,7 +199,7 @@ impl<F: TenantFinder> Directory for F {
         limit: NonZeroUsize,
     ) -> BoxFuture<'a, laravel::Result<Vec<TenantEntry>>> {
         Box::pin(async move {
-            let tenants = TenantFinder::chunk(self, after, limit).await?;
+            let tenants = tenancy::looking_up(TenantFinder::chunk(self, after, limit)).await?;
             let entries = tenants
                 .into_iter()
                 .take(limit.get())
@@ -496,12 +496,16 @@ impl Tenants {
         if expected == identity.as_deref() {
             return self.verify_identity(key, identity.as_deref()).await;
         }
+        // This process's requests load the row again: before the write, so none is remembered as
+        // it was while the write is on its way, and after it.
+        crate::resolvers::forget(key);
         let wrote = Box::pin(tenancy::central(self.finder.store_identity(
             key,
             expected,
             identity.clone(),
         )))
         .await?;
+        crate::resolvers::forget(key);
         match wrote {
             IdentityWrite::Ignored => Ok(()),
             IdentityWrite::Conflict => {
@@ -657,13 +661,31 @@ impl Tenants {
 #[derive(Debug, Default)]
 pub struct TenantResults {
     results: Vec<(TenantKey, laravel::Result<()>)>,
+    skipped: Vec<(TenantKey, laravel::Error)>,
 }
 
 impl TenantResults {
     /// Results gathered elsewhere in the crate, put in key order.
     pub(crate) fn from_results(mut results: Vec<(TenantKey, laravel::Result<()>)>) -> Self {
         results.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
-        Self { results }
+        Self {
+            results,
+            skipped: Vec::new(),
+        }
+    }
+
+    /// These results with the tenants left out, put in key order.
+    pub(crate) fn with_skipped(mut self, mut skipped: Vec<(TenantKey, laravel::Error)>) -> Self {
+        skipped.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
+        self.skipped = skipped;
+        self
+    }
+
+    /// The tenants left out because they couldn't take requests, each with why, in key order:
+    /// from [`Selection::run_each_open`](crate::selection::Selection::run_each_open). They
+    /// aren't among the results, and don't fail [`into_result`](Self::into_result).
+    pub fn skipped(&self) -> impl Iterator<Item = (&TenantKey, &laravel::Error)> {
+        self.skipped.iter().map(|(key, error)| (key, error))
     }
 
     /// Each tenant's key and result, in key order.
@@ -785,7 +807,7 @@ impl Tenants {
                 results.push((key, result));
             }
         }
-        Ok(TenantResults { results })
+        Ok(TenantResults::from_results(results))
     }
 
     /// [`run_each`](Self::run_each), running up to `limit` tenants' work at once.
@@ -847,8 +869,7 @@ impl Tenants {
         if let Some(error) = walk_error {
             return Err(error);
         }
-        results.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
-        Ok(TenantResults { results })
+        Ok(TenantResults::from_results(results))
     }
 }
 

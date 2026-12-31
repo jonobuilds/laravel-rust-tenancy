@@ -11,6 +11,7 @@ use std::num::NonZeroUsize;
 use laravel::http::Request;
 
 use crate::config::with_config;
+pub use crate::remembered::{Remembered, forget, remember};
 use crate::{HostSource, TenancyError, Tenant, TenantKey};
 
 /// A host in the one form every resolver and central-domain check compares: ASCII lowercase,
@@ -205,6 +206,16 @@ pub trait TenantFinder: Send + Sync + 'static {
         &self,
         key: &TenantKey,
     ) -> impl Future<Output = laravel::Result<Option<Self::Tenant>>> + Send;
+
+    /// [`find`](Self::find) for a request, which [`remember`] answers from memory. The package's
+    /// middleware calls it; everything else calls `find`.
+    #[doc(hidden)]
+    fn __find_for_request(
+        &self,
+        key: &TenantKey,
+    ) -> impl Future<Output = laravel::Result<Option<Self::Tenant>>> + Send {
+        self.find(key)
+    }
 
     /// Up to `limit` tenants whose keys sort after `after`, in ascending key order. `None`
     /// starts from the first tenant. Fewer than `limit` tenants means there are no more.
@@ -1028,7 +1039,23 @@ pub(crate) async fn find_exact<F: TenantFinder>(
     finder: &F,
     key: &TenantKey,
 ) -> laravel::Result<Option<F::Tenant>> {
-    let Some(tenant) = finder.find(key).await? else {
+    exactly(key, crate::tenancy::looking_up(finder.find(key)).await?)
+}
+
+/// [`find_exact`] for a request, which may be answered from memory: see [`remember`].
+pub(crate) async fn find_for_request<F: TenantFinder>(
+    finder: &F,
+    key: &TenantKey,
+) -> laravel::Result<Option<F::Tenant>> {
+    exactly(
+        key,
+        crate::tenancy::looking_up(finder.__find_for_request(key)).await?,
+    )
+}
+
+/// `found`, or an error when it isn't the tenant `key`.
+fn exactly<T: Tenant>(key: &TenantKey, found: Option<T>) -> laravel::Result<Option<T>> {
+    let Some(tenant) = found else {
         return Ok(None);
     };
     let returned = tenant.tenant_key();

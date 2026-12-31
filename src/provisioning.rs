@@ -2587,6 +2587,8 @@ async fn check_and_clear(
             let drops = (config, manager, lock);
             Box::pin(put_back_if_restored(key, database, stored, drops, tenants)).await?;
         }
+        // Again, now that it's committed: a request in between loaded the row as it was.
+        crate::resolvers::forget(key);
         cleared?;
     }
     Ok(shown)

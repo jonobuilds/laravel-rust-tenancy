@@ -95,6 +95,7 @@ There is also a hidden `tenant_temporary_tables` field. It isn't available: the 
 | `tenant_tables` | empty | Tables that exist only in tenant databases, in addition to the tables of models declared with `tenant_model!` or `belongs_to_tenant!`. List tables reached only through raw SQL here |
 | `shared_tables` | empty | Tenant tables whose name also exists in the central database on purpose, such as `users`. `CentralTableRule::Always` doesn't refuse them on the central connection. `CentralTableRule::WhileInTenantScope` ignores this list: inside a tenant scope, reach a central table through `tenancy::central` |
 | `central_table_rule` | `CentralTableRule::WhileInTenantScope` | In database-per-tenant mode, when a query on the central connection that names a tenant table is refused: `WhileInTenantScope` while a tenant scope is active, `Always` always (except `shared_tables`). See [the central-connection rule](/database/tenant-tables#the-central-connection-rule) |
+| `unscoped_connection` | `None` | In database-per-tenant mode, the connection that code outside every scope is left on, whose queries are refused with `UnscopedQuery`. Set it with `TenancyConfig::refuse_unscoped_queries(config)`, which also makes it the default connection. See [Refusing every query outside a scope](/database/tenant-tables#refusing-unscoped-queries) |
 
 ### Cache {#cache}
 

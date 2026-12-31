@@ -47,6 +47,7 @@ use crate::config::with_config;
 use crate::database::{AnyDatabaseManager, TenantDatabaseManager as _};
 use crate::drop_lock::{DropLock, Shown, Wanted};
 #[cfg(feature = "sqlite")]
+use crate::selection::{Selection, Targets};
 use crate::session::SqliteOpen;
 use crate::{StoredIdentity, TenancyConfig, TenantEntry, TenantKey, Tenants};
 
@@ -150,12 +151,8 @@ pub struct BackupTenants {
     /// The directory to write to. Created, readable by its owner only, if it doesn't exist.
     #[arg(long, value_name = "DIR")]
     to: PathBuf,
-    /// Only this tenant, by key. Repeat it for several. Every tenant without it.
-    #[arg(long = "tenant", value_name = "KEY")]
-    tenants: Vec<String>,
-    /// How many tenants to read at a time, when backing up every tenant.
-    #[arg(long, value_name = "COUNT", default_value = "100")]
-    chunk: std::num::NonZeroUsize,
+    #[command(flatten)]
+    selection: Selection,
 }
 
 #[command]
@@ -179,17 +176,10 @@ impl BackupTenants {
                 }
             }
         };
-        if self.tenants.is_empty() {
-            let mut walk = tenants.walk(self.chunk);
-            while let Some(chunk) = walk.next_chunk().await? {
-                for entry in chunk {
-                    let result = Box::pin(backup(&entry, &self.to)).await;
-                    record(console, entry.key(), result);
-                }
-            }
-        } else {
+        if self.selection.picks() {
             let keys = self
-                .tenants
+                .selection
+                .named()
                 .iter()
                 .map(TenantKey::parse)
                 .collect::<laravel::Result<Vec<_>>>()?;
@@ -199,6 +189,14 @@ impl BackupTenants {
                     None => Err(failure("no such tenant")),
                 };
                 record(console, &key, result);
+            }
+        } else {
+            let mut walk = Targets::new(&tenants, &self.selection).await?;
+            while let Some(chunk) = walk.next_chunk().await? {
+                for entry in chunk {
+                    let result = Box::pin(backup(&entry, &self.to)).await;
+                    record(console, entry.key(), result);
+                }
             }
         }
         let message = format!("Backed up {succeeded} tenants, {} failed.", failed.len());

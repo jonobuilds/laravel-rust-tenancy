@@ -79,6 +79,16 @@ pub struct TenancyConfig {
     /// In database-per-tenant mode, when a query on the central connection that names a tenant
     /// table is refused. The default is [`CentralTableRule::WhileInTenantScope`].
     pub central_table_rule: CentralTableRule,
+    /// In database-per-tenant mode, the connection code outside every scope is left on, whose
+    /// queries are refused with [`TenancyError::UnscopedQuery`]. `None`, the default, refuses
+    /// nothing: code with no scope, such as a job without
+    /// [`TenantAware`](crate::jobs::TenantAware), then queries the central database.
+    ///
+    /// Set it with [`refuse_unscoped_queries`](Self::refuse_unscoped_queries), which also makes
+    /// it the application's default connection. The application refuses to boot
+    /// ([`TenancyError::UnscopedConnection`]) unless it is the default, and isn't the central
+    /// or the template connection.
+    pub unscoped_connection: Option<String>,
     /// In single-database mode, the column that holds the tenant key. The default is
     /// `tenant_id`.
     pub tenant_column: String,
@@ -226,6 +236,65 @@ pub struct TenancyConfig {
     pub pending_database_prefix: String,
 }
 
+/// The connection [`TenancyConfig::refuse_unscoped_queries`] adds.
+const UNSCOPED_CONNECTION: &str = "tenancy_unscoped";
+
+impl TenancyConfig {
+    /// Refuse every query that runs neither as a tenant nor inside
+    /// [`tenancy::central`](crate::tenancy::central), in database-per-tenant mode.
+    ///
+    /// Without it, code that never entered a scope, such as a job that forgot
+    /// [`TenantAware`](crate::jobs::TenantAware) or a route outside
+    /// [`InitializeTenancy`](crate::middleware::InitializeTenancy), runs on the application's
+    /// default connection: the central database. Where that has a table of the
+    /// same name, such as `users`, the query succeeds against the wrong data. With it, the query
+    /// fails with [`TenancyError::UnscopedQuery`].
+    ///
+    /// Call it last in `with_config`, with the central connection as the default. It keeps that
+    /// connection as [`central_connection`](Self::central_connection) (unless one is set
+    /// already), and makes a new default connection, `tenancy_unscoped`, that every query is
+    /// refused on. A tenant's scope, `tenancy::central` and a connection named explicitly work
+    /// as before. Afterwards:
+    ///
+    /// - central work in commands, scheduled tasks and jobs without `TenantAware` goes inside
+    ///   `tenancy::central`, and central routes behind
+    ///   [`EnsureCentral`](crate::middleware::EnsureCentral);
+    /// - the framework's `migrate`, `migrate:status` and `db:seed` need `--database=` and the
+    ///   central connection's name.
+    ///
+    /// ```
+    /// use laravel::config::Config;
+    /// use laravel::config::database::ConnectionConfig;
+    /// use laravel_rust_tenancy::TenancyConfig;
+    ///
+    /// # let mut config = Config::default();
+    /// # let config = &mut config;
+    /// # config.set(TenancyConfig::default());
+    /// config.database.add_connection("pgsql", ConnectionConfig::new("postgres://db/app"));
+    /// config.database.default = "pgsql".into();
+    ///
+    /// TenancyConfig::refuse_unscoped_queries(config);
+    ///
+    /// let tenancy = config.section::<TenancyConfig>();
+    /// assert_eq!(tenancy.central_connection.as_deref(), Some("pgsql"));
+    /// assert_eq!(config.database.default, "tenancy_unscoped");
+    /// ```
+    pub fn refuse_unscoped_queries(config: &mut laravel::config::Config) {
+        let central = config.database.default.clone();
+        // A copy of the central connection, so its driver is the one queries are built for. It
+        // never runs one.
+        if let Some(connection) = config.database.connections.get(&central).cloned() {
+            config
+                .database
+                .add_connection(UNSCOPED_CONNECTION, connection);
+        }
+        config.database.default = UNSCOPED_CONNECTION.into();
+        let tenancy = config.section_mut::<Self>();
+        tenancy.central_connection.get_or_insert(central);
+        tenancy.unscoped_connection = Some(UNSCOPED_CONNECTION.into());
+    }
+}
+
 /// The default [`TenancyConfig::tenant_user_prefix`].
 const DEFAULT_TENANT_USER_PREFIX: &str = "tnt_";
 
@@ -274,6 +343,7 @@ impl Default for TenancyConfig {
             tenant_tables: Vec::new(),
             shared_tables: Vec::new(),
             central_table_rule: CentralTableRule::WhileInTenantScope,
+            unscoped_connection: None,
             tenant_column: "tenant_id".into(),
             connection_cache_size: NonZeroUsize::new(100).expect("100 is not zero"),
             unresolved: Unresolved::NotFound,

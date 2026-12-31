@@ -71,6 +71,8 @@ mod key;
 pub mod lifecycle;
 mod login;
 pub mod maintenance;
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
+mod make;
 pub mod middleware;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
 pub mod migrations;
@@ -90,9 +92,11 @@ mod protected;
 mod provider;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
 pub mod provisioning;
+mod remembered;
 pub mod resolvers;
 pub mod rolling;
 pub mod seeders;
+pub mod selection;
 pub mod servers;
 mod session;
 pub mod settings;

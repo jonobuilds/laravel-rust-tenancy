@@ -464,6 +464,21 @@ pub async fn central<F: Future>(future: F) -> F::Output {
     .await
 }
 
+/// Run `lookup`, the application's code that finds the tenant, as central work when no scope is
+/// entered yet and queries outside every scope are refused
+/// ([`TenancyConfig::unscoped_connection`](crate::TenancyConfig::unscoped_connection)).
+/// Otherwise it runs as it is.
+pub(crate) async fn looking_up<F: Future>(lookup: F) -> F::Output {
+    let refused = scope().is_none()
+        && Context::current().is_some()
+        && with_config(|config| config.unscoped_connection.is_some()).unwrap_or(false);
+    if refused {
+        central(lookup).await
+    } else {
+        lookup.await
+    }
+}
+
 /// Spawn a task that keeps the caller's tenant scope, with the caller's Laravel context.
 ///
 /// This is [`laravel::task::spawn`] plus the tenant. Neither `laravel::task::spawn` nor

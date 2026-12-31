@@ -2,7 +2,7 @@
 
 ## Introduction
 
-The package's commands manage tenants from the terminal: creating and migrating their databases, taking them down for maintenance, rotating their database passwords, backing them up, and checking that everything is where it should be. They're all `tenants:*` commands, except `tenancy:install`, which sets a new application up.
+The package's commands manage tenants from the terminal: creating and migrating their databases, taking them down for maintenance, rotating their database passwords, backing them up, and checking that everything is where it should be. They're all `tenants:*` commands, except `tenancy:install`, which sets a new application up, and `make:tenant-migration`.
 
 ```bash
 cargo run -- tenants:create-database --tenant=acme --migrate
@@ -26,16 +26,23 @@ Console success and info messages go to standard error, so a script that checks 
 
 ## Options
 
-Most commands that walk tenants share two options:
+Most commands that walk tenants share these options:
 
 | Option | Meaning |
 |---|---|
-| `--tenant=KEY` | Only this tenant, by key. Every tenant without it |
+| `--tenant=KEY` | Only this tenant, by key. Repeat it for several. Every tenant without it |
+| `--skip-tenant=KEY` | Leave this tenant out, by key. Repeat it for several. Can't be combined with `--tenant` |
 | `--chunk=COUNT` | How many tenants to read at a time. Default 100 |
+
+A key the finder doesn't know is an error, for `--skip-tenant` too, and no tenant is touched. So a misspelt key never runs the command for the tenant you meant to leave out.
 
 They apply to `tenants:list`, `tenants:usage`, `tenants:migrate`, `tenants:migrate:status`, `tenants:mark-ready`, `tenants:record-identity`, `tenants:create-database`, `tenants:seed`, `tenants:migrate-fresh`, `tenants:down`, `tenants:up` and `tenants:db-users`.
 
-`tenants:run`, `tenants:backup` and `tenants:sync` take `--tenant=KEY` more than once to pick several tenants (`tenants:run` and `tenants:backup` take `--chunk` too). `tenants:drop-database`, `tenants:restore` and the scheduled-deletion commands take exactly one, and require it.
+`tenants:run` and `tenants:backup` take them as well, with one difference: a `--tenant` the finder doesn't know is reported as failed, and the others still run. `tenants:migrate --rolling` takes `--skip-tenant` and `--chunk`. `tenants:sync` takes only `--tenant`, which can be repeated.
+
+Your own commands can take the same options: see [Choosing tenants in your own commands](/features/running-commands#selection).
+
+`tenants:drop-database`, `tenants:restore` and the scheduled-deletion commands take exactly one `--tenant`, and require it.
 
 The other options are listed with their commands below.
 
@@ -62,24 +69,25 @@ What it writes, the checks on each name, and what to do next are in [Installatio
 
 | Command | What it does |
 |---|---|
-| `tenants:list [--tenant=KEY] [--chunk=COUNT] [--json]` | Each tenant's key, connection, [server](/database/database-servers) (`default` or its registered name), database and whether the database exists there. A server that can't be asked is reported for its tenants, the rest are still listed, and the command exits with `1`. In single-database mode, the key and connection only. `--json` prints a JSON array for scripts: see [Output for scripts](#output-for-scripts) |
-| `tenants:usage [--tenant=KEY] [--chunk=COUNT] [--disk=NAME]... [--json]` | Each tenant's database size (database-per-tenant mode), measured on the tenant's [server](/database/database-servers), and, for each disk named, how many files the tenant has there and their size. An unknown disk is refused before any tenant is read. A tenant that can't be measured is reported and the rest go on; exits with `1` if any failed. See [Output for scripts](#output-for-scripts) |
+| `tenants:list [--tenant=KEY \| --skip-tenant=KEY]... [--chunk=COUNT] [--json]` | Each tenant's key, connection, [server](/database/database-servers) (`default` or its registered name), database and whether the database exists there. A server that can't be asked is reported for its tenants, the rest are still listed, and the command exits with `1`. In single-database mode, the key and connection only. `--json` prints a JSON array for scripts: see [Output for scripts](#output-for-scripts) |
+| `tenants:usage [--tenant=KEY \| --skip-tenant=KEY]... [--chunk=COUNT] [--disk=NAME]... [--json]` | Each tenant's database size (database-per-tenant mode), measured on the tenant's [server](/database/database-servers), and, for each disk named, how many files the tenant has there and their size. An unknown disk is refused before any tenant is read. A tenant that can't be measured is reported and the rest go on; exits with `1` if any failed. See [Output for scripts](#output-for-scripts) |
 
 ## Creating and migrating tenant databases {#creating-and-migrating}
 
 | Command | What it does |
 |---|---|
-| `tenants:create-database [--tenant=KEY] [--chunk=COUNT] [--migrate]` | Create missing tenant databases, skipping existing ones. With `--migrate` (run tenant migrations after creating each database, or on databases that already exist), provision each tenant: migrate it and mark it ready. Without it, the tenants stay [not ready](/database/creating-and-removing-tenants#not-ready-tenants). Safe to run again after a partial failure: databases that exist are skipped, and migrations that ran are skipped |
-| `tenants:migrate [--tenant=KEY] [--chunk=COUNT]` | Run pending tenant migrations, one tenant at a time, and mark each tenant ready when its run finishes. It continues past failures, prints a summary, and exits with `1` if any tenant failed |
-| `tenants:migrate --rolling [--canary=COUNT \| --canary-tenant=KEY...] [--batch=COUNT] [--batch-pause=SECONDS] [--chunk=COUNT]` | Start a [rolling migration](/database/rolling-migrations): a workflow run, worked by the queue workers, that migrates the canary batch (1 tenant by default; `--canary=0` for none), stops if any canary fails, then migrates the rest `--batch` at a time (default 10), waiting `--batch-pause` seconds (default 0) between batches. Failed tenants are recorded and skipped. Refused, with exit code `1`, while another rollout is unfinished |
+| `make:tenant-migration NAME [--create=TABLE \| --table=TABLE]` | Write a tenant migration to `database/tenant_migrations`, and print the lines that [register it](/database/migrations#writing-a-tenant-migration). `--create` starts it with a new table and `--table` with a change to one; without either, the name decides (`create_projects_table`, `add_status_to_projects_table`). Never overwrites a file |
+| `tenants:create-database [--tenant=KEY \| --skip-tenant=KEY]... [--chunk=COUNT] [--migrate]` | Create missing tenant databases, skipping existing ones. With `--migrate` (run tenant migrations after creating each database, or on databases that already exist), provision each tenant: migrate it and mark it ready. Without it, the tenants stay [not ready](/database/creating-and-removing-tenants#not-ready-tenants). Safe to run again after a partial failure: databases that exist are skipped, and migrations that ran are skipped |
+| `tenants:migrate [--tenant=KEY \| --skip-tenant=KEY]... [--chunk=COUNT] [--concurrency=COUNT]` | Run pending tenant migrations, one tenant at a time or up to `--concurrency` at once, and mark each tenant ready when its run finishes. It continues past failures, prints a summary, and exits with `1` if any tenant failed |
+| `tenants:migrate --rolling [--canary=COUNT \| --canary-tenant=KEY...] [--batch=COUNT] [--batch-pause=SECONDS] [--skip-tenant=KEY]... [--chunk=COUNT]` | Start a [rolling migration](/database/rolling-migrations): a workflow run, worked by the queue workers, that migrates the canary batch (1 tenant by default; `--canary=0` for none), stops if any canary fails, then migrates the rest `--batch` at a time (default 10), waiting `--batch-pause` seconds (default 0) between batches. Failed tenants are recorded and skipped. Refused, with exit code `1`, while another rollout is unfinished |
 | `tenants:migrate --status [--json]` | The latest rollout's state, how many tenants are done, failed and remaining, and each failed tenant's error. `--json` prints one JSON object (`null` when no rollout has run) |
 | `tenants:migrate --pause`, `--resume`, `--cancel` | Pause the running rollout, or cancel it, before its next batch; resume a paused one. Exit code `1` when no rollout is running |
 | `tenants:migrate --retry-failed [--batch=COUNT] [--batch-pause=SECONDS]` | Start a rollout, with no canary, of only the latest rollout's failed tenants, once it has finished. On MySQL, a tenant with a partially applied migration is skipped and reported as needing repair, and the command exits with `1` |
-| `tenants:migrate:status [--tenant=KEY] [--chunk=COUNT]` | Each tenant migration's batch, `Pending`, or on MySQL `Partially applied` |
-| `tenants:mark-ready [--tenant=KEY] [--chunk=COUNT]` | Give each fully migrated tenant database a `ready` marker, with an identity, after checking every registered tenant migration is recorded as applied; report and skip the rest, for `tenants:migrate`. For databases made outside `Tenants::provision`, such as one restored from a backup, and once after upgrading from a release before markers existed (see the [upgrade guide](/project/upgrade-guide)). Exits with `1` if any tenant was skipped |
+| `tenants:migrate:status [--tenant=KEY \| --skip-tenant=KEY]... [--chunk=COUNT]` | Each tenant migration's batch, `Pending`, or on MySQL `Partially applied` |
+| `tenants:mark-ready [--tenant=KEY \| --skip-tenant=KEY]... [--chunk=COUNT]` | Give each fully migrated tenant database a `ready` marker, with an identity, after checking every registered tenant migration is recorded as applied; report and skip the rest, for `tenants:migrate`. For databases made outside `Tenants::provision`, such as one restored from a backup, and once after upgrading from a release before markers existed (see the [upgrade guide](/project/upgrade-guide)). Exits with `1` if any tenant was skipped |
 | `tenants:record-identity --tenant=KEY` or `--all` `[--chunk=COUNT] [--dry-run]` | Store the identity of each selected tenant's existing, ready database on its row. **It adopts the database for the tenant**: see [below](#tenants-record-identity) |
-| `tenants:seed [--tenant=KEY] [--chunk=COUNT] [--seeder=NAME] [--force]` | Run the registered [tenant seeders](/database/seeding-and-fresh) in each selected tenant, inside its scope. `--seeder` runs only the seeder registered with that name, and an unknown name fails before any tenant is touched. `--force` is required in production. Runs in both modes |
-| `tenants:migrate-fresh [--tenant=KEY] [--chunk=COUNT] --force [--production] [--seed]` | Drop, recreate and migrate each selected tenant's database, mark it ready, then with `--seed` run the registered tenant seeders. **Everything in the tenant's database is lost**; files on disks are kept. Refuses without `--force`, outside the `local` and `testing` environments without `--production`, the central and template databases, and a database that isn't the tenant's own. See [Starting over](/database/seeding-and-fresh#starting-over-tenants-migrate-fresh) |
+| `tenants:seed [--tenant=KEY \| --skip-tenant=KEY]... [--chunk=COUNT] [--seeder=NAME] [--force]` | Run the registered [tenant seeders](/database/seeding-and-fresh) in each selected tenant, inside its scope. `--seeder` runs only the seeder registered with that name, and an unknown name fails before any tenant is touched. `--force` is required in production. Runs in both modes |
+| `tenants:migrate-fresh [--tenant=KEY \| --skip-tenant=KEY]... [--chunk=COUNT] --force [--production] [--seed]` | Drop, recreate and migrate each selected tenant's database, mark it ready, then with `--seed` run the registered tenant seeders. **Everything in the tenant's database is lost**; files on disks are kept. Refuses without `--force`, outside the `local` and `testing` environments without `--production`, the central and template databases, and a database that isn't the tenant's own. See [Starting over](/database/seeding-and-fresh#starting-over-tenants-migrate-fresh) |
 
 ### `tenants:record-identity` {#tenants-record-identity}
 
@@ -87,7 +95,7 @@ For tenants that [store their database identity](/database/database-identity): i
 
 **It adopts the database for the tenant**, trusting that the database is the tenant's. Run it once when you start storing identities for existing tenants, after `tenants:doctor` finds no orphan. See [Recording identities for existing tenants](/database/database-identity#upgrading-existing-tenants).
 
-- One of `--tenant=KEY` and `--all` is required. `--chunk` applies to `--all`.
+- One of `--tenant=KEY` and `--all` is required. `--chunk` and `--skip-tenant` apply to `--all`.
 - Each line says whether it recorded the identity the marker already carried, wrote a new one (a marker without one), or refused and why.
 - `--dry-run` prints the same for each tenant and changes nothing.
 - It exits with `1` if any tenant failed (or, with `--dry-run`, would be refused).
@@ -112,7 +120,7 @@ These commands are experimental: they drop tenant databases and accounts unatten
 
 | Command | What it does |
 |---|---|
-| `tenants:run COMMAND [--tenant=KEY]... [--chunk=COUNT] [--stop-on-failure] [-- ARGS...]` | Run one of the application's own commands, registered with `TenantCommands`, in each selected tenant's scope, one tenant at a time. The command's own arguments go after `--`, and are parsed once, before any tenant. Refuses unregistered commands and the package's `tenants:*` commands. A tenant whose scope can't be entered, such as one that isn't ready, is reported as failed. Continues past a failing tenant unless `--stop-on-failure`, and exits with `1` if any failed. See [Running a command for every tenant](/features/running-commands#running-a-command-for-every-tenant) |
+| `tenants:run COMMAND [--tenant=KEY \| --skip-tenant=KEY]... [--chunk=COUNT] [--stop-on-failure] [-- ARGS...]` | Run one of the application's own commands, registered with `TenantCommands`, in each selected tenant's scope, one tenant at a time. The command's own arguments go after `--`, and are parsed once, before any tenant. Refuses unregistered commands and the package's `tenants:*` commands. A tenant whose scope can't be entered, such as one that isn't ready, is reported as failed. Continues past a failing tenant unless `--stop-on-failure`, and exits with `1` if any failed. See [Running a command for every tenant](/features/running-commands#running-a-command-for-every-tenant) |
 
 `tenants:run` runs only commands registered with `TenantCommands`: the framework has no public API for one command to run any other, so the package keeps its own list of the commands it may run, and runs each in this process. See [Running code as a tenant](/features/running-commands).
 
@@ -120,14 +128,14 @@ These commands are experimental: they drop tenant databases and accounts unatten
 
 | Command | What it does |
 |---|---|
-| `tenants:down [--tenant=KEY] [--chunk=COUNT] [--message=TEXT] [--retry=SECONDS]` | Put tenants into [maintenance](/features/maintenance): requests get `503` (`TenantInMaintenance`) before tenant code runs, and their queued jobs are released. Every tenant without `--tenant`. `--message` is for operators: it's kept with the state and logged with the error. `--retry` is how many seconds clients should wait, and released jobs wait before they're tried again (60 when it's unset) |
-| `tenants:up [--tenant=KEY] [--chunk=COUNT]` | Bring tenants out of maintenance |
+| `tenants:down [--tenant=KEY \| --skip-tenant=KEY]... [--chunk=COUNT] [--message=TEXT] [--retry=SECONDS]` | Put tenants into [maintenance](/features/maintenance): requests get `503` (`TenantInMaintenance`) before tenant code runs, and their queued jobs are released. Every tenant without `--tenant`. `--message` is for operators: it's kept with the state and logged with the error. `--retry` is how many seconds clients should wait, and released jobs wait before they're tried again (60 when it's unset) |
+| `tenants:up [--tenant=KEY \| --skip-tenant=KEY]... [--chunk=COUNT]` | Bring tenants out of maintenance |
 
 ## Per-tenant database accounts {#per-tenant-database-accounts}
 
 | Command | What it does |
 |---|---|
-| `tenants:db-users [--tenant=KEY] [--chunk=COUNT] [--rotate [--repair] \| --discard-old] [--dry-run]` | Create, repair or rotate each tenant's own database account: see [below](#tenants-db-users) |
+| `tenants:db-users [--tenant=KEY \| --skip-tenant=KEY]... [--chunk=COUNT] [--rotate [--repair] \| --discard-old] [--dry-run]` | Create, repair or rotate each tenant's own database account: see [below](#tenants-db-users) |
 
 ### `tenants:db-users` {#tenants-db-users}
 
@@ -149,7 +157,7 @@ Each tenant's changes are made under its lock, and end by logging in with what's
 
 | Command | What it does |
 |---|---|
-| `tenants:backup --to=DIR [--tenant=KEY]... [--chunk=COUNT]` | Back up each selected tenant's database to `DIR/{key}.pgdump`, `.sql` or `.sqlite`, readable by its owner only, with a manifest encrypted with the application key beside it. `DIR` is created, readable by its owner only, if it doesn't exist. Never overwrites a backup. Continues past a failing tenant, and exits with `1` if any failed. See [Backing up and restoring tenants](/features/backups) |
+| `tenants:backup --to=DIR [--tenant=KEY \| --skip-tenant=KEY]... [--chunk=COUNT]` | Back up each selected tenant's database to `DIR/{key}.pgdump`, `.sql` or `.sqlite`, readable by its owner only, with a manifest encrypted with the application key beside it. `DIR` is created, readable by its owner only, if it doesn't exist. Never overwrites a backup. Continues past a failing tenant, and exits with `1` if any failed. See [Backing up and restoring tenants](/features/backups) |
 | `tenants:restore --tenant=KEY --from=FILE --force [--production]` <Badge type="warning" text="Experimental" /> | Replace one tenant's database with a backup `tenants:backup` made: see [below](#tenants-restore) |
 
 ### `tenants:restore` <Badge type="warning" text="Experimental" /> {#tenants-restore}

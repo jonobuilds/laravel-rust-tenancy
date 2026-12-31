@@ -48,7 +48,26 @@ schedule
     .on_one_runner();
 ```
 
-The handler runs centrally, outside any tenant scope. Delete everything your application keeps for the tenant centrally: its row, in single-database mode its rows in shared tables, its [settings](/features/settings), its [synced copies' records](/features/resource-syncing) (`syncing::forget_tenant`), its files.
+The handler runs centrally, outside any tenant scope. Delete everything your application keeps for the tenant centrally: its row, in single-database mode its rows in [shared tables](#delete-rows), its [settings](/features/settings), its [synced copies' records](/features/resource-syncing) (`syncing::forget_tenant`), its files.
+
+### Deleting rows in shared tables {#delete-rows}
+
+```rust
+use laravel_rust_tenancy::deletion::delete_rows;
+
+// In the handler, before you delete the team itself:
+for deleted in delete_rows(key.as_str()).await? {
+    tracing::info!("{}: {} rows", deleted.table, deleted.rows);
+}
+```
+
+In single-database mode, `deletion::delete_rows` deletes the tenant's rows from every table declared with `belongs_to_tenant!`. It runs in one transaction, so all of them go or none does, and it finds an order the foreign keys allow.
+
+It runs SQL, so no model hook runs. Some rows it doesn't reach:
+
+- **Tables without a tenant column**, such as those declared with `tenant_child!`. Give their foreign key `ON DELETE CASCADE`. Without it, a row still there makes the deletion fail.
+- **Tables no model declares.** Delete from them yourself.
+- **Rows written afterwards.** Stop the tenant's requests and jobs first.
 
 ::: warning The handler may run more than once for one tenant.
 A deletion that fails part-way is tried again from the start, so a handler that fails on rows already gone never finishes. Write it so that deleting what's already gone succeeds.

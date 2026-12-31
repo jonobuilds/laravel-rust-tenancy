@@ -8,6 +8,12 @@ The two sets are kept apart on purpose, so a central migration never runs in a t
 
 ## Writing a tenant migration {#writing-a-tenant-migration}
 
+```bash
+cargo run -- make:tenant-migration create_projects_table
+```
+
+The command writes a file to `database/tenant_migrations`, named with the date and time, and prints the lines that register it. Fill in the columns:
+
 ```rust
 // database/tenant_migrations/2026_12_02_000001_create_projects_table.rs
 use laravel::db::Transaction;
@@ -72,10 +78,14 @@ New tenants don't need this: [`Tenants::provision`](/database/creating-and-remov
 ```bash
 cargo run -- tenants:migrate
 cargo run -- tenants:migrate --tenant=acme
+cargo run -- tenants:migrate --skip-tenant=globex
+cargo run -- tenants:migrate --concurrency=4
 cargo run -- tenants:migrate:status
 ```
 
 When you add a tenant migration, deploy it and run `tenants:migrate`. It runs pending migrations one tenant at a time, carries on past a tenant that fails, prints a summary, and exits with 1 if any tenant failed. `tenants:migrate:status` shows each migration's batch, `Pending`, or on MySQL `Partially applied`.
+
+`--concurrency` migrates that many tenants at once. Each one needs database connections of its own, so keep it well under what your server allows.
 
 Two runs against one tenant take turns on a per-tenant lock, so a deploy and a stray second run can't migrate one database at once.
 

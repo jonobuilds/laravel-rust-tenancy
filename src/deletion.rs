@@ -58,6 +58,7 @@
 //! // })
 //! ```
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use laravel::console::{Console, clap, command};
@@ -468,7 +469,10 @@ async fn delete_one(
         &format!("the tenant `{key}` was deleted"),
     ))
     .await?;
-    (deletions.handler)(key.clone()).await?;
+    let handled = (deletions.handler)(key.clone()).await;
+    // This process's requests load the tenant again, and find none.
+    crate::resolvers::forget(key);
+    handled?;
     Box::pin(tenancy::central(async move {
         TenantDeletion::query()
             .filter(TenantDeletion::id.eq(id))
@@ -477,6 +481,119 @@ async fn delete_one(
     }))
     .await?;
     Ok(())
+}
+
+/// The rows [`delete_rows`] deleted from one table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeletedRows {
+    /// The table.
+    pub table: &'static str,
+    /// How many of the tenant's rows were deleted from it.
+    pub rows: u64,
+}
+
+/// In single-database mode, delete the tenant `key`'s rows from every table declared with
+/// [`belongs_to_tenant!`](crate::belongs_to_tenant), in one transaction: all of them go, or none
+/// does. Call it from the [`TenantDeletions`] handler, before deleting the tenant's own row.
+///
+/// Tables are emptied in an order their foreign keys allow, whatever order they were declared
+/// in. A table another one still refers to is tried again once the others are done. Returns each
+/// table with how many rows were deleted, by table name. Deleting a tenant that has no rows left
+/// succeeds.
+///
+/// It deletes with SQL, so no model hook runs. **It doesn't reach**:
+///
+/// - tables without a tenant column, such as a [`tenant_child!`](crate::tenant_child)'s. Give
+///   their foreign key `ON DELETE CASCADE`: without it, a child still there makes this fail, and
+///   without a foreign key at all its rows are left behind;
+/// - tables with a tenant column that no model declares;
+/// - rows written after it: stop the tenant's requests and jobs first. A foreign key from the
+///   tenant column to the tenants' table makes the database refuse such a row once the tenant's
+///   is gone.
+///
+/// ```no_run
+/// use laravel_rust_tenancy::TenantKey;
+/// use laravel_rust_tenancy::deletion::{TenantDeletions, delete_rows};
+///
+/// # fn example(app: &mut laravel::container::Registrar) {
+/// app.instance(TenantDeletions::new(|key: TenantKey| async move {
+///     delete_rows(key.as_str()).await?;
+///     // Then the tenant's own row.
+///     Ok(())
+/// }));
+/// # }
+/// ```
+///
+/// # Errors
+///
+/// [`TenancyError::DeletionInTenantScope`] inside a tenant scope, [`TenancyError::InvalidKey`]
+/// for an invalid key, an error in database-per-tenant mode, and the query's error, such as a
+/// foreign key of a table this doesn't empty.
+pub async fn delete_rows(key: &str) -> laravel::Result<Vec<DeletedRows>> {
+    central_only()?;
+    let key = TenantKey::parse(key)?;
+    if crate::config::with_config(|config| config.mode)? != Mode::SingleDatabase {
+        return Err(laravel::Error::msg(
+            "`deletion::delete_rows` is for single-database mode; with a database per tenant, \
+             `Tenants::deprovision` drops the tenant's database",
+        ));
+    }
+    let tables: BTreeSet<(&'static str, &'static str)> =
+        inventory::iter::<crate::models::__TenantTable>
+            .into_iter()
+            .filter_map(|table| Some((table.table, table.column?)))
+            .collect();
+    Box::pin(tenancy::central(async move {
+        laravel::db::transaction(async |_| empty(&key, tables.into_iter().collect()).await).await
+    }))
+    .await
+}
+
+/// Delete `key`'s rows from each of `tables`, going around again for those a foreign key held
+/// back, until none is left or a round empties none.
+async fn empty(
+    key: &TenantKey,
+    mut tables: Vec<(&'static str, &'static str)>,
+) -> laravel::Result<Vec<DeletedRows>> {
+    let mut deleted = Vec::new();
+    while !tables.is_empty() {
+        let mut held = Vec::new();
+        let mut why = None;
+        let count = tables.len();
+        for (table, column) in tables {
+            // In a savepoint: PostgreSQL refuses everything after an error in a transaction.
+            let result = laravel::db::transaction(async |_| {
+                let theirs = match crate::models::scoped_predicate(table, column, key.as_str())? {
+                    Some(literal) => literal.into(),
+                    None => laravel::db::col(column).eq(key.to_string()),
+                };
+                laravel::db::table(table).filter(theirs).delete().await
+            })
+            .await;
+            match result {
+                Ok(rows) => deleted.push(DeletedRows { table, rows }),
+                Err(error) if laravel::db::is_foreign_key_violation(&error) => {
+                    held.push((table, column));
+                    why = Some(error);
+                }
+                Err(error) => {
+                    return Err(error.context(format!("deleting tenant `{key}`'s `{table}` rows")));
+                }
+            }
+        }
+        if held.len() == count
+            && let Some(error) = why
+        {
+            let names: Vec<&str> = held.iter().map(|(table, _)| *table).collect();
+            return Err(error.context(format!(
+                "tenant `{key}`'s rows are still referred to in: {}. Nothing was deleted",
+                names.join(", ")
+            )));
+        }
+        tables = held;
+    }
+    deleted.sort_by_key(|deleted| deleted.table);
+    Ok(deleted)
 }
 
 // ---------------------------------------------------------------------------------------------

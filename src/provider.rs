@@ -126,6 +126,7 @@ impl ServiceProvider for TenancyServiceProvider {
             .add::<crate::commands::ListTenants>()
             .add::<crate::commands::TenantUsage>()
             .add::<crate::commands::MigrateTenants>()
+            .add::<crate::commands::MakeTenantMigration>()
             .add::<crate::commands::TenantMigrationStatus>()
             .add::<crate::commands::MarkTenantsReady>()
             .add::<crate::commands::RecordTenantIdentities>()
@@ -149,6 +150,7 @@ impl ServiceProvider for TenancyServiceProvider {
             .add::<crate::backup::RestoreTenant>();
     }
 
+    #[allow(clippy::too_many_lines, reason = "the boot checks, in order")]
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
         check_central_connections(app)?;
         check_default_cache_store(app)?;
@@ -169,6 +171,7 @@ impl ServiceProvider for TenancyServiceProvider {
             .clone()
             .unwrap_or_else(|| app.config().database.default.clone());
         crate::driver::check_drivers(&manager, &central, &tenancy)?;
+        crate::central_guard::check_unscoped(&tenancy, &app.config().database.default)?;
         #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
         if tenancy.pending_pool_size > 0 {
             crate::pending::check_settings(&tenancy)?;
@@ -202,6 +205,7 @@ impl ServiceProvider for TenancyServiceProvider {
                 let connections: std::sync::Arc<TenantConnections> =
                     app.resolve::<TenantConnections>().await?;
                 let started = std::sync::Arc::clone(&connections);
+                let unscoped = tenancy.unscoped_connection.clone();
                 let others = crate::tenant_guard::Others {
                     prefix: tenancy.database_prefix.clone(),
                     protected: [
@@ -214,6 +218,14 @@ impl ServiceProvider for TenancyServiceProvider {
                     enabled: tenancy.sql_backstop,
                 };
                 manager.before_executing(move |query| {
+                    // Scopes put another connection in the default's place, so what's still on
+                    // it is outside every scope.
+                    if unscoped.as_deref() == Some(&*query.connection) {
+                        return Err(TenancyError::UnscopedQuery {
+                            connection: query.connection.clone(),
+                        }
+                        .into_error());
+                    }
                     #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
                     crate::pending::check_query(&query.connection)?;
                     started.check_query(&query.connection, query.driver, &query.sql, &others)?;

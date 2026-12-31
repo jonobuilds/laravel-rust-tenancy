@@ -475,6 +475,26 @@ pub enum TenancyError {
         connection: String,
     },
 
+    /// With [`TenancyConfig::unscoped_connection`](crate::TenancyConfig::unscoped_connection) set,
+    /// a query ran neither as a tenant nor inside [`tenancy::central`](crate::tenancy::central).
+    #[error(
+        "refused a query outside every tenancy scope (on `{connection}`): run it as a tenant, or inside `tenancy::central`; give the framework's `migrate` and `db:seed` `--database` with the central connection's name"
+    )]
+    UnscopedQuery {
+        /// The connection the query was on.
+        connection: String,
+    },
+
+    /// [`TenancyConfig::unscoped_connection`](crate::TenancyConfig::unscoped_connection) can't be
+    /// used as it's set. The application doesn't boot.
+    #[error("`TenancyConfig::unscoped_connection` (`{connection}`) can't be used: {reason}")]
+    UnscopedConnection {
+        /// The connection.
+        connection: String,
+        /// Why it can't be used.
+        reason: &'static str,
+    },
+
     /// `BindSessionToTenant` ran before any tenant or central decision, so it couldn't tell which
     /// tenant the session belongs to. Put `InitializeTenancy` or `EnsureCentral` before it.
     #[error(
@@ -963,6 +983,7 @@ impl TenancyError {
     /// assert_eq!(TenancyError::NoTenant.status(), 500);
     /// ```
     #[must_use]
+    #[allow(clippy::too_many_lines, reason = "one arm for each status")]
     pub const fn status(&self) -> StatusCode {
         match self {
             Self::SessionTenantMismatch
@@ -1022,6 +1043,8 @@ impl TenancyError {
             | Self::NoTenancyDecision
             | Self::SessionStartedAfterBinding
             | Self::TenantTableOnCentral { .. }
+            | Self::UnscopedQuery { .. }
+            | Self::UnscopedConnection { .. }
             | Self::OutsideTenantDatabase { .. }
             | Self::MigrationLockTimeout { .. }
             | Self::CentralDatabaseUnknown { .. }

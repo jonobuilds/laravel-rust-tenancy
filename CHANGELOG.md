@@ -4,6 +4,16 @@ All notable changes to `laravel-rust-tenancy` are recorded here. The format foll
 
 ## [Unreleased]
 
+### Added
+
+- **`--skip-tenant=KEY`** leaves a tenant out of every command that walks tenants, and `--tenant=KEY` can now be repeated on all of them. A key the finder doesn't know is an error before any tenant is touched. Tests: `tests/selection.rs`. Docs: [Options](https://jonobuilds.github.io/laravel-rust-tenancy/reference/console-commands#options).
+- **`selection::Selection`** gives your own commands the same options. Its `run_each_open` leaves out tenants that aren't ready or are down for maintenance, listed by `TenantResults::skipped`. Docs: [Choosing tenants in your own commands](https://jonobuilds.github.io/laravel-rust-tenancy/features/running-commands#selection).
+- **`tenants:migrate --concurrency=COUNT`** migrates several tenants at once. Tests: `tests/selection.rs`.
+- **`make:tenant-migration`** writes a tenant migration and prints the lines that register it. Docs: [Writing a tenant migration](https://jonobuilds.github.io/laravel-rust-tenancy/database/migrations#writing-a-tenant-migration).
+- **`TenancyConfig::refuse_unscoped_queries`**, in database-per-tenant mode, refuses every query that runs neither as a tenant nor inside `tenancy::central`, such as one from a job without `TenantAware` (`UnscopedQuery`). Off by default. Tests: `tests/unscoped.rs`. Docs: [Refusing every query outside a scope](https://jonobuilds.github.io/laravel-rust-tenancy/database/tenant-tables#refusing-unscoped-queries).
+- **`resolvers::remember`** keeps the tenants that requests load in memory for a time you choose, and `resolvers::forget` drops one. Tests: `tests/remembered.rs`. Docs: [Remembering tenants between requests](https://jonobuilds.github.io/laravel-rust-tenancy/features/resolvers-and-middleware#remember).
+- **`deletion::delete_rows`**, in single-database mode, deletes a tenant's rows from every table declared with `belongs_to_tenant!`, in one transaction and in an order the foreign keys allow. Tests: `tests/delete_rows.rs`. Docs: [Deleting rows in shared tables](https://jonobuilds.github.io/laravel-rust-tenancy/features/scheduled-deletion#delete-rows).
+
 ## [0.7.0-beta.2] - 2026-12-28
 
 Fixes for commands that lose their connection, or their lock, at the wrong moment, and for old MySQL backups. It still pins `laravel-rust` and `laravel-rust-workflow` `=0.7.0`. See [UPGRADE.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPGRADE.md#upgrading-to-070-beta2).

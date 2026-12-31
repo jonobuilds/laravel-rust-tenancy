@@ -91,3 +91,31 @@ impl CentralGuard {
         Ok(())
     }
 }
+
+/// Fail unless [`TenancyConfig::unscoped_connection`] is one that only code outside every scope
+/// is left on: `default`, the application's default connection, and no other.
+pub(crate) fn check_unscoped(config: &TenancyConfig, default: &str) -> laravel::Result<()> {
+    let Some(connection) = &config.unscoped_connection else {
+        return Ok(());
+    };
+    let reason = if config.mode != crate::Mode::Database {
+        "it needs database-per-tenant mode, where a scope has a connection of its own"
+    } else if connection != default {
+        "it must be the application's default connection, which code outside every scope uses"
+    } else if config
+        .central_connection
+        .as_ref()
+        .is_none_or(|central| central == connection)
+    {
+        "`central_connection` must name another connection, for central work"
+    } else if *connection == config.template_connection {
+        "it's the template connection"
+    } else {
+        return Ok(());
+    };
+    Err(TenancyError::UnscopedConnection {
+        connection: connection.clone(),
+        reason,
+    }
+    .into_error())
+}

@@ -49,6 +49,7 @@ use laravel::workflow::{Inbox, Resumed, Run, RunId, Started, Status, workflow};
 use laravel_workflow::context::Internals as _;
 use serde::{Deserialize, Serialize};
 
+use crate::selection::{Selection, Targets};
 use crate::{TenancyError, TenantKey, Tenants, tenancy};
 
 /// The workflow name a rollout's runs are saved under.
@@ -347,8 +348,8 @@ impl RollingOptions {
     /// Check the options go together, and run the one asked for.
     pub(crate) async fn handle(
         self,
-        tenant: Option<&str>,
-        chunk: NonZeroUsize,
+        selection: &Selection,
+        concurrency: bool,
         tenants: &Tenants,
         console: &mut Console,
     ) -> laravel::Result<u8> {
@@ -377,7 +378,16 @@ impl RollingOptions {
             [_] => {}
             many => return refuse(format!("choose one of {}", many.join(", "))),
         }
-        if tenant.is_some() {
+        if concurrency {
+            return refuse(format!(
+                "--concurrency doesn't go with {}: a rolling migration has --batch",
+                chosen[0]
+            ));
+        }
+        if selection.skips() && !self.rolling {
+            return refuse(format!("--skip-tenant doesn't go with {}", chosen[0]));
+        }
+        if selection.picks() {
             return refuse(format!(
                 "--tenant doesn't go with {}: a rolling migration covers every tenant",
                 chosen[0]
@@ -424,7 +434,7 @@ impl RollingOptions {
                 Err(code) => return Ok(code),
             }
         } else {
-            self.plan(tenants, chunk).await?
+            self.plan(tenants, selection).await?
         };
         let started = Box::pin(tenancy::central(start(
             console,
@@ -441,10 +451,10 @@ impl RollingOptions {
         })
     }
 
-    /// Every tenant, in the finder's order, with the canary first.
-    async fn plan(&self, tenants: &Tenants, chunk: NonZeroUsize) -> laravel::Result<Plan> {
+    /// Every tenant but those skipped, in the finder's order, with the canary first.
+    async fn plan(&self, tenants: &Tenants, selection: &Selection) -> laravel::Result<Plan> {
         let mut keys = Vec::new();
-        let mut walk = tenants.walk(chunk);
+        let mut walk = Targets::new(tenants, selection).await?;
         while let Some(chunk) = walk.next_chunk().await? {
             keys.extend(chunk.iter().map(|tenant| tenant.key().to_string()));
         }

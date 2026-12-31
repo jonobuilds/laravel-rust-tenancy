@@ -9,9 +9,10 @@
 //! |---|---|
 //! | `tenants:list [--json]` | Each tenant's key, connection, database and whether the database exists |
 //! | `tenants:usage [--disk=NAME]... [--json]` | Each tenant's database size and its files on the disks named |
-//! | `tenants:migrate [--tenant=KEY]` | Run the [`TenantMigrations`] service's pending migrations |
+//! | `tenants:migrate [--concurrency=COUNT]` | Run the [`TenantMigrations`] service's pending migrations |
 //! | `tenants:migrate --rolling [--canary=COUNT \| --canary-tenant=KEY...] [--batch=COUNT] [--batch-pause=SECONDS]` | Start a [rolling migration](crate::rolling): a canary batch, then the rest in batches, as a durable workflow run |
 //! | `tenants:migrate --status [--json] \| --pause \| --resume \| --cancel \| --retry-failed` | Follow, pause, resume or cancel the rolling migration, or retry its failed tenants |
+//! | `make:tenant-migration NAME [--create=TABLE \| --table=TABLE]` | Write a tenant migration: see [`MakeTenantMigration`] |
 //! | `tenants:migrate:status [--tenant=KEY]` | Each tenant migration's batch, or `Pending` |
 //! | `tenants:mark-ready [--tenant=KEY]` | Mark fully migrated databases ready (for upgrades from beta.1 and beta.2) |
 //! | `tenants:record-identity --tenant=KEY \| --all [--dry-run]` | Store existing databases' identities on tenant rows (for upgrades to beta.4); `--dry-run` prints what it would do |
@@ -27,70 +28,27 @@
 //! | `tenants:pending-list` | Pending tenant databases by state |
 //! | `tenants:doctor` | List tenant tables that also exist in the central database, and orphaned tenant databases; on PostgreSQL, warn when the tenant connections' role can manage the server |
 //!
+//! Commands that walk tenants take [`Selection`]'s options: `--tenant=KEY` or `--skip-tenant=KEY`,
+//! each repeatable, and `--chunk`.
+//!
 //! `tenants:create-database --migrate` is safe to run again after a partial failure: databases
 //! that exist are skipped, and migrations that ran are skipped.
 
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use futures_util::StreamExt as _;
+use futures_util::stream::FuturesUnordered;
 use laravel::console::{Console, clap, command};
 use laravel::container::Inject;
 
 use crate::config::with_config;
 use crate::database::{AnyDatabaseManager, TenantDatabaseManager};
+pub use crate::make::MakeTenantMigration;
 use crate::migrations::{MigrationStatus, TenantMigrations};
+pub use crate::selection::Selection;
+use crate::selection::Targets;
 use crate::{Mode, TenancyError, TenantEntry, TenantKey, Tenants};
-
-/// The options every command that walks tenants shares.
-#[derive(Debug, clap::Args)]
-pub struct Selection {
-    /// Only this tenant, by key.
-    #[arg(long, value_name = "KEY")]
-    tenant: Option<String>,
-    /// How many tenants to read at a time.
-    #[arg(long, value_name = "COUNT", default_value = "100")]
-    chunk: NonZeroUsize,
-}
-
-/// Visits the selected tenants one chunk at a time.
-enum Targets<'a> {
-    /// One tenant by key, until it has been returned.
-    Single {
-        tenants: &'a Tenants,
-        key: Option<TenantKey>,
-    },
-    /// Every tenant.
-    All(crate::TenantWalk<'a>),
-}
-
-impl<'a> Targets<'a> {
-    fn new(tenants: &'a Tenants, selection: &Selection) -> laravel::Result<Self> {
-        Ok(match &selection.tenant {
-            Some(key) => Self::Single {
-                tenants,
-                key: Some(TenantKey::parse(key)?),
-            },
-            None => Self::All(tenants.walk(selection.chunk)),
-        })
-    }
-
-    async fn next_chunk(&mut self) -> laravel::Result<Option<Vec<TenantEntry>>> {
-        match self {
-            Self::Single { tenants, key } => {
-                let Some(key) = key.take() else {
-                    return Ok(None);
-                };
-                let entry = tenants.find(&key).await?.ok_or_else(|| {
-                    TenancyError::TenantNotFound
-                        .into_error()
-                        .context(format!("tenant `{key}`"))
-                })?;
-                Ok(Some(vec![entry]))
-            }
-            Self::All(walk) => walk.next_chunk().await,
-        }
-    }
-}
 
 /// Counts tenants that succeeded and failed, and prints the summary.
 #[derive(Default)]
@@ -148,6 +106,15 @@ pub(crate) async fn migrate(tenant: &TenantEntry, tenants: &Tenants) -> laravel:
     })
 }
 
+/// [`migrate`] with the tenant's key, for running several at once.
+async fn migrate_one(
+    tenant: TenantEntry,
+    tenants: &Tenants,
+) -> (TenantKey, laravel::Result<String>) {
+    let result = Box::pin(migrate(&tenant, tenants)).await;
+    (tenant.key().clone(), result)
+}
+
 /// Fail unless the application is in database-per-tenant mode. These commands create, migrate and
 /// drop per-tenant databases; in single-database mode they would run tenant migrations on the
 /// shared database or drop a `tenant_*` database that the mode never uses.
@@ -197,7 +164,7 @@ struct ListedTenant {
 impl ListTenants {
     async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
         let per_tenant = with_config(|config| config.mode)? == Mode::Database;
-        let mut targets = Targets::new(&tenants, &self.selection)?;
+        let mut targets = Targets::new(&tenants, &self.selection).await?;
         let mut listed = Vec::new();
         while let Some(chunk) = targets.next_chunk().await? {
             for tenant in chunk {
@@ -350,7 +317,7 @@ impl TenantUsage {
             laravel::storage::disk(disk)?;
         }
         let per_tenant = with_config(|config| config.mode)? == Mode::Database;
-        let mut targets = Targets::new(&tenants, &self.selection)?;
+        let mut targets = Targets::new(&tenants, &self.selection).await?;
         let mut measured = Vec::new();
         let mut failed = 0_usize;
         while let Some(chunk) = targets.next_chunk().await? {
@@ -437,12 +404,15 @@ fn human_bytes(bytes: u64) -> String {
     format!("{size:.1} {}", UNITS[unit])
 }
 
-/// Run pending tenant migrations, one tenant at a time.
+/// Run pending tenant migrations, one tenant at a time, or `--concurrency` at once.
 #[derive(Debug, clap::Parser)]
 #[command(name = "tenants:migrate")]
 pub struct MigrateTenants {
     #[command(flatten)]
     selection: Selection,
+    /// How many tenants to migrate at once. Default 1.
+    #[arg(long, value_name = "COUNT")]
+    concurrency: Option<NonZeroUsize>,
     #[command(flatten)]
     rolling: crate::rolling::RollingOptions,
 }
@@ -452,8 +422,8 @@ impl MigrateTenants {
     async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
         if self.rolling.any() {
             return Box::pin(self.rolling.handle(
-                self.selection.tenant.as_deref(),
-                self.selection.chunk,
+                &self.selection,
+                self.concurrency.is_some(),
                 &tenants,
                 console,
             ))
@@ -462,13 +432,38 @@ impl MigrateTenants {
         require_database_mode("tenants:migrate")?;
         // Fail early, before touching any tenant, when there's nothing to run.
         tenant_migrations().await?;
-        let mut targets = Targets::new(&tenants, &self.selection)?;
+        let mut targets = Targets::new(&tenants, &self.selection).await?;
         let mut summary = Summary::default();
-        while let Some(chunk) = targets.next_chunk().await? {
-            for tenant in chunk {
-                let result = migrate(&tenant, &tenants).await;
-                summary.record(console, tenant.key(), result);
+        // The migrations run in this task, not on other threads, so each tenant's scope stays its
+        // own, as in `Tenants::run_each_concurrent`. Each tenant's line is printed as it finishes.
+        let limit = self.concurrency.map_or(1, NonZeroUsize::get);
+        let mut pending = std::collections::VecDeque::new();
+        let mut running = FuturesUnordered::new();
+        let mut walk_error = None;
+        let mut exhausted = false;
+        loop {
+            while running.len() < limit && walk_error.is_none() {
+                if let Some(tenant) = pending.pop_front() {
+                    running.push(migrate_one(tenant, &tenants));
+                    continue;
+                }
+                if exhausted {
+                    break;
+                }
+                match targets.next_chunk().await {
+                    Ok(Some(chunk)) => pending.extend(chunk),
+                    Ok(None) => exhausted = true,
+                    Err(error) => walk_error = Some(error),
+                }
             }
+            let Some((key, result)) = running.next().await else {
+                break;
+            };
+            summary.record(console, &key, result);
+        }
+        // Only once the tenants already started have finished.
+        if let Some(error) = walk_error {
+            return Err(error);
         }
         Ok(summary.finish(console, "Migrated"))
     }
@@ -492,7 +487,7 @@ pub struct MarkTenantsReady {
 impl MarkTenantsReady {
     async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
         require_database_mode("tenants:mark-ready")?;
-        let mut targets = Targets::new(&tenants, &self.selection)?;
+        let mut targets = Targets::new(&tenants, &self.selection).await?;
         let mut summary = Summary::default();
         while let Some(chunk) = targets.next_chunk().await? {
             for tenant in chunk {
@@ -537,15 +532,15 @@ pub struct RecordTenantIdentities {
 impl RecordTenantIdentities {
     async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
         require_database_mode("tenants:record-identity")?;
-        if self.selection.tenant.is_none() && !self.all {
+        if !self.selection.picks() && !self.all {
             console.error("Name a tenant with --tenant=KEY, or pass --all.");
             return Ok(1);
         }
-        if self.selection.tenant.is_some() && self.all {
+        if self.selection.picks() && self.all {
             console.error("Pass --tenant=KEY or --all, not both.");
             return Ok(1);
         }
-        let mut targets = Targets::new(&tenants, &self.selection)?;
+        let mut targets = Targets::new(&tenants, &self.selection).await?;
         let mut summary = Summary::default();
         let mut refused = 0_usize;
         while let Some(chunk) = targets.next_chunk().await? {
@@ -607,7 +602,7 @@ impl TenantsDown {
         let mut maintenance = crate::maintenance::Maintenance::new();
         maintenance.message.clone_from(&self.message);
         maintenance.retry_after = self.retry;
-        let mut targets = Targets::new(&tenants, &self.selection)?;
+        let mut targets = Targets::new(&tenants, &self.selection).await?;
         let mut summary = Summary::default();
         while let Some(chunk) = targets.next_chunk().await? {
             for tenant in chunk {
@@ -633,7 +628,7 @@ pub struct TenantsUp {
 impl TenantsUp {
     async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
         require_database_mode("tenants:up")?;
-        let mut targets = Targets::new(&tenants, &self.selection)?;
+        let mut targets = Targets::new(&tenants, &self.selection).await?;
         let mut summary = Summary::default();
         while let Some(chunk) = targets.next_chunk().await? {
             for tenant in chunk {
@@ -678,7 +673,7 @@ impl SeedTenants {
             })?;
         // Fail before touching any tenant when the named seeder doesn't exist.
         seeders.select(self.seeder.as_deref())?;
-        let mut targets = Targets::new(&tenants, &self.selection)?;
+        let mut targets = Targets::new(&tenants, &self.selection).await?;
         let mut summary = Summary::default();
         while let Some(chunk) = targets.next_chunk().await? {
             for tenant in chunk {
@@ -760,7 +755,7 @@ impl MigrateFreshTenants {
         } else {
             None
         };
-        let mut targets = Targets::new(&tenants, &self.selection)?;
+        let mut targets = Targets::new(&tenants, &self.selection).await?;
         let mut summary = Summary::default();
         while let Some(chunk) = targets.next_chunk().await? {
             for tenant in chunk {
@@ -936,7 +931,7 @@ impl TenantDatabaseUsers {
         if postgres && !self.rotation.rotate && !self.discard_old {
             Box::pin(self.close_central(console)).await?;
         }
-        let mut targets = Targets::new(&tenants, &self.selection)?;
+        let mut targets = Targets::new(&tenants, &self.selection).await?;
         let mut summary = Summary::default();
         while let Some(chunk) = targets.next_chunk().await? {
             for tenant in chunk {
@@ -1201,7 +1196,7 @@ impl TenantMigrationStatus {
     async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
         require_database_mode("tenants:migrate:status")?;
         let migrations = tenant_migrations().await?;
-        let mut targets = Targets::new(&tenants, &self.selection)?;
+        let mut targets = Targets::new(&tenants, &self.selection).await?;
         let mut summary = Summary::default();
         while let Some(chunk) = targets.next_chunk().await? {
             for tenant in chunk {
@@ -1286,7 +1281,7 @@ pub struct CreateTenantDatabases {
 impl CreateTenantDatabases {
     async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
         require_database_mode("tenants:create-database")?;
-        let mut targets = Targets::new(&tenants, &self.selection)?;
+        let mut targets = Targets::new(&tenants, &self.selection).await?;
         let mut summary = Summary::default();
         while let Some(chunk) = targets.next_chunk().await? {
             for tenant in chunk {

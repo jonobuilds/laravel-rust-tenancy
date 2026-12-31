@@ -155,3 +155,36 @@ let finder = find_with(|key: TenantKey| async move {
     Team::query().filter(col("slug").gt(after)).order_by("slug").limit(limit.get() as u64).get().await
 });
 ```
+
+## Remembering tenants between requests {#remember}
+
+```rust
+use std::time::Duration;
+
+use laravel_rust_tenancy::resolvers::remember;
+
+let teams = remember(Teams, Duration::from_secs(30));
+
+route
+    .middleware(InitializeTenancy::new(SubdomainResolver::new(), teams.clone()))
+    .group(|route| {
+        // Tenant routes.
+    });
+```
+
+Every tenant request loads its tenant from the central database. `remember` keeps each tenant it loads in the process's memory for a while, so the next requests skip that query. Pass clones of one `remember`ed finder to every group and middleware, since clones share what they hold.
+
+The cost is that a change to a tenant's row takes up to that long to reach every process. A suspended or deleted team is served until then, and handlers see the old row. After a change, make this process load it again:
+
+```rust
+use laravel_rust_tenancy::resolvers::forget;
+
+team.save().await?;
+forget(&TenantKey::parse(&team.slug)?);   // after the commit
+```
+
+- **Only requests use it.** Queued jobs, commands and the `Tenants` service always load the tenant.
+- **Provisioning and deprovisioning forget the tenant** in the process that ran them. In the others, a tenant that [stores its database identity](/database/database-identity) is refused once its database has been replaced, never given the new one's data.
+- **Maintenance mode isn't affected**, since it's kept in the tenant's database.
+- **A key with no tenant isn't remembered**, so a new team is found at once.
+- **A custom domain's lookup isn't remembered**: `DomainResolver` asks your lookup on every request.

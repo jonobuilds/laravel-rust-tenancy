@@ -65,6 +65,27 @@ The central-connection rule refuses a query on the central connection that names
 
 **Choose rule B when your tenant tables don't exist in the central database.** It then catches [streamed bodies](/features/running-commands#streamed-responses) and [spawned tasks](/features/running-commands#spawned-tasks) that lost their tenant, too.
 
+## Refusing every query outside a scope {#refusing-unscoped-queries}
+
+```rust
+use laravel_rust_tenancy::TenancyConfig;
+
+// Last in `with_config`, with the central connection as the default:
+TenancyConfig::refuse_unscoped_queries(config);
+```
+
+The central-connection rule knows a tenant query by its table. A plain `users` query from a job that forgot [`TenantAware`](/features/queued-jobs) still reads the central `users` table, if there is one.
+
+With `refuse_unscoped_queries`, a query needs a tenant scope or `tenancy::central`. Any other query fails with `UnscopedQuery`, whatever it names. It's off by default and works in database-per-tenant mode only.
+
+It makes a new connection, `tenancy_unscoped`, the application's default, and refuses every query on it. A tenant scope, `tenancy::central` and `EnsureCentral` each put another connection in its place. A connection you name yourself, as in `db::connection("postgres")`, works as before.
+
+When you turn it on:
+
+- **Wrap central work in `tenancy::central`**: your own commands, scheduled closures, and jobs without `TenantAware`. Put central routes behind [`EnsureCentral`](/features/resolvers-and-middleware#middleware).
+- **Name the central connection for the framework's commands**: `migrate --database=postgres`, and the same for `migrate:status` and `db:seed`.
+- **Your finder needs no change.** The package runs its lookups as central code.
+
 ## Under the hood
 
 ### What the rule watches
