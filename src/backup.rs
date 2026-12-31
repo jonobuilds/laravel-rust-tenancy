@@ -46,8 +46,8 @@ use sha2::Digest as _;
 use crate::config::with_config;
 use crate::database::{AnyDatabaseManager, TenantDatabaseManager as _};
 use crate::drop_lock::{DropLock, Shown, Wanted};
-#[cfg(feature = "sqlite")]
 use crate::selection::{Selection, Targets};
+#[cfg(feature = "sqlite")]
 use crate::session::SqliteOpen;
 use crate::{StoredIdentity, TenancyConfig, TenantEntry, TenantKey, Tenants};
 
