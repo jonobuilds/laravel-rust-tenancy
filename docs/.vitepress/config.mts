@@ -88,7 +88,9 @@ export default defineConfig({
         items: [
           { text: 'Choosing a mode', link: '/database/choosing-a-mode' },
           { text: 'Single database (experimental)', link: '/single-database' },
+          { text: 'Row-level security (experimental)', link: '/database/row-level-security' },
           { text: 'PostgreSQL', link: '/database/postgresql' },
+          { text: 'Schema per tenant', link: '/database/tenant-schemas' },
           { text: 'MySQL', link: '/database/mysql' },
           { text: 'SQLite', link: '/database/sqlite' },
           { text: 'Connections', link: '/database/connections' },
@@ -105,6 +107,7 @@ export default defineConfig({
           { text: 'Queues', link: '/features/queued-jobs' },
           { text: 'Workflows', link: '/features/workflows' },
           { text: 'Storage', link: '/features/storage' },
+          { text: 'Search', link: '/features/search' },
           { text: 'Broadcasting', link: '/features/broadcasting' },
           { text: 'AI SDK', link: '/features/ai' },
           { text: 'URLs', link: '/features/tenant-urls' },

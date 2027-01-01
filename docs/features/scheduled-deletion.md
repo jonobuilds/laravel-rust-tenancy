@@ -101,6 +101,20 @@ cargo run -- tenants:delete-due --dry-run
 - **Only a tenant the directory knows can be scheduled** (`NoSuchTenant` otherwise).
 - **Once the sweep has claimed a deletion**, it can't be cancelled or rescheduled (`DeletionInProgress`, `409`).
 
+### Deleting a tenant now {#delete-now}
+
+To delete a tenant without a grace period, with the same steps:
+
+```bash
+cargo run -- tenants:delete --tenant=acme --force
+```
+
+Or call `deletion::delete_now(&tenants, &deletions, "acme")` from central code. If it stops part-way, the next `tenants:delete-due` after 15 minutes goes on with it. To go on at once, make sure no run is still at it and add `--resume`, or call `deletion::resume`.
+
+### When the tenant was made again {#withdrawn}
+
+A deletion is of one tenant's database, not of a key. Where tenants [store their database identity](/database/database-identity), a tenant that was removed and provisioned again under the same key before the deletion was due isn't deleted. The deletion is withdrawn, and the run says so (`DeletionReport::withdrawn`). Schedule it again if the new tenant should go too.
+
 ### Letting a team close its own account {#letting-a-team-close-its-own-account}
 
 Every function refuses to run inside a tenant scope (`DeletionInTenantScope`, `500`): tenant code can't schedule, cancel or carry out another tenant's deletion, or its own. A tenant route that lets a team close its own account schedules it with `tenancy::central(..)`, after checking the user may.

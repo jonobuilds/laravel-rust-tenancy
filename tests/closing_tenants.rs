@@ -2,7 +2,12 @@
 //! tenant has another database by the time it's due. On the driver `TENANCY_TEST_DRIVER` selects.
 
 // Tests stay async so `#[laravel::test]` runs them inside the application's context.
-#![allow(clippy::unused_async, clippy::large_futures, missing_docs)]
+#![allow(
+    clippy::unused_async,
+    clippy::unused_async_trait_impl,
+    clippy::large_futures,
+    missing_docs
+)]
 
 mod support;
 

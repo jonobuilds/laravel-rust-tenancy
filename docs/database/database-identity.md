@@ -53,6 +53,16 @@ The built-in tenant model (the `default-tenant` feature) does all of this alread
 
 A finder you write by hand implements `store_database_identity` itself: see [Writing the finder by hand](#a-finder-written-by-hand).
 
+### Requiring an identity {#requiring-an-identity}
+
+A tenant type that forgets `database_identity` is `Untracked`, and is served whatever database has its name. Once every tenant type stores it, turn on `require_database_identity`, so a new one can't be left without:
+
+```rust
+tenancy.require_database_identity = true;
+```
+
+A tenant without one is then refused with `DatabaseIdentityRequired`: it isn't served, and no database is made for it.
+
 ## Recording identities for existing tenants {#upgrading-existing-tenants}
 
 ```bash

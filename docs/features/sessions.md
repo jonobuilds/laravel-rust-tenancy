@@ -77,7 +77,30 @@ To sign out a user's *other* devices, see [Signing out other devices](./authenti
 
 ## Storing sessions in the database {#storing-sessions-in-the-database}
 
-Database sessions must be stored on the central connection, or they're written into whichever tenant's database is active. See [Pinning central drivers](/database/pinning-central-drivers).
+Database sessions normally go on the central connection, which the application refuses to boot without. See [Pinning central drivers](/database/pinning-central-drivers).
+
+### Keeping sessions in the tenant's database {#sessions-in-the-tenant-database}
+
+In database-per-tenant mode, each tenant's sessions can live in its own database, so they go when the tenant goes and no session ID of one tenant means anything to another:
+
+```rust
+tenancy.sessions_in_tenant_database = true;
+```
+
+1. Use the `database` session driver, and leave `SESSION_CONNECTION` unset.
+2. Add the framework's sessions table to a tenant migration, and keep it in the central database as well.
+3. Put `InitializeTenancy` at the **start** of the `web` group, so the tenant is known before the session starts:
+
+   ```rust
+   middleware.web(|web| {
+       web.prepend(
+           InitializeTenancy::new(SubdomainResolver::new(), Teams)
+               .unresolved(Unresolved::Central),
+       );
+   });
+   ```
+
+With `Unresolved::Central`, central pages keep their sessions in the central database. A session that started before the tenant was known is refused with `SessionStartedBeforeTenancy`. Keep `BindSessionToTenant`.
 
 ## Giving each tenant its own session cookie {#a-session-cookie-per-tenant}
 

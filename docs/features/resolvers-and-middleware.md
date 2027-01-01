@@ -83,6 +83,26 @@ Anyone can change `?tenant=acme` to `?tenant=globex`, so it must never be the on
 - **The parameter is part of the URL**, so Laravel's URL signature covers it: a URL signed for one tenant doesn't open the route for another.
 - **Links the application builds must carry the parameter themselves.** The [tenant URL](./tenant-urls) helpers build URLs on the tenant's host.
 
+### `CookieResolver`
+
+```rust
+use laravel_rust_tenancy::resolvers::CookieResolver;
+
+InitializeTenancy::new(CookieResolver::named("team"), Teams)
+```
+
+It reads the tenant's key from a cookie, `tenant` by default. Like `QueryResolver`, it's opt-in.
+
+::: warning Prefer a resolver that reads the URL.
+A cookie says which tenant the browser chose last, not who may act for it. With two tabs open on two tenants, both send the one chosen last, so a form in the first tab saves into the second's tenant.
+:::
+
+If you do use it:
+
+- **Check that the user belongs to the tenant**, with [`EnsureUserBelongsToTenant`](/features/sessions#checking-that-the-user-belongs-to-the-tenant), and have each form name the tenant it was made for.
+- **Put it after Laravel's `web` group**, which decrypts cookies. Before it, the value isn't a valid key, and the request is unresolved. So it doesn't go with [`sessions_in_tenant_database`](/features/sessions#sessions-in-the-tenant-database).
+- **A cookie sent more than once fails the request** with `AmbiguousTenantCookie` (`400`), as when two paths or domains set it.
+
 ## Handling requests with no tenant {#handling-requests-with-no-tenant}
 
 ```rust

@@ -40,6 +40,7 @@ Some of the package's work needs one server session from start to end, which a t
 
 - **The migration lock without per-tenant roles** is a session-level advisory lock (`pg_advisory_lock`). Through a transaction-mode pooler it can be taken on one server session and checked on another, and `tenants:migrate` stops, saying the lock was lost. Run tenant migrations, and `migrate`, against the direct host (Neon's host without `-pooler`), or a pooler in session mode. With [per-tenant roles](#a-postgresql-role-per-tenant) the lock is a table locked in a transaction, which a transaction-mode pooler keeps on one session.
 - **[The drop lock](/database/creating-and-removing-tenants#the-drop-lock)** belongs to a session on the admin connection's database. Through a transaction-mode pooler, making or removing a tenant, `tenants:migrate-fresh`, `tenants:restore` and claiming a pending database can stop, saying the lock was lost, with nothing dropped. Run them against the direct host too.
+- **[Schemas](/database/tenant-schemas) and [row-level security](/database/row-level-security)** set something when a session starts, which a transaction-mode pooler loses or hands to another client. Use a session-mode pooler or the direct host for both.
 - **Plaintext role passwords** ([Laravel Cloud and Neon](#laravel-cloud-and-neon)) need the direct URL anyway.
 
 Session-mode pooling needs none of this: each client connection keeps its server session, prepared statements included.
@@ -195,6 +196,17 @@ What else to know:
 - **The `postgres` database stays reachable by every role.** On Neon it's owned by `cloud_admin`, so nobody you control can revoke `PUBLIC`'s `CONNECT` on it, and `tenants:doctor` keeps listing it. It holds no tenant data. Tenant databases and the central database are closed as everywhere else.
 - **Without the setting, nothing is left behind.** Provisioning fails at the first role, the error names `tenant_user_passwords`, and the database the run created is dropped. The package doesn't retry in plaintext by itself.
 
+## Login names with a suffix {#login-suffix}
+
+Some hosts route a connection by the end of its user name: PlanetScale adds `.` and the branch ID, and Supabase's pooler adds `.` and the project reference. The role on the server doesn't have that ending. Give it in `postgres_login_suffix`, so tenants' roles are routed too:
+
+```rust
+tenancy.tenant_database_users = true;
+tenancy.postgres_login_suffix = ".abcd1234".into();
+```
+
+Each tenant's role keeps its own name on the server, and its connections log in as that name with the suffix. The template connection's user name must end with the suffix, or the application refuses to boot. [Registered servers](/database/database-servers) don't use it.
+
 ## Running tenant migrations {#migrations}
 
 ```bash
@@ -259,7 +271,7 @@ The package reads every statement on a PostgreSQL tenant connection and refuses 
 
 ## Single-database mode {#single-database-mode}
 
-Single-database mode is experimental on every driver. PostgreSQL is the one driver where **row-level security is planned**, which would give database-enforced isolation. Until then the package scopes at the application level only. See [Single-database mode](/single-database).
+Single-database mode is experimental on every driver. PostgreSQL is the one driver with [row-level security](/database/row-level-security), where the server adds the tenant to every query. Without it the package scopes at the application level only. See [Single-database mode](/single-database).
 
 ## Under the hood
 

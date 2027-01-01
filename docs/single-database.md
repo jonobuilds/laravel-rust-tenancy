@@ -12,14 +12,14 @@ Single-database mode is experimental because Laravel Rust has no global query sc
 The package protects code that goes through it, but a raw query, or a read that doesn't use `for_tenant()`, can reach every tenant's rows. Use database-per-tenant mode if tenants must not be able to reach each other's data.
 :::
 
-Until database-enforced isolation exists, these hold on every driver:
+These hold on every driver, except that [row-level security](/database/row-level-security) on PostgreSQL closes the first three:
 
 - **Reads are scoped only where you use `for_tenant()`.** `Project::query()`, `find`, relations and eager loads read every tenant's rows.
 - **The write guard is best effort**, and not a boundary against raw SQL: see [the guard](#the-write-guard).
 - **A task that loses the tenant scope looks like central code** (one started with `laravel::task::spawn`, say), because no connection identifies the tenant. A job it builds with `JobTenant::current()` is recorded as central.
 - **Never assign a model's key.** The update and delete hooks check the tenant column of the instance in memory, and the framework writes `… WHERE id = $1` with the instance's key. A loaded project with `project.id = input.id` assigned would update or delete whichever row has that key, in any tenant. Load the row you mean to change with `for_tenant()` instead.
 
-On PostgreSQL, **database-enforced isolation is planned, through row-level security**. On MySQL and SQLite **none is planned**: scoping stays at the application level. See [Known limits](/project/known-limits#single-database-experimental).
+On PostgreSQL, turn on [row-level security](/database/row-level-security), so the server adds the tenant to every query. On MySQL and SQLite **no database-enforced isolation is planned**: scoping stays at the application level. See [Known limits](/project/known-limits#single-database-experimental).
 
 ## Turning it on {#turning-it-on}
 

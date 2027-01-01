@@ -95,6 +95,26 @@ With many tenants, run the migrations as a rollout instead: `tenants:migrate --r
 A tenant migration that fails part-way on MySQL is reported as partially applied, and must be repaired by hand before a run can pass it. See [MySQL](/database/mysql#migrations-mysql-can-t-roll-back-schema-changes).
 :::
 
+## Starting new tenants from a schema dump {#schema-dumps}
+
+After a few years of tenant migrations, a new tenant runs every one. A **schema dump** gives it the finished tables at once. Write one from a tenant whose migrations have all run, and commit the file:
+
+```bash
+cargo run -- tenants:schema-dump --tenant=acme
+```
+
+It writes the tables, without their rows, to `database/schema/tenant-schema.sql`. On PostgreSQL it runs `pg_dump`, which must be at least as new as the server. Then register the file with your migrations:
+
+```rust
+TenantMigrations::new()
+    .with_schema_dump(include_str!("../database/schema/tenant-schema.sql"))
+    .add("2027_01_04_000000_add_due_date", add_due_date::up)
+```
+
+A database that no tenant migration has run on loads the dump, then runs the migrations it doesn't hold. Every other database is migrated as always. Once every tenant has the migrations in the dump, you can take them out of the application.
+
+**A dump holds no rows**, so rows that a migration inserted aren't in it: put those in a [tenant seeder](/database/seeding-and-fresh). It's for one driver, and it isn't loaded into [a tenant's schema](/database/tenant-schemas), which still needs every migration registered.
+
 ## Walking tenants {#walking-tenants}
 
 The commands that walk tenants read them with `TenantFinder::chunk(after, limit)`, `--chunk` at a time (default 100), so they never load every tenant at once. Implement `chunk` as a keyset query such as `WHERE key > $1 ORDER BY key LIMIT $2`, or let [`tenant_finder!`](/database/creating-and-removing-tenants#the-row-and-the-finder) write it.

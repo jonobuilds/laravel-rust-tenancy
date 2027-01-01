@@ -44,6 +44,8 @@ These connections are `None` by default, which means "use the default connection
 
 ## When the application won't boot
 
+Sessions are the one driver you can keep with the tenant instead: see [Keeping sessions in the tenant's database](/features/sessions#sessions-in-the-tenant-database).
+
 The boot error, `CentralConnectionsUnset`, lists every missing setting at once, such as `SESSION_CONNECTION`, `DB_CACHE_CONNECTION`, `DB_QUEUE_CONNECTION`, `DB_QUEUE_FAILED_CONNECTION`, `DB_FEATURE_CONNECTION`, `DB_WORKFLOW_CONNECTION` and `queue.batches.connection`. Add each one it names, and boot again.
 
 The default cache store has a boot check of its own: it must keep tenants apart. See [Cache, locks and rate limits](/features/cache).

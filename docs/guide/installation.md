@@ -167,6 +167,7 @@ It also refuses when the default connection is MariaDB.
 | `default-tenant` | No | A ready-made central tenant model: the `tenants` and optional `tenant_domains` tables, `TenantRecord` and `TenantRecords`. See [Creating and removing tenants](/database/creating-and-removing-tenants#the-built-in-tenant-model) |
 | `redis` | No | The `tenancy-redis` cache driver: a tenant-segmented Redis store. See [Cache, locks and rate limits](/features/cache) |
 | `ai` | No | Laravel's AI SDK inside a tenant: streamed replies that keep it, and conversations kept apart in a single database. Turns on the framework's `ai` feature. See [AI SDK](/features/ai) |
+| `search` | No | An index per tenant on a search engine you register. Turns on the framework's `search` feature. See [Search](/features/search) |
 | `testing` | No | Test helpers for applications: `testing::as_tenant` and `testing::with_tenant_database`. See [Testing](/features/testing) |
 
 Turn `testing` on in dev-dependencies only, with your driver's feature:

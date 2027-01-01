@@ -86,6 +86,7 @@ What it writes, the checks on each name, and what to do next are in [Installatio
 | `tenants:migrate:status [--tenant=KEY \| --skip-tenant=KEY]... [--chunk=COUNT]` | Each tenant migration's batch, `Pending`, or on MySQL `Partially applied` |
 | `tenants:mark-ready [--tenant=KEY \| --skip-tenant=KEY]... [--chunk=COUNT]` | Give each fully migrated tenant database a `ready` marker, with an identity, after checking every registered tenant migration is recorded as applied; report and skip the rest, for `tenants:migrate`. For databases made outside `Tenants::provision`, such as one restored from a backup, and once after upgrading from a release before markers existed (see the [upgrade guide](/project/upgrade-guide)). Exits with `1` if any tenant was skipped |
 | `tenants:record-identity --tenant=KEY` or `--all` `[--chunk=COUNT] [--dry-run]` | Store the identity of each selected tenant's existing, ready database on its row. **It adopts the database for the tenant**: see [below](#tenants-record-identity) |
+| `tenants:schema-dump --tenant=KEY [--path=PATH]` | Write the tenant's tables, without their rows, to `database/schema/tenant-schema.sql` or `PATH`, for [new tenants to start from](/database/migrations#schema-dumps). Every registered tenant migration must have run on it. On PostgreSQL it runs `pg_dump` |
 | `tenants:seed [--tenant=KEY \| --skip-tenant=KEY]... [--chunk=COUNT] [--seeder=NAME] [--force]` | Run the registered [tenant seeders](/database/seeding-and-fresh) in each selected tenant, inside its scope. `--seeder` runs only the seeder registered with that name, and an unknown name fails before any tenant is touched. `--force` is required in production. Runs in both modes |
 | `tenants:migrate-fresh [--tenant=KEY \| --skip-tenant=KEY]... [--chunk=COUNT] --force [--production] [--seed]` | Drop, recreate and migrate each selected tenant's database, mark it ready, then with `--seed` run the registered tenant seeders. **Everything in the tenant's database is lost**; files on disks are kept. Refuses without `--force`, outside the `local` and `testing` environments without `--production`, the central and template databases, and a database that isn't the tenant's own. See [Starting over](/database/seeding-and-fresh#starting-over-tenants-migrate-fresh) |
 
@@ -104,7 +105,7 @@ For tenants that [store their database identity](/database/database-identity): i
 
 | Command | What it does |
 |---|---|
-| `tenants:drop-database --tenant=KEY --force [--orphan]` | Drop one tenant's database. `--tenant` is required, and nothing is dropped without `--force`. The finder must know the key; for a prefixed database whose tenant is gone, pass `--orphan` (refused for a known tenant). The central and template connections' databases are never dropped. A database it can't show is the tenant's is refused with `DatabaseNotOwned`. Deletes the tenant's directory on the disks in `delete_storage_on_deprovision` |
+| `tenants:drop-database --tenant=KEY --force [--orphan [--schema]]` | Drop one tenant's database. `--tenant` is required, and nothing is dropped without `--force`. The finder must know the key; for a prefixed database whose tenant is gone, pass `--orphan` (refused for a known tenant), and `--schema` as well for a [schema](/database/tenant-schemas#orphaned-schemas) left in the central database. The central and template connections' databases are never dropped. A database it can't show is the tenant's is refused with `DatabaseNotOwned`. Deletes the tenant's directory on the disks in `delete_storage_on_deprovision` |
 
 ### Scheduled deletion <Badge type="warning" text="Experimental" /> {#scheduled-deletion}
 
@@ -115,6 +116,7 @@ These commands are experimental: they drop tenant databases and accounts unatten
 | `tenants:schedule-deletion --tenant=KEY [--days=N] [--hours=N]` | Schedule the tenant's deletion after the grace period: `--days` and `--hours` are added together, and both default to `0`, which makes it due at once |
 | `tenants:cancel-deletion --tenant=KEY` | Cancel a scheduled deletion that no run has claimed yet (otherwise `DeletionInProgress`) |
 | `tenants:delete-due [--dry-run]` | Deprovision each due tenant (in database-per-tenant mode), call the application's `TenantDeletions` handler, and forget the deletion; a failed step is retried after the claim timeout. Without a registered `TenantDeletions` handler it deletes nothing and exits with `1`. `--dry-run` lists the due tenants and deletes nothing. Exits with `1` if any failed. Run it from the scheduler |
+| `tenants:delete --tenant=KEY --force [--resume]` | Delete one tenant now, as `tenants:delete-due` does one that's due. `--resume` goes on with a deletion that started and stopped. Nothing is deleted without `--force` |
 
 ## Running your own commands for tenants {#running-your-own-commands}
 
@@ -174,7 +176,7 @@ See [Restoring a tenant](/features/backups#restoring-a-tenant).
 
 ## Pending databases {#pending-databases}
 
-[Pending databases](/database/pending-databases) work on PostgreSQL and SQLite only; MySQL refuses.
+[Pending databases](/database/pending-databases) work in database-per-tenant mode, on every driver.
 
 | Command | What it does |
 |---|---|
@@ -225,9 +227,9 @@ This command is experimental: it writes into every tenant that holds a copy, and
 
 ### `tenants:doctor` {#tenants-doctor}
 
-It lists every declared tenant table that also exists in the central database, and says whether it's in `shared_tables`. In database-per-tenant mode it also lists:
+It lists every declared tenant table that also exists in the central database, and says whether it's in `shared_tables`. With [row-level security](/database/row-level-security) on, it checks the tenants' role and every table's policies. In database-per-tenant mode it also lists:
 
-- **Orphaned databases**: every database under the tenant prefix (on SQLite, every file in the directory) whose key has no tenant the `Teams` finder knows. See [Orphaned databases](/database/creating-and-removing-tenants#orphaned-databases).
+- **Orphaned databases**: every database under the tenant prefix (on SQLite, every file in the directory) whose key has no tenant the `Teams` finder knows. On PostgreSQL also every [schema](/database/tenant-schemas#orphaned-schemas) under the prefix in the central database that no tenant has. See [Orphaned databases](/database/creating-and-removing-tenants#orphaned-databases).
 - Tenants that [track their database identity](/database/database-identity) but have none recorded while their database exists, each with the `tenants:record-identity` command to run.
 - With [per-tenant MySQL users](/database/mysql#a-mysql-user-per-tenant): tenants whose account has no stored credential, an empty one, or accepts an empty password, accounts that outlived their database or a removal, and triggers that weren't [made again](/database/mysql#how-definers-are-changed).
 - With [a PostgreSQL role per tenant](/database/postgresql#a-postgresql-role-per-tenant): tenants whose stored credential is missing or doesn't log in, tenant roles that can read too little or own something, roles that outlived their tenant, settings tenant roles gave themselves, and memberships the admin account still holds in a tenant role (`--revoke-admin-memberships` revokes them; only a crash between granting and revoking one leaves them). As a warning, every database a tenant role can connect to besides its own, with the statement to close the central one.

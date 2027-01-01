@@ -2,9 +2,9 @@
 
 ## Introduction
 
-A new tenant normally waits for its database to be created and every tenant migration to run. With a **pending pool**, the package makes and migrates databases ahead of time, and a new tenant gets one by a rename. Signup then takes about as long as one `ALTER DATABASE … RENAME` (or, on SQLite, a hard link) plus any migration added since the database was made.
+A new tenant normally waits for its database to be created and every tenant migration to run. With a **pending pool**, the package makes and migrates databases ahead of time, and a new tenant gets one by a rename. Signup then takes about as long as one `ALTER DATABASE … RENAME` (on SQLite a hard link, on MySQL a `RENAME TABLE`) plus any migration added since the database was made.
 
-Pending databases work in database-per-tenant mode with **PostgreSQL and SQLite** tenants. MySQL can't rename a database, so on MySQL every part of it refuses with `PendingDatabases`, and the application refuses to boot with the pool on.
+Pending databases work in database-per-tenant mode, on every driver. **MySQL can't rename a database**, so there the tenant's database is made empty and every table moves to it in one `RENAME TABLE`. That moves tables, with their indexes and foreign keys, but not views, triggers, routines or events, so on MySQL filling the pool refuses tenant migrations that make one (`PendingDatabases`).
 
 ## Setting it up {#setting-it-up}
 
