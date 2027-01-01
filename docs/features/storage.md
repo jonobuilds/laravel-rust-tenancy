@@ -128,7 +128,7 @@ fn logo() -> laravel::Result<String> {
 - **Anyone who can open the tenant's host can read every file of the tenant's on that disk.** For files that need a login, put your own middleware on the group, or keep them on another disk.
 - A missing file, and a path that would leave the tenant's directory, answer `404`.
 - The framework sends files with a `sandbox` policy and `nosniff`, so an uploaded HTML page or SVG can't run scripts on the tenant's host.
-- `file_url` has no route prefix. If your tenants are identified by a path, such as `/acme/…`, put your own prefix in front of `storage::FILES_PATH`.
+- `file_url` has no route prefix. If your tenants are identified by a path, such as `/acme/…`, build the link yourself: `urls::current("/acme/tenant-files/logo.png")`.
 
 Your application's own build, such as Vite's, is the same for every tenant and stays on the framework's asset URLs.
 

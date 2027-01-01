@@ -1447,7 +1447,9 @@ impl DropTenantDatabase {
 /// rows. Run it before `migrate:fresh`, which drops only the central tables and would leave every
 /// tenant's database behind with no tenant.
 ///
-/// Each database is dropped as [`DropTenantDatabase`] drops one, with the same checks. One that
+/// Each database is dropped as [`DropTenantDatabase`] drops one, with the same checks, and the
+/// tenant's files go too on the disks in
+/// [`delete_storage_on_deprovision`](crate::TenancyConfig::delete_storage_on_deprovision). One that
 /// can't be dropped doesn't stop the others; the command then exits with status 1.
 #[derive(Debug, clap::Parser)]
 #[command(name = "tenants:drop-databases")]

@@ -106,7 +106,7 @@ For tenants that [store their database identity](/database/database-identity): i
 | Command | What it does |
 |---|---|
 | `tenants:drop-database --tenant=KEY --force [--orphan [--schema]]` | Drop one tenant's database. `--tenant` is required, and nothing is dropped without `--force`. The finder must know the key; for a prefixed database whose tenant is gone, pass `--orphan` (refused for a known tenant), and `--schema` as well for a [schema](/database/tenant-schemas#orphaned-schemas) left in the central database. The central and template connections' databases are never dropped. A database it can't show is the tenant's is refused with `DatabaseNotOwned`. Deletes the tenant's directory on the disks in `delete_storage_on_deprovision` |
-| `tenants:drop-databases [--tenant=KEY \| --skip-tenant=KEY]... [--chunk=COUNT] --force` | Drop every selected tenant's database and keep the tenants' rows, before `migrate:fresh`: see [Starting the whole application over](/database/seeding-and-fresh#starting-the-application-over). Without `--force` it lists them, drops nothing and exits with `1` |
+| `tenants:drop-databases [--tenant=KEY \| --skip-tenant=KEY]... [--chunk=COUNT] --force` | Drop every selected tenant's database, and its files on the disks in `delete_storage_on_deprovision`, and keep the tenants' rows, before `migrate:fresh`: see [Starting the whole application over](/database/seeding-and-fresh#starting-the-application-over). Without `--force` it lists them, drops nothing and exits with `1` |
 
 ### Scheduled deletion <Badge type="warning" text="Experimental" /> {#scheduled-deletion}
 

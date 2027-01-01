@@ -95,7 +95,8 @@ pub fn routes(route: &mut laravel::routing::Router, name: &str) {
     let name: std::sync::Arc<str> = name.into();
     route.get(
         &format!("{FILES_PATH}/{{*path}}"),
-        move |Params(path): Params<String>| {
+        // By name: a `{tenant}` in the group's own path or domain is a parameter too.
+        move |Params(FilePath { path }): Params<FilePath>| {
             let name = name.clone();
             async move {
                 let disk = disk(&name)?;
@@ -106,6 +107,12 @@ pub fn routes(route: &mut laravel::routing::Router, name: &str) {
             }
         },
     );
+}
+
+/// The path of a file in [`routes`]' route.
+#[derive(serde::Deserialize)]
+struct FilePath {
+    path: String,
 }
 
 /// The URL of the current tenant's file `relative`, on the tenant's own host, as [`routes`] serves

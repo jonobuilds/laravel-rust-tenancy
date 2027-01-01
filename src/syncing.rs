@@ -256,7 +256,6 @@ pub async fn push<R: SyncedResource>(
     push_to::<R>(tenants, global_id, keys).await
 }
 
-/// [`push`] to `keys` only.
 /// A [`SyncedResource`] whose copies may be changed in a tenant, and the change taken back to the
 /// central row with [`pull`].
 ///
@@ -336,6 +335,7 @@ pub async fn pull<R: SyncsBack>(
     push_to::<R>(tenants, global_id, holders).await
 }
 
+/// [`push`] to `keys` only.
 async fn push_to<R: SyncedResource>(
     tenants: &Tenants,
     global_id: &str,

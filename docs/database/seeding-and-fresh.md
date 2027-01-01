@@ -82,11 +82,12 @@ The framework's `migrate:fresh` drops the central tables only. It would leave ev
 
 ```bash
 cargo run -- tenants:drop-databases --force
+cargo run -- tenants:pending-clear      # only with a pool of pending databases
 cargo run -- migrate:fresh --seed
 ```
 
-`tenants:drop-databases` drops every tenant's database, with the checks `tenants:drop-database` makes for one, and keeps the tenants' rows. Without `--force` it lists what it would drop. `--skip-tenant=acme` leaves one out. The package can't do this from `migrate:fresh` itself: the framework gives packages no hook there.
+`tenants:drop-databases` drops every tenant's database, with the checks `tenants:drop-database` makes for one, and keeps the tenants' rows. Like that command, it also deletes the tenants' files on the disks in [`delete_storage_on_deprovision`](/features/storage#deleting-a-tenant-s-files-on-deprovision). Without `--force` it lists what it would drop. `--skip-tenant=acme` leaves one out. The package can't do this from `migrate:fresh` itself: the framework gives packages no hook there.
 
 ::: danger Every tenant's data is lost.
-There is no undo, and the command runs in production too. Back the tenants up first with [`tenants:backup`](/features/backups) if their data matters.
+There is no undo, and the command runs in production too. Back the tenants up first with [`tenants:backup`](/features/backups) if their data matters, and copy their files yourself: a backup holds the database only.
 :::

@@ -173,7 +173,7 @@ async fn direct_keys_are_the_tenants_own(_app: Application) {
     for (tenant, value) in [(&short, "short"), (&long, "long")] {
         tenancy::run(&team(tenant), async {
             let key = redis::key("visits").unwrap();
-            assert_eq!(key, format!("tenant:{tenant}:redis:visits"));
+            assert_eq!(key, format!("tenant_redis:{tenant}:visits"));
             laravel::redis::set(key, value).await.unwrap();
         })
         .await
@@ -189,7 +189,7 @@ async fn direct_keys_are_the_tenants_own(_app: Application) {
     assert!(refused.is_err(), "another tenant's");
     redis::forget_all(&connection, &parsed).await.unwrap();
     let read = async |tenant: &str| {
-        laravel::redis::get(format!("tenant:{tenant}:redis:visits"))
+        laravel::redis::get(format!("tenant_redis:{tenant}:visits"))
             .await
             .unwrap()
     };

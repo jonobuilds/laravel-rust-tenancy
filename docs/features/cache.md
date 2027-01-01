@@ -73,7 +73,7 @@ The stores on this page cover Laravel's cache, locks and rate limits. A command 
 ```rust
 use laravel_rust_tenancy::redis;
 
-// Inside acme's scope: tenant:acme:redis:visits
+// Inside acme's scope: tenant_redis:acme:visits
 laravel::redis::incr(redis::key("visits")?, 1).await?;
 ```
 

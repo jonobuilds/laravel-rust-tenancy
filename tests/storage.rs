@@ -22,7 +22,7 @@ use laravel::storage::Bytes;
 use laravel::stream::{self, TryStreamExt as _};
 use laravel::testing::MakesHttpRequests as _;
 use laravel_rust_tenancy::middleware::InitializeTenancy;
-use laravel_rust_tenancy::resolvers::{SubdomainResolver, find_with};
+use laravel_rust_tenancy::resolvers::{PathResolver, SubdomainResolver, find_with};
 use laravel_rust_tenancy::storage::{self, TenantDisk};
 use laravel_rust_tenancy::{Mode, TenancyError, TenantKey, Tenants, tenancy};
 use support::{Team, database_url, url_or_unreachable};
@@ -89,6 +89,15 @@ fn single_app() -> Application {
                     find_with(|key: TenantKey| async move { Ok(Some(Team(key.into()))) }),
                 ))
                 .group(|route| storage::routes(route, "files"));
+            // Identified by the path, which has a parameter of its own.
+            route.prefix("/{tenant}").group(|route| {
+                route
+                    .middleware(InitializeTenancy::new(
+                        PathResolver,
+                        find_with(|key: TenantKey| async move { Ok(Some(Team(key.into()))) }),
+                    ))
+                    .group(|route| storage::routes(route, "files"));
+            });
         });
     })
     .create()
@@ -667,6 +676,12 @@ async fn a_tenants_host_serves_its_own_files(app: Application) {
         .assert_see("<svg>A</svg>")
         .assert_header("x-content-type-options", "nosniff")
         .assert_header("content-security-policy", "sandbox; default-src 'none'");
+    let by_path = |key: &str| format!("http://saas.test/{key}/tenant-files/logos/my%20logo.svg");
+    app.get(by_path(&a.0))
+        .await
+        .assert_ok()
+        .assert_see("<svg>A</svg>");
+    app.get(by_path(&b.0)).await.assert_not_found();
     // The same path on another tenant's host, and paths that climb out of the directory.
     let other = format!("http://{}.saas.test/tenant-files", b.0);
     app.get(format!("{other}/logos/my%20logo.svg"))

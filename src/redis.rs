@@ -8,7 +8,7 @@
 //! use laravel_rust_tenancy::redis::key;
 //!
 //! # async fn example() -> laravel::Result<()> {
-//! // Inside acme's scope, `tenant:acme:redis:visits`.
+//! // Inside acme's scope, `tenant_redis:acme:visits`.
 //! let visits = laravel::redis::incr(key("visits")?, 1).await?;
 //! # Ok(()) }
 //! ```
@@ -32,8 +32,9 @@ pub fn key(name: &str) -> laravel::Result<String> {
     Ok(format!("{}{name}", prefix(&tenant)))
 }
 
+/// Not the cache's `tenant:{key}:`, so that no cached value has the name.
 fn prefix(tenant: &TenantKey) -> String {
-    format!("tenant:{tenant}:redis:")
+    format!("tenant_redis:{tenant}:")
 }
 
 /// Delete every key that [`key`] named for `tenant` on `connection`, for a tenant being deleted.
