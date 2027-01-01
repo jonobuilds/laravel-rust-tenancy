@@ -4,7 +4,7 @@
 
 `laravel-rust-tenancy` adds multi-tenancy to a [Laravel Rust](https://laravel.com/rust/docs) application. One application serves many customers, called tenants, and each tenant's data stays its own.
 
-Each tenant gets its own database, on PostgreSQL, MySQL or SQLite. A request to `acme.example.com` runs against Acme's database, and a request to `globex.example.com` runs against Globex's. The same goes for queued jobs, console commands and scheduled tasks.
+Each tenant gets its own database, on PostgreSQL, MySQL or SQLite. A request to `acme.example.com` runs against Acme's database, and a request to `globex.example.com` runs against Globex's. The same goes for queued jobs, console commands and scheduled tasks. Cache, files, sessions, broadcasting, search indexes and log files can be kept per tenant too.
 
 You'd want it when you're building a SaaS application where each customer should see only their own data, and you'd rather the database kept them apart than a `WHERE team_id = ?` you might forget.
 
@@ -44,9 +44,12 @@ Some ordinary-looking code errors because of this, such as a streamed response b
 | | PostgreSQL | MySQL | SQLite |
 |---|---|---|---|
 | **Database per tenant** | Supported. With [a role per tenant](/database/postgresql#a-postgresql-role-per-tenant), the server enforces the boundary | Supported with [a user per tenant](/database/mysql#a-mysql-user-per-tenant). Experimental without | Experimental |
-| **Single database** | Experimental | Experimental | Experimental |
+| **Schema per tenant** | [Supported](/database/tenant-schemas), beside tenants with databases | No | No |
+| **Single database** | Experimental. Can use [row-level security](/database/row-level-security) | Experimental | Experimental |
 
 **Database per tenant** gives each tenant its own database. Inside a tenant's scope, the default connection is the tenant's, and every query on a tenant connection is checked when it runs. Use this mode.
+
+**Schema per tenant** is the same mode on PostgreSQL, with a schema in the central database in place of a tenant's own database. You choose for each tenant. See [Schema per tenant](/database/tenant-schemas).
 
 **Single database** keeps every tenant in shared tables with a tenant column. Reads are scoped only where you use `for_tenant()`, and writes are checked by a best-effort guard. See [Single-database mode](/single-database).
 
