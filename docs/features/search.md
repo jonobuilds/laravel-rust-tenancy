@@ -5,7 +5,7 @@
 Laravel Rust can search models through the database or through a search engine beside it. This page covers keeping one tenant's results out of another's. Turn on the package's `search` feature, which turns on the framework's own:
 
 ```toml
-laravel-rust-tenancy = { version = "0.7.0-beta.2", features = ["postgres", "search"] }
+laravel-rust-tenancy = { version = "0.7.0-beta.3", features = ["postgres", "search"] }
 ```
 
 ## Searching in the database {#database}

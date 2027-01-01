@@ -39,6 +39,7 @@ Give each tenant its own database. On PostgreSQL with [a role per tenant](/datab
 | | PostgreSQL | MySQL | SQLite |
 |---|---|---|---|
 | **Database per tenant** | Supported | Supported with a user per tenant | Experimental |
+| **Schema per tenant** | [Supported](/database/tenant-schemas), beside tenants with databases | No | No |
 | **Single database** | Experimental | Experimental | Experimental |
 
 Without a role per tenant, PostgreSQL still keeps each tenant's reads and writes in its own database, but [server-wide statements](/database/postgresql#what-a-tenant-connection-s-role-can-do) have a limit. [Choosing a mode](/database/choosing-a-mode) explains the difference, and what each combination protects against.

@@ -12,7 +12,7 @@
 [![CI](https://github.com/jonobuilds/laravel-rust-tenancy/actions/workflows/ci.yml/badge.svg?event=pull_request)](https://github.com/jonobuilds/laravel-rust-tenancy/actions/workflows/ci.yml)
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](LICENSE)
 
-Multi-tenancy for [Laravel Rust](https://laravel.com/rust/docs). Each tenant gets its own database, on PostgreSQL, MySQL or SQLite, and everything a request, job or command does for a tenant runs against that database.
+Multi-tenancy for [Laravel Rust](https://laravel.com/rust/docs). Each tenant gets its own database, on PostgreSQL, MySQL or SQLite, and everything a request, job or command does for a tenant runs against that database. On PostgreSQL, a tenant can have a schema instead.
 
 The package fails closed: when it can't be sure which tenant some work belongs to, it stops with an error instead of guessing, and an unsafe configuration stops the application from booting.
 
@@ -22,9 +22,13 @@ It's an unofficial package, in beta, and not affiliated with or endorsed by Lara
 
 ## What it covers
 
-- A database per tenant, or one shared database ([experimental](https://jonobuilds.github.io/laravel-rust-tenancy/single-database))
-- Identifying tenants by subdomain, domain, path or header
+- A database per tenant, or on PostgreSQL [a schema per tenant](https://jonobuilds.github.io/laravel-rust-tenancy/database/tenant-schemas), and a mix of the two
+- One shared database ([experimental](https://jonobuilds.github.io/laravel-rust-tenancy/single-database)), with [row-level security](https://jonobuilds.github.io/laravel-rust-tenancy/database/row-level-security) on PostgreSQL
+- [Identifying tenants](https://jonobuilds.github.io/laravel-rust-tenancy/features/resolvers-and-middleware) by subdomain, domain, path, header, cookie or the request's origin
 - Queued jobs, cache, storage, broadcasting and sessions kept per tenant
+- [Search indexes](https://jonobuilds.github.io/laravel-rust-tenancy/features/search), [log files](https://jonobuilds.github.io/laravel-rust-tenancy/features/logs-and-errors#files), [Redis keys](https://jonobuilds.github.io/laravel-rust-tenancy/features/cache#direct-redis) and [mail senders](https://jonobuilds.github.io/laravel-rust-tenancy/features/settings#sending) per tenant
+- [Records shared between tenants](https://jonobuilds.github.io/laravel-rust-tenancy/features/resource-syncing), kept in step with a central copy (experimental)
+- Commands to [migrate every tenant](https://jonobuilds.github.io/laravel-rust-tenancy/database/migrations), several at once or as a rolling deploy
 - Workflows that are tenant-aware
 - Laravel's AI SDK: agents, streamed replies and stored conversations per tenant
 - Impersonation, maintenance mode, backups, scheduled deletion and per-tenant settings
@@ -49,7 +53,7 @@ For any other application, add both crates:
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.7.0", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.7.0-beta.2"
+laravel-rust-tenancy = "0.7.0-beta.3"
 ```
 
 Skip the `laravel` line when your app already depends on `laravel-rust`. Then follow the [Quick start](https://jonobuilds.github.io/laravel-rust-tenancy/guide/quick-start). For MySQL or SQLite, see [Installation](https://jonobuilds.github.io/laravel-rust-tenancy/guide/installation). The [example app](examples/saas) is a complete, runnable application.

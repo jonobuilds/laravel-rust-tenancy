@@ -13,7 +13,7 @@ Put the two lines for your framework version in `Cargo.toml`:
 ```toml
 # laravel-rust 0.7 (and 0.6: move to 0.7.0)
 laravel = { package = "laravel-rust", version = "=0.7.0", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.7.0-beta.2"
+laravel-rust-tenancy = "0.7.0-beta.3"
 
 # laravel-rust 0.5 (no further releases)
 laravel = { package = "laravel-rust", version = "=0.5.0", default-features = false, features = ["database-postgres"] }
@@ -36,7 +36,7 @@ laravel = { package = "laravel-rust", version = "=0.1.6", default-features = fal
 laravel-rust-tenancy = "0.1.0-beta.10"
 ```
 
-Cargo reads `"0.7.0-beta.2"` as `^0.7.0-beta.2`: later 0.7 releases, never 0.8. `"0.5.0-beta.1"` never resolves to a 0.7 release, `"0.4.0-beta.2"` never resolves to a 0.5 release, `"0.3.0-beta.1"` never resolves to a 0.4 release, `"0.2.0-beta.8"` to a 0.3 one, nor `"0.1.0-beta.10"` to a 0.2 one. Each package release still pins one exact framework version, so keep the two lines together.
+Cargo reads `"0.7.0-beta.3"` as `^0.7.0-beta.3`: later 0.7 releases, never 0.8. `"0.5.0-beta.1"` never resolves to a 0.7 release, `"0.4.0-beta.2"` never resolves to a 0.5 release, `"0.3.0-beta.1"` never resolves to a 0.4 release, `"0.2.0-beta.8"` to a 0.3 one, nor `"0.1.0-beta.10"` to a 0.2 one. Each package release still pins one exact framework version, so keep the two lines together.
 
 The package relies on a few hidden framework APIs, and on framework behaviour that can change in a patch release while Laravel Rust is in beta, so a framework version it hasn't been checked against isn't allowed to build.
 
@@ -46,7 +46,7 @@ Which package line suits each of Laravel's Rust starter kits today (27th Decembe
 
 | Starter | Its framework | Use |
 |---|---|---|
-| `laravel/rust`, branch `0.x` (`laravel new --rust`), tagged `v0.7.0` | 0.7 | **0.7** (`0.7.0-beta.2`): `cargo add laravel-rust-tenancy` |
+| `laravel/rust`, branch `0.x` (`laravel new --rust`), tagged `v0.7.0` | 0.7 | **0.7** (`0.7.0-beta.3`): `cargo add laravel-rust-tenancy` |
 | `laravel/cloud-starter-laravel-rust` | 0.5 | **0.7**, after changing the starter's `laravel-rust` line to `version = "0.7"` |
 | `laravel/laravel-rust-flux-react` | 0.1 | **0.7**, after moving the starter to framework 0.7 (three edits) |
 
@@ -58,6 +58,7 @@ On a starter with an older framework, `cargo add laravel-rust-tenancy` picks the
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.7.0-beta.3 | 0.7.0 |
 | 0.7.0-beta.2 | 0.7.0 |
 | 0.7.0-beta.1 | 0.7.0 |
 | none | 0.6.0: move to 0.7.0 |
