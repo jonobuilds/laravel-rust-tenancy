@@ -257,8 +257,8 @@ impl RestoreTenant {
 
         // On the tenant's server: its database, the server's admin account, and the tenant's
         // own account there.
-        let server = entry.database_server().map(str::to_owned);
-        let restored = Box::pin(crate::servers::scoped(server.as_deref(), async {
+        let place = entry.placement().clone();
+        let restored = Box::pin(crate::placement::scoped(&place, async {
             Box::pin(restore(&tenants, entry, &self.from, &config)).await
         }))
         .await
@@ -358,8 +358,8 @@ fn sha256(path: &Path) -> laravel::Result<(u64, String)> {
 
 /// Back up `entry`'s database, on the server it names, into `directory`.
 async fn backup(entry: &TenantEntry, directory: &Path) -> laravel::Result<String> {
-    Box::pin(crate::servers::scoped(
-        entry.database_server(),
+    Box::pin(crate::placement::scoped(
+        entry.placement(),
         Box::pin(backup_here(entry, directory)),
     ))
     .await?
@@ -682,10 +682,10 @@ async fn restore(
         // Read again: another command may have replaced the database while this waited.
         let now = tenants.find(entry.key()).await?;
         let entry = now
-            .filter(|now| now.database_server() == entry.database_server())
+            .filter(|now| now.placement() == entry.placement())
             .ok_or_else(|| {
                 failure(format!(
-                    "tenant `{}`'s row was deleted, or names another server now. Nothing was \
+                    "tenant `{}`'s row was deleted, or names another server or database now. Nothing was \
                      replaced",
                     entry.key()
                 ))

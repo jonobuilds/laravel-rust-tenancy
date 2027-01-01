@@ -94,6 +94,21 @@ pub struct TenancyConfig {
     pub tenant_column: String,
     /// The most tenant connections kept registered at once. The default is 100.
     pub connection_cache_size: NonZeroUsize,
+    /// The most tenants whose connection pools this process keeps open at once, in use or idle.
+    /// `None`, the default, sets no limit beyond
+    /// [`connection_cache_size`](Self::connection_cache_size), which counts idle ones only.
+    ///
+    /// At the limit, a tenant that isn't connected takes the place of the one idle longest. When
+    /// every tenant connected is in use, it waits for up to
+    /// [`open_tenants_wait`](Self::open_tenants_wait), then fails with
+    /// [`TenancyError::TenantConnectionsBusy`](crate::TenancyError::TenantConnectionsBusy) (`503`).
+    /// Each pool opens up to the template connection's `max_connections`, so a process holds at
+    /// most this many times that, and the central connection's own. A tenant entered inside another's
+    /// scope needs a place of its own, so a limit of `1` refuses nested scopes.
+    pub max_open_tenants: Option<NonZeroUsize>,
+    /// How long entering a tenant waits for a place when
+    /// [`max_open_tenants`](Self::max_open_tenants) tenants are in use. The default is 5 seconds.
+    pub open_tenants_wait: std::time::Duration,
     /// What a request for an unknown tenant gets. The default is [`Unresolved::NotFound`].
     pub unresolved: Unresolved,
     /// The status a request gets for a tenant whose row exists but whose database isn't
@@ -207,6 +222,16 @@ pub struct TenancyConfig {
     /// Cloud's Serverless Postgres (Neon). Not used on MySQL, where the server generates each
     /// password.
     pub tenant_user_passwords: TenantUserPasswords,
+    /// What a PostgreSQL proxy needs at the end of every login name to route it, such as
+    /// PlanetScale's `.` and branch ID, or Supabase's pooler's `.` and project reference. Each
+    /// tenant's role keeps its own name on the server, and its connections log in as that name
+    /// with this added. The default is empty.
+    ///
+    /// It needs [`tenant_database_users`](Self::tenant_database_users) on PostgreSQL, and the
+    /// template connection's user name must end with it; the application refuses to boot
+    /// otherwise. It applies to the template connection's server, not to
+    /// [registered servers](crate::servers).
+    pub postgres_login_suffix: String,
     /// The earlier name of [`tenant_user_prefix`](Self::tenant_user_prefix). It's used only
     /// while `tenant_user_prefix` is left at its default.
     #[deprecated(since = "0.2.0-beta.4", note = "use `tenant_user_prefix`")]
@@ -346,6 +371,8 @@ impl Default for TenancyConfig {
             unscoped_connection: None,
             tenant_column: "tenant_id".into(),
             connection_cache_size: NonZeroUsize::new(100).expect("100 is not zero"),
+            max_open_tenants: None,
+            open_tenants_wait: std::time::Duration::from_secs(5),
             unresolved: Unresolved::NotFound,
             not_ready_status: laravel::http::StatusCode::SERVICE_UNAVAILABLE,
             tenant_cache_drivers: Vec::new(),
@@ -370,6 +397,7 @@ impl Default for TenancyConfig {
             mysql_tenant_user_host: "%".into(),
             tenant_user_prefix: DEFAULT_TENANT_USER_PREFIX.into(),
             mysql_tenant_user_prefix: DEFAULT_TENANT_USER_PREFIX.into(),
+            postgres_login_suffix: String::new(),
             tenant_user_passwords: TenantUserPasswords::Scram,
             sql_backstop: true,
             check_tenant_maintenance_per_request: false,

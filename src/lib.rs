@@ -87,6 +87,7 @@ pub mod mysql_users {
 }
 #[cfg(any(feature = "postgres", feature = "sqlite", feature = "mysql"))]
 pub mod pending;
+mod placement;
 pub mod postgres_roles;
 mod protected;
 mod provider;

@@ -3000,9 +3000,22 @@ pub(crate) async fn connectable_databases() -> laravel::Result<Vec<(String, Stri
     admin.close().await;
     // A tenant group's grant on its own database is expected.
     let mut own = std::collections::HashMap::new();
+    let chosen: std::collections::HashMap<TenantKey, String> =
+        match laravel::container::resolve::<crate::Tenants>().await {
+            Ok(tenants) => crate::placement::chosen_names(&tenants)
+                .await?
+                .into_iter()
+                .map(|(name, key)| (key, name))
+                .collect(),
+            Err(_) => std::collections::HashMap::new(),
+        };
     for (key, login) in listed().await? {
         if let (Ok(parsed), Ok((group, _))) = (TenantKey::parse(&key), group_and_sibling(&login)) {
-            own.insert(group, crate::driver::database_name(&config, &parsed)?);
+            let database = match chosen.get(&parsed) {
+                Some(name) => name.clone(),
+                None => crate::driver::database_name(&config, &parsed)?,
+            };
+            own.insert(group, database);
         }
     }
     Ok(rows?

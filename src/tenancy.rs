@@ -252,18 +252,14 @@ pub(crate) async fn run_as<T: Tenant, F: Future>(
     let key = TenantKey::parse(tenant.tenant_key())?;
     // In database-per-tenant mode, inside the tenant's server: the default one, or the
     // registered server `Tenant::database_server` names.
-    let server = tenant.database_server();
-    if Context::current().is_some() && server.is_some() {
-        return Box::pin(crate::servers::scoped(
-            server.as_deref(),
-            Box::pin(run_in_server(tenant, key, purpose, future)),
-        ))
-        .await?;
-    }
-    if crate::servers::current().is_some() {
-        // A tenant on the default server, inside another tenant's server.
-        return Box::pin(crate::servers::scoped(
-            None,
+    let place = crate::placement::Placement::of(tenant, &key);
+    // Also for a tenant with the default name on the default server, inside another tenant's.
+    if (Context::current().is_some() && !place.is_standard())
+        || crate::placement::is_set()
+        || crate::servers::current().is_some()
+    {
+        return Box::pin(crate::placement::scoped(
+            &place,
             Box::pin(run_in_server(tenant, key, purpose, future)),
         ))
         .await?;

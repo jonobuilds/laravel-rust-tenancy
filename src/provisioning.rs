@@ -1178,8 +1178,8 @@ pub(crate) async fn provision_keeping(
     maintenance: Option<crate::maintenance::Maintenance>,
 ) -> laravel::Result<(ProvisionReport, bool)> {
     require_database_mode(operation)?;
-    Box::pin(crate::servers::scoped(
-        tenant.database_server(),
+    Box::pin(crate::placement::scoped(
+        tenant.placement(),
         Box::pin(provision_keeping_in(tenant, steps, tenants, maintenance)),
     ))
     .await?
@@ -1792,8 +1792,8 @@ pub(crate) fn uses_mysql_users(config: &crate::TenancyConfig) -> laravel::Result
 /// it did.
 pub(crate) async fn mark_existing_ready(tenant: &TenantEntry) -> laravel::Result<String> {
     require_database_mode("tenants:mark-ready")?;
-    Box::pin(crate::servers::scoped(
-        tenant.database_server(),
+    Box::pin(crate::placement::scoped(
+        tenant.placement(),
         Box::pin(mark_existing_ready_in(tenant)),
     ))
     .await?
@@ -1901,8 +1901,8 @@ where
         + 'static,
 {
     require_database_mode(operation)?;
-    Box::pin(crate::servers::scoped(
-        tenant.database_server(),
+    Box::pin(crate::placement::scoped(
+        tenant.placement(),
         Box::pin(with_tenant_database_in(tenant, work)),
     ))
     .await?
@@ -2004,8 +2004,8 @@ pub(crate) async fn record_identity(
     dry_run: bool,
 ) -> laravel::Result<String> {
     require_database_mode("tenants:record-identity")?;
-    Box::pin(crate::servers::scoped(
-        tenant.database_server(),
+    Box::pin(crate::placement::scoped(
+        tenant.placement(),
         Box::pin(record_identity_in(tenant, tenants, dry_run)),
     ))
     .await?
@@ -2209,17 +2209,17 @@ enum NewIdentity {
 /// the compiler follows its type only so far (`recursion_limit`).
 pub(crate) fn deprovision<'a>(
     key: &'a TenantKey,
-    server: Option<&'a str>,
+    place: &'a crate::placement::Placement,
     connection: &'a str,
     operation: &'static str,
     tenants: Option<&'a Tenants>,
 ) -> std::pin::Pin<Box<dyn Future<Output = laravel::Result<DeprovisionReport>> + Send + 'a>> {
-    Box::pin(deprovision_now(key, server, connection, operation, tenants))
+    Box::pin(deprovision_now(key, place, connection, operation, tenants))
 }
 
 async fn deprovision_now(
     key: &TenantKey,
-    server: Option<&str>,
+    place: &crate::placement::Placement,
     connection: &str,
     operation: &'static str,
     tenants: Option<&Tenants>,
@@ -2233,13 +2233,13 @@ async fn deprovision_now(
         &format!("the tenant `{key}` was deprovisioned"),
     ))
     .await?;
-    let report = drop_database(key, server, connection, operation, tenants, true).await?;
+    let report = drop_database(key, place, connection, operation, tenants, true).await?;
     // After everything (the tenant's lock released, its server scope left), and never failing
     // the run: see `lifecycle`.
     crate::lifecycle::announce(crate::lifecycle::TenantDeprovisioned {
         tenant: key.to_string(),
         database: report.database.clone(),
-        server: server.map(str::to_owned),
+        server: place.server().map(str::to_owned),
         dropped: report.dropped,
     })
     .await;
@@ -2479,20 +2479,19 @@ async fn write_own_failed(connection: &Connection, identity: &str) -> laravel::R
     Ok(())
 }
 
-/// [`deprovision`] (on `server`, the registered server the tenant names, `None` for the
-/// default), deleting the tenant's files on the configured disks only when
+/// [`deprovision`] (where `place` says the database is), deleting the tenant's files on the configured disks only when
 /// `purge_files`: `tenants:migrate-fresh` recreates the database and keeps the files.
 pub(crate) async fn drop_database(
     key: &TenantKey,
-    server: Option<&str>,
+    place: &crate::placement::Placement,
     connection: &str,
     operation: &'static str,
     tenants: Option<&Tenants>,
     purge_files: bool,
 ) -> laravel::Result<DeprovisionReport> {
     require_database_mode(operation)?;
-    Box::pin(crate::servers::scoped(
-        server,
+    Box::pin(crate::placement::scoped(
+        place,
         Box::pin(drop_database_in(
             key,
             connection,

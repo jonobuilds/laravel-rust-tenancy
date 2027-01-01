@@ -446,7 +446,7 @@ async fn delete_one(
         // On the tenant's server: the default one, or the registered server it names.
         let report = Box::pin(crate::provisioning::deprovision(
             key,
-            entry.database_server(),
+            entry.placement(),
             entry.connection_name(),
             "tenants:delete-due",
             Some(tenants),

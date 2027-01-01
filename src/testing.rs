@@ -97,10 +97,11 @@ pub async fn with_tenant_database<T: Tenant, F: Future>(
         .into_error());
     }
     let key = TenantKey::parse(tenant.tenant_key())?;
-    let database = with_config(|config| crate::driver::database_name(config, &key))??;
-    let server = tenant.database_server();
-    let exists = Box::pin(crate::servers::scoped(server.as_deref(), async {
-        AnyDatabaseManager::from_config()?.exists(&database).await
+    let place = crate::placement::Placement::of(tenant, &key);
+    let (database, exists) = Box::pin(crate::placement::scoped(&place, async {
+        let database = with_config(|config| crate::driver::database_name(config, &key))??;
+        let exists = AnyDatabaseManager::from_config()?.exists(&database).await?;
+        Ok::<_, laravel::Error>((database, exists))
     }))
     .await??;
     if exists {
@@ -131,7 +132,7 @@ pub async fn with_tenant_database<T: Tenant, F: Future>(
     // Closes this process's pools for the tenant, then drops its database.
     let dropped = crate::provisioning::deprovision(
         &key,
-        server.as_deref(),
+        &place,
         &tenant.connection_name(),
         "testing::with_tenant_database",
         tenants,

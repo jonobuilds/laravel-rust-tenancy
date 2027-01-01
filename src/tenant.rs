@@ -74,6 +74,35 @@ pub trait Tenant: Send + Sync + Clone + 'static {
         None
     }
 
+    /// The name of this tenant's database, when it isn't the default one
+    /// ([`database_prefix`](crate::TenancyConfig::database_prefix) and then the key). Return the
+    /// name from a column of the tenant's row, so it can be chosen once, at signup.
+    ///
+    /// The name must start with `database_prefix`, and after it have only what a key may: 1 to 64
+    /// lowercase letters, digits, `_` or `-`. The tenant must store its database's identity
+    /// ([`database_identity`](Self::database_identity)), which is what shows the database is its
+    /// own when two rows give one name. Otherwise the tenant is refused with
+    /// [`TenancyError::TenantDatabaseName`](crate::TenancyError::TenantDatabaseName). Changing it
+    /// later renames nothing: rename the database itself as well.
+    ///
+    /// ```
+    /// use laravel_rust_tenancy::{StoredIdentity, Tenant};
+    ///
+    /// #[derive(Clone)]
+    /// struct Team { slug: String, database: Option<String>, database_identity: Option<String> }
+    ///
+    /// impl Tenant for Team {
+    ///     fn tenant_key(&self) -> String { self.slug.clone() }
+    ///     fn database_name(&self) -> Option<String> { self.database.clone() }
+    ///     fn database_identity(&self) -> StoredIdentity {
+    ///         StoredIdentity::from_column(self.database_identity.clone())
+    ///     }
+    /// }
+    /// ```
+    fn database_name(&self) -> Option<String> {
+        None
+    }
+
     /// The host the tenant is reached at when it isn't its subdomain, such as a custom domain
     /// `app.acme.com`. [`urls`](crate::urls) builds the tenant's URLs on it. The default, `None`,
     /// uses the tenant's subdomain.

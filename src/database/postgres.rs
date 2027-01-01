@@ -93,7 +93,17 @@ impl PostgresDatabaseManager {
         manager.connect_role = crate::connections::postgres_login_config("postgres", None)
             .ok()
             .and_then(|config| crate::connections::postgres_options(&config.source))
-            .map(|options| options.username)
+            .map(|options| {
+                // Its name on the server, without what a proxy in front needs.
+                let suffix = with_config(|config| config.postgres_login_suffix.clone());
+                let name = options.username;
+                match suffix {
+                    Ok(suffix) if crate::servers::current().is_none() => {
+                        name.strip_suffix(&suffix).unwrap_or(&name).to_owned()
+                    }
+                    _ => name,
+                }
+            })
             .filter(|role| !role.is_empty());
         Ok(manager)
     }

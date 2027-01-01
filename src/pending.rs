@@ -714,7 +714,7 @@ pub(crate) async fn provision(
     check_settings(&config)?;
     // The pool is on the default server only: a tenant on a registered server is provisioned
     // there now.
-    if config.pending_pool_size == 0 || tenant.database_server().is_some() {
+    if config.pending_pool_size == 0 || !tenant.placement().is_standard() {
         return fall_back(tenant, tenants).await;
     }
     let key = tenant.key().clone();

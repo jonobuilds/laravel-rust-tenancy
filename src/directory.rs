@@ -51,7 +51,7 @@ pub struct TenantEntry {
     key: TenantKey,
     connection_name: String,
     identity: StoredIdentity,
-    server: Option<String>,
+    place: crate::placement::Placement,
     run: RunAs,
 }
 
@@ -81,7 +81,7 @@ impl std::fmt::Debug for TenantEntry {
             .field("key", &self.key)
             .field("connection_name", &self.connection_name)
             .field("identity", &self.identity)
-            .field("server", &self.server)
+            .field("server", &self.place.server())
             .finish_non_exhaustive()
     }
 }
@@ -91,14 +91,14 @@ impl TenantEntry {
         let key = TenantKey::parse(tenant.tenant_key())?;
         let connection_name = tenant.connection_name();
         let identity = tenant.database_identity();
-        let server = tenant.database_server();
+        let place = crate::placement::Placement::of(&tenant, &key);
         let run: RunAs = Arc::new(EnterAs(tenant));
 
         Ok(Self {
             key,
             connection_name,
             identity,
-            server,
+            place,
             run,
         })
     }
@@ -123,7 +123,12 @@ impl TenantEntry {
     /// [`Tenant::database_server`] returned it, or `None` for the default server.
     #[must_use]
     pub fn database_server(&self) -> Option<&str> {
-        self.server.as_deref()
+        self.place.server()
+    }
+
+    /// Where the tenant's database is.
+    pub(crate) const fn placement(&self) -> &crate::placement::Placement {
+        &self.place
     }
 
     /// The tenant's key.
@@ -465,7 +470,7 @@ impl Tenants {
         let key = TenantKey::parse(tenant.tenant_key())?;
         crate::provisioning::deprovision(
             &key,
-            tenant.database_server().as_deref(),
+            &crate::placement::Placement::of(tenant, &key),
             &tenant.connection_name(),
             "Tenants::deprovision",
             Some(self),

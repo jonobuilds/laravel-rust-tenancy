@@ -561,8 +561,8 @@ async fn needing_repair(
             std::sync::Arc::clone(&found),
             std::sync::Arc::clone(&migrations),
         );
-        let checked = Box::pin(crate::servers::scoped(
-            tenant.database_server(),
+        let checked = Box::pin(crate::placement::scoped(
+            tenant.placement(),
             tenant.run_provisioning(async move {
                 let statuses = migrations
                     .status(&laravel::db::default_connection()?)

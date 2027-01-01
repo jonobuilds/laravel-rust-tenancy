@@ -74,7 +74,7 @@ impl Wanted<'_> {
         let was = self.entry.database_identity();
         let now = self.tenants.find(self.entry.key()).await?;
         let same = now.is_some_and(|now| {
-            now.database_identity() == was && now.database_server() == self.entry.database_server()
+            now.database_identity() == was && now.placement() == self.entry.placement()
         });
         if same && (was.is_tracked() || !lost) {
             return Ok(());

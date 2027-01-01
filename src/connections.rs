@@ -1,6 +1,7 @@
 //! Registering tenant database connections on first use, and evicting idle ones.
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, PoisonError};
 
 #[cfg(feature = "postgres")]
@@ -30,12 +31,16 @@ pub(crate) enum Purpose {
 #[derive(Debug, Default)]
 pub(crate) struct TenantConnections {
     state: Mutex<State>,
+    /// Told when a place may have come free, for [`slot`](TenantConnections::slot).
+    freed: tokio::sync::Notify,
 }
 
 #[derive(Debug, Default)]
 struct State {
     entries: HashMap<String, Entry>,
     clock: u64,
+    /// Places held for connections being checked before they're registered.
+    opening: usize,
 }
 
 #[derive(Debug)]
@@ -125,11 +130,59 @@ impl Drop for Lease {
             && entry.generation == self.generation
         {
             entry.active = entry.active.saturating_sub(1);
+            if entry.active == 0 {
+                self.connections.freed.notify_one();
+            }
         }
     }
 }
 
+/// A place for one more tenant's connection, held while it's checked and registered.
+struct Slot<'a>(&'a TenantConnections);
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.lock();
+        state.opening = state.opening.saturating_sub(1);
+        drop(state);
+        self.0.freed.notify_one();
+    }
+}
+
 impl TenantConnections {
+    /// Take a place within [`TenancyConfig::max_open_tenants`]: at the limit, the connection idle
+    /// longest is closed for it, and while there's none it waits.
+    async fn slot(&self, config: &TenancyConfig) -> laravel::Result<Slot<'_>> {
+        let deadline = tokio::time::Instant::now() + config.open_tenants_wait;
+        loop {
+            // Listening before looking, so nothing that comes free in between is missed.
+            let mut freed = std::pin::pin!(self.freed.notified());
+            freed.as_mut().enable();
+            {
+                let mut state = self.lock();
+                let limit = config
+                    .max_open_tenants
+                    .map_or(usize::MAX, NonZeroUsize::get);
+                if state.entries.len() + state.opening >= limit
+                    && let Some(oldest) = oldest_idle(&state)
+                {
+                    state.entries.remove(&oldest);
+                    let manager = laravel::db::manager();
+                    manager.disconnect(&oldest);
+                    manager.remove_connection(&oldest);
+                }
+                if state.entries.len() + state.opening < limit {
+                    state.opening += 1;
+                    return Ok(Slot(self));
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(TenancyError::TenantConnectionsBusy { limit }.into_error());
+                }
+            }
+            let _ = tokio::time::timeout_at(deadline, freed).await;
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -170,11 +223,12 @@ impl TenantConnections {
             return Ok(lease);
         }
 
+        let _slot = self.slot(config).await?;
         let manager = laravel::db::manager();
         // On a registered server, the template pointed at it.
         let template = crate::servers::template_config(config)?;
         let driver = crate::driver::tenant_driver(config)?;
-        let database = config.database_name_for(key, driver)?;
+        let database = crate::driver::database_name(config, key)?;
         // Boxed: on MySQL this asks the server.
         if Box::pin(crate::protected::is_protected(
             config,
@@ -746,9 +800,27 @@ async fn credentials_for(
         && crate::postgres_roles::enabled(config)
     {
         crate::tenant_lock::require_table(config).await?;
-        Ok(Some(crate::postgres_roles::require(key).await?))
+        let credentials = crate::postgres_roles::require(key).await?;
+        Ok(Some(routed(config, &credentials)))
     } else {
         Ok(None)
+    }
+}
+
+/// `credentials` as a connection logs in with them: on the default server the role's name ends with
+/// [`TenancyConfig::postgres_login_suffix`], which the proxy in front of it takes off again.
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+fn routed(
+    config: &TenancyConfig,
+    credentials: &crate::tenant_users::Credentials,
+) -> crate::tenant_users::Credentials {
+    let suffix = match crate::servers::current() {
+        None => config.postgres_login_suffix.as_str(),
+        Some(_) => "",
+    };
+    crate::tenant_users::Credentials {
+        username: format!("{}{suffix}", credentials.username),
+        password: credentials.password.clone(),
     }
 }
 
@@ -1088,17 +1160,23 @@ impl TenantConnections {
     }
 }
 
+/// The connection no scope is using that was entered longest ago.
+fn oldest_idle(state: &State) -> Option<String> {
+    state
+        .entries
+        .iter()
+        .filter(|(_, entry)| entry.active == 0)
+        .min_by_key(|(_, entry)| entry.last_used)
+        .map(|(name, _)| name.clone())
+}
+
 /// Remove the least recently used idle entries until at most `capacity` remain.
 fn evict(state: &mut State, capacity: usize) -> Vec<String> {
     let mut evicted = Vec::new();
     while state.entries.len() > capacity {
-        let oldest = state
-            .entries
-            .iter()
-            .filter(|(_, entry)| entry.active == 0)
-            .min_by_key(|(_, entry)| entry.last_used)
-            .map(|(name, _)| name.clone());
-        let Some(name) = oldest else { break };
+        let Some(name) = oldest_idle(state) else {
+            break;
+        };
         state.entries.remove(&name);
         evicted.push(name);
     }
@@ -1246,7 +1324,9 @@ pub(crate) fn postgres_login_config(
 ) -> laravel::Result<ConnectionConfig> {
     let config = with_config(Clone::clone)?;
     let template = crate::servers::template_config(&config)?;
-    postgres_login(template, database, credentials).map_err(|reason| unsupported(&config, reason))
+    let credentials = credentials.map(|credentials| routed(&config, credentials));
+    postgres_login(template, database, credentials.as_ref())
+        .map_err(|reason| unsupported(&config, reason))
 }
 
 /// [`postgres_login_config`] from the template's configuration.

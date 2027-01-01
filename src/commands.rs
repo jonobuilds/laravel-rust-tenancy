@@ -177,20 +177,19 @@ impl ListTenants {
                     error: None,
                 };
                 if per_tenant {
-                    let database = database_name(tenant.key())?;
                     // On the tenant's server.
-                    let exists =
-                        Box::pin(crate::servers::scoped(tenant.database_server(), async {
-                            AnyDatabaseManager::from_config()?.exists(&database).await
-                        }))
-                        .await
-                        .and_then(std::convert::identity);
+                    let exists = Box::pin(crate::placement::scoped(tenant.placement(), async {
+                        let database = database_name(tenant.key())?;
+                        entry.database = Some(database.clone());
+                        AnyDatabaseManager::from_config()?.exists(&database).await
+                    }))
+                    .await
+                    .and_then(std::convert::identity);
                     match exists {
                         Ok(exists) => entry.database_exists = Some(exists),
                         Err(error) => entry.error = Some(error.to_string()),
                     }
                     entry.server = tenant.database_server().map(str::to_owned);
-                    entry.database = Some(database);
                 }
                 listed.push(entry);
             }
@@ -274,15 +273,15 @@ impl TenantUsage {
     async fn measure(
         &self,
         per_tenant: bool,
-        server: Option<&str>,
         tenant: &TenantEntry,
         usage: &mut Usage,
     ) -> laravel::Result<()> {
         let key = tenant.key();
         if per_tenant {
-            let database = database_name(key)?;
             // On the tenant's server, and only a database shown to be the tenant's.
-            usage.database_bytes = Box::pin(crate::servers::scoped(server, async {
+            usage.database_bytes = Box::pin(crate::placement::scoped(tenant.placement(), async {
+                let database = database_name(key)?;
+                usage.database = Some(database.clone());
                 let manager = AnyDatabaseManager::from_config()?;
                 if !manager.exists(&database).await? {
                     return Ok(None);
@@ -297,7 +296,6 @@ impl TenantUsage {
                 manager.size(&database).await
             }))
             .await??;
-            usage.database = Some(database);
         }
         for disk in &self.disks {
             let (files, bytes) = crate::storage::usage(key, disk).await?;
@@ -331,7 +329,7 @@ impl TenantUsage {
                     storage: std::collections::BTreeMap::new(),
                     error: None,
                 };
-                if let Err(error) = self.measure(per_tenant, server, &tenant, &mut usage).await {
+                if let Err(error) = self.measure(per_tenant, &tenant, &mut usage).await {
                     console.error(format!("{}: failed: {error}", tenant.key()));
                     usage.error = Some(error.to_string());
                     failed += 1;
@@ -785,8 +783,8 @@ impl MigrateFreshTenants {
 
 /// Drop and recreate `tenant`'s database, then provision it, on the tenant's server.
 async fn fresh(tenant: &TenantEntry, tenants: &Tenants) -> laravel::Result<String> {
-    Box::pin(crate::servers::scoped(
-        tenant.database_server(),
+    Box::pin(crate::placement::scoped(
+        tenant.placement(),
         Box::pin(fresh_here(tenant, tenants)),
     ))
     .await?
@@ -810,7 +808,7 @@ async fn fresh_here(tenant: &TenantEntry, tenants: &Tenants) -> laravel::Result<
         .await?;
         let dropped = crate::provisioning::drop_database(
             tenant.key(),
-            tenant.database_server(),
+            tenant.placement(),
             tenant.connection_name(),
             "tenants:migrate-fresh",
             Some(tenants),
@@ -937,8 +935,8 @@ impl TenantDatabaseUsers {
             for tenant in chunk {
                 let key = tenant.key();
                 // On the tenant's server, whose admin account makes its accounts.
-                let result = Box::pin(crate::servers::scoped(
-                    tenant.database_server(),
+                let result = Box::pin(crate::placement::scoped(
+                    tenant.placement(),
                     Box::pin(self.one(key, &config)),
                 ))
                 .await
@@ -1216,8 +1214,8 @@ impl TenantMigrationStatus {
                     // do. Entered as a request first, so a tenant that isn't ready, or whose
                     // database carries another identity, is refused as it is without roles.
                     match tenant.run(async { Ok(()) }).await {
-                        Ok(()) => Box::pin(crate::servers::scoped(
-                            tenant.database_server(),
+                        Ok(()) => Box::pin(crate::placement::scoped(
+                            tenant.placement(),
                             tenant.run_provisioning(read),
                         ))
                         .await
@@ -1344,12 +1342,18 @@ impl DropTenantDatabase {
     async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
         require_database_mode("tenants:drop-database")?;
         let key = TenantKey::parse(&self.tenant)?;
-        let database = database_name(&key)?;
+        let config = with_config(Clone::clone)?;
+        let tenant = tenants.find(&key).await?;
+        // An orphan is on the default server, under the default name.
+        let place = tenant.as_ref().map_or_else(
+            || crate::placement::Placement::standard(&key),
+            |tenant| tenant.placement().clone(),
+        );
+        let database = crate::placement::database_name(&config, &place)?;
         if !self.force {
             console.error(format!("Refusing to drop {database} without --force."));
             return Ok(1);
         }
-        let config = with_config(Clone::clone)?;
         let refuse_protected = |console: &mut Console| {
             console.error(format!(
                 "Refusing to drop {database}: it's the central or template connection's database."
@@ -1361,10 +1365,18 @@ impl DropTenantDatabase {
             return Ok(refuse_protected(console));
         }
 
-        let tenant = tenants.find(&key).await?;
         let connection = match (&tenant, self.orphan) {
             (Some(tenant), false) => tenant.connection_name().to_owned(),
-            (None, true) => format!("tenant_{key}"),
+            (None, true) => {
+                let names = crate::placement::chosen_names(&tenants).await?;
+                if let Some(owner) = names.get(&database) {
+                    console.error(format!(
+                        "{database} is the database that the tenant {owner} names, so it isn't an orphan."
+                    ));
+                    return Ok(1);
+                }
+                format!("tenant_{key}")
+            }
             (None, false) => {
                 console.error(format!(
                     "No tenant has the key {key}, so {database} wasn't dropped. Pass --orphan to drop an orphaned database."
@@ -1384,12 +1396,11 @@ impl DropTenantDatabase {
             return Ok(refuse_protected(console));
         }
 
-        // An orphan has no row whose identity to clear, and is on the default server.
+        // An orphan has no row whose identity to clear.
         let owner = tenant.is_some().then_some(&*tenants);
-        let server = tenant.as_ref().and_then(TenantEntry::database_server);
         let report = crate::provisioning::deprovision(
             &key,
-            server,
+            &place,
             &connection,
             "tenants:drop-database",
             owner,
@@ -1586,9 +1597,19 @@ async fn report_orphans_here(
     let mut accounts = AccountProblems::default();
     let postgres = with_config(crate::postgres_roles::enabled)?;
     let check_credentials = postgres || with_config(crate::provisioning::uses_mysql_users)??;
-    for database in manager.prefixed_databases().await? {
-        let rest = database.get(prefix.len()..).unwrap_or_default();
-        // The server the tenant with this key is on, when it isn't this one.
+    let databases = manager.prefixed_databases().await?;
+    // Databases a tenant names itself, by what it names them.
+    let chosen = if databases.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        crate::placement::chosen_names(&tenants).await?
+    };
+    for database in databases {
+        let owner = chosen.get(&database).map(ToString::to_string);
+        let rest = owner
+            .as_deref()
+            .unwrap_or_else(|| database.get(prefix.len()..).unwrap_or_default());
+        // Where the tenant with this key has its database, when it isn't here.
         let mut elsewhere = None;
         let (key, owned) = match TenantKey::parse(rest) {
             Ok(key) => {
@@ -1598,8 +1619,14 @@ async fn report_orphans_here(
                     .as_ref()
                     .filter(|tenant| tenant.database_server() != here.as_deref())
                     .map(|tenant| match tenant.database_server() {
-                        Some(server) => format!("the server `{server}`"),
-                        None => "the default server".to_owned(),
+                        Some(server) => format!("on the server `{server}`"),
+                        None => "on the default server".to_owned(),
+                    })
+                    .or_else(|| {
+                        found
+                            .as_ref()
+                            .filter(|tenant| owner.is_none() && tenant.placement().is_named())
+                            .map(|_| "in the database it names".to_owned())
                     });
                 let tenant = found.filter(|_| elsewhere.is_none());
                 if tenant.as_ref().is_some_and(|tenant| {
@@ -1626,7 +1653,7 @@ async fn report_orphans_here(
                 database,
                 key.clone(),
                 format!(
-                    "tenant `{key}` is on {place}, so this database is never served; moving a tenant between servers isn't supported: check its data, then drop it as the server's admin account"
+                    "tenant `{key}` is {place}, so this database is never served; moving a tenant isn't supported: check its data, then drop it as the server's admin account"
                 ),
             ]);
         } else if !owned {

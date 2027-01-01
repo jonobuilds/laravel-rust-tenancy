@@ -765,6 +765,31 @@ pub enum TenancyError {
         reason: String,
     },
 
+    /// [`max_open_tenants`](crate::TenancyConfig::max_open_tenants) tenants are in use in this
+    /// process, and none finished within
+    /// [`open_tenants_wait`](crate::TenancyConfig::open_tenants_wait). Nothing was connected.
+    #[error(
+        "{limit} tenants are in use in this process, the most `max_open_tenants` allows, and none \
+         finished in time"
+    )]
+    TenantConnectionsBusy {
+        /// The limit.
+        limit: usize,
+    },
+
+    /// The name a tenant gives its database
+    /// ([`Tenant::database_name`](crate::Tenant::database_name)) can't be used. The tenant isn't
+    /// served or provisioned under another name.
+    #[error("tenant `{key}` can't name its database `{name}`: {reason}")]
+    TenantDatabaseName {
+        /// The tenant's key.
+        key: String,
+        /// The name it gave.
+        name: String,
+        /// Why it's refused.
+        reason: String,
+    },
+
     /// A tenant names a database server ([`Tenant::database_server`](crate::Tenant::database_server))
     /// that the registry doesn't hold. Fails closed: the tenant isn't served or provisioned
     /// anywhere. Register the server with `tenants:server-add`, or correct the tenant's row.
@@ -992,6 +1017,7 @@ impl TenancyError {
             | Self::ImpersonationRefused { .. }
             | Self::OriginHostMismatch { .. }
             | Self::InvalidSignature => StatusCode::FORBIDDEN,
+            Self::TenantConnectionsBusy { .. } => StatusCode::SERVICE_UNAVAILABLE,
             Self::TenantNotReady { .. } | Self::TenantInMaintenance { .. } => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
@@ -1026,6 +1052,7 @@ impl TenancyError {
             | Self::SignedUrlParameterReserved
             | Self::PendingDatabases { .. }
             | Self::DatabaseServers { .. }
+            | Self::TenantDatabaseName { .. }
             | Self::ServerNotApproved { .. }
             | Self::ServerFingerprintMismatch { .. }
             | Self::RequiresDatabaseMode { .. }
