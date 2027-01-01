@@ -47,10 +47,11 @@ The tenant is refused with `TenantSchema` unless:
 
 - the application's databases are on PostgreSQL;
 - the tenant [stores its database identity](/database/database-identity);
+- your finder implements `TenantFinder::chunk`, so a schema can be traced to its tenant (one that doesn't fails with `NotEnumerable`);
 - it doesn't name a [registered server](/database/database-servers): the schema is always in the central database;
 - its name isn't one PostgreSQL keeps for itself, such as `public` or `pg_…`.
 
-**Changing `isolation` later moves nothing.** The tenant's data stays where it was made, and the tenant is refused until you move it yourself.
+**Changing `isolation` later moves nothing.** The tenant's data stays where it was made, and the tenant is refused until you move it yourself. Provisioning or removing it is refused too, so its data isn't forgotten.
 
 ## Extensions {#extensions}
 
@@ -64,8 +65,16 @@ CREATE EXTENSION citext SCHEMA extensions;
 ```
 
 ```rust
-tenancy.postgres_extension_schemas = vec!["extensions".into()];
+use laravel::Application;
+use laravel_rust_tenancy::TenancyConfig;
+
+let app = Application::configure().with_config(|config, _env| {
+    let tenancy = config.section_mut::<TenancyConfig>();
+    tenancy.postgres_extension_schemas = vec!["extensions".into()];
+});
 ```
+
+Create the extension once, not in a tenant migration: a schema belongs to one tenant, so the others wouldn't find it, and it would go with that tenant. The package refuses `CREATE EXTENSION` from a tenant with a schema.
 
 Keep nothing else in that schema: every tenant can read what's in it. The application refuses to boot with `public`, or a name under `database_prefix`, in this list.
 
@@ -73,7 +82,15 @@ Keep nothing else in that schema: every tenant can read what's in it. The applic
 
 With [`tenant_database_users`](/database/postgresql#a-postgresql-role-per-tenant) on, each tenant logs in as its own role, which is granted its own schema only. The server then refuses another tenant's tables and the central ones, however the SQL is written. The package closes the central database to everyone else when the admin account owns it, and refuses to grant anything while every role may create objects in its `public` schema, as in databases made before PostgreSQL 15: run `REVOKE CREATE ON SCHEMA public FROM PUBLIC` there first.
 
-**Without it, only the package keeps tenants apart.** Every tenant connects as the role that owns the central tables too. The package sets the schema for each connection and refuses statements that name `public` or another tenant's schema, or that change `search_path`. That's a backstop, not a boundary: SQL written to get past it can.
+**Pin `SECURITY DEFINER` functions to the tenant's schema.** They run as the admin account, which usually owns the central tables, so one that looks names up in `public` could hand them to a tenant. The package grants nothing while a tenant has one that isn't pinned to its own schema. A migration that serves tenants with databases too can use the schema it runs in:
+
+```sql
+DO $$ BEGIN
+  EXECUTE format('ALTER FUNCTION close_invoice(bigint) SET search_path = %I, pg_temp', current_schema());
+END $$;
+```
+
+**Without `tenant_database_users`, only the package keeps tenants apart.** Every tenant connects as the role that owns the central tables too. The package sets the schema for each connection and refuses statements that name `public` or another tenant's schema, or that change `search_path`. That's a backstop, not a boundary: SQL written to get past it can.
 
 Even with a role per tenant, schemas share more than databases do:
 

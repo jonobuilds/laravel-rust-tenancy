@@ -28,7 +28,7 @@ All notable changes to `laravel-rust-tenancy` are recorded here. The format foll
 
 ### Changed
 
-- **A scheduled deletion is of one tenant's database, not of a key.** A tenant that was removed and provisioned again under the same key before the deletion was due is no longer deleted: the deletion is withdrawn. It needs a new column on `tenant_deletions`, so run `migrate` before you start the new version. See [UPGRADE.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPGRADE.md#upgrading-to-the-next-release). Tests: `tests/closing_tenants.rs`. Docs: [When the tenant was made again](https://jonobuilds.github.io/laravel-rust-tenancy/features/scheduled-deletion#withdrawn).
+- **A scheduled deletion is of one tenant's database, not of a key.** A tenant whose database was removed before the deletion was due, and may have been made again under the same key, is no longer deleted: the deletion is withdrawn. It needs a new column on `tenant_deletions`, so run `migrate` before you start the new version. See [UPGRADE.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPGRADE.md#upgrading-to-the-next-release). Tests: `tests/closing_tenants.rs`. Docs: [When the tenant was made again](https://jonobuilds.github.io/laravel-rust-tenancy/features/scheduled-deletion#withdrawn).
 
 ### Fixed
 

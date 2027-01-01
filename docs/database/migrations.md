@@ -113,7 +113,7 @@ TenantMigrations::new()
 
 A database that no tenant migration has run on loads the dump, then runs the migrations it doesn't hold. Every other database is migrated as always. Once every tenant has the migrations in the dump, you can take them out of the application.
 
-**A dump holds no rows**, so rows that a migration inserted aren't in it: put those in a [tenant seeder](/database/seeding-and-fresh). It's for one driver, and it isn't loaded into [a tenant's schema](/database/tenant-schemas), which still needs every migration registered.
+**A dump holds no rows**, so rows that a migration inserted aren't in it: put those in a [tenant seeder](/database/seeding-and-fresh). Nor does it hold what migrations granted or revoked, such as `REVOKE EXECUTE … FROM PUBLIC`: keep those in a migration of their own, added after the dump. It's for one driver, and it isn't loaded into [a tenant's schema](/database/tenant-schemas), which still needs every migration registered.
 
 ## Walking tenants {#walking-tenants}
 

@@ -174,6 +174,9 @@ mod doc_pages {
     #[doc = include_str!("../docs/database/postgresql.md")]
     struct Postgres;
 
+    #[doc = include_str!("../docs/database/tenant-schemas.md")]
+    struct TenantSchemas;
+
     #[doc = include_str!("../docs/features/broadcasting.md")]
     struct Broadcasting;
 

@@ -19,7 +19,7 @@ use crate::tenancy;
 ///
 /// Wrap the engine where the application registers it. Inside a tenant's scope every index is
 /// named `t4_acme_posts`: the length of the tenant's key, the key, and the model's index (with
-/// `SEARCH_PREFIX`). The length keeps two tenants' names apart whatever their keys and indexes
+/// `SEARCH_PREFIX` before it all). The length keeps two tenants' names apart whatever their keys and indexes
 /// are. Outside a tenant, an index keeps its own name.
 ///
 /// ```
@@ -61,15 +61,22 @@ impl<E: Engine> TenantIndexes<E> {
     }
 }
 
-fn named(name: &str, tenant: Option<&str>) -> String {
+/// `name`, which starts with the application's `prefix`, as `tenant`'s own. The prefix stays first:
+/// `search:delete-index` puts it before any name that doesn't start with it.
+fn named(name: &str, prefix: &str, tenant: Option<&str>) -> String {
+    let rest = name.strip_prefix(prefix).unwrap_or(name);
     tenant.map_or_else(
         || name.to_owned(),
-        |key| format!("t{}_{key}_{name}", key.len()),
+        |key| format!("{prefix}t{}_{key}_{rest}", key.len()),
     )
 }
 
 fn current_name(name: &str) -> String {
-    named(name, tenancy::current_key().as_deref())
+    let prefix = laravel::config()
+        .section::<laravel::config::search::Search>()
+        .prefix
+        .clone();
+    named(name, &prefix, tenancy::current_key().as_deref())
 }
 
 fn current(index: &Index) -> Index {
@@ -111,8 +118,15 @@ mod tests {
 
     #[test]
     fn two_tenants_never_share_a_name() {
-        assert_eq!(named("posts", None), "posts");
-        assert_eq!(named("posts", Some("acme")), "t4_acme_posts");
-        assert_ne!(named("b_posts", Some("a")), named("posts", Some("a_b")));
+        assert_eq!(named("posts", "", None), "posts");
+        assert_eq!(named("posts", "", Some("acme")), "t4_acme_posts");
+        assert_eq!(
+            named("staging_posts", "staging_", Some("acme")),
+            "staging_t4_acme_posts"
+        );
+        assert_ne!(
+            named("b_posts", "", Some("a")),
+            named("posts", "", Some("a_b"))
+        );
     }
 }

@@ -937,7 +937,7 @@ impl TenantDatabaseUsers {
                 // On the tenant's server, whose admin account makes its accounts.
                 let result = Box::pin(crate::placement::scoped(
                     tenant.placement(),
-                    Box::pin(self.one(key, &config)),
+                    Box::pin(self.one(key, tenant.database_identity(), &config)),
                 ))
                 .await
                 .and_then(std::convert::identity);
@@ -964,10 +964,22 @@ impl TenantDatabaseUsers {
 
 impl TenantDatabaseUsers {
     /// One tenant, on the server in scope: its accounts, if that server has tenant accounts.
-    async fn one(&self, key: &TenantKey, config: &crate::TenancyConfig) -> laravel::Result<String> {
+    async fn one(
+        &self,
+        key: &TenantKey,
+        stored: &crate::StoredIdentity,
+        config: &crate::TenancyConfig,
+    ) -> laravel::Result<String> {
         let postgres = crate::postgres_roles::enabled(config);
         if !postgres && !crate::provisioning::uses_mysql_users(config)? {
             return Ok("skipped: its server has no tenant accounts".to_owned());
+        }
+        if !self.rotation.rotate && !self.discard_old {
+            // Nothing is granted on a database that's another tenant's.
+            let database = database_name(key)?;
+            if AnyDatabaseManager::from_config()?.exists(&database).await? {
+                Box::pin(crate::provisioning::require_own(key, &database, stored)).await?;
+            }
         }
         if self.dry_run {
             self.planned(key, postgres).await
@@ -1967,7 +1979,7 @@ async fn report_leftover_roles(
                 login.clone(),
                 key.clone(),
                 format!(
-                    "its database is gone: drop the roles with `tenants:drop-database --tenant={key} --force` (add `--orphan` if no tenant has the key)"
+                    "its database is gone: drop the roles with `tenants:drop-database --tenant={key} --force` (add `--orphan` if no tenant has the key, and `--schema` too if it had a schema)"
                 ),
             ]);
         }

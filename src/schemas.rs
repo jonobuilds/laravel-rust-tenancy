@@ -181,13 +181,58 @@ pub(crate) fn leaves(sql: &str, schema: &str, prefix: &str) -> Option<&'static s
                 Token::Word(first) | Token::Quoted(first),
                 Token::Punct('.'),
                 Token::Word(_) | Token::Quoted(_),
-            ] if first == "public" || (first.starts_with(prefix) && first != schema) => {
+            ] if first == "public" => {
                 return Some("it names another schema than the tenant's");
+            }
+            [Token::Word(create), Token::Word(extension), _]
+                if create == "create" && extension == "extension" =>
+            {
+                return Some(
+                    "an extension is the whole database's: made in one tenant's schema, the others \
+                     don't find it, and it goes with that tenant. Install it in a schema listed in \
+                     `postgres_extension_schemas`",
+                );
             }
             _ => {}
         }
     }
+    if names_prefixed_schema(&tokens, schema, prefix) {
+        return Some("it names another schema than the tenant's");
+    }
     None
+}
+
+/// Whether the statement names a schema under `prefix` other than `schema`. In `a.b`, `a` is a
+/// schema or a table whose column `b` is, and a tenant's tables may start with the prefix too: it's
+/// taken for a table only where the statement also names it on its own, and it doesn't stand where
+/// a table's name does.
+fn names_prefixed_schema(tokens: &[Token], schema: &str, prefix: &str) -> bool {
+    let name = |at: usize| match tokens.get(at) {
+        Some(Token::Word(name) | Token::Quoted(name)) => Some(name.as_str()),
+        _ => None,
+    };
+    let dot = |at: usize| tokens.get(at) == Some(&Token::Punct('.'));
+    (0..tokens.len()).any(|at| {
+        let Some(first) = name(at).filter(|first| first.starts_with(prefix) && *first != schema)
+        else {
+            return false;
+        };
+        let before = at.checked_sub(1);
+        // `first` starts the name: not the `b` of `a.b`.
+        if before.is_some_and(dot) || !dot(at + 1) || name(at + 2).is_none() {
+            return false;
+        }
+        let for_a_table = matches!(
+            before.and_then(name),
+            Some(
+                "from" | "join" | "into" | "update" | "table" | "only" | "truncate" | "references"
+            )
+        );
+        let named_alone = (0..tokens.len()).any(|other| {
+            name(other) == Some(first) && !dot(other + 1) && !other.checked_sub(1).is_some_and(dot)
+        });
+        for_a_table || dot(at + 3) || !named_alone
+    })
 }
 
 #[cfg(test)]
@@ -206,6 +251,10 @@ mod tests {
             "SELECT set_config('search_path', 'public', false)",
             "SELECT 1; RESET ALL",
             "DISCARD ALL",
+            "SELECT * FROM notes, tenant_globex.posts",
+            "SELECT tenant_globex.posts.id FROM tenant_globex",
+            "DELETE FROM tenant_globex.posts USING tenant_globex",
+            "CREATE EXTENSION IF NOT EXISTS citext",
         ] {
             assert!(
                 leaves(refused, "tenant_acme", "tenant_").is_some(),
@@ -216,6 +265,8 @@ mod tests {
             "SELECT posts.id FROM posts",
             "SELECT * FROM \"tenant_acme\".posts",
             "SELECT 'public.users'",
+            "SELECT \"tenant_settings\".\"id\" FROM \"tenant_settings\" JOIN \"notes\" ON \"notes\".\"id\" = \"tenant_settings\".\"note_id\"",
+            "UPDATE tenant_settings SET a = 1 WHERE tenant_settings.id = 2",
             "SET LOCAL statement_timeout = '1s'",
             "CREATE FUNCTION f() RETURNS int LANGUAGE sql SET search_path = tenant_acme, pg_temp AS 'SELECT 1'",
         ] {

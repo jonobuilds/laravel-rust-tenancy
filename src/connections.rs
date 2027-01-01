@@ -135,7 +135,7 @@ impl Drop for Lease {
         {
             entry.active = entry.active.saturating_sub(1);
             if entry.active == 0 {
-                self.connections.freed.notify_one();
+                self.connections.freed.notify_waiters();
             }
         }
     }
@@ -149,14 +149,16 @@ impl Drop for Slot<'_> {
         let mut state = self.0.lock();
         state.opening = state.opening.saturating_sub(1);
         drop(state);
-        self.0.freed.notify_one();
+        self.0.freed.notify_waiters();
     }
 }
 
 impl TenantConnections {
-    /// Take a place within [`TenancyConfig::max_open_tenants`]: at the limit, the connection idle
-    /// longest is closed for it, and while there's none it waits.
-    async fn slot(&self, config: &TenancyConfig) -> laravel::Result<Slot<'_>> {
+    /// Take a place for the connection `name` within [`TenancyConfig::max_open_tenants`]: at the
+    /// limit, the connection idle longest is closed for it, and while there's none it waits. `None`
+    /// when another request registered `name` meanwhile, so there may be one to share.
+    async fn slot(&self, name: &str, config: &TenancyConfig) -> laravel::Result<Option<Slot<'_>>> {
+        let mut waited = false;
         let deadline = tokio::time::Instant::now() + config.open_tenants_wait;
         loop {
             // Listening before looking, so nothing that comes free in between is missed.
@@ -164,6 +166,9 @@ impl TenantConnections {
             freed.as_mut().enable();
             {
                 let mut state = self.lock();
+                if waited && state.entries.contains_key(name) {
+                    return Ok(None);
+                }
                 let limit = config
                     .max_open_tenants
                     .map_or(usize::MAX, NonZeroUsize::get);
@@ -177,13 +182,14 @@ impl TenantConnections {
                 }
                 if state.entries.len() + state.opening < limit {
                     state.opening += 1;
-                    return Ok(Slot(self));
+                    return Ok(Some(Slot(self)));
                 }
                 if tokio::time::Instant::now() >= deadline {
                     return Err(TenancyError::TenantConnectionsBusy { limit }.into_error());
                 }
             }
             let _ = tokio::time::timeout_at(deadline, freed).await;
+            waited = true;
         }
     }
 
@@ -220,14 +226,14 @@ impl TenantConnections {
         if !stored.is_tracked() && purpose == Purpose::Request {
             warn_untracked_once();
         }
-        if let Some(lease) = self
-            .lease_existing(name, key, config, purpose, stored)
+        let _slot = match self
+            .lease_or_slot(name, key, config, purpose, stored)
             .await?
         {
-            return Ok(lease);
-        }
+            Ok(lease) => return Ok(lease),
+            Err(slot) => slot,
+        };
 
-        let _slot = self.slot(config).await?;
         let manager = laravel::db::manager();
         // On a registered server, the template pointed at it.
         let template = crate::servers::template_config(config)?;
@@ -345,10 +351,14 @@ impl TenantConnections {
                 _ => None,
             }
         };
-        if let Some(found) = look(&mut self.lock()) {
-            return found.map(|lease| (name.clone(), lease));
-        }
-        let _slot = self.slot(config).await?;
+        let _slot = loop {
+            if let Some(found) = look(&mut self.lock()) {
+                return found.map(|lease| (name.clone(), lease));
+            }
+            if let Some(slot) = self.slot(&name, config).await? {
+                break slot;
+            }
+        };
         let manager = laravel::db::manager();
         let source = crate::rls::source(config);
         self.rows_checked
@@ -413,6 +423,28 @@ impl TenantConnections {
                 generation: now,
             },
         ))
+    }
+
+    /// Lease `name` as [`lease_existing`](Self::lease_existing) does, or the place to register it in.
+    async fn lease_or_slot(
+        self: &Arc<Self>,
+        name: &str,
+        key: &TenantKey,
+        config: &TenancyConfig,
+        purpose: Purpose,
+        stored: &StoredIdentity,
+    ) -> laravel::Result<Result<Lease, Slot<'_>>> {
+        loop {
+            if let Some(lease) = self
+                .lease_existing(name, key, config, purpose, stored)
+                .await?
+            {
+                return Ok(Ok(lease));
+            }
+            if let Some(slot) = self.slot(name, config).await? {
+                return Ok(Err(slot));
+            }
+        }
     }
 
     /// Lease `name` if it's registered and still its tenant's database; `None` when it must be

@@ -126,6 +126,28 @@ impl TenantFinder for Shops {
     }
 }
 
+/// The same tenants, by a finder that can't list them.
+struct Unlisted;
+
+impl TenantFinder for Unlisted {
+    type Tenant = Shop;
+
+    async fn find(&self, key: &TenantKey) -> laravel::Result<Option<Shop>> {
+        Ok(rows().get(key.as_str()).cloned())
+    }
+
+    async fn store_database_identity(
+        &self,
+        key: &TenantKey,
+        expected: Option<&str>,
+        identity: Option<String>,
+    ) -> laravel::Result<IdentityWrite> {
+        Shops(String::new())
+            .store_database_identity(key, expected, identity)
+            .await
+    }
+}
+
 async fn notes(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     let id = match driver() {
         TestDriver::Postgres => "BIGSERIAL",
@@ -406,8 +428,36 @@ async fn a_role_per_schema_reaches_only_its_schema(app: Application) {
             add(a, Isolation::Schema);
             add(b, Isolation::Schema);
             add(c, Isolation::Database);
+
+            // Nothing could tell whose the schema is.
+            let error = Tenants::new(Unlisted)
+                .provision(&load(a))
+                .await
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("chunk"), "{error:#}");
+            assert_eq!(load(a).identity, None);
+
+            // At once: both change who may use the central database.
+            let (first, second) = (load(a), load(b));
+            let made =
+                futures_util::future::join(tenants.provision(&first), tenants.provision(&second));
+            let (first, second) = Box::pin(made).await;
+            first.unwrap();
+            second.unwrap();
+            tenants.provision(&load(c)).await.unwrap();
+            for _ in 0..5 {
+                let granted = futures_util::future::join_all([a, b].map(|key| {
+                    let app = &app;
+                    async move {
+                        app.command(&format!("tenants:db-users --tenant={key}"))
+                            .await
+                    }
+                }));
+                for granted in Box::pin(granted).await {
+                    granted.assert_successful();
+                }
+            }
             for key in [a, b, c] {
-                tenants.provision(&load(key)).await.unwrap();
                 within(
                     key,
                     execute(&format!("INSERT INTO notes (body) VALUES ('{key}')")),
@@ -432,6 +482,40 @@ async fn a_role_per_schema_reaches_only_its_schema(app: Application) {
             ] {
                 let error = told(a, &sql).await;
                 assert!(error.contains("permission denied"), "{sql}: {error}");
+            }
+
+            // A routine that runs as the owner of the central tables may not look them up.
+            let leak = format!("\"{PREFIX}{a}\".leak()");
+            on_central(&format!(
+                "CREATE FUNCTION {leak} RETURNS bigint LANGUAGE sql SECURITY DEFINER \
+                 SET search_path = public, pg_temp AS 'SELECT count(*) FROM pg_class'"
+            ))
+            .await;
+            app.command(&format!("tenants:db-users --tenant={a}"))
+                .await
+                .assert_failed()
+                .assert_error_output_contains("central tables");
+            assert!(told(a, "SELECT leak()").await.contains("permission denied"));
+            on_central(&format!(
+                "ALTER FUNCTION {leak} SET search_path = \"{PREFIX}{a}\", pg_temp"
+            ))
+            .await;
+            app.command(&format!("tenants:db-users --tenant={a}"))
+                .await
+                .assert_successful();
+
+            // Said to have the other kind, it isn't made anew or forgotten.
+            for (key, other) in [(a, Isolation::Database), (c, Isolation::Schema)] {
+                let was = load(key);
+                rows().get_mut(key).unwrap().isolation = other;
+                for error in [
+                    tenants.provision(&load(key)).await.unwrap_err(),
+                    tenants.deprovision(&load(key)).await.unwrap_err(),
+                ] {
+                    assert!(format!("{error:#}").contains("isolation"), "{error:#}");
+                }
+                assert_eq!(load(key).identity, was.identity);
+                rows().insert(key.clone(), was);
             }
 
             // Rotated, checked and dropped like a database's.

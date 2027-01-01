@@ -918,6 +918,59 @@ impl Owner {
     }
 }
 
+/// Fail when tenant `key`, which has an identity stored and nothing under `database` where it says,
+/// has a schema of that name where it says it has a database, or the other way round: its
+/// `isolation` changed and its data didn't move, so a new one would be served empty and the old one
+/// forgotten.
+async fn refuse_other_form(key: &TenantKey, database: &str) -> laravel::Result<()> {
+    let config = with_config(Clone::clone)?;
+    if crate::driver::tenant_driver(&config)? != Driver::Postgres {
+        return Ok(());
+    }
+    let schema = crate::placement::in_schema();
+    let found = crate::placement::in_other_form(Box::pin(async {
+        AnyDatabaseManager::from_config()?.exists(database).await
+    }))
+    .await;
+    if !matches!(found, Some(Ok(true))) {
+        return found.map_or(Ok(()), |found| found.map(|_| ()));
+    }
+    let (says, has) = if schema {
+        ("a schema", "a database")
+    } else {
+        ("a database", "a schema")
+    };
+    Err(laravel::Error::msg(format!(
+        "tenant `{key}` says it has {says}, and what's there is {has} named {database}: changing \
+         `Tenant::isolation` moves nothing. Set it back, or move the data and drop the old one. \
+         Nothing was changed"
+    )))
+}
+
+/// Fail with [`TenancyError::DatabaseIdentityMismatch`] when `database` can be seen not to be the
+/// tenant `key`'s, whose row stores `stored`: before its account is granted it. A tenant at the
+/// default place with no identity stored yet passes, as one from before identities does.
+pub(crate) async fn require_own(
+    key: &TenantKey,
+    database: &str,
+    stored: &StoredIdentity,
+) -> laravel::Result<()> {
+    let unknown = matches!(stored, StoredIdentity::NotStored) && !crate::placement::is_chosen();
+    if !stored.is_tracked() || unknown {
+        return Ok(());
+    }
+    let owner = Owner {
+        key: key.clone(),
+        database: database.to_owned(),
+        stored: stored.clone(),
+        tenants: None,
+    };
+    let connection = crate::connections::pending_connection(database)?;
+    let found = Box::pin(marker(&connection)).await;
+    connection.close().await;
+    owner.check(&found?)
+}
+
 /// Create `database` as `steps` say, or check it exists. When this call creates it, returns the
 /// identity its marker gets, which for a tenant that tracks identities is stored on the tenant's
 /// row **before** the database is created: if storing fails, nothing is created.
@@ -969,6 +1022,12 @@ async fn prepare_database(
         return Err(laravel::Error::msg(format!(
             "the database {database} doesn't exist; create it with `tenants:create-database`"
         )));
+    }
+    if let Some(tenants) = &owner.tenants {
+        Box::pin(crate::placement::require_listed(tenants, &owner.key)).await?;
+    }
+    if owner.expected().is_some() {
+        refuse_other_form(&owner.key, database).await?;
     }
     let identity = new_identity();
     lock.check().await?;
@@ -2628,6 +2687,9 @@ async fn check_and_clear(
             dropping: true,
         })
     } else {
+        if matches!(stored, Some(StoredIdentity::Stored(_))) {
+            refuse_other_form(key, database).await?;
+        }
         None
     };
 

@@ -77,6 +77,14 @@ async fn the_limit_holds_while_every_tenant_is_busy(_app: Application) {
             ),
             "{refused:?}"
         );
+        // Two for one tenant share its place, also when the second had to wait for one.
+        let twice = Box::pin(tenancy::run(a, async {
+            let work = || tenancy::run(b, tokio::time::sleep(Duration::from_secs(2)));
+            futures_util::future::join(work(), work()).await
+        }));
+        let (first, second) = twice.await.unwrap();
+        first.unwrap();
+        second.unwrap();
         // The places are free again.
         Box::pin(tenancy::run(c, async {})).await.unwrap();
     })

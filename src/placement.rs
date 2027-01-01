@@ -215,13 +215,69 @@ pub(crate) struct Places {
     pub(crate) in_schemas: std::collections::HashSet<TenantKey>,
 }
 
-/// Every tenant's [`Places`]. It reads every tenant's row.
+/// Run `future` as if the current tenant had a database where it has a schema, or the other way
+/// round; `None` where a tenant can't have the other, on a registered server.
+pub(crate) async fn in_other_form<F: Future>(future: F) -> Option<F::Output> {
+    let place = PLACE.try_with(Clone::clone).ok().flatten()?;
+    if place.server.is_some() {
+        return None;
+    }
+    let other = Placement {
+        schema: !place.schema,
+        ..(*place).clone()
+    };
+    Some(PLACE.scope(Some(Arc::new(other)), future).await)
+}
+
+/// Whether the current placement is anything but the default name for a database.
+pub(crate) fn is_chosen() -> bool {
+    PLACE
+        .try_with(|place| {
+            place
+                .as_ref()
+                .is_some_and(|place| place.schema || place.database.is_some())
+        })
+        .unwrap_or(false)
+}
+
+/// Whether `error` says that the application's finder can't list its tenants.
+fn cannot_enumerate(error: &laravel::Error) -> bool {
+    matches!(
+        error.downcast_ref::<TenancyError>(),
+        Some(TenancyError::NotEnumerable)
+    )
+}
+
+/// Before a database or schema is made for a tenant that isn't at the default place: the finder
+/// must be able to list tenants, or `tenants:doctor` and `tenants:drop-database --orphan` couldn't
+/// tell whose it is, and would take it for an orphan.
+pub(crate) async fn require_listed(
+    tenants: &crate::Tenants,
+    key: &TenantKey,
+) -> laravel::Result<()> {
+    if !is_chosen() {
+        return Ok(());
+    }
+    match tenants.chunk(None, std::num::NonZeroUsize::MIN).await {
+        Err(error) if cannot_enumerate(&error) => Err(error.context(format!(
+            "tenant `{key}` names its database or has a schema, so the finder must implement \
+             `TenantFinder::chunk`: without it, nothing can tell whose the database is"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Every tenant's [`Places`]. It reads every tenant's row. Empty when the finder can't list
+/// tenants, and then none is anywhere but at the default place ([`require_listed`]).
 pub(crate) async fn places(tenants: &crate::Tenants) -> laravel::Result<Places> {
     let mut places = Places::default();
     let limit = std::num::NonZeroUsize::new(500).unwrap_or(std::num::NonZeroUsize::MIN);
     let mut after = None;
     loop {
-        let chunk = tenants.chunk(after.as_ref(), limit).await?;
+        let chunk = match tenants.chunk(after.as_ref(), limit).await {
+            Err(error) if cannot_enumerate(&error) => return Ok(places),
+            chunk => chunk?,
+        };
         let Some(last) = chunk.last() else {
             return Ok(places);
         };

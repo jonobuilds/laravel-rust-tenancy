@@ -21,8 +21,8 @@
 //!
 //! **A deletion is of one tenant's database, not of a key.** Where tenants store their database's
 //! identity, [`schedule`] records it, and a tenant whose stored identity has changed by the time
-//! it's due (it was removed and provisioned again under the same key) isn't deleted: the schedule
-//! is withdrawn instead, and the run says so.
+//! it's due (its database was removed, or it was provisioned again under the same key) isn't
+//! deleted: the schedule is withdrawn instead, and the run says so.
 //!
 //! [`delete_now`], or `tenants:delete --tenant KEY --force`, does all of this for one tenant at
 //! once, and [`resume`] (`--resume`) goes on with a deletion that stopped part-way without
@@ -474,14 +474,15 @@ async fn finish(
     match delete_one(tenants, deletions, key, row).await? {
         Outcome::Deleted => Ok(()),
         Outcome::Withdrawn => Err(laravel::Error::msg(format!(
-            "tenant `{key}` was provisioned again after its deletion was scheduled, so it wasn't \
-             deleted, and the schedule was withdrawn"
+            "tenant `{key}` was removed, or provisioned again, after its deletion was scheduled, \
+             so it wasn't deleted, and the schedule was withdrawn"
         ))),
     }
 }
 
 /// Whether `stored`, what the tenant's row holds now, is still the database `row` was scheduled
-/// for. A deletion that had started may have cleared it already.
+/// for. A deletion that had started may have cleared it already. Cleared by something else, the row
+/// may be a new tenant's that isn't provisioned yet.
 fn same_database(row: &TenantDeletion, stored: &StoredIdentity) -> bool {
     match (&row.database_identity, stored) {
         (None, _) | (_, StoredIdentity::Untracked) => true,
@@ -631,7 +632,9 @@ pub struct DeletedRows {
 /// does. Call it from the [`TenantDeletions`] handler, before deleting the tenant's own row.
 ///
 /// Tables are emptied in an order their foreign keys allow, whatever order they were declared
-/// in. A table another one still refers to is tried again once the others are done. Returns each
+/// in. A table another one still refers to is tried again once the others are done. MySQL checks a
+/// table that refers to itself row by row, so its references are set to `NULL` first, and it can't be
+/// emptied where they can't be. Returns each
 /// table with how many rows were deleted, by table name. Deleting a tenant that has no rows left
 /// succeeds.
 ///
@@ -688,12 +691,60 @@ pub async fn delete_rows(key: &str) -> laravel::Result<Vec<DeletedRows>> {
     .await
 }
 
+/// The condition for `key`'s rows of `table`.
+fn theirs(
+    key: &TenantKey,
+    table: &'static str,
+    column: &'static str,
+) -> laravel::Result<laravel::db::Condition> {
+    Ok(
+        match crate::models::scoped_predicate(table, column, key.as_str())? {
+            Some(literal) => literal.into(),
+            None => laravel::db::col(column).eq(key.to_string()),
+        },
+    )
+}
+
+/// On MySQL, set the columns in which `key`'s rows of `table` refer to others of the table to
+/// `NULL`, where they can be.
+async fn unlink(key: &TenantKey, table: &'static str, column: &'static str) -> laravel::Result<()> {
+    let connection = laravel::db::default_connection()?;
+    if connection.driver() != laravel::db::Driver::MySql {
+        return Ok(());
+    }
+    let rows = connection
+        .query(
+            "SELECT DISTINCT k.COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE k \
+             JOIN information_schema.COLUMNS c ON c.TABLE_SCHEMA = k.TABLE_SCHEMA \
+             AND c.TABLE_NAME = k.TABLE_NAME AND c.COLUMN_NAME = k.COLUMN_NAME \
+             WHERE k.TABLE_SCHEMA = DATABASE() AND k.TABLE_NAME = ? \
+             AND k.REFERENCED_TABLE_SCHEMA = k.TABLE_SCHEMA \
+             AND k.REFERENCED_TABLE_NAME = k.TABLE_NAME AND c.IS_NULLABLE = 'YES' \
+             AND c.EXTRA NOT LIKE '%GENERATED%' AND k.COLUMN_NAME <> ?",
+        )
+        .bind(table)
+        .bind(column)
+        .select()
+        .await?;
+    for row in &rows {
+        let name = row.try_get::<String>(0)?;
+        laravel::db::table(table)
+            .filter(theirs(key, table, column)?)
+            .update(laravel::db::Values::new().set(name, None::<String>))
+            .await?;
+    }
+    Ok(())
+}
+
 /// Delete `key`'s rows from each of `tables`, going around again for those a foreign key held
 /// back, until none is left or a round empties none.
 async fn empty(
     key: &TenantKey,
     mut tables: Vec<(&'static str, &'static str)>,
 ) -> laravel::Result<Vec<DeletedRows>> {
+    for (table, column) in &tables {
+        unlink(key, table, column).await?;
+    }
     let mut deleted = Vec::new();
     while !tables.is_empty() {
         let mut held = Vec::new();
@@ -702,10 +753,7 @@ async fn empty(
         for (table, column) in tables {
             // In a savepoint: PostgreSQL refuses everything after an error in a transaction.
             let result = laravel::db::transaction(async |_| {
-                let theirs = match crate::models::scoped_predicate(table, column, key.as_str())? {
-                    Some(literal) => literal.into(),
-                    None => laravel::db::col(column).eq(key.to_string()),
-                };
+                let theirs = theirs(key, table, column)?;
                 laravel::db::table(table).filter(theirs).delete().await
             })
             .await;
@@ -844,7 +892,7 @@ impl DeleteDueTenants {
         }
         for key in &report.withdrawn {
             console.line(format!(
-                "Tenant `{key}` was provisioned again after its deletion was scheduled: it wasn't deleted, and the schedule was withdrawn."
+                "Tenant `{key}` was removed, or provisioned again, after its deletion was scheduled: it wasn't deleted, and the schedule was withdrawn."
             ));
         }
         if report.deleted.is_empty() && report.failed.is_empty() && report.withdrawn.is_empty() {

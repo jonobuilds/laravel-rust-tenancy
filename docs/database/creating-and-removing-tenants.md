@@ -57,7 +57,7 @@ impl Tenant for Team {
 }
 ```
 
-The name must start with `database_prefix`, followed by 1 to 64 lowercase letters, digits, `_` or `-`. The tenant must [store its database identity](/database/database-identity), which shows whose database it is if two rows give one name. Otherwise the tenant is refused with `TenantDatabaseName`.
+The name must start with `database_prefix`, followed by 1 to 64 lowercase letters, digits, `_` or `-`. The tenant must [store its database identity](/database/database-identity), which shows whose database it is if two rows give one name, and your finder must implement `TenantFinder::chunk`. Otherwise the tenant is refused with `TenantDatabaseName`.
 
 Choose the name once, at signup. Changing it later renames nothing: rename the database itself as well.
 

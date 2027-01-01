@@ -187,7 +187,7 @@ async fn load_mysql(session: &Connection, header: &Header, sql: &str) -> laravel
 /// [`TenantMigrations::with_schema_dump`], and a new tenant's database loads it and then runs only
 /// the migrations it doesn't hold. Rows that migrations inserted aren't in it: put those in a tenant
 /// seeder. On PostgreSQL it needs `pg_dump` (see [`BackupTools`](crate::backup::BackupTools)); loading
-/// it needs no tool on any driver.
+/// it needs no tool on any driver. What migrations granted or revoked isn't in it either.
 #[derive(Debug, clap::Parser)]
 #[command(name = "tenants:schema-dump")]
 pub struct DumpTenantSchema {
@@ -296,12 +296,37 @@ async fn postgres(key: &TenantKey) -> laravel::Result<String> {
     let config = with_config(Clone::clone)?;
     let database = crate::driver::database_name(&config, key)?;
     let sql = crate::backup::postgres_schema(&config, &database, &OWN_TABLES).await?;
-    // `\restrict` and its like are `psql`'s own, and the dump's `SET`s would outlive nothing.
-    Ok(sql
-        .lines()
-        .filter(|line| !line.starts_with('\\'))
+    let mut sql = without_psql_commands(&sql);
+    // `pg_dump` leaves materialized views empty until they're refreshed, which one the migrations
+    // made isn't. Oldest first, since a view may read an older one.
+    let refresh = crate::connections::pending_connection(&database)?;
+    let filled = refresh
+        .query(
+            "SELECT 'REFRESH MATERIALIZED VIEW ' || quote_ident(n.nspname) || '.' || \
+             quote_ident(c.relname) || ';' FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE c.relkind = 'm' AND c.relispopulated AND NOT EXISTS (SELECT 1 \
+             FROM pg_catalog.pg_depend e WHERE e.classid = 'pg_catalog.pg_class'::regclass \
+             AND e.objid = c.oid AND e.deptype = 'e') ORDER BY c.oid",
+        )
+        .select()
+        .await;
+    refresh.close().await;
+    for row in &filled? {
+        sql.push('\n');
+        sql.push_str(&row.try_get::<String>(0)?);
+    }
+    Ok(sql)
+}
+
+/// `sql` without `\restrict` and `\unrestrict`, which are `psql`'s own. Any other line that starts
+/// with a backslash is inside a literal.
+#[cfg(feature = "postgres")]
+fn without_psql_commands(sql: &str) -> String {
+    sql.split('\n')
+        .filter(|line| !line.starts_with("\\restrict ") && !line.starts_with("\\unrestrict "))
         .collect::<Vec<_>>()
-        .join("\n"))
+        .join("\n")
 }
 
 async fn sqlite(connection: &Connection) -> laravel::Result<Vec<String>> {
@@ -328,13 +353,25 @@ async fn sqlite(connection: &Connection) -> laravel::Result<Vec<String>> {
 /// it becomes it.
 #[cfg(feature = "mysql")]
 async fn mysql(connection: &Connection) -> laravel::Result<Vec<String>> {
+    // `SHOW CREATE TRIGGER` can't be prepared and kept, which this session never does.
+    let session = crate::session::dedicated(connection.configuration().clone())?;
+    let written = mysql_objects(connection, &session).await;
+    session.close().await;
+    written
+}
+
+#[cfg(feature = "mysql")]
+async fn mysql_objects(
+    connection: &Connection,
+    session: &Connection,
+) -> laravel::Result<Vec<String>> {
     let names = async |sql: &'static str| -> laravel::Result<Vec<String>> {
         let rows = connection.query(sql).select().await?;
         rows.iter().map(|row| row.try_get::<String>(0)).collect()
     };
     let show = async |what: &str, name: &str, column: usize| -> laravel::Result<(String, String)> {
         let sql = format!("SHOW CREATE {what} `{}`", name.replace('`', "``"));
-        let rows = connection.query(AssertSqlSafe(sql)).select().await?;
+        let rows = session.query(AssertSqlSafe(sql)).select().await?;
         let row = rows
             .first()
             .ok_or_else(|| failure(format!("the {what} `{name}` is gone")))?;
@@ -379,27 +416,16 @@ async fn mysql(connection: &Connection) -> laravel::Result<Vec<String>> {
     for view in views_in_order(connection).await? {
         statements.push(show("VIEW", &view, 1).await?.1);
     }
-    // `SHOW CREATE TRIGGER` can't be prepared, and this says the same.
-    let triggers = connection
-        .query(
-            "SELECT TRIGGER_NAME, ACTION_TIMING, EVENT_MANIPULATION, EVENT_OBJECT_TABLE, \
-             ACTION_STATEMENT, SQL_MODE FROM information_schema.TRIGGERS \
-             WHERE TRIGGER_SCHEMA = DATABASE() \
-             ORDER BY EVENT_OBJECT_TABLE, ACTION_TIMING, EVENT_MANIPULATION, ACTION_ORDER",
-        )
-        .select()
-        .await?;
-    for row in &triggers {
-        let text = |column: usize| row.try_get::<String>(column);
-        statements.push(set_mode(&text(5)?));
-        statements.push(format!(
-            "CREATE TRIGGER `{}` {} {} ON `{}` FOR EACH ROW {}",
-            text(0)?.replace('`', "``"),
-            text(1)?,
-            text(2)?,
-            text(3)?.replace('`', "``"),
-            text(4)?
-        ));
+    // Not from `ACTION_STATEMENT`, which has lost the escapes in the trigger's literals.
+    for name in names(
+        "SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() \
+         ORDER BY EVENT_OBJECT_TABLE, ACTION_TIMING, EVENT_MANIPULATION, ACTION_ORDER",
+    )
+    .await?
+    {
+        let (mode, created) = show("TRIGGER", &name, 2).await?;
+        statements.push(set_mode(&mode));
+        statements.push(created);
     }
     for name in names(
         "SELECT EVENT_NAME FROM information_schema.EVENTS WHERE EVENT_SCHEMA = DATABASE() \
@@ -459,7 +485,11 @@ fn set_mode(mode: &str) -> String {
 /// object's kind.
 #[cfg(feature = "mysql")]
 fn without_definer(created: &str) -> String {
-    let Some(at) = created.find("DEFINER=`") else {
+    // In double quotes for what was made under `ANSI_QUOTES`.
+    let Some(at) = created
+        .find("DEFINER=")
+        .filter(|at| created[at + "DEFINER=".len()..].starts_with(['`', '"']))
+    else {
         return created.to_owned();
     };
     // Only in the statement's own head, never in a body.
@@ -479,16 +509,17 @@ fn without_definer(created: &str) -> String {
     format!("{}{}", &created[..at], rest[end..].trim_start())
 }
 
-/// Where the backquoted name that `text` starts with ends.
+/// Where the name in backquotes or double quotes that `text` starts with ends.
 #[cfg(feature = "mysql")]
 fn quoted_end(text: &str) -> Option<usize> {
-    let mut rest = text.strip_prefix('`')?;
+    let quote = text.chars().next().filter(|c| matches!(c, '`' | '"'))?;
+    let mut rest = &text[1..];
     let mut end = 1;
     loop {
-        let at = rest.find('`')?;
+        let at = rest.find(quote)?;
         end += at + 1;
         rest = &rest[at + 1..];
-        match rest.strip_prefix('`') {
+        match rest.strip_prefix(quote) {
             Some(more) => {
                 rest = more;
                 end += 1;

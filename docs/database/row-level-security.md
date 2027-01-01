@@ -31,7 +31,7 @@ On PostgreSQL, **row-level security** has the server add the tenant to every sta
 
 Each tenant then has a connection pool of its own to the shared database, so set [`max_open_tenants`](/database/connections#max-open-tenants) to what your server's `max_connections` allows.
 
-The first time a tenant is entered, the package checks that the role it logs in as is one policies apply to (not a superuser, and without `BYPASSRLS`), and that every table declared with `belongs_to_tenant!` or listed in `tenant_tables` is protected. Until then no tenant is served, and the error, `RowLevelSecurity`, says what's missing. List your `protect_child` tables in `tenant_tables`, so they're checked too.
+The first time a tenant is entered, the package checks that the role it logs in as is one policies apply to (not a superuser, and without `BYPASSRLS`), and that every table declared with `belongs_to_tenant!` or listed in `tenant_tables` exists and is protected. Until then no tenant is served, and the error, `RowLevelSecurity`, says what's missing. List your `protect_child` tables in `tenant_tables`, so they're checked too.
 
 `rls::unprotect` removes the policies again.
 
@@ -53,6 +53,7 @@ The ordinary role needs `SELECT`, `INSERT`, `UPDATE` and `DELETE` on the tenant 
 - **A pooler in transaction mode** hands a session from one client to another with its settings. Use session mode, or connect directly.
 - **`TRUNCATE`**, which policies don't apply to.
 - **Foreign keys and unique constraints**, which see every tenant's rows. Include the tenant column in both.
+- **A partition named directly.** Policies on a partitioned table hold for queries on it, not for those that name one of its partitions. Protect each partition too.
 - **Materialized views**, `SECURITY DEFINER` functions, and views whose owner bypasses row-level security.
 - **A transaction opened before entering the tenant** is on another connection, so the tenant's queries don't see what it hasn't committed.
 

@@ -54,6 +54,8 @@
 //!   one client to another with its settings. Use session mode, or connect directly.
 //! - `TRUNCATE`, which policies don't apply to, and foreign keys and unique constraints, which see
 //!   every tenant's rows: include the tenant column in both.
+//! - A partition named directly: policies on a partitioned table hold for queries on it, not for
+//!   those that name one of its partitions. Protect each partition too.
 //! - Materialized views, and functions marked `SECURITY DEFINER` or views whose owner is a role
 //!   that bypasses row-level security.
 //! - A transaction opened before entering a tenant is on another connection: the tenant's queries
@@ -298,7 +300,8 @@ fn declared(config: &TenancyConfig) -> Vec<String> {
     tables
 }
 
-/// Each declared table that exists and isn't protected, on `connection`.
+/// Each declared table that isn't protected, on `connection`: without policies, or not there for
+/// its role to find. One that's made later could have none, and nothing would look again.
 pub(crate) async fn unprotected(
     connection: &Connection,
     config: &TenancyConfig,
@@ -314,8 +317,12 @@ pub(crate) async fn unprotected(
             .bind(quote_table(&table))
             .scalar::<bool>()
             .await?;
-        if protected == Some(false) {
-            found.push(table);
+        match protected {
+            Some(true) => {}
+            Some(false) => found.push(table),
+            None => found.push(format!(
+                "{table} (there's no such table on the search path)"
+            )),
         }
     }
     Ok(found)
@@ -368,7 +375,7 @@ pub(crate) async fn check(connection: &Connection, config: &TenancyConfig) -> la
     }
     Err(refusal(format!(
         "these tenant tables have no policies: {}. Add them in a migration with `rls::protect` or \
-         `rls::protect_child`",
+         `rls::protect_child`, and run `migrate`",
         missing.join(", ")
     )))
 }

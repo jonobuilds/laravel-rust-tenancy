@@ -55,7 +55,11 @@ fn app(test: &str) -> Application {
 /// `tenant_a`'s and `tenant_b`'s rows, which refer to each other in a chain. MySQL ignores a
 /// foreign key written on its column.
 async fn seed() {
-    execute("CREATE TABLE accounts (id BIGSERIAL PRIMARY KEY, tenant_id TEXT NOT NULL)").await;
+    execute(
+        "CREATE TABLE accounts (id BIGSERIAL PRIMARY KEY, tenant_id TEXT NOT NULL, \
+         parent_id BIGINT, FOREIGN KEY (parent_id) REFERENCES accounts (id))",
+    )
+    .await;
     execute(
         "CREATE TABLE invoices (id BIGSERIAL PRIMARY KEY, tenant_id TEXT NOT NULL, \
          account_id BIGINT NOT NULL, FOREIGN KEY (account_id) REFERENCES accounts (id))",
@@ -66,7 +70,7 @@ async fn seed() {
          invoice_id BIGINT NOT NULL, FOREIGN KEY (invoice_id) REFERENCES invoices (id))",
     )
     .await;
-    execute("INSERT INTO accounts (id, tenant_id) VALUES (1, 'tenant_a'), (2, 'tenant_a'), (3, 'tenant_b')").await;
+    execute("INSERT INTO accounts (id, tenant_id, parent_id) VALUES (1, 'tenant_a', NULL), (2, 'tenant_a', 1), (3, 'tenant_b', NULL)").await;
     execute("INSERT INTO invoices (id, tenant_id, account_id) VALUES (1, 'tenant_a', 1), (2, 'tenant_b', 3)").await;
     execute("INSERT INTO payments (id, tenant_id, invoice_id) VALUES (1, 'tenant_a', 1), (2, 'tenant_b', 2)").await;
 }

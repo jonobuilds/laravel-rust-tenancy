@@ -41,8 +41,11 @@ const CAPACITY: usize = 10_000;
 ///   change, for this process.
 /// - **A tenant provisioned or deprovisioned** is forgotten at once by the process that did it.
 ///   In another, a remembered tenant that [tracks its database
-///   identity](crate::Tenant::database_identity) is refused once its database is another one:
-///   it's never served the new tenant's. A request that's refused so forgets the tenant.
+///   identity](crate::Tenant::database_identity) is refused once its database is another one, and
+///   the request that's refused forgets it. A process that already has the tenant's connection open
+///   notices when it next checks it, within
+///   [`readiness_revalidate_interval`](crate::TenancyConfig::readiness_revalidate_interval): until
+///   then, a key given to a new tenant is served the new database with the old tenant's row.
 /// - **Maintenance isn't remembered**: it's in the tenant's own database.
 /// - A key with no tenant isn't remembered, so a new tenant is found at once.
 ///

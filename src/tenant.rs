@@ -81,7 +81,9 @@ pub trait Tenant: Send + Sync + Clone + 'static {
     /// The name must start with `database_prefix`, and after it have only what a key may: 1 to 64
     /// lowercase letters, digits, `_` or `-`. The tenant must store its database's identity
     /// ([`database_identity`](Self::database_identity)), which is what shows the database is its
-    /// own when two rows give one name. Otherwise the tenant is refused with
+    /// own when two rows give one name, and the finder must implement
+    /// [`TenantFinder::chunk`](crate::resolvers::TenantFinder::chunk), so a database can be traced to
+    /// its tenant. Otherwise the tenant is refused with
     /// [`TenancyError::TenantDatabaseName`](crate::TenancyError::TenantDatabaseName). Changing it
     /// later renames nothing: rename the database itself as well.
     ///
@@ -109,7 +111,8 @@ pub trait Tenant: Send + Sync + Clone + 'static {
     /// same calls and commands.
     ///
     /// A tenant with a schema must store its database's identity
-    /// ([`database_identity`](Self::database_identity)) and can't be on a
+    /// ([`database_identity`](Self::database_identity)), its finder must implement
+    /// [`TenantFinder::chunk`](crate::resolvers::TenantFinder::chunk), and it can't be on a
     /// [registered server](Self::database_server); otherwise it's refused with
     /// [`TenancyError::TenantSchema`](crate::TenancyError::TenantSchema). Changing this later moves
     /// nothing: the tenant's data stays where it was made.

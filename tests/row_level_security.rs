@@ -151,8 +151,11 @@ async fn the_server_shows_a_tenant_only_its_rows(app: Application) {
         return;
     };
     with_database(&url, &central("rows"), async {
-        tables().await;
         let (acme, globex) = (Team("acme".into()), Team("globex".into()));
+        // Nor before the tables are there: nothing would look at them again.
+        let error = Box::pin(tenancy::run(&acme, titles())).await.unwrap_err();
+        refused(&error, "no such table");
+        tables().await;
         // A table without its policies: no tenant is entered.
         let error = Box::pin(tenancy::run(&acme, titles())).await.unwrap_err();
         refused(&error, "no policies: rls_posts");

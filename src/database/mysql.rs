@@ -409,6 +409,13 @@ impl MySqlDatabaseManager {
             defaults.try_get::<String>("charset")?,
             defaults.try_get::<String>("coll")?,
         );
+        // Looked at first, so that one there after a lost reply is this claim's.
+        if self.exists(to).await? {
+            return Err(TenancyError::DatabaseExists {
+                database: to.to_owned(),
+            }
+            .into_error());
+        }
         let create = format!("CREATE DATABASE `{to}` CHARACTER SET {charset} COLLATE {collation}");
         match crate::session::rows_once(&self.admin, create).await {
             Ok(_) => {}
@@ -418,6 +425,8 @@ impl MySqlDatabaseManager {
                 }
                 .into_error());
             }
+            // The tenant's claim lock is held, so nothing else made it meanwhile.
+            Err(error) if laravel::db::is_lost_connection(&error) && self.is_hollow(to).await? => {}
             Err(error) => return Err(error),
         }
         // Names come from the server, and a table's may hold a backtick.

@@ -201,8 +201,14 @@ What else to know:
 Some hosts route a connection by the end of its user name: PlanetScale adds `.` and the branch ID, and Supabase's pooler adds `.` and the project reference. The role on the server doesn't have that ending. Give it in `postgres_login_suffix`, so tenants' roles are routed too:
 
 ```rust
-tenancy.tenant_database_users = true;
-tenancy.postgres_login_suffix = ".abcd1234".into();
+use laravel::Application;
+use laravel_rust_tenancy::TenancyConfig;
+
+let app = Application::configure().with_config(|config, _env| {
+    let tenancy = config.section_mut::<TenancyConfig>();
+    tenancy.tenant_database_users = true;
+    tenancy.postgres_login_suffix = ".abcd1234".into();
+});
 ```
 
 Each tenant's role keeps its own name on the server, and its connections log in as that name with the suffix. The template connection's user name must end with the suffix, or the application refuses to boot. [Registered servers](/database/database-servers) don't use it.

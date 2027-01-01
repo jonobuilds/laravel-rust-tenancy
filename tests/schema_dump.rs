@@ -48,11 +48,14 @@ async fn first(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             "CREATE FUNCTION set_note() RETURNS trigger LANGUAGE plpgsql SET search_path = public \
              AS $$ BEGIN NEW.note := 'made; by trigger'; RETURN NEW; END $$",
             "CREATE TRIGGER noted BEFORE INSERT ON projects FOR EACH ROW EXECUTE FUNCTION set_note()",
+            "CREATE MATERIALIZED VIEW counted AS SELECT count(*) AS n FROM projects",
+            "COMMENT ON TABLE projects IS E'first\n\\\\second'",
         ],
         TestDriver::MySql => &[
             "CREATE TABLE projects (id BIGINT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(99) NOT NULL, note VARCHAR(99))",
             "CREATE VIEW b_named AS SELECT name FROM projects",
             "CREATE VIEW a_named AS SELECT name FROM b_named",
+            r"CREATE TRIGGER noted BEFORE INSERT ON projects FOR EACH ROW SET NEW.note = 'it\'s \\ so'",
         ],
         TestDriver::Sqlite => &[
             "CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT NOT NULL, note TEXT) -- kept",
@@ -63,7 +66,8 @@ async fn first(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         ],
     };
     for statement in statements {
-        tx.query(support::q(statement)).statement().await?;
+        // MySQL prepares no `CREATE TRIGGER`.
+        tx.query(support::q(statement)).unprepared().await?;
     }
     tx.query(support::q("INSERT INTO projects (name) VALUES ('seeded')"))
         .statement()
@@ -170,9 +174,16 @@ async fn a_new_tenant_starts_from_another_ones_schema(app: Application) {
         let (rows, made) = insert_and_read(&Team(new.clone())).await;
         assert_eq!(rows, "0", "a dump has no rows");
         if driver() == TestDriver::MySql {
-            assert_eq!(made, "new");
+            assert_eq!(made, r"new|it's \ so");
         } else {
             assert_eq!(made, "new|made; by trigger");
+        }
+        if driver() == TestDriver::Postgres {
+            let told =
+                "SELECT (SELECT n::text FROM counted) || obj_description('projects'::regclass)";
+            let team = Team(new.clone());
+            let told = Box::pin(tenancy::run(&team, support::scalar(told)));
+            assert_eq!(told.await.unwrap(), "0first\n\\second");
         }
         // Nothing is left to do, and an older tenant is migrated as always.
         for key in [&new, &old] {
