@@ -183,3 +183,90 @@ async fn a_tenant_without_a_stored_identity_is_refused(_app: Application) {
     let tenants = laravel::resolve::<Tenants>().await.unwrap();
     refused(tenants.provision(&plain).await.unwrap_err());
 }
+
+fn central_all() -> String {
+    format!("{PREFIX}{}", process_key("dropall"))
+}
+
+/// The tenants `tenants:drop-databases` walks: this test's own.
+struct Few;
+
+impl TenantFinder for Few {
+    type Tenant = Shop;
+
+    async fn find(&self, key: &TenantKey) -> laravel::Result<Option<Shop>> {
+        Shops.find(key).await
+    }
+
+    async fn chunk(
+        &self,
+        after: Option<&TenantKey>,
+        limit: std::num::NonZeroUsize,
+    ) -> laravel::Result<Vec<Shop>> {
+        Ok(rows()
+            .iter()
+            .filter(|(key, _)| key.starts_with("dropall_"))
+            .filter(|(key, _)| after.is_none_or(|after| key.as_str() > after.as_str()))
+            .take(limit.get())
+            .map(|(key, identity)| Shop(key.clone(), identity.clone()))
+            .collect())
+    }
+
+    async fn store_database_identity(
+        &self,
+        key: &TenantKey,
+        expected: Option<&str>,
+        identity: Option<String>,
+    ) -> laravel::Result<IdentityWrite> {
+        Shops.store_database_identity(key, expected, identity).await
+    }
+}
+
+fn drop_all_app() -> Application {
+    let url = url_or_unreachable();
+    support::database_builder_on(&url, &with_database_name(&url, &central_all()), |_| {})
+        .with_services(|app| {
+            app.instance(Tenants::new(Few));
+            app.instance(TenantMigrations::new());
+        })
+        .create()
+}
+
+/// `tenants:drop-databases`: every tenant's database goes, except a skipped one's, and the rows
+/// stay.
+#[laravel::test(app = drop_all_app)]
+async fn every_tenants_database_is_dropped(app: Application) {
+    let Some(url) = support::database_url("every_tenants_database_is_dropped") else {
+        return;
+    };
+    let keys = ["a", "b", "c"].map(|name| process_key(&format!("dropall_{name}")));
+    with_database(&url, &central_all(), async {
+        let tenants = laravel::resolve::<Tenants>().await.unwrap();
+        for key in &keys {
+            provision(&tenants, key).await;
+        }
+        app.command("tenants:drop-databases")
+            .await
+            .assert_failed()
+            .assert_output_contains(&format!("{}: would be dropped", keys[0]));
+        for key in &keys {
+            assert!(exists(key).await);
+        }
+        app.command(&format!(
+            "tenants:drop-databases --force --chunk=1 --skip-tenant={}",
+            keys[1]
+        ))
+        .await
+        .assert_successful();
+        assert!(!exists(&keys[0]).await);
+        assert!(exists(&keys[1]).await, "skipped");
+        assert!(!exists(&keys[2]).await);
+        assert!(rows().contains_key(&keys[0]), "its row stays");
+        app.command("tenants:drop-databases --force")
+            .await
+            .assert_successful()
+            .assert_error_output_contains("Dropped 1 databases, 0 failed.");
+        assert!(!exists(&keys[1]).await);
+    })
+    .await;
+}

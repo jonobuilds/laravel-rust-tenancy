@@ -21,6 +21,28 @@ Whatever runs inside the scope carries the span:
 - **exported traces**: with OpenTelemetry on, each scope is a span with a `tenant` attribute;
 - work in **`tenancy::spawn`** tasks and **`tenancy::stream`** bodies, which keep the span they were made in.
 
+## Keeping a log file for each tenant {#files}
+
+`TenantLogFiles` also writes each tenant's lines to files of its own, one a day. Add it as a log layer:
+
+```rust
+use laravel::Application;
+use laravel_rust_tenancy::logs::TenantLogFiles;
+
+let app = Application::configure()
+    .with_logging(|logging, config| {
+        // storage/logs/tenants/acme/laravel.2027-01-31.log
+        let directory = config.app.base_path.join("storage/logs/tenants");
+        logging.layer(TenantLogFiles::new(directory).days(14));
+    });
+```
+
+- It writes `INFO` and above. `.level(tracing::Level::WARN)` changes that.
+- `.days(14)` keeps each tenant's newest 14 files. Without it, every file is kept.
+- Your configured channels still get every line, and a line logged outside every tenant's scope goes only to them.
+- Each line is written before your code goes on, so use local storage. On a platform that discards local files, filter your log service on the `tenant` field instead.
+- **Delete a removed tenant's directory yourself**, `storage/logs/tenants/acme`, in your [deletion handler](/features/scheduled-deletion#set-up).
+
 ## Adding the tenant to your own error reporter {#in-your-own-error-reporter}
 
 ```rust

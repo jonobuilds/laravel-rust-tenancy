@@ -70,6 +70,8 @@ mod key;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
 pub mod lifecycle;
 mod login;
+pub mod logs;
+pub mod mail;
 pub mod maintenance;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
 mod make;
@@ -93,6 +95,8 @@ mod protected;
 mod provider;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
 pub mod provisioning;
+#[cfg(feature = "redis")]
+pub mod redis;
 mod remembered;
 pub mod resolvers;
 pub mod rls;

@@ -24,6 +24,21 @@ fn links(team: &impl Tenant) -> laravel::Result<(String, String)> {
 - `urls::route` builds the route's path and query as `laravel::url::route` does, with named parameters (those the route doesn't use become query parameters), and puts it on the tenant's host.
 - `urls::origin(team)` returns `scheme://host` on its own, with no trailing slash.
 
+### For the tenant in scope {#current}
+
+Inside a tenant's scope you don't need its model. `urls::current`, `urls::current_route` and `urls::current_origin` do the same for the tenant in scope:
+
+```rust no_run
+use laravel_rust_tenancy::urls;
+
+// In a job for acme: https://acme.example.com/billing
+fn billing_link() -> laravel::Result<String> {
+    urls::current("/billing")
+}
+```
+
+Outside a tenant's scope they fail with `NoTenant`.
+
 ## Choosing the tenant's host {#the-tenant-s-host}
 
 ```rust no_run

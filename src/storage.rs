@@ -30,6 +30,7 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use laravel::http::UploadedFile;
+use laravel::routing::Params;
 use laravel::storage::{Bytes, Contents, Disk, EntryStream, FileResponse, Metadata, ReadFile};
 use laravel::stream::{Stream, StreamExt as _};
 use laravel::time::{Dates as _, ToSpan as _};
@@ -68,6 +69,63 @@ pub fn default_disk() -> laravel::Result<TenantDisk> {
 pub fn path(relative: &str) -> laravel::Result<String> {
     let key = require_key()?;
     Ok(format!("{}{}", prefix_of(&key)?, checked(relative)?))
+}
+
+/// Where [`routes`] serves the current tenant's files.
+pub const FILES_PATH: &str = "/tenant-files";
+
+/// Serve the current tenant's files on the disk `name` at [`FILES_PATH`]: `/tenant-files/logo.png`
+/// on `acme`'s host is `acme`'s `logo.png`, and never another tenant's. Mount it **inside** the
+/// group that identifies the tenant, such as the one with `InitializeTenancy`:
+///
+/// ```no_run
+/// use laravel::routing::Router;
+/// use laravel_rust_tenancy::storage;
+///
+/// # fn routes(route: &mut Router) {
+/// // Inside the tenant group, after InitializeTenancy:
+/// storage::routes(route, "public");
+/// # }
+/// ```
+///
+/// Anyone who can open the tenant's host can read every file of the tenant's on that disk, so add
+/// your own middleware for files that need a login. A file that isn't there, and a path that would
+/// leave the tenant's directory, answer `404`. [`file_url`] builds the links.
+pub fn routes(route: &mut laravel::routing::Router, name: &str) {
+    let name: std::sync::Arc<str> = name.into();
+    route.get(
+        &format!("{FILES_PATH}/{{*path}}"),
+        move |Params(path): Params<String>| {
+            let name = name.clone();
+            async move {
+                let disk = disk(&name)?;
+                if checked(&path).is_err() {
+                    return Err(laravel::abort(404));
+                }
+                disk.response(&path)
+            }
+        },
+    );
+}
+
+/// The URL of the current tenant's file `relative`, on the tenant's own host, as [`routes`] serves
+/// it. It doesn't check that the file exists. For routes with no prefix before [`FILES_PATH`].
+///
+/// # Errors
+///
+/// [`TenancyError::NoTenant`] outside a tenant scope, [`TenancyError::OutsideTenantStorage`] for a
+/// path that would leave the tenant's directory, and as [`urls::origin`](crate::urls::origin).
+pub fn file_url(relative: &str) -> laravel::Result<String> {
+    use std::fmt::Write as _;
+    let mut path = format!("{FILES_PATH}/");
+    for byte in checked(relative)?.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
+            path.push(char::from(byte));
+        } else {
+            let _ = write!(path, "%{byte:02X}");
+        }
+    }
+    crate::urls::current(&path)
 }
 
 fn require_key() -> laravel::Result<TenantKey> {
@@ -638,6 +696,16 @@ impl TenantDisk {
     /// As [`put`](Self::put).
     pub fn download(&self, relative: &str) -> laravel::Result<FileResponse> {
         self.disk.download(&self.path(relative)?)
+    }
+
+    /// A response that shows `relative` in the browser rather than downloading it. The framework
+    /// sends it with a policy that keeps an uploaded page or SVG from running scripts.
+    ///
+    /// # Errors
+    ///
+    /// As [`put`](Self::put).
+    pub fn response(&self, relative: &str) -> laravel::Result<FileResponse> {
+        self.disk.response(&self.path(relative)?)
     }
 
     /// The directory for a listing or an upload: the prefix itself for `""`.

@@ -160,29 +160,32 @@ impl RedisStore {
     fn lock_connection(&self) -> laravel::Result<Connection> {
         self.redis.connection(&self.lock_connection)
     }
+}
 
-    /// Delete every key with the store's prefix on `connection`.
-    async fn delete_prefixed(&self, mut connection: Connection) -> laravel::Result<()> {
-        let pattern = format!("{}*", glob_escape(&self.prefix));
-        let mut cursor: u64 = 0;
-        loop {
-            let (next, keys): (u64, Vec<String>) = client::cmd("SCAN")
-                .arg(cursor)
-                .arg("MATCH")
-                .arg(&pattern)
-                .arg("COUNT")
-                .arg(500)
-                .query_async(&mut connection)
-                .await
-                .map_err(failed)?;
-            if !keys.is_empty() {
-                connection.del(&keys).await.map_err(failed)?;
-            }
-            if next == 0 {
-                return Ok(());
-            }
-            cursor = next;
+/// Delete every key that starts with `prefix` on `connection`, a batch at a time.
+pub(crate) async fn delete_prefixed(
+    mut connection: Connection,
+    prefix: &str,
+) -> laravel::Result<()> {
+    let pattern = format!("{}*", glob_escape(prefix));
+    let mut cursor: u64 = 0;
+    loop {
+        let (next, keys): (u64, Vec<String>) = client::cmd("SCAN")
+            .arg(cursor)
+            .arg("MATCH")
+            .arg(&pattern)
+            .arg("COUNT")
+            .arg(500)
+            .query_async(&mut connection)
+            .await
+            .map_err(failed)?;
+        if !keys.is_empty() {
+            connection.del(&keys).await.map_err(failed)?;
         }
+        if next == 0 {
+            return Ok(());
+        }
+        cursor = next;
     }
 }
 
@@ -199,7 +202,7 @@ fn glob_escape(text: &str) -> String {
 }
 
 fn failed(error: client::RedisError) -> laravel::Error {
-    laravel::Error::from(error).context("a `tenancy-redis` cache operation failed")
+    laravel::Error::from(error).context("a Redis operation of the tenancy package failed")
 }
 
 fn counter_failed(key: &str, error: client::RedisError) -> laravel::Error {
@@ -254,9 +257,9 @@ impl Store for RedisStore {
     }
 
     async fn flush(&self) -> laravel::Result<()> {
-        self.delete_prefixed(self.connection()?).await?;
+        delete_prefixed(self.connection()?, &self.prefix).await?;
         if self.lock_connection != self.connection {
-            self.delete_prefixed(self.lock_connection()?).await?;
+            delete_prefixed(self.lock_connection()?, &self.prefix).await?;
         }
         Ok(())
     }

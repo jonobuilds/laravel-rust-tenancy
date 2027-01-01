@@ -23,7 +23,7 @@ use crate::{TenancyError, tenancy};
 
 mod database;
 #[cfg(feature = "redis")]
-mod redis;
+pub(crate) mod redis;
 pub use self::database::{DatabaseStore, DatabaseStoreSettings, MAX_KEY_LENGTH};
 #[cfg(feature = "redis")]
 pub use self::redis::{RedisStore, RedisStoreSettings};

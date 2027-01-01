@@ -75,3 +75,18 @@ Each tenant is refreshed on its own: one that fails is reported, and the others 
 - **The recreated database has a new identity**, which is stored through the finder, as provisioning always does.
 - **Files on disks are kept**, whatever `delete_storage_on_deprovision` says.
 - **Maintenance carries over.** A tenant that was [down for maintenance](/features/maintenance) stays down in the new database, with its message and retry, until `tenants:up`. The state is in the database, so if the command fails while dropping it, the error says to run `tenants:down` again after the next try.
+
+## Starting the whole application over {#starting-the-application-over}
+
+The framework's `migrate:fresh` drops the central tables only. It would leave every tenant's database behind, with no tenant to own it. Drop them first:
+
+```bash
+cargo run -- tenants:drop-databases --force
+cargo run -- migrate:fresh --seed
+```
+
+`tenants:drop-databases` drops every tenant's database, with the checks `tenants:drop-database` makes for one, and keeps the tenants' rows. Without `--force` it lists what it would drop. `--skip-tenant=acme` leaves one out. The package can't do this from `migrate:fresh` itself: the framework gives packages no hook there.
+
+::: danger Every tenant's data is lost.
+There is no undo, and the command runs in production too. Back the tenants up first with [`tenants:backup`](/features/backups) if their data matters.
+:::

@@ -82,6 +82,8 @@ struct Scope {
 struct Current {
     key: TenantKey,
     tenant: Arc<dyn Any + Send + Sync>,
+    /// Reads the tenant's [`Tenant::primary_domain`], whose type only the scope's maker knows.
+    primary_domain: fn(&(dyn Any + Send + Sync)) -> Option<String>,
     /// The database identity the tenant value carried when the scope was entered.
     identity: StoredIdentity,
     /// In database-per-tenant mode, the tenant's connection, which must be the default
@@ -98,6 +100,15 @@ struct Current {
     /// authorises only the next statement its task runs, and only if that statement is the
     /// token's kind of write to the token's table. See [`authorise_write`].
     writes: std::sync::Mutex<Vec<WriteToken>>,
+}
+
+/// The current tenant's key and primary domain, for [`urls`](crate::urls).
+pub(crate) fn current_host() -> laravel::Result<(TenantKey, Option<String>)> {
+    let current = checked_scope()?.ok_or_else(|| TenancyError::NoTenant.into_error())?;
+    Ok((
+        current.key.clone(),
+        (current.primary_domain)(&*current.tenant),
+    ))
 }
 
 /// The current tenant's key, or `None` when no tenant is set.
@@ -286,6 +297,7 @@ async fn run_in_server<T: Tenant, F: Future>(
         tenant: Some(Arc::new(Current {
             key,
             tenant: Arc::new(tenant.clone()),
+            primary_domain: |tenant| tenant.downcast_ref::<T>().and_then(Tenant::primary_domain),
             identity: tenant.database_identity(),
             connection: name.clone(),
             mode,

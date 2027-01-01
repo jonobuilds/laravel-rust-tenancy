@@ -257,6 +257,85 @@ pub async fn push<R: SyncedResource>(
 }
 
 /// [`push`] to `keys` only.
+/// A [`SyncedResource`] whose copies may be changed in a tenant, and the change taken back to the
+/// central row with [`pull`].
+///
+/// Whatever [`save_central`](Self::save_central) writes reaches every tenant that holds a copy, so
+/// write only what any of those tenants may decide for the others.
+pub trait SyncsBack: SyncedResource {
+    /// What a tenant's copy may change in the central row.
+    type Change: Send + Sync + 'static;
+
+    /// Read the current tenant's copy. It runs in the tenant's scope.
+    fn read_copy(
+        global_id: &str,
+    ) -> impl Future<Output = laravel::Result<Option<Self::Change>>> + Send;
+
+    /// Write a tenant's change to the central row. It runs on the central connection, outside any
+    /// tenant scope. `from` is the tenant it came from: fail to refuse the change.
+    fn save_central(
+        global_id: &str,
+        change: &Self::Change,
+        from: &TenantKey,
+    ) -> impl Future<Output = laravel::Result<()>> + Send;
+}
+
+/// Take tenant `key`'s copy back to the central row, then [`push`] that row to every tenant that
+/// holds a copy, `key` included. Returns each tenant's result.
+///
+/// Call it from central code after a tenant changed its copy. When two tenants change theirs, the
+/// last one pulled wins.
+///
+/// # Errors
+///
+/// [`TenancyError::SyncInTenantScope`] inside a tenant scope, [`TenancyError::NoSuchTenant`] for an
+/// unknown tenant, [`TenancyError::SyncedResourceNotFound`] when the tenant isn't recorded as
+/// holding a copy or has none, or the central row is gone, which a pull never makes again, and the
+/// resource's own errors. Nothing is pushed then.
+pub async fn pull<R: SyncsBack>(
+    tenants: &Tenants,
+    global_id: &str,
+    key: &str,
+) -> laravel::Result<TenantResults> {
+    let holders = tenants_of::<R>(global_id).await?;
+    let key = TenantKey::parse(key)?;
+    let Some(entry) = tenants.find(&key).await? else {
+        return Err(TenancyError::NoSuchTenant {
+            key: key.to_string(),
+        }
+        .into_error());
+    };
+    let missing = || {
+        TenancyError::SyncedResourceNotFound {
+            resource: R::NAME.to_owned(),
+            global_id: global_id.to_owned(),
+        }
+        .into_error()
+    };
+    if !holders.contains(&key) {
+        return Err(missing().context(format!("tenant `{key}` isn't recorded as holding a copy")));
+    }
+    if central_row::<R>(global_id).await?.is_none() {
+        return Err(missing());
+    }
+    let mut change = None;
+    let id = global_id.to_owned();
+    entry
+        .run(async {
+            change = R::read_copy(&id).await?;
+            Ok(())
+        })
+        .await?;
+    let Some(change) = change else {
+        return Err(missing().context(format!("tenant `{key}` has no copy")));
+    };
+    Box::pin(tenancy::central(async {
+        R::save_central(global_id, &change, &key).await
+    }))
+    .await?;
+    push_to::<R>(tenants, global_id, holders).await
+}
+
 async fn push_to<R: SyncedResource>(
     tenants: &Tenants,
     global_id: &str,

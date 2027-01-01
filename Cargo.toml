@@ -67,6 +67,8 @@ serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 # Logging, as the framework does: Laravel Rust's log channels are `tracing` subscribers.
 tracing = "0.1"
+# A log file per tenant (`logs`): a layer of the framework's own subscriber, at its version.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 # Running work for several tenants at once (`Tenants::run_each_concurrent`). The framework
 # already depends on it.
 futures-util = "0.3"

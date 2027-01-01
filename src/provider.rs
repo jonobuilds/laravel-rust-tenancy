@@ -138,6 +138,7 @@ impl ServiceProvider for TenancyServiceProvider {
             .add::<crate::commands::TenantDatabaseUsers>()
             .add::<crate::commands::CreateTenantDatabases>()
             .add::<crate::commands::DropTenantDatabase>()
+            .add::<crate::commands::DropTenantDatabases>()
             .add::<crate::commands::CreatePendingDatabases>()
             .add::<crate::commands::ClearPendingDatabases>()
             .add::<crate::commands::ListPendingDatabases>()

@@ -392,3 +392,80 @@ async fn settings_refuse_what_they_cant_do_safely(app: Application) {
     })
     .await;
 }
+
+/// A mailable of the application's, with a sender and a reply address of its own.
+struct Invoice;
+
+impl laravel::mail::Mailable for Invoice {
+    fn build(&self) -> laravel::Result<laravel::mail::Message> {
+        Ok(laravel::mail::Message::new()
+            .from("app@saas.test")
+            .subject("Your invoice")
+            .text("Paid."))
+    }
+}
+
+fn mail_app() -> Application {
+    settings_app(Mode::SingleDatabase, "mail")
+}
+
+/// `mail::from_tenant`: the tenant's sender and reply address, sent or queued.
+#[laravel::test(app = mail_app)]
+async fn emails_come_from_the_tenant(app: Application) {
+    use laravel_rust_tenancy::mail::{FromTenant, from_tenant};
+    let Some(url) = database_url("emails_come_from_the_tenant") else {
+        return;
+    };
+    let keys = keys("mail");
+    with_database(&url, &central("mail"), async {
+        app.command("migrate").await.assert_successful();
+        let mail = laravel::mail::fake();
+        inside(&keys[0], async {
+            settings::set_mail_from("billing@a.test", Some("A Billing"))
+                .await
+                .unwrap();
+            settings::set_mail_reply_to(Some("help@a.test"))
+                .await
+                .unwrap();
+            assert!(
+                settings::set_mail_reply_to(Some("a@x.test\r\nBcc: all@evil.test"))
+                    .await
+                    .is_err()
+            );
+            let invoice = from_tenant(Invoice).await.unwrap();
+            laravel::mail::to("ada@example.com")
+                .queue(invoice)
+                .await
+                .unwrap();
+        })
+        .await;
+        // Another tenant set nothing: the mailable's own sender stays.
+        inside(&keys[1], async {
+            assert_eq!(settings::mail_reply_to().await.unwrap(), None);
+            let invoice = from_tenant(Invoice).await.unwrap();
+            laravel::mail::to("bob@example.com")
+                .send(invoice)
+                .await
+                .unwrap();
+        })
+        .await;
+        mail.assert_queued_where::<FromTenant<Invoice>>(|email| {
+            email.from().email() == "billing@a.test"
+                && email.from().name() == Some("A Billing")
+                && email
+                    .reply_to()
+                    .iter()
+                    .any(|to| to.email() == "help@a.test")
+        });
+        mail.assert_sent_where::<FromTenant<Invoice>>(|email| {
+            email.from().email() == "app@saas.test" && email.reply_to().is_empty()
+        });
+        assert!(from_tenant(Invoice).await.is_err(), "no tenant");
+        inside(&keys[0], async {
+            settings::set_mail_reply_to(None).await.unwrap();
+            assert_eq!(settings::mail_reply_to().await.unwrap(), None);
+        })
+        .await;
+    })
+    .await;
+}

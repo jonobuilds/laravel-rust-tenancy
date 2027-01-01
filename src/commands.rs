@@ -18,6 +18,7 @@
 //! | `tenants:record-identity --tenant=KEY \| --all [--dry-run]` | Store existing databases' identities on tenant rows (for upgrades to beta.4); `--dry-run` prints what it would do |
 //! | `tenants:create-database [--tenant=KEY] [--migrate]` | Create missing tenant databases, then optionally migrate |
 //! | `tenants:drop-database --tenant=KEY --force` | Drop one tenant's database |
+//! | `tenants:drop-databases --force` | Drop every tenant's database, before `migrate:fresh` |
 //! | `tenants:down [--tenant=KEY] [--message=TEXT] [--retry=SECONDS]` | Put tenants into maintenance |
 //! | `tenants:up [--tenant=KEY]` | Bring tenants out of maintenance |
 //! | `tenants:db-users [--tenant=KEY] [--rotate [--repair] \| --discard-old] [--dry-run]` | Create, repair or rotate per-tenant database accounts |
@@ -1440,6 +1441,87 @@ impl DropTenantDatabase {
         }
         Ok(0)
     }
+}
+
+/// Drop every tenant's database, or every one left after `--skip-tenant`, and keep the tenants'
+/// rows. Run it before `migrate:fresh`, which drops only the central tables and would leave every
+/// tenant's database behind with no tenant.
+///
+/// Each database is dropped as [`DropTenantDatabase`] drops one, with the same checks. One that
+/// can't be dropped doesn't stop the others; the command then exits with status 1.
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:drop-databases")]
+pub struct DropTenantDatabases {
+    #[command(flatten)]
+    selection: Selection,
+    /// Confirm dropping the databases. Nothing is dropped without it.
+    #[arg(long)]
+    force: bool,
+}
+
+#[command]
+impl DropTenantDatabases {
+    async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
+        require_database_mode("tenants:drop-databases")?;
+        let config = with_config(Clone::clone)?;
+        crate::protected::central_known(&config)?;
+        let (mut dropped, mut failed) = (0_usize, 0_usize);
+        let mut targets = Targets::new(&tenants, &self.selection).await?;
+        while let Some(chunk) = targets.next_chunk().await? {
+            for entry in chunk {
+                let key = entry.key().clone();
+                if !self.force {
+                    console.line(format!("{key}: would be dropped"));
+                    continue;
+                }
+                match Box::pin(drop_one(&config, &tenants, &entry)).await {
+                    Ok(report) => {
+                        dropped += usize::from(report.dropped);
+                        console.line(format!("{key}: {report}"));
+                    }
+                    Err(error) => {
+                        failed += 1;
+                        console.error(format!("{key}: {error}"));
+                    }
+                }
+            }
+        }
+        if !self.force {
+            console.error("Refusing to drop tenants' databases without --force.");
+            return Ok(1);
+        }
+        let message = format!("Dropped {dropped} databases, {failed} failed.");
+        if failed > 0 {
+            console.error(message);
+            return Ok(1);
+        }
+        console.success(message);
+        Ok(0)
+    }
+}
+
+/// Drop `entry`'s database, unless it's the central or the template connection's.
+async fn drop_one(
+    config: &crate::TenancyConfig,
+    tenants: &Tenants,
+    entry: &TenantEntry,
+) -> laravel::Result<crate::provisioning::DeprovisionReport> {
+    let database = crate::placement::database_name(config, entry.placement())?;
+    for on_server in [false, true] {
+        if Box::pin(crate::protected::is_protected(config, &database, on_server)).await? {
+            return Err(laravel::Error::msg(format!(
+                "{database} is the central or template connection's database, so it wasn't dropped"
+            )));
+        }
+    }
+    crate::provisioning::deprovision(
+        entry.key(),
+        entry.placement(),
+        entry.connection_name(),
+        "tenants:drop-databases",
+        Some(tenants),
+    )
+    .await
 }
 
 /// Check for tenant tables that also exist in the central database, and for orphaned tenant
