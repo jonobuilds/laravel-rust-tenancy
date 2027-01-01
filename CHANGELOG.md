@@ -2,7 +2,9 @@
 
 All notable changes to `laravel-rust-tenancy` are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/). Until 1.0, a minor version may change the public API. [UPGRADE.md](UPGRADE.md) says what to change when you upgrade.
 
-## [Unreleased]
+## [0.7.0-beta.3] - 2027-01-01
+
+A PostgreSQL schema per tenant, row-level security, search and log files per tenant, and more ways to choose, migrate and delete tenants. It still pins `laravel-rust` and `laravel-rust-workflow` `=0.7.0`. If you use scheduled deletion, run `migrate` before you start it: see [UPGRADE.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPGRADE.md#upgrading-to-070-beta3).
 
 ### Added
 
@@ -35,7 +37,7 @@ All notable changes to `laravel-rust-tenancy` are recorded here. The format foll
 
 ### Changed
 
-- **A scheduled deletion is of one tenant's database, not of a key.** A tenant whose database was removed before the deletion was due, and may have been made again under the same key, is no longer deleted: the deletion is withdrawn. It needs a new column on `tenant_deletions`, so run `migrate` before you start the new version. See [UPGRADE.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPGRADE.md#upgrading-to-the-next-release). Tests: `tests/closing_tenants.rs`. Docs: [When the tenant was made again](https://jonobuilds.github.io/laravel-rust-tenancy/features/scheduled-deletion#withdrawn).
+- **A scheduled deletion is of one tenant's database, not of a key.** A tenant whose database was removed before the deletion was due, and may have been made again under the same key, is no longer deleted: the deletion is withdrawn. It needs a new column on `tenant_deletions`, so run `migrate` before you start the new version. See [UPGRADE.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPGRADE.md#upgrading-to-070-beta3). Tests: `tests/closing_tenants.rs`. Docs: [When the tenant was made again](https://jonobuilds.github.io/laravel-rust-tenancy/features/scheduled-deletion#withdrawn).
 
 ### Fixed
 

@@ -53,7 +53,7 @@ For any other application, add both crates:
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.7.0", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.7.0-beta.2"
+laravel-rust-tenancy = "0.7.0-beta.3"
 ```
 
 Skip the `laravel` line when your app already depends on `laravel-rust`. Then follow the [Quick start](https://jonobuilds.github.io/laravel-rust-tenancy/guide/quick-start). For MySQL or SQLite, see [Installation](https://jonobuilds.github.io/laravel-rust-tenancy/guide/installation). The [example app](examples/saas) is a complete, runnable application.

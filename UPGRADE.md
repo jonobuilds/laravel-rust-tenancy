@@ -4,6 +4,7 @@
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.7.0-beta.3 | `=0.7.0` |
 | 0.7.0-beta.2 | `=0.7.0` |
 | 0.7.0-beta.1 | `=0.7.0` |
 | 0.5.0-beta.1 | `=0.5.0` (last release for 0.5) |
@@ -29,9 +30,9 @@
 | 0.1.0-beta.2 | `=0.1.4` |
 | 0.1.0-beta.1 | `=0.1.4` |
 
-## Upgrading to the next release
+## Upgrading to 0.7.0-beta.3
 
-Not released yet.
+It pins the same framework, `laravel-rust` `=0.7.0`. The new features are off until you turn them on.
 
 **If you use scheduled deletion, run `migrate` before you start the new version.** `deletion::migrations()` adds a column to `tenant_deletions`, and scheduling or sweeping fails without it.
 
