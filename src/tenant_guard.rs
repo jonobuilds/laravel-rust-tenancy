@@ -479,6 +479,8 @@ mod tests {
             "SELECT body FROM `tenant_b`.notes",
             "SELECT body FROM tenant_b.notes",
             "INSERT INTO `tenant_b`.notes VALUES (1)",
+            "INSERT INTO notes VALUES (1) ON DUPLICATE KEY UPDATE body = (SELECT body FROM crm.notes)",
+            "INSERT INTO notes VALUES (1) ON DUPLICATE KEY UPDATE body = tenant_b.notes.body",
             "UPDATE tenant_b.notes SET body = 'x'",
             "DELETE FROM tenant_b.notes",
             "SELECT * FROM notes JOIN tenant_b.notes AS n ON 1",
@@ -522,6 +524,8 @@ mod tests {
             "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()",
             "UPDATE notes SET body = 'tenant_b.notes' WHERE id = 1",
             "INSERT INTO notes (id, body) VALUES (1, 'x')",
+            "insert into `notes` (`id`, `body`) values (?, ?) as `excluded` on duplicate key \
+             update `body` = `excluded`.`body`",
             "SELECT GET_LOCK('x', 0)",
             "SELECT body FROM notes -- tenant_b.notes\n",
             "SHOW TABLES",

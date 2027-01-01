@@ -109,6 +109,14 @@ pub struct TenancyConfig {
     /// How long entering a tenant waits for a place when
     /// [`max_open_tenants`](Self::max_open_tenants) tenants are in use. The default is 5 seconds.
     pub open_tenants_wait: std::time::Duration,
+    /// Refuse a tenant that doesn't store its database's identity
+    /// ([`Tenant::database_identity`](crate::Tenant::database_identity) is
+    /// [`StoredIdentity::Untracked`](crate::StoredIdentity::Untracked)), with
+    /// [`TenancyError::DatabaseIdentityRequired`](crate::TenancyError::DatabaseIdentityRequired):
+    /// it isn't served, and no database is made for it. Off by default: such a tenant is then
+    /// served whatever database has its name, with a warning in the log. Turn it on in
+    /// database-per-tenant mode, so a tenant type of your own can't be left without the record.
+    pub require_database_identity: bool,
     /// What a request for an unknown tenant gets. The default is [`Unresolved::NotFound`].
     pub unresolved: Unresolved,
     /// The status a request gets for a tenant whose row exists but whose database isn't
@@ -384,6 +392,7 @@ impl Default for TenancyConfig {
             connection_cache_size: NonZeroUsize::new(100).expect("100 is not zero"),
             max_open_tenants: None,
             open_tenants_wait: std::time::Duration::from_secs(5),
+            require_database_identity: false,
             unresolved: Unresolved::NotFound,
             not_ready_status: laravel::http::StatusCode::SERVICE_UNAVAILABLE,
             tenant_cache_drivers: Vec::new(),

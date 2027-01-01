@@ -1,7 +1,10 @@
 //! Pending tenant databases: made and migrated ahead of time, so a new tenant gets one by a
-//! rename instead of waiting for its migrations. PostgreSQL and SQLite tenants, in
-//! database-per-tenant mode; on MySQL every part of it refuses with
-//! [`TenancyError::PendingDatabases`].
+//! rename instead of waiting for its migrations. In database-per-tenant mode.
+//!
+//! **On MySQL**, which can't rename a database, the tenant's database is made empty and every
+//! table moves to it in one `RENAME TABLE`. MySQL moves tables, with their indexes and foreign
+//! keys, and nothing else: tenant migrations that make a view, a trigger, a routine or an event
+//! are refused with [`TenancyError::PendingDatabases`] when the pool is filled.
 //!
 //! # Setting it up
 //!
@@ -59,7 +62,7 @@
 //!    identity. Otherwise it's **spoiled**: dropped, with a warning and a
 //!    [`PendingDatabaseDiscarded`] event, and the next is tried.
 //! 6. Renamed to `{database_prefix}{key}`: `ALTER DATABASE … RENAME` on PostgreSQL, a hard link
-//!    and unlink on SQLite. A target that appeared meanwhile fails the claim with
+//!    and unlink on SQLite, a new database and one `RENAME TABLE` of every table on MySQL. A target that appeared meanwhile fails the claim with
 //!    [`TenancyError::DatabaseExists`]; the stored identity is put back and the pending database
 //!    dropped.
 //! 7. With per-tenant roles, the tenant's roles, created inside the tenant's lock, ending by
@@ -145,8 +148,7 @@ fn refusal(reason: impl Into<String>) -> laravel::Error {
     .into_error()
 }
 
-/// Fail unless pending databases can work as configured: database-per-tenant mode, PostgreSQL or
-/// SQLite tenants, and a pending prefix that no tenant key can reach. Checked at boot when
+/// Fail unless pending databases can work as configured: database-per-tenant mode, and a pending prefix that no tenant key can reach. Checked at boot when
 /// [`pending_pool_size`](TenancyConfig::pending_pool_size) is above `0`, and before every
 /// pending operation.
 pub(crate) fn check_settings(config: &TenancyConfig) -> laravel::Result<()> {
@@ -156,13 +158,6 @@ pub(crate) fn check_settings(config: &TenancyConfig) -> laravel::Result<()> {
         ));
     }
     let driver = crate::driver::tenant_driver(config)?;
-    if !matches!(driver, Driver::Postgres | Driver::Sqlite) {
-        return Err(refusal(format!(
-            "they work with PostgreSQL and SQLite tenants only, and these tenants are on \
-             {driver}: MySQL can't rename a database. Set `pending_pool_size` to 0 and \
-             provision with `Tenants::provision`"
-        )));
-    }
     let pending = &config.pending_database_prefix;
     let prefix = &config.database_prefix;
     if pending.is_empty() {
@@ -559,7 +554,7 @@ async fn build_one(
             return Err(error);
         }
     }
-    let built = Box::pin(build_in(config, &name, &identity)).await;
+    let built = Box::pin(build_in(config, manager, &name, &identity)).await;
     match built {
         Ok(()) => {
             set_state(&name, "available").await?;
@@ -594,7 +589,12 @@ async fn build_one(
 }
 
 /// The database `name` exists: close it, mark it pending, migrate it, check it.
-async fn build_in(config: &TenancyConfig, name: &str, identity: &str) -> laravel::Result<()> {
+async fn build_in(
+    config: &TenancyConfig,
+    manager: &AnyDatabaseManager,
+    name: &str,
+    identity: &str,
+) -> laravel::Result<()> {
     let roles = crate::postgres_roles::enabled(config);
     if roles {
         Box::pin(crate::postgres_roles::close_database(name)).await?;
@@ -625,7 +625,7 @@ async fn build_in(config: &TenancyConfig, name: &str, identity: &str) -> laravel
     if roles {
         Box::pin(crate::postgres_roles::check_pending(name)).await?;
     }
-    Ok(())
+    manager.check_movable(name).await
 }
 
 // Claiming one ----------------------------------------------------------------------------------
@@ -1197,7 +1197,24 @@ async fn clear_row(
             )));
         }
         let key = row.claimed_by.clone().unwrap_or_default();
-        let exists = manager.exists(&row.name).await?;
+        let mut exists = manager.exists(&row.name).await?;
+        // A MySQL claim stopped with its tables moved, or before that with the tenant's database
+        // made for them: either way one of the two is empty, and goes.
+        if exists && manager.is_hollow(&row.name).await? {
+            manager.drop(&row.name).await?;
+            exists = false;
+        } else if exists
+            && let Some((_, target)) = claim_target(config, row)
+            && manager.is_hollow(&target).await?
+        {
+            let drops = Box::pin(DropLock::take(config, manager, &target)).await?;
+            let dropped = match manager.is_hollow(&target).await {
+                Ok(true) => manager.drop(&target).await,
+                found => found.map(drop),
+            };
+            drops.release().await;
+            dropped?;
+        }
         if exists {
             manager.drop(&row.name).await?;
             delete_row(&row.name).await?;

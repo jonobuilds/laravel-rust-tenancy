@@ -19,6 +19,15 @@
 //!    copies' records, files);
 //! 4. it forgets the deletion.
 //!
+//! **A deletion is of one tenant's database, not of a key.** Where tenants store their database's
+//! identity, [`schedule`] records it, and a tenant whose stored identity has changed by the time
+//! it's due (it was removed and provisioned again under the same key) isn't deleted: the schedule
+//! is withdrawn instead, and the run says so.
+//!
+//! [`delete_now`], or `tenants:delete --tenant KEY --force`, does all of this for one tenant at
+//! once, and [`resume`] (`--resume`) goes on with a deletion that stopped part-way without
+//! waiting for the next run.
+//!
 //! A step that fails leaves the deletion claimed; the next run after [`CLAIM_TIMEOUT`] tries it
 //! again from the start, so the handler must be safe to run twice. Nothing here deletes a tenant
 //! that isn't due, and every function refuses to run inside a tenant scope
@@ -66,7 +75,7 @@ use laravel::container::Inject;
 use laravel::model::model;
 use laravel::time::{SignedDuration, Timestamp};
 
-use crate::{Mode, TenancyError, TenantKey, Tenants, tenancy};
+use crate::{Mode, StoredIdentity, TenancyError, TenantKey, Tenants, tenancy};
 
 /// How long a claimed deletion that didn't finish waits before another run tries it again.
 pub const CLAIM_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(15);
@@ -91,6 +100,8 @@ pub struct TenantDeletion {
     pub delete_after: Timestamp,
     /// When a run claimed the deletion, if one has.
     pub started_at: Option<Timestamp>,
+    /// The identity of the tenant's database when its deletion was scheduled, if it stored one.
+    pub database_identity: Option<String>,
     /// When the deletion was scheduled.
     pub created_at: Option<Timestamp>,
     /// When the row was last updated.
@@ -161,12 +172,16 @@ pub async fn schedule(
 ) -> laravel::Result<ScheduledDeletion> {
     central_only()?;
     let key = TenantKey::parse(key)?;
-    if tenants.find(&key).await?.is_none() {
+    let Some(entry) = tenants.find(&key).await? else {
         return Err(TenancyError::NoSuchTenant {
             key: key.to_string(),
         }
         .into_error());
-    }
+    };
+    let identity = match entry.database_identity() {
+        StoredIdentity::Stored(identity) => Some(identity.clone()),
+        _ => None,
+    };
     let grace = SignedDuration::try_from(grace)
         .map_err(|_| laravel::Error::msg("the grace period is too long"))?;
     let delete_after = now()
@@ -174,14 +189,15 @@ pub async fn schedule(
         .map_err(|_| laravel::Error::msg("the grace period is too long"))?;
 
     if row_of(&key).await?.is_some() {
-        return reschedule(&key, delete_after).await;
+        return reschedule(&key, delete_after, identity).await;
     }
-    let stored = key.to_string();
+    let (stored, recorded) = (key.to_string(), identity.clone());
     let created = Box::pin(tenancy::central(async move {
         TenantDeletion::create()
             .tenant_key(stored)
             .delete_after(delete_after)
             .started_at(None::<Timestamp>)
+            .database_identity(recorded)
             .await
     }))
     .await;
@@ -190,7 +206,7 @@ pub async fn schedule(
         // Scheduled at the same time by another process: the unique index kept one.
         Err(error) => {
             if row_of(&key).await?.is_some() {
-                reschedule(&key, delete_after).await
+                reschedule(&key, delete_after, identity).await
             } else {
                 Err(error)
             }
@@ -202,6 +218,7 @@ pub async fn schedule(
 async fn reschedule(
     key: &TenantKey,
     delete_after: Timestamp,
+    identity: Option<String>,
 ) -> laravel::Result<ScheduledDeletion> {
     let stored = key.to_string();
     let changed = Box::pin(tenancy::central(async move {
@@ -210,6 +227,7 @@ async fn reschedule(
             .filter(TenantDeletion::started_at.is_null())
             .update()
             .delete_after(delete_after)
+            .database_identity(identity)
             .await
     }))
     .await?;
@@ -342,6 +360,15 @@ pub struct DeletionReport {
     /// The tenants whose deletion failed, with why. Each stays claimed, and the next run after
     /// [`CLAIM_TIMEOUT`] tries it again.
     pub failed: Vec<(TenantKey, laravel::Error)>,
+    /// The tenants whose deletion was withdrawn: their database isn't the one it was scheduled
+    /// for. Nothing of theirs was touched. Schedule them again if they're to go too.
+    pub withdrawn: Vec<TenantKey>,
+}
+
+/// What became of one claimed deletion.
+enum Outcome {
+    Deleted,
+    Withdrawn,
 }
 
 /// Delete every tenant whose deletion is due, one at a time, as the module documentation
@@ -363,12 +390,104 @@ pub async fn delete_due(
         if !claim(&row).await? {
             continue;
         }
-        match delete_one(tenants, deletions, &key, row.id).await {
-            Ok(()) => report.deleted.push(key),
+        match delete_one(tenants, deletions, &key, &row).await {
+            Ok(Outcome::Deleted) => report.deleted.push(key),
+            Ok(Outcome::Withdrawn) => report.withdrawn.push(key),
             Err(error) => report.failed.push((key, error)),
         }
     }
     Ok(report)
+}
+
+/// Delete the tenant `key` now, as [`delete_due`] does one that's due, whatever it was scheduled
+/// for. A failure leaves the deletion claimed, and the next run tries it again, or [`resume`]
+/// does.
+///
+/// # Errors
+///
+/// What [`schedule`] returns, [`TenancyError::DeletionInProgress`] when a run has claimed the
+/// deletion already, and the error that stopped this one.
+pub async fn delete_now(
+    tenants: &Tenants,
+    deletions: &TenantDeletions,
+    key: &str,
+) -> laravel::Result<()> {
+    let scheduled = schedule(tenants, key, std::time::Duration::ZERO).await?;
+    let key = scheduled.key;
+    match row_of(&key).await? {
+        Some(row) if claim(&row).await? => finish(tenants, deletions, &key, &row).await,
+        _ => Err(TenancyError::DeletionInProgress {
+            key: key.to_string(),
+        }
+        .into_error()),
+    }
+}
+
+/// Go on with the tenant `key`'s deletion, which a run claimed and didn't finish, without waiting
+/// for [`CLAIM_TIMEOUT`]. **Make sure no run is still at it**: two at once would both call the
+/// handler. It starts again from the first step, as every retry does.
+///
+/// # Errors
+///
+/// [`TenancyError::DeletionInTenantScope`] inside a tenant scope, [`TenancyError::InvalidKey`]
+/// for an invalid key, an error when no run has claimed a deletion of `key`, and the error that
+/// stopped this one.
+pub async fn resume(
+    tenants: &Tenants,
+    deletions: &TenantDeletions,
+    key: &str,
+) -> laravel::Result<()> {
+    central_only()?;
+    let key = TenantKey::parse(key)?;
+    let Some(row) = row_of(&key).await?.filter(|row| row.started_at.is_some()) else {
+        return Err(laravel::Error::msg(format!(
+            "no deletion of tenant `{key}` has started, so there's none to go on with"
+        )));
+    };
+    // Claimed afresh, so a scheduled run leaves it alone meanwhile.
+    let (id, previous, now) = (row.id, row.started_at, now());
+    let claimed = Box::pin(tenancy::central(async move {
+        TenantDeletion::query()
+            .filter(TenantDeletion::id.eq(id))
+            .filter(TenantDeletion::started_at.eq(previous))
+            .update()
+            .started_at(Some(now))
+            .await
+    }))
+    .await?;
+    if claimed != 1 {
+        return Err(TenancyError::DeletionInProgress {
+            key: key.to_string(),
+        }
+        .into_error());
+    }
+    finish(tenants, deletions, &key, &row).await
+}
+
+/// [`delete_one`] for a deletion asked for by name, where a withdrawn one is an error.
+async fn finish(
+    tenants: &Tenants,
+    deletions: &TenantDeletions,
+    key: &TenantKey,
+    row: &TenantDeletion,
+) -> laravel::Result<()> {
+    match delete_one(tenants, deletions, key, row).await? {
+        Outcome::Deleted => Ok(()),
+        Outcome::Withdrawn => Err(laravel::Error::msg(format!(
+            "tenant `{key}` was provisioned again after its deletion was scheduled, so it wasn't \
+             deleted, and the schedule was withdrawn"
+        ))),
+    }
+}
+
+/// Whether `stored`, what the tenant's row holds now, is still the database `row` was scheduled
+/// for. A deletion that had started may have cleared it already.
+fn same_database(row: &TenantDeletion, stored: &StoredIdentity) -> bool {
+    match (&row.database_identity, stored) {
+        (None, _) | (_, StoredIdentity::Untracked) => true,
+        (Some(scheduled), StoredIdentity::Stored(stored)) => scheduled == stored,
+        (Some(_), StoredIdentity::NotStored) => row.started_at.is_some(),
+    }
 }
 
 /// The deletions due now and not held by a live claim, soonest first.
@@ -436,13 +555,18 @@ async fn delete_one(
     tenants: &Tenants,
     deletions: &TenantDeletions,
     key: &TenantKey,
-    id: i64,
-) -> laravel::Result<()> {
+    row: &TenantDeletion,
+) -> laravel::Result<Outcome> {
+    let id = row.id;
     let mode = crate::config::with_config(|config| config.mode)?;
     #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
     if mode == Mode::Database
         && let Some(entry) = tenants.find(key).await?
     {
+        if !same_database(row, entry.database_identity()) {
+            forget_row(id).await?;
+            return Ok(Outcome::Withdrawn);
+        }
         // On the tenant's server: the default one, or the registered server it names.
         let report = Box::pin(crate::provisioning::deprovision(
             key,
@@ -461,7 +585,11 @@ async fn delete_one(
         }
     }
     #[cfg(not(any(feature = "postgres", feature = "mysql", feature = "sqlite")))]
-    let _ = (mode, tenants);
+    let _ = (
+        mode,
+        tenants,
+        same_database(row, &StoredIdentity::Untracked),
+    );
     // In database-per-tenant mode the deprovision above already did this; in single-database
     // mode it's the only place.
     Box::pin(crate::workflows::forget_tenant(
@@ -473,6 +601,12 @@ async fn delete_one(
     // This process's requests load the tenant again, and find none.
     crate::resolvers::forget(key);
     handled?;
+    forget_row(id).await?;
+    Ok(Outcome::Deleted)
+}
+
+/// Delete the deletion row `id`.
+async fn forget_row(id: i64) -> laravel::Result<()> {
     Box::pin(tenancy::central(async move {
         TenantDeletion::query()
             .filter(TenantDeletion::id.eq(id))
@@ -703,9 +837,58 @@ impl DeleteDueTenants {
                 "Tenant `{key}` wasn't fully deleted, and will be tried again: {error}"
             ));
         }
-        if report.deleted.is_empty() && report.failed.is_empty() {
+        for key in &report.withdrawn {
+            console.line(format!(
+                "Tenant `{key}` was provisioned again after its deletion was scheduled: it wasn't deleted, and the schedule was withdrawn."
+            ));
+        }
+        if report.deleted.is_empty() && report.failed.is_empty() && report.withdrawn.is_empty() {
             console.info("No tenant is due for deletion.");
         }
         Ok(u8::from(!report.failed.is_empty()))
+    }
+}
+
+/// Experimental: delete one tenant now, without waiting for its scheduled time.
+///
+/// It does what `tenants:delete-due` does for a tenant that's due: drops its database and
+/// account, then calls the application's `TenantDeletions` handler.
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:delete")]
+pub struct DeleteTenant {
+    /// The tenant's key.
+    #[arg(long = "tenant", value_name = "KEY")]
+    tenant: String,
+    /// Confirm deleting the tenant. Nothing is deleted without it.
+    #[arg(long)]
+    force: bool,
+    /// Go on with a deletion that started and stopped. Make sure no other run is still at it.
+    #[arg(long)]
+    resume: bool,
+}
+
+#[command]
+impl DeleteTenant {
+    async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
+        if !self.force {
+            console.error(format!(
+                "Refusing to delete tenant `{}` without --force.",
+                self.tenant
+            ));
+            return Ok(1);
+        }
+        let Ok(deletions) = laravel::resolve::<TenantDeletions>().await else {
+            console.error(
+                "No `TenantDeletions` handler is registered: register one that deletes a tenant's row. Nothing was deleted.",
+            );
+            return Ok(1);
+        };
+        if self.resume {
+            resume(&tenants, &deletions, &self.tenant).await?;
+        } else {
+            delete_now(&tenants, &deletions, &self.tenant).await?;
+        }
+        console.line(format!("Deleted tenant `{}`.", self.tenant));
+        Ok(0)
     }
 }

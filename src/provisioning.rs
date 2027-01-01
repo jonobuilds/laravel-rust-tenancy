@@ -201,6 +201,22 @@ async fn all_migrations_applied(connection: &Connection) -> laravel::Result<bool
             .all(|status| status.batch.is_some() && !status.partially_applied))
 }
 
+/// Fail for a tenant that doesn't store its database's identity, when
+/// [`TenancyConfig::require_database_identity`] asks for one.
+pub(crate) fn require_identity(
+    config: &crate::TenancyConfig,
+    key: &TenantKey,
+    stored: &StoredIdentity,
+) -> laravel::Result<()> {
+    if config.require_database_identity && !stored.is_tracked() {
+        return Err(TenancyError::DatabaseIdentityRequired {
+            key: key.to_string(),
+        }
+        .into_error());
+    }
+    Ok(())
+}
+
 /// A new random identity for a tenant database: 32 letters and digits (about 190 bits) from
 /// the framework's `laravel::str::random`, which draws from the operating system's
 /// cryptographically secure generator (`getrandom`), and panics only when the operating system
@@ -1193,6 +1209,7 @@ async fn provision_keeping_in(
     maintenance: Option<crate::maintenance::Maintenance>,
 ) -> laravel::Result<(ProvisionReport, bool)> {
     let config = with_config(Clone::clone)?;
+    require_identity(&config, tenant.key(), tenant.database_identity())?;
     let database = crate::driver::database_name(&config, tenant.key())?;
     Box::pin(may_change(&config, &database)).await?;
     let owner = Owner {

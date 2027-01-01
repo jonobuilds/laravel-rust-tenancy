@@ -23,7 +23,7 @@
 //! | `tenants:db-users [--tenant=KEY] [--rotate [--repair] \| --discard-old] [--dry-run]` | Create, repair or rotate per-tenant database accounts |
 //! | `tenants:seed [--tenant=KEY] [--seeder=NAME] [--force]` | Run the registered tenant seeders |
 //! | `tenants:migrate-fresh [--tenant=KEY] --force [--production] [--seed]` | Drop, recreate and migrate tenant databases |
-//! | `tenants:pending-create COUNT \| --fill` | Make pending tenant databases ahead of time (PostgreSQL and SQLite; MySQL refuses) |
+//! | `tenants:pending-create COUNT \| --fill` | Make pending tenant databases ahead of time |
 //! | `tenants:pending-clear [--stale=MINUTES] [--unrecorded]` | Drop pending tenant databases |
 //! | `tenants:pending-list` | Pending tenant databases by state |
 //! | `tenants:doctor` | List tenant tables that also exist in the central database, and orphaned tenant databases; on PostgreSQL, warn when the tenant connections' role can manage the server |

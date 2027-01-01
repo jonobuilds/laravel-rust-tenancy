@@ -77,6 +77,15 @@ pub enum TenancyError {
         name: String,
     },
 
+    /// [`CookieResolver`](crate::resolvers::CookieResolver) found its cookie more than once in
+    /// the request, as when two paths or domains set it, so the package won't choose a tenant.
+    /// Renders as `400`.
+    #[error("the request carries the `{name}` cookie more than once")]
+    AmbiguousTenantCookie {
+        /// The cookie.
+        name: String,
+    },
+
     /// A central-only route was reached, but no central domains are configured, so the package
     /// can't tell central requests apart.
     #[error("`EnsureCentral` needs `TenancyConfig::central_domains` to be set")]
@@ -607,6 +616,19 @@ pub enum TenancyError {
         key: String,
     },
 
+    /// The tenant doesn't store its database's identity, and
+    /// [`TenancyConfig::require_database_identity`](crate::TenancyConfig::require_database_identity)
+    /// is on. It isn't served or provisioned.
+    #[error(
+        "tenant `{key}` doesn't store its database's identity, which `require_database_identity` \
+         asks for: return it from `Tenant::database_identity`, and write it in the finder's \
+         `store_database_identity`"
+    )]
+    DatabaseIdentityRequired {
+        /// The tenant's key.
+        key: String,
+    },
+
     /// The tenant's database exists, but its marker's identity isn't the one the application
     /// stored for the tenant ([`Tenant::database_identity`](crate::Tenant::database_identity)),
     /// or the application stored none and a database exists under the tenant's name. The database
@@ -1047,9 +1069,9 @@ impl TenancyError {
             | Self::DomainNotAttached { .. }
             | Self::InvalidSetting { .. }
             | Self::InvalidRedirectPath { .. } => StatusCode::UNPROCESSABLE_ENTITY,
-            Self::AmbiguousHost { .. } | Self::AmbiguousTenantParameter { .. } => {
-                StatusCode::BAD_REQUEST
-            }
+            Self::AmbiguousHost { .. }
+            | Self::AmbiguousTenantParameter { .. }
+            | Self::AmbiguousTenantCookie { .. } => StatusCode::BAD_REQUEST,
             Self::InvalidKey { .. }
             | Self::ReservedKey { .. }
             | Self::SyncedResourceNotFound { .. }
@@ -1118,6 +1140,7 @@ impl TenancyError {
             | Self::OutsideDirectory { .. }
             | Self::PartiallyApplied { .. }
             | Self::DatabaseIdentityMismatch { .. }
+            | Self::DatabaseIdentityRequired { .. }
             | Self::DatabaseNotOwned { .. }
             | Self::OutsideTenantStorage { .. }
             | Self::MySqlTenantUsers { .. }

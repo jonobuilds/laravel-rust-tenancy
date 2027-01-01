@@ -44,6 +44,9 @@ redis = ["laravel/redis"]
 ## Laravel's AI SDK as the current tenant (`ai`): agent streams that keep the tenant, and
 ## conversations that belong to one. Turns on the framework's own `ai` feature.
 ai = ["laravel/ai"]
+## An index per tenant on a custom search engine (`search::TenantIndexes`). Turns on the
+## framework's own `search` feature.
+search = ["laravel/search"]
 ## A ready-made central tenant model: the `tenants` and optional `tenant_domains` tables, their
 ## migrations, `TenantRecord`, `TenantRecords` and `default_tenant::find_domain`. Enable it with a
 ## driver feature.

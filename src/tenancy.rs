@@ -394,8 +394,9 @@ async fn tenant_connection<T: Tenant>(
         }
     }
     let connections: Arc<TenantConnections> = laravel::resolve::<TenantConnections>().await?.into();
-    // Boxed: first registration runs a query, and its future is large.
     let stored = tenant.database_identity();
+    crate::provisioning::require_identity(&config, key, &stored)?;
+    // Boxed: first registration runs a query, and its future is large.
     let lease = Box::pin(connections.enter(&name, key, &config, purpose, &stored)).await?;
 
     Ok(Some((name, lease)))

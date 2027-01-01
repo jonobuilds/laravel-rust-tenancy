@@ -97,6 +97,8 @@ mod remembered;
 pub mod resolvers;
 pub mod rolling;
 pub mod schema_dump;
+#[cfg(feature = "search")]
+pub mod search;
 pub mod seeders;
 pub mod selection;
 pub mod servers;

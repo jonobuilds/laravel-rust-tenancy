@@ -294,8 +294,7 @@ impl Tenants {
 
     /// Provision a **new** tenant from the pending pool (see [`pending`](crate::pending)):
     /// claim a database made and migrated ahead of time, rename it to the tenant's, run the
-    /// migrations added since, and mark it ready. PostgreSQL and SQLite, database-per-tenant
-    /// mode.
+    /// migrations added since, and mark it ready. Database-per-tenant mode.
     ///
     /// When the pool is off or empty, or every candidate was stale or spoiled (each dropped with
     /// a warning and a [`PendingDatabaseDiscarded`](crate::pending::PendingDatabaseDiscarded)
@@ -315,7 +314,7 @@ impl Tenants {
     /// # Errors
     ///
     /// [`TenancyError::DatabaseExists`] when the tenant's database already exists (it's never
-    /// adopted, and nothing falls back), [`TenancyError::PendingDatabases`] on MySQL, in
+    /// adopted, and nothing falls back), [`TenancyError::PendingDatabases`] in
     /// single-database mode, with clashing prefixes or for a tenant with an identity already
     /// stored, and what [`provision`](Self::provision) returns.
     #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
