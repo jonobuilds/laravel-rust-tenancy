@@ -248,7 +248,7 @@ fn cannot_enumerate(error: &laravel::Error) -> bool {
     )
 }
 
-/// Before a database or schema is made for a tenant that isn't at the default place: the finder
+/// Before a tenant that isn't at the default place is connected, or anything made for it: the finder
 /// must be able to list tenants, or `tenants:doctor` and `tenants:drop-database --orphan` couldn't
 /// tell whose it is, and would take it for an orphan.
 pub(crate) async fn require_listed(
@@ -264,6 +264,18 @@ pub(crate) async fn require_listed(
              `TenantFinder::chunk`: without it, nothing can tell whose the database is"
         ))),
         _ => Ok(()),
+    }
+}
+
+/// [`require_listed`] with the application's own [`Tenants`](crate::Tenants), if it has one.
+pub(crate) async fn require_traceable(key: &TenantKey) -> laravel::Result<()> {
+    if !is_chosen() {
+        return Ok(());
+    }
+    match laravel::resolve::<crate::Tenants>().await {
+        Ok(tenants) => Box::pin(require_listed(&tenants, key)).await,
+        // Without it no command looks for orphans.
+        Err(_) => Ok(()),
     }
 }
 

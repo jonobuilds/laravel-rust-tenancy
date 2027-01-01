@@ -50,6 +50,8 @@ fn app_with(label: &'static str, row_url: Option<String>) -> Application {
     database_builder_on(&url, &with_database_name(&url, &central(label)), |config| {
         config.mode = Mode::SingleDatabase;
         config.row_level_security = true;
+        // A view needs no policies of its own.
+        config.tenant_tables = vec!["rls_titles".into()];
         config.max_open_tenants = std::num::NonZeroUsize::new(2);
     })
     .with_config(move |config, _| {
@@ -102,6 +104,7 @@ async fn tables() {
     ] {
         support::execute(sql).await;
     }
+    support::execute("CREATE VIEW rls_titles AS SELECT title FROM rls_posts").await;
 }
 
 async fn protect() {

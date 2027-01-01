@@ -204,14 +204,31 @@ pub(crate) fn leaves(sql: &str, schema: &str, prefix: &str) -> Option<&'static s
 
 /// Whether the statement names a schema under `prefix` other than `schema`. In `a.b`, `a` is a
 /// schema or a table whose column `b` is, and a tenant's tables may start with the prefix too: it's
-/// taken for a table only where the statement also names it on its own, and it doesn't stand where
-/// a table's name does.
+/// taken for a table only where the statement also names it where a table's name stands (an alias
+/// isn't enough), and it doesn't stand there itself.
 fn names_prefixed_schema(tokens: &[Token], schema: &str, prefix: &str) -> bool {
     let name = |at: usize| match tokens.get(at) {
         Some(Token::Word(name) | Token::Quoted(name)) => Some(name.as_str()),
         _ => None,
     };
     let dot = |at: usize| tokens.get(at) == Some(&Token::Punct('.'));
+    // Whether what stands at `at` is a table's name. `FROM` is also part of `IS DISTINCT FROM a.b`
+    // and `extract(epoch FROM a.b)`.
+    let for_a_table = |at: usize| match at.checked_sub(1).and_then(name) {
+        Some("from") => {
+            let earlier = at.checked_sub(2).and_then(name);
+            let in_call = at.checked_sub(3).and_then(|open| tokens.get(open))
+                == Some(&Token::Punct('('))
+                && earlier.is_some_and(|word| !matches!(word, "select" | "delete"));
+            earlier != Some("distinct") && !in_call
+        }
+        before => matches!(
+            before,
+            Some(
+                "join" | "into" | "update" | "table" | "only" | "truncate" | "references" | "using"
+            )
+        ),
+    };
     (0..tokens.len()).any(|at| {
         let Some(first) = name(at).filter(|first| first.starts_with(prefix) && *first != schema)
         else {
@@ -222,16 +239,9 @@ fn names_prefixed_schema(tokens: &[Token], schema: &str, prefix: &str) -> bool {
         if before.is_some_and(dot) || !dot(at + 1) || name(at + 2).is_none() {
             return false;
         }
-        let for_a_table = matches!(
-            before.and_then(name),
-            Some(
-                "from" | "join" | "into" | "update" | "table" | "only" | "truncate" | "references"
-            )
-        );
-        let named_alone = (0..tokens.len()).any(|other| {
-            name(other) == Some(first) && !dot(other + 1) && !other.checked_sub(1).is_some_and(dot)
-        });
-        for_a_table || dot(at + 3) || !named_alone
+        let named_alone = (0..tokens.len())
+            .any(|other| name(other) == Some(first) && !dot(other + 1) && for_a_table(other));
+        for_a_table(at) || dot(at + 3) || !named_alone
     })
 }
 
@@ -254,6 +264,9 @@ mod tests {
             "SELECT * FROM notes, tenant_globex.posts",
             "SELECT tenant_globex.posts.id FROM tenant_globex",
             "DELETE FROM tenant_globex.posts USING tenant_globex",
+            "SELECT * FROM notes, tenant_globex.posts tenant_globex",
+            "SELECT * FROM notes, tenant_globex.posts AS tenant_globex",
+            "DELETE FROM notes USING tenant_globex.posts AS tenant_globex",
             "CREATE EXTENSION IF NOT EXISTS citext",
         ] {
             assert!(
@@ -266,6 +279,8 @@ mod tests {
             "SELECT * FROM \"tenant_acme\".posts",
             "SELECT 'public.users'",
             "SELECT \"tenant_settings\".\"id\" FROM \"tenant_settings\" JOIN \"notes\" ON \"notes\".\"id\" = \"tenant_settings\".\"note_id\"",
+            "SELECT * FROM notes JOIN tenant_settings ON notes.a IS DISTINCT FROM tenant_settings.a",
+            "SELECT extract(epoch FROM tenant_settings.at) FROM tenant_settings",
             "UPDATE tenant_settings SET a = 1 WHERE tenant_settings.id = 2",
             "SET LOCAL statement_timeout = '1s'",
             "CREATE FUNCTION f() RETURNS int LANGUAGE sql SET search_path = tenant_acme, pg_temp AS 'SELECT 1'",

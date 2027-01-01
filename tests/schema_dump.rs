@@ -56,6 +56,7 @@ async fn first(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             "CREATE VIEW b_named AS SELECT name FROM projects",
             "CREATE VIEW a_named AS SELECT name FROM b_named",
             r"CREATE TRIGGER noted BEFORE INSERT ON projects FOR EACH ROW SET NEW.note = 'it\'s \\ so'",
+            r"CREATE TRIGGER earlier BEFORE INSERT ON projects FOR EACH ROW PRECEDES noted SET NEW.note = 'x'",
         ],
         TestDriver::Sqlite => &[
             "CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT NOT NULL, note TEXT) -- kept",

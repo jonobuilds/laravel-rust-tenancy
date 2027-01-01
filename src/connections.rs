@@ -250,6 +250,7 @@ impl TenantConnections {
             return Err(TenancyError::TenantIsCentral { database }.into_error());
         }
         let target = Target::new(driver, &database, config)?;
+        Box::pin(crate::placement::require_traceable(key)).await?;
         let credentials = Box::pin(credentials_for(driver, key, config, purpose)).await?;
         let tenant = tenant_config(template, &target, config, credentials.as_ref())?;
         let Checked {

@@ -74,7 +74,15 @@ let app = Application::configure().with_config(|config, _env| {
 });
 ```
 
-Create the extension once, not in a tenant migration: a schema belongs to one tenant, so the others wouldn't find it, and it would go with that tenant. The package refuses `CREATE EXTENSION` from a tenant with a schema.
+Create the extension once, not in a tenant migration: a schema belongs to one tenant, so the others wouldn't find it, and it would go with that tenant. The package refuses `CREATE EXTENSION` from a tenant with a schema. Tenants with databases still need it in a tenant migration, so skip it for the others there:
+
+```sql
+DO $$ BEGIN
+  IF current_schema() = 'public' THEN
+    CREATE EXTENSION IF NOT EXISTS citext;
+  END IF;
+END $$;
+```
 
 Keep nothing else in that schema: every tenant can read what's in it. The application refuses to boot with `public`, or a name under `database_prefix`, in this list.
 
@@ -82,7 +90,7 @@ Keep nothing else in that schema: every tenant can read what's in it. The applic
 
 With [`tenant_database_users`](/database/postgresql#a-postgresql-role-per-tenant) on, each tenant logs in as its own role, which is granted its own schema only. The server then refuses another tenant's tables and the central ones, however the SQL is written. The package closes the central database to everyone else when the admin account owns it, and refuses to grant anything while every role may create objects in its `public` schema, as in databases made before PostgreSQL 15: run `REVOKE CREATE ON SCHEMA public FROM PUBLIC` there first.
 
-**Pin `SECURITY DEFINER` functions to the tenant's schema.** They run as the admin account, which usually owns the central tables, so one that looks names up in `public` could hand them to a tenant. The package grants nothing while a tenant has one that isn't pinned to its own schema. A migration that serves tenants with databases too can use the schema it runs in:
+**Pin `SECURITY DEFINER` functions to the tenant's schema.** They run as the admin account, which usually owns the central tables, so one that looks names up in `public` could hand them to a tenant. The package grants nothing while a tenant has one that isn't pinned to its own schema. It doesn't read the function's body, so don't write `public.` there. A migration that serves tenants with databases too can use the schema it runs in:
 
 ```sql
 DO $$ BEGIN

@@ -312,7 +312,12 @@ async fn postgres(key: &TenantKey) -> laravel::Result<String> {
         .select()
         .await;
     refresh.close().await;
-    for row in &filled? {
+    let filled = filled?;
+    if !filled.is_empty() {
+        // The dump emptied the search path, which a function that a view calls may need.
+        sql.push_str("\nRESET search_path;");
+    }
+    for row in &filled {
         sql.push('\n');
         sql.push_str(&row.try_get::<String>(0)?);
     }
@@ -425,7 +430,7 @@ async fn mysql_objects(
     {
         let (mode, created) = show("TRIGGER", &name, 2).await?;
         statements.push(set_mode(&mode));
-        statements.push(created);
+        statements.push(without_order(&created));
     }
     for name in names(
         "SELECT EVENT_NAME FROM information_schema.EVENTS WHERE EVENT_SCHEMA = DATABASE() \
@@ -507,6 +512,35 @@ fn without_definer(created: &str) -> String {
         return created.to_owned();
     };
     format!("{}{}", &created[..at], rest[end..].trim_start())
+}
+
+/// A `CREATE TRIGGER` without `FOLLOWS other` or `PRECEDES other`: the other may not be there yet, and
+/// the triggers are made in their order anyway.
+#[cfg(feature = "mysql")]
+fn without_order(created: &str) -> String {
+    // The header's, since a body comes after it.
+    let lower = created.to_ascii_lowercase();
+    let after_space = |at: usize| at + (lower[at..].len() - lower[at..].trim_start().len());
+    let clause = lower.match_indices("each").find_map(|(each, word)| {
+        let row = after_space(each + word.len());
+        lower[row..]
+            .starts_with("row")
+            .then(|| after_space(row + "row".len()))
+    });
+    let Some(at) = clause else {
+        return created.to_owned();
+    };
+    let Some(word) = ["follows", "precedes"]
+        .into_iter()
+        .find(|word| lower[at..].starts_with(word))
+    else {
+        return created.to_owned();
+    };
+    let other = after_space(at + word.len());
+    let end = quoted_end(&created[other..])
+        .or_else(|| created[other..].find(char::is_whitespace))
+        .map_or(created.len(), |end| other + end);
+    format!("{}{}", &created[..at], created[end..].trim_start())
 }
 
 /// Where the name in backquotes or double quotes that `text` starts with ends.

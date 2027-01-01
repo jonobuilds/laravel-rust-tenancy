@@ -308,18 +308,26 @@ pub(crate) async fn unprotected(
 ) -> laravel::Result<Vec<String>> {
     let mut found = Vec::new();
     for table in declared(config) {
-        let protected = connection
+        // A view reads its tables as its owner, whom forced policies hold for too, or as the tenant.
+        let problem = connection
             .query(AssertSqlSafe(format!(
-                "SELECT {} FROM pg_class c WHERE c.oid = to_regclass($1) \
-                 AND c.relkind IN ('r', 'p')",
+                "SELECT CASE WHEN c.relkind IN ('r', 'p') THEN \
+                 CASE WHEN {} THEN '' ELSE 'without' END \
+                 WHEN c.relkind <> 'v' THEN ' (policies can''t be put on it: it isn''t a table)' \
+                 WHEN (r.rolsuper OR r.rolbypassrls) AND NOT COALESCE(c.reloptions && \
+                 ARRAY['security_invoker=true', 'security_invoker=on', 'security_invoker=1'], false) \
+                 THEN ' (a view whose owner policies don''t apply to: make it `security_invoker`)' \
+                 ELSE '' END FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner \
+                 WHERE c.oid = to_regclass($1)",
                 protected_sql()
             )))
             .bind(quote_table(&table))
-            .scalar::<bool>()
+            .scalar::<String>()
             .await?;
-        match protected {
-            Some(true) => {}
-            Some(false) => found.push(table),
+        match problem.as_deref() {
+            Some("") => {}
+            Some("without") => found.push(table),
+            Some(why) => found.push(format!("{table}{why}")),
             None => found.push(format!(
                 "{table} (there's no such table on the search path)"
             )),
