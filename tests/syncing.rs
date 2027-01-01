@@ -15,7 +15,7 @@ use laravel::model::model;
 use laravel::testing::MakesConsoleRequests;
 use laravel_rust_tenancy::models::TenantModel as _;
 use laravel_rust_tenancy::resolvers::find_with;
-use laravel_rust_tenancy::syncing::{self, SyncedResource, SyncedResources};
+use laravel_rust_tenancy::syncing::{self, SyncedResource, SyncedResources, SyncsBack};
 use laravel_rust_tenancy::{
     Mode, TenancyError, TenantKey, Tenants, belongs_to_tenant, tenancy, tenant_model,
 };
@@ -548,6 +548,118 @@ async fn copies_follow_the_central_row_in_one_shared_database(app: Application) 
             support::scalar("SELECT count(*)::text FROM tenant_resources").await,
             "0"
         );
+    })
+    .await;
+}
+
+impl SyncsBack for Accounts {
+    type Change = String;
+
+    async fn read_copy(global_id: &str) -> laravel::Result<Option<String>> {
+        let copies = Member::for_tenant()?
+            .filter(Member::global_id.eq(global_id.to_owned()))
+            .get()
+            .await?;
+        Ok(copies.into_iter().next().map(|member| member.name))
+    }
+
+    async fn save_central(
+        global_id: &str,
+        name: &String,
+        _from: &TenantKey,
+    ) -> laravel::Result<()> {
+        assert_eq!(tenancy::current_key(), None);
+        if name.is_empty() {
+            return Err(laravel::Error::msg("an account needs a name"));
+        }
+        rename(global_id, name).await;
+        Ok(())
+    }
+}
+
+fn back_app() -> Application {
+    sync_app(Mode::Database, "back")
+}
+
+/// `pull`: one tenant's change reaches the central row and every other tenant's copy.
+#[laravel::test(app = back_app)]
+async fn a_tenants_change_reaches_the_central_row_and_the_other_tenants(app: Application) {
+    let Some(url) = database_url("a_tenants_change_reaches_the_central_row") else {
+        return;
+    };
+    let keys = keys("back");
+    with_database(&url, &central("back"), async {
+        app.command("migrate").await.assert_successful();
+        create_accounts().await;
+        with_keys(&url, keys.clone(), |teams| async move {
+            for team in &teams {
+                tenancy::run(team, async {
+                    execute(
+                        "CREATE TABLE members (id BIGSERIAL PRIMARY KEY, global_id TEXT NOT NULL, \
+                         name TEXT NOT NULL)",
+                    )
+                    .await;
+                })
+                .await
+                .unwrap();
+            }
+            let (a, b) = (teams[0].0.clone(), teams[1].0.clone());
+            let tenants = tenants().await;
+            let in_a = async |name: &'static str| {
+                tenancy::run(&team(&a), async move {
+                    let mut members = Member::for_tenant().unwrap().get().await.unwrap();
+                    members[0].update().name(name.to_owned()).await.unwrap();
+                })
+                .await
+                .unwrap();
+            };
+            for key in [&a, &b] {
+                syncing::attach::<Accounts>(&tenants, "u1", key)
+                    .await
+                    .unwrap();
+            }
+
+            in_a("Ada of A").await;
+            let results = syncing::pull::<Accounts>(&tenants, "u1", &a).await.unwrap();
+            assert_eq!(
+                results.iter().filter(|(_, result)| result.is_ok()).count(),
+                2
+            );
+            assert_eq!(find_account("u1").await.unwrap().unwrap().name, "Ada of A");
+            assert_eq!(members_of(&b).await, ["u1=Ada of A"]);
+
+            // Refused: nothing moves. Neither does a pull from inside a tenant, of a copy the tenant
+            // isn't recorded as holding, or of a central row that's gone.
+            in_a("").await;
+            assert!(syncing::pull::<Accounts>(&tenants, "u1", &a).await.is_err());
+            assert_eq!(members_of(&b).await, ["u1=Ada of A"]);
+            let refused = tenancy::run(&team(&b), async {
+                syncing::pull::<Accounts>(&tenants, "u1", &b).await
+            })
+            .await
+            .unwrap();
+            assert!(is(&refused.unwrap_err(), |error| matches!(
+                error,
+                TenancyError::SyncInTenantScope { .. }
+            )));
+            let missing =
+                |error: &TenancyError| matches!(error, TenancyError::SyncedResourceNotFound { .. });
+            assert!(is(
+                &syncing::pull::<Accounts>(&tenants, "u2", &a)
+                    .await
+                    .unwrap_err(),
+                missing
+            ));
+            execute("DELETE FROM accounts").await;
+            assert!(is(
+                &syncing::pull::<Accounts>(&tenants, "u1", &b)
+                    .await
+                    .unwrap_err(),
+                missing
+            ));
+            assert!(find_account("u1").await.unwrap().is_none());
+        })
+        .await;
     })
     .await;
 }

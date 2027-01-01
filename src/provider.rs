@@ -120,12 +120,14 @@ impl ServiceProvider for TenancyServiceProvider {
             .add::<crate::syncing::SyncTenants>()
             .add::<crate::deletion::ScheduleDeletion>()
             .add::<crate::deletion::CancelDeletion>()
+            .add::<crate::deletion::DeleteTenant>()
             .add::<crate::deletion::DeleteDueTenants>();
         #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
         app.commands()
             .add::<crate::commands::ListTenants>()
             .add::<crate::commands::TenantUsage>()
             .add::<crate::commands::MigrateTenants>()
+            .add::<crate::commands::MakeTenantMigration>()
             .add::<crate::commands::TenantMigrationStatus>()
             .add::<crate::commands::MarkTenantsReady>()
             .add::<crate::commands::RecordTenantIdentities>()
@@ -136,6 +138,7 @@ impl ServiceProvider for TenancyServiceProvider {
             .add::<crate::commands::TenantDatabaseUsers>()
             .add::<crate::commands::CreateTenantDatabases>()
             .add::<crate::commands::DropTenantDatabase>()
+            .add::<crate::commands::DropTenantDatabases>()
             .add::<crate::commands::CreatePendingDatabases>()
             .add::<crate::commands::ClearPendingDatabases>()
             .add::<crate::commands::ListPendingDatabases>()
@@ -146,9 +149,11 @@ impl ServiceProvider for TenancyServiceProvider {
             .add::<crate::commands::RemoveDatabaseServer>()
             .add::<crate::commands::Doctor>()
             .add::<crate::backup::BackupTenants>()
-            .add::<crate::backup::RestoreTenant>();
+            .add::<crate::backup::RestoreTenant>()
+            .add::<crate::schema_dump::DumpTenantSchema>();
     }
 
+    #[allow(clippy::too_many_lines, reason = "the boot checks, in order")]
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
         check_central_connections(app)?;
         check_default_cache_store(app)?;
@@ -169,6 +174,8 @@ impl ServiceProvider for TenancyServiceProvider {
             .clone()
             .unwrap_or_else(|| app.config().database.default.clone());
         crate::driver::check_drivers(&manager, &central, &tenancy)?;
+        crate::rls::check_settings(&tenancy, &manager, &app.config().database.default)?;
+        crate::central_guard::check_unscoped(&tenancy, &app.config().database.default)?;
         #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
         if tenancy.pending_pool_size > 0 {
             crate::pending::check_settings(&tenancy)?;
@@ -202,6 +209,7 @@ impl ServiceProvider for TenancyServiceProvider {
                 let connections: std::sync::Arc<TenantConnections> =
                     app.resolve::<TenantConnections>().await?;
                 let started = std::sync::Arc::clone(&connections);
+                let unscoped = tenancy.unscoped_connection.clone();
                 let others = crate::tenant_guard::Others {
                     prefix: tenancy.database_prefix.clone(),
                     protected: [
@@ -214,6 +222,14 @@ impl ServiceProvider for TenancyServiceProvider {
                     enabled: tenancy.sql_backstop,
                 };
                 manager.before_executing(move |query| {
+                    // Scopes put another connection in the default's place, so what's still on
+                    // it is outside every scope.
+                    if unscoped.as_deref() == Some(&*query.connection) {
+                        return Err(TenancyError::UnscopedQuery {
+                            connection: query.connection.clone(),
+                        }
+                        .into_error());
+                    }
                     #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
                     crate::pending::check_query(&query.connection)?;
                     started.check_query(&query.connection, query.driver, &query.sql, &others)?;
@@ -261,11 +277,23 @@ fn check_central_connections(app: &Container) -> laravel::Result<()> {
     if tenancy.mode != Mode::Database {
         return Ok(());
     }
+    if tenancy.sessions_in_tenant_database
+        && (!matches!(
+            config.session.driver,
+            laravel::config::session::Driver::Database
+        ) || config.session.connection.is_some())
+    {
+        return Err(TenancyError::TenantSessions {
+            reason: "it needs the `database` session driver, and no `session.connection`, which \
+                     would keep every session there",
+        }
+        .into_error());
+    }
     if tenancy.database_prefix.is_empty() {
         return Err(TenancyError::EmptyDatabasePrefix.into_error());
     }
 
-    let settings = missing_central_connections(config);
+    let settings = missing_central_connections(config, tenancy.sessions_in_tenant_database);
     if !settings.is_empty() {
         return Err(TenancyError::CentralConnectionsUnset { settings }.into_error());
     }

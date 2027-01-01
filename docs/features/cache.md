@@ -66,6 +66,19 @@ ALTER TABLE cache_locks MODIFY `key` varchar(255) COLLATE utf8mb4_bin NOT NULL;
 
 PostgreSQL and SQLite compare keys exactly.
 
+## Direct Redis commands {#direct-redis}
+
+The stores on this page cover Laravel's cache, locks and rate limits. A command you send to Redis yourself has one key for every tenant. With the `redis` feature, name it with `redis::key`:
+
+```rust
+use laravel_rust_tenancy::redis;
+
+// Inside acme's scope: tenant_redis:acme:visits
+laravel::redis::incr(redis::key("visits")?, 1).await?;
+```
+
+Use it for channels as well, and for patterns: `redis::key("orders:*")` matches the current tenant's keys only. Outside a tenant it fails with `NoTenant`. When you remove a tenant, `redis::forget_all(&connection, &key)` deletes the keys it named. The framework has no hook for the package to check direct commands, so a key you write by hand is shared.
+
 ## Using Redis {#using-redis}
 
 With the package's `redis` feature, the `tenancy-redis` driver is a `TenantStore` over the package's own Redis store, on the framework's Redis connections:

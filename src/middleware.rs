@@ -89,14 +89,14 @@ impl<R: TenantResolver, F: TenantFinder> InitializeTenancy<R, F> {
     }
 
     async fn find(&self, request: &Request) -> laravel::Result<Option<F::Tenant>> {
-        let Some(key) = self.resolver.resolve(request).await? else {
+        let Some(key) = tenancy::looking_up(self.resolver.resolve(request)).await? else {
             return Ok(None);
         };
         let Ok(key) = TenantKey::parse(key) else {
             return Ok(None);
         };
 
-        crate::resolvers::find_exact(&self.finder, &key).await
+        crate::resolvers::find_for_request(&self.finder, &key).await
     }
 }
 
@@ -104,12 +104,13 @@ impl<R: TenantResolver, F: TenantFinder> Middleware for InitializeTenancy<R, F> 
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
         crate::login::remember_session_of(&request);
         if let Some(tenant) = self.find(&request).await? {
+            refuse_earlier_session(&request, &crate::Tenant::tenant_key(&tenant))?;
             // A tenant in maintenance is refused inside its scope, before the rest of the stack.
             let rest = tenancy::carrying_language(async {
                 crate::maintenance::refuse_if_down().await?;
                 Ok(next.run(request).await)
             });
-            return tenancy::run(&tenant, rest).await?;
+            return entered(&tenant, tenancy::run(&tenant, rest).await)?;
         }
 
         let unresolved = match self.unresolved {
@@ -124,6 +125,30 @@ impl<R: TenantResolver, F: TenantFinder> Middleware for InitializeTenancy<R, F> 
             _ => Err(TenancyError::TenantNotFound.into_error()),
         }
     }
+}
+
+/// With tenants' sessions in their own databases, refuse a session that started before the tenant
+/// `key` was known: it's from another database, and would be written back there.
+fn refuse_earlier_session(request: &Request, key: &str) -> laravel::Result<()> {
+    if with_config(|config| config.sessions_in_tenant_database)?
+        && request.session().is_ok()
+        && tenancy::current_key().as_deref() != Some(key)
+    {
+        return Err(TenancyError::SessionStartedBeforeTenancy.into_error());
+    }
+    Ok(())
+}
+
+/// What entering `tenant`'s scope gave. A tenant that was refused is forgotten by the finders
+/// that [remember](crate::resolvers::remember) it: its row may have changed since it was loaded,
+/// and the next request loads it again.
+fn entered<T: crate::Tenant, R>(tenant: &T, entered: laravel::Result<R>) -> laravel::Result<R> {
+    if entered.is_err()
+        && let Ok(key) = TenantKey::parse(tenant.tenant_key())
+    {
+        crate::resolvers::forget(&key);
+    }
+    entered
 }
 
 /// Identifies the tenant from the request's **`Origin`** header, for APIs called from a tenant's
@@ -212,9 +237,7 @@ impl<H: HostLookup, F: TenantFinder> InitializeTenancyFromOrigin<H, F> {
         if host.is_empty() || with_config(|config| config.is_central_domain(host))? {
             return Ok(None);
         }
-        Ok(self
-            .hosts
-            .key_for(host)
+        Ok(tenancy::looking_up(self.hosts.key_for(host))
             .await?
             .and_then(|key| TenantKey::parse(key).ok()))
     }
@@ -243,14 +266,15 @@ impl<H: HostLookup, F: TenantFinder> Middleware for InitializeTenancyFromOrigin<
                 .into_error());
             }
         }
-        let Some(tenant) = crate::resolvers::find_exact(&self.finder, &key).await? else {
+        let Some(tenant) = crate::resolvers::find_for_request(&self.finder, &key).await? else {
             return Err(TenancyError::TenantNotFound.into_error());
         };
+        refuse_earlier_session(&request, key.as_str())?;
         let rest = tenancy::carrying_language(async {
             crate::maintenance::refuse_if_down().await?;
             Ok::<_, laravel::Error>(next.run(request).await)
         });
-        let mut response = tenancy::run(&tenant, rest).await??;
+        let mut response = entered(&tenant, tenancy::run(&tenant, rest).await)??;
         response.headers_mut().append(
             laravel::http::header::VARY,
             laravel::http::HeaderValue::from_static("origin"),
@@ -530,13 +554,11 @@ impl<R: TenantResolver, F: TenantFinder> ScopeSessionCookies<R, F> {
 
 impl<R: TenantResolver, F: TenantFinder> Middleware for ScopeSessionCookies<R, F> {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
-        let key = self
-            .resolver
-            .resolve(&request)
+        let key = tenancy::looking_up(self.resolver.resolve(&request))
             .await?
             .and_then(|key| TenantKey::parse(key).ok());
         let known = match &key {
-            Some(key) => crate::resolvers::find_exact(&self.finder, key)
+            Some(key) => crate::resolvers::find_for_request(&self.finder, key)
                 .await?
                 .is_some(),
             None => false,

@@ -57,6 +57,10 @@ pub(crate) async fn is_protected(
     database: &str,
     ask: bool,
 ) -> laravel::Result<bool> {
+    // A schema in the central database isn't that database, whatever it's called.
+    if crate::placement::schema_home(config, database)?.is_some() {
+        return Ok(false);
+    }
     let driver = crate::driver::tenant_driver(config)?;
     let names = configured(config);
     if names.iter().any(|name| same_name(driver, name, database)) {

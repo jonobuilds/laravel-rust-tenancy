@@ -175,6 +175,8 @@ Under `laravel-rust` 0.2 the reload ran on the central connection: a central row
 
 ### Queued mail and notifications {#queued-mail-and-notifications}
 
+A queued email that only needs the tenant's sender can be queued directly, with [`mail::from_tenant`](/features/settings#sending).
+
 The framework's delivery jobs are `laravel.mail.deliver.v1` for mail, and one per notification channel for notifications. They carry no `JobTenant` and accept no job middleware, so on the worker they run with no tenant, on the central connection, and the package can't change that in this framework version (see [`UPSTREAM_ISSUE.md`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPSTREAM_ISSUE.md), issue 5). The listener case is tested in [`tests/suspicions.rs`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/tests/suspicions.rs) (`a_queued_listener_on_a_worker_runs_centrally_unless_it_uses_tenant_aware`).
 
 ### Unique locks {#unique-locks}

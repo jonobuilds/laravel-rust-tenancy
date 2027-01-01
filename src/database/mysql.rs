@@ -34,6 +34,8 @@ use crate::{TenancyConfig, TenancyError};
 pub struct MySqlDatabaseManager {
     admin: Connection,
     prefix: Option<String>,
+    /// The pending pool's prefix, allowed as a second prefix only on the manager the pool uses.
+    pending_prefix: Option<String>,
 }
 
 impl MySqlDatabaseManager {
@@ -56,6 +58,7 @@ impl MySqlDatabaseManager {
         Ok(Self {
             admin: admin.outside_transaction(),
             prefix: None,
+            pending_prefix: None,
         })
     }
 
@@ -275,7 +278,199 @@ impl MySqlDatabaseManager {
 
     fn check(&self, action: &'static str, database: &str) -> laravel::Result<()> {
         check_database_name(database, Driver::MySql)?;
+        if let Some(pending) = &self.pending_prefix
+            && database.starts_with(pending.as_str())
+        {
+            return Ok(());
+        }
         check_prefix(action, database, self.prefix.as_deref())
+    }
+
+    /// Also allow creating and dropping databases under `pending`, the pending pool's prefix:
+    /// for the pool's own manager, never the one requests and commands use.
+    pub(crate) fn allow_pending_prefix(mut self, pending: &str) -> laravel::Result<Self> {
+        check_database_prefix(pending)?;
+        if pending.is_empty() {
+            return Err(TenancyError::InvalidDatabasePrefix {
+                prefix: pending.to_owned(),
+            }
+            .into_error());
+        }
+        self.pending_prefix = Some(pending.to_owned());
+        Ok(self)
+    }
+
+    /// Every database on the server under the pending prefix, in name order. Empty when the
+    /// manager has none.
+    pub(crate) async fn pending_databases(&self) -> laravel::Result<Vec<String>> {
+        let Some(pending) = &self.pending_prefix else {
+            return Ok(Vec::new());
+        };
+        let rows = self
+            .admin
+            .query(
+                "SELECT SCHEMA_NAME AS name FROM information_schema.SCHEMATA \
+                 WHERE LOWER(LEFT(SCHEMA_NAME, CHAR_LENGTH(?))) = LOWER(?) ORDER BY SCHEMA_NAME",
+            )
+            .bind(pending.clone())
+            .bind(pending.clone())
+            .select()
+            .await?;
+        rows.iter()
+            .map(|row| row.try_get::<String>("name"))
+            .collect()
+    }
+
+    /// Fail unless everything in `database` can move to another: MySQL moves tables, with their
+    /// indexes and foreign keys, and nothing else.
+    pub(crate) async fn check_movable(&self, database: &str) -> laravel::Result<()> {
+        check_database_name(database, Driver::MySql)?;
+        let fixed = self
+            .admin
+            .query(
+                "SELECT CONCAT('view ', TABLE_NAME) AS item FROM information_schema.VIEWS \
+                 WHERE TABLE_SCHEMA = ? \
+                 UNION ALL SELECT CONCAT('trigger ', TRIGGER_NAME) \
+                 FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = ? \
+                 UNION ALL SELECT CONCAT(LOWER(ROUTINE_TYPE), ' ', ROUTINE_NAME) \
+                 FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ? \
+                 UNION ALL SELECT CONCAT('event ', EVENT_NAME) \
+                 FROM information_schema.EVENTS WHERE EVENT_SCHEMA = ?",
+            )
+            .bind(database)
+            .bind(database)
+            .bind(database)
+            .bind(database)
+            .select()
+            .await?;
+        let Some(first) = fixed.first() else {
+            return Ok(());
+        };
+        Err(TenancyError::PendingDatabases {
+            reason: format!(
+                "on MySQL a pending database becomes a tenant's by moving its tables, and MySQL \
+                 can't move the {} that the tenant migrations made. Make it in a migration for \
+                 tenants outside the pool, or set `pending_pool_size` to 0",
+                first.try_get::<String>("item")?
+            ),
+        }
+        .into_error())
+    }
+
+    /// `database`'s tables, without views, in name order.
+    async fn tables(&self, database: &str) -> laravel::Result<Vec<String>> {
+        self.admin
+            .query(
+                "SELECT TABLE_NAME AS name FROM information_schema.TABLES \
+                 WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME",
+            )
+            .bind(database)
+            .select()
+            .await?
+            .iter()
+            .map(|row| row.try_get::<String>("name"))
+            .collect()
+    }
+
+    /// Whether `database` exists and has no table: what a claim leaves of a pending database once
+    /// its tables have moved, or of a tenant's before they have.
+    pub(crate) async fn is_hollow(&self, database: &str) -> laravel::Result<bool> {
+        Ok(self.exists(database).await? && self.tables(database).await?.is_empty())
+    }
+
+    /// Give the pending database `from` the tenant database's name `to`. MySQL can't rename a
+    /// database, so this makes `to`, with `from`'s character set, moves every table in **one**
+    /// `RENAME TABLE`, which MySQL does wholly or not at all, and drops `from`, now empty. Fails
+    /// with [`TenancyError::DatabaseExists`] when `to` exists.
+    pub(crate) async fn rename_pending(&self, from: &str, to: &str) -> laravel::Result<()> {
+        super::check_pending_rename(
+            from,
+            to,
+            self.prefix.as_deref(),
+            self.pending_prefix.as_deref(),
+            Driver::MySql,
+        )?;
+        self.check_movable(from).await?;
+        let defaults = self
+            .admin
+            .query(
+                "SELECT DEFAULT_CHARACTER_SET_NAME AS charset, DEFAULT_COLLATION_NAME AS coll \
+                 FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ?",
+            )
+            .bind(from)
+            .select()
+            .await?;
+        let Some(defaults) = defaults.first() else {
+            return Err(laravel::Error::msg(format!(
+                "the pending database {from} doesn't exist"
+            )));
+        };
+        let (charset, collation) = (
+            defaults.try_get::<String>("charset")?,
+            defaults.try_get::<String>("coll")?,
+        );
+        // Looked at first, so that one there after a lost reply is this claim's.
+        if self.exists(to).await? {
+            return Err(TenancyError::DatabaseExists {
+                database: to.to_owned(),
+            }
+            .into_error());
+        }
+        let create = format!("CREATE DATABASE `{to}` CHARACTER SET {charset} COLLATE {collation}");
+        match crate::session::rows_once(&self.admin, create).await {
+            Ok(_) => {}
+            Err(error) if crate::session::mysql_errno(&error) == Some(1007) => {
+                return Err(TenancyError::DatabaseExists {
+                    database: to.to_owned(),
+                }
+                .into_error());
+            }
+            // The tenant's claim lock is held, so nothing else made it meanwhile.
+            Err(error) if laravel::db::is_lost_connection(&error) && self.is_hollow(to).await? => {}
+            Err(error) => return Err(error),
+        }
+        // Names come from the server, and a table's may hold a backtick.
+        let moves = self
+            .tables(from)
+            .await?
+            .iter()
+            .map(|table| {
+                let table = table.replace('`', "``");
+                format!("`{from}`.`{table}` TO `{to}`.`{table}`")
+            })
+            .collect::<Vec<_>>();
+        if !moves.is_empty() {
+            let renamed = crate::session::rows_once(
+                &self.admin,
+                format!("RENAME TABLE {}", moves.join(", ")),
+            )
+            .await;
+            // A lost reply isn't a failure: all of them moved, or none did.
+            if let Err(error) = renamed
+                && !(laravel::db::is_lost_connection(&error) && self.is_hollow(from).await?)
+            {
+                let left = match self.is_hollow(to).await {
+                    Ok(true) => self.drop(to).await.err(),
+                    Ok(false) => None,
+                    Err(left) => Some(left),
+                };
+                return Err(match left {
+                    None => error,
+                    Some(left) => error.context(format!(
+                        "the empty database `{to}` COULDN'T BE DROPPED after this ({left}). Drop \
+                         it: nothing uses it, and the tenant can't be provisioned until it's gone"
+                    )),
+                });
+            }
+        }
+        if let Err(error) = self.drop(from).await {
+            tracing::warn!(
+                target: "laravel_rust_tenancy",
+                "the pending database {from} was claimed as {to}, and is empty, but couldn't be \
+                 dropped ({error}): drop it by hand"
+            );
+        }
+        Ok(())
     }
 }
 

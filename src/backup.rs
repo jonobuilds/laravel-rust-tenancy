@@ -46,6 +46,7 @@ use sha2::Digest as _;
 use crate::config::with_config;
 use crate::database::{AnyDatabaseManager, TenantDatabaseManager as _};
 use crate::drop_lock::{DropLock, Shown, Wanted};
+use crate::selection::{Selection, Targets};
 #[cfg(feature = "sqlite")]
 use crate::session::SqliteOpen;
 use crate::{StoredIdentity, TenancyConfig, TenantEntry, TenantKey, Tenants};
@@ -150,12 +151,8 @@ pub struct BackupTenants {
     /// The directory to write to. Created, readable by its owner only, if it doesn't exist.
     #[arg(long, value_name = "DIR")]
     to: PathBuf,
-    /// Only this tenant, by key. Repeat it for several. Every tenant without it.
-    #[arg(long = "tenant", value_name = "KEY")]
-    tenants: Vec<String>,
-    /// How many tenants to read at a time, when backing up every tenant.
-    #[arg(long, value_name = "COUNT", default_value = "100")]
-    chunk: std::num::NonZeroUsize,
+    #[command(flatten)]
+    selection: Selection,
 }
 
 #[command]
@@ -179,17 +176,10 @@ impl BackupTenants {
                 }
             }
         };
-        if self.tenants.is_empty() {
-            let mut walk = tenants.walk(self.chunk);
-            while let Some(chunk) = walk.next_chunk().await? {
-                for entry in chunk {
-                    let result = Box::pin(backup(&entry, &self.to)).await;
-                    record(console, entry.key(), result);
-                }
-            }
-        } else {
+        if self.selection.picks() {
             let keys = self
-                .tenants
+                .selection
+                .named()
                 .iter()
                 .map(TenantKey::parse)
                 .collect::<laravel::Result<Vec<_>>>()?;
@@ -199,6 +189,14 @@ impl BackupTenants {
                     None => Err(failure("no such tenant")),
                 };
                 record(console, &key, result);
+            }
+        } else {
+            let mut walk = Targets::new(&tenants, &self.selection).await?;
+            while let Some(chunk) = walk.next_chunk().await? {
+                for entry in chunk {
+                    let result = Box::pin(backup(&entry, &self.to)).await;
+                    record(console, entry.key(), result);
+                }
             }
         }
         let message = format!("Backed up {succeeded} tenants, {} failed.", failed.len());
@@ -256,11 +254,15 @@ impl RestoreTenant {
             console.error(format!("{key}: no such tenant"));
             return Ok(1);
         };
+        if let Err(error) = refuse_schema(&entry) {
+            console.error(format!("{key}: {error}"));
+            return Ok(1);
+        }
 
         // On the tenant's server: its database, the server's admin account, and the tenant's
         // own account there.
-        let server = entry.database_server().map(str::to_owned);
-        let restored = Box::pin(crate::servers::scoped(server.as_deref(), async {
+        let place = entry.placement().clone();
+        let restored = Box::pin(crate::placement::scoped(&place, async {
             Box::pin(restore(&tenants, entry, &self.from, &config)).await
         }))
         .await
@@ -276,6 +278,17 @@ impl RestoreTenant {
             }
         }
     }
+}
+
+/// A backup is of a whole database, and a restore puts a new one in the tenant's place.
+fn refuse_schema(entry: &TenantEntry) -> laravel::Result<()> {
+    if entry.placement().is_schema() {
+        return Err(failure(
+            "the tenant has a schema in the central database, which the central database's own \
+             backup holds; `pg_dump --schema` takes it alone",
+        ));
+    }
+    Ok(())
 }
 
 /// Create `directory` readable by its owner only, if it doesn't exist.
@@ -360,8 +373,9 @@ fn sha256(path: &Path) -> laravel::Result<(u64, String)> {
 
 /// Back up `entry`'s database, on the server it names, into `directory`.
 async fn backup(entry: &TenantEntry, directory: &Path) -> laravel::Result<String> {
-    Box::pin(crate::servers::scoped(
-        entry.database_server(),
+    refuse_schema(entry)?;
+    Box::pin(crate::placement::scoped(
+        entry.placement(),
         Box::pin(backup_here(entry, directory)),
     ))
     .await?
@@ -498,6 +512,39 @@ async fn dump(
         }
     }
     Ok(())
+}
+
+/// The tables and other objects of the PostgreSQL `database`, as `pg_dump` writes them, without rows,
+/// owners, privileges or the tables named `except`.
+#[cfg(feature = "postgres")]
+pub(crate) async fn postgres_schema(
+    config: &TenancyConfig,
+    database: &str,
+    except: &[&str],
+) -> laravel::Result<String> {
+    let file = std::env::temp_dir().join(format!(
+        "laravel_rust_tenancy_schema_{}",
+        laravel::str::random(16)
+    ));
+    create_private(&file)
+        .map_err(|error| failure(format!("couldn't create a temporary file: {error}")))?;
+    let cleanup = Cleanup(Some(file.clone()));
+    let login = Login::from_template(config, Driver::Postgres)?;
+    let mut invocation = Invocation::new(&tools().pg_dump);
+    invocation.arg("--format=plain");
+    invocation.arg("--schema-only");
+    invocation.arg("--no-owner");
+    invocation.arg("--no-privileges");
+    for table in except {
+        invocation.arg(format!("--exclude-table=*.{table}"));
+    }
+    invocation.arg_os(file_argument("--file=", &file));
+    login.postgres(&mut invocation, database);
+    invocation.run(None).await?;
+    let sql = std::fs::read_to_string(&file)
+        .map_err(|error| failure(format!("couldn't read the dump: {error}")))?;
+    drop(cleanup);
+    Ok(sql)
 }
 
 /// Who `mysqldump` logs in as for tenant `key`: with per-tenant users, the tenant's own account
@@ -684,10 +731,10 @@ async fn restore(
         // Read again: another command may have replaced the database while this waited.
         let now = tenants.find(entry.key()).await?;
         let entry = now
-            .filter(|now| now.database_server() == entry.database_server())
+            .filter(|now| now.placement() == entry.placement())
             .ok_or_else(|| {
                 failure(format!(
-                    "tenant `{}`'s row was deleted, or names another server now. Nothing was \
+                    "tenant `{}`'s row was deleted, or names another server or database now. Nothing was \
                      replaced",
                     entry.key()
                 ))

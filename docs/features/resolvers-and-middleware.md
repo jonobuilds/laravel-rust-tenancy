@@ -83,6 +83,26 @@ Anyone can change `?tenant=acme` to `?tenant=globex`, so it must never be the on
 - **The parameter is part of the URL**, so Laravel's URL signature covers it: a URL signed for one tenant doesn't open the route for another.
 - **Links the application builds must carry the parameter themselves.** The [tenant URL](./tenant-urls) helpers build URLs on the tenant's host.
 
+### `CookieResolver`
+
+```rust
+use laravel_rust_tenancy::resolvers::CookieResolver;
+
+InitializeTenancy::new(CookieResolver::named("team"), Teams)
+```
+
+It reads the tenant's key from a cookie, `tenant` by default. Like `QueryResolver`, it's opt-in.
+
+::: warning Prefer a resolver that reads the URL.
+A cookie says which tenant the browser chose last, not who may act for it. With two tabs open on two tenants, both send the one chosen last, so a form in the first tab saves into the second's tenant.
+:::
+
+If you do use it:
+
+- **Check that the user belongs to the tenant**, with [`EnsureUserBelongsToTenant`](/features/sessions#checking-that-the-user-belongs-to-the-tenant), and have each form name the tenant it was made for.
+- **Put it after Laravel's `web` group**, which decrypts cookies. Before it, the value isn't a valid key, and the request is unresolved. So it doesn't go with [`sessions_in_tenant_database`](/features/sessions#sessions-in-the-tenant-database).
+- **A cookie sent more than once fails the request** with `AmbiguousTenantCookie` (`400`), as when two paths or domains set it.
+
 ## Handling requests with no tenant {#handling-requests-with-no-tenant}
 
 ```rust
@@ -155,3 +175,36 @@ let finder = find_with(|key: TenantKey| async move {
     Team::query().filter(col("slug").gt(after)).order_by("slug").limit(limit.get() as u64).get().await
 });
 ```
+
+## Remembering tenants between requests {#remember}
+
+```rust
+use std::time::Duration;
+
+use laravel_rust_tenancy::resolvers::remember;
+
+let teams = remember(Teams, Duration::from_secs(30));
+
+route
+    .middleware(InitializeTenancy::new(SubdomainResolver::new(), teams.clone()))
+    .group(|route| {
+        // Tenant routes.
+    });
+```
+
+Every tenant request loads its tenant from the central database. `remember` keeps each tenant it loads in the process's memory for a while, so the next requests skip that query. Pass clones of one `remember`ed finder to every group and middleware, since clones share what they hold.
+
+The cost is that a change to a tenant's row takes up to that long to reach every process. A suspended or deleted team is served until then, and handlers see the old row. After a change, make this process load it again:
+
+```rust
+use laravel_rust_tenancy::resolvers::forget;
+
+team.save().await?;
+forget(&TenantKey::parse(&team.slug)?);   // after the commit
+```
+
+- **Only requests use it.** Queued jobs, commands and the `Tenants` service always load the tenant.
+- **Provisioning and deprovisioning forget the tenant** in the process that ran them. In the others, a tenant that [stores its database identity](/database/database-identity) is refused once the process sees that its database has been replaced, within `readiness_revalidate_interval` (30 seconds by default). Until then a key that was given to a new team runs on the new database with the old team's row.
+- **Maintenance mode isn't affected**, since it's kept in the tenant's database.
+- **A key with no tenant isn't remembered**, so a new team is found at once.
+- **A custom domain's lookup isn't remembered**: `DomainResolver` asks your lookup on every request.

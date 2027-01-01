@@ -62,7 +62,7 @@ pub(crate) fn check_database_name(database: &str, driver: Driver) -> laravel::Re
 /// Check, for the pending pool's manager, that `from` is a pending database (it starts with
 /// `pending`) and `to` a tenant database (it starts with `prefix`), both valid names: the only
 /// rename the package makes.
-#[cfg(any(feature = "postgres", feature = "sqlite"))]
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
 pub(crate) fn check_pending_rename(
     from: &str,
     to: &str,
@@ -309,56 +309,73 @@ mod any {
 
         /// [`from_config`](Self::from_config), also allowed to create and drop databases under
         /// [`pending_database_prefix`](crate::TenancyConfig::pending_database_prefix), and to
-        /// rename one into the tenant prefix: the pending pool's own manager. PostgreSQL and
-        /// SQLite only.
+        /// rename one into the tenant prefix: the pending pool's own manager.
         pub(crate) fn for_pending() -> laravel::Result<Self> {
-            #[cfg(any(feature = "postgres", feature = "sqlite"))]
             let pending = with_config(|config| config.pending_database_prefix.clone())?;
-            match Self::from_config()? {
+            Ok(match Self::from_config()? {
                 #[cfg(feature = "postgres")]
-                Self::Postgres(manager) => {
-                    Ok(Self::Postgres(manager.allow_pending_prefix(&pending)?))
-                }
+                Self::Postgres(manager) => Self::Postgres(manager.allow_pending_prefix(&pending)?),
+                #[cfg(feature = "mysql")]
+                Self::MySql(manager) => Self::MySql(manager.allow_pending_prefix(&pending)?),
                 #[cfg(feature = "sqlite")]
-                Self::Sqlite(manager) => Ok(Self::Sqlite(manager.allow_pending_prefix(&pending)?)),
+                Self::Sqlite(manager) => Self::Sqlite(manager.allow_pending_prefix(&pending)?),
+            })
+        }
+
+        /// Fail unless the pending database `name` holds only what a claim can move to another
+        /// name. Only MySQL moves tables: PostgreSQL and SQLite rename the database itself.
+        #[allow(
+            clippy::unused_async,
+            clippy::unused_async_trait_impl,
+            reason = "only MySQL asks the server"
+        )]
+        pub(crate) async fn check_movable(&self, name: &str) -> laravel::Result<()> {
+            match self {
+                #[cfg(feature = "mysql")]
+                Self::MySql(manager) => manager.check_movable(name).await,
                 #[allow(unreachable_patterns, reason = "a build with only some drivers")]
-                other => Err(TenancyError::PendingDatabases {
-                    reason: format!(
-                        "they work with PostgreSQL and SQLite tenants, not {}",
-                        other.driver()
-                    ),
+                _ => {
+                    let _ = name;
+                    Ok(())
                 }
-                .into_error()),
+            }
+        }
+
+        /// Whether `name` is the empty half of a MySQL claim that stopped: a database without a
+        /// table. Never on PostgreSQL or SQLite, whose rename leaves no database behind.
+        #[allow(
+            clippy::unused_async,
+            clippy::unused_async_trait_impl,
+            reason = "only MySQL asks the server"
+        )]
+        pub(crate) async fn is_hollow(&self, name: &str) -> laravel::Result<bool> {
+            match self {
+                #[cfg(feature = "mysql")]
+                Self::MySql(manager) => manager.is_hollow(name).await,
+                #[allow(unreachable_patterns, reason = "a build with only some drivers")]
+                _ => {
+                    let _ = name;
+                    Ok(false)
+                }
             }
         }
 
         /// Rename the pending database `from` to the tenant database `to`: see
         /// [`for_pending`](Self::for_pending).
-        #[cfg_attr(
-            not(any(feature = "postgres", feature = "sqlite")),
-            allow(
-                clippy::unused_async,
-                clippy::unused_async_trait_impl,
-                reason = "a build without PostgreSQL or SQLite has no rename to wait for"
-            )
-        )]
         pub(crate) async fn rename_pending(&self, from: &str, to: &str) -> laravel::Result<()> {
             match self {
                 #[cfg(feature = "postgres")]
                 Self::Postgres(manager) => manager.rename_pending(from, to).await,
                 #[cfg(feature = "sqlite")]
                 Self::Sqlite(manager) => manager.rename_pending(from, to).await,
-                #[allow(unreachable_patterns, reason = "a build with only some drivers")]
-                _ => {
-                    let _ = (from, to);
-                    Err(laravel::Error::msg("only PostgreSQL and SQLite rename"))
-                }
+                #[cfg(feature = "mysql")]
+                Self::MySql(manager) => manager.rename_pending(from, to).await,
             }
         }
 
         /// Every database under the pending prefix: see [`for_pending`](Self::for_pending).
         #[cfg_attr(
-            not(feature = "postgres"),
+            not(any(feature = "postgres", feature = "mysql")),
             allow(
                 clippy::unused_async,
                 clippy::unused_async_trait_impl,
@@ -371,14 +388,14 @@ mod any {
                 Self::Postgres(manager) => manager.pending_databases().await,
                 #[cfg(feature = "sqlite")]
                 Self::Sqlite(manager) => manager.pending_databases(),
-                #[allow(unreachable_patterns, reason = "a build with only some drivers")]
-                _ => Ok(Vec::new()),
+                #[cfg(feature = "mysql")]
+                Self::MySql(manager) => manager.pending_databases().await,
             }
         }
 
         /// Whether a claim stopped half-way through renaming the pending database `from` to
         /// `to`: one SQLite file under both names. Never on PostgreSQL, whose rename is one
-        /// statement.
+        /// statement; on MySQL see [`is_hollow`](Self::is_hollow).
         #[cfg_attr(
             not(feature = "sqlite"),
             allow(clippy::unnecessary_wraps, reason = "fallible on SQLite only")

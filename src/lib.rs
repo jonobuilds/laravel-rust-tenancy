@@ -70,7 +70,11 @@ mod key;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
 pub mod lifecycle;
 mod login;
+pub mod logs;
+pub mod mail;
 pub mod maintenance;
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
+mod make;
 pub mod middleware;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
 pub mod migrations;
@@ -85,14 +89,24 @@ pub mod mysql_users {
 }
 #[cfg(any(feature = "postgres", feature = "sqlite", feature = "mysql"))]
 pub mod pending;
+mod placement;
 pub mod postgres_roles;
 mod protected;
 mod provider;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
 pub mod provisioning;
+#[cfg(feature = "redis")]
+pub mod redis;
+mod remembered;
 pub mod resolvers;
+pub mod rls;
 pub mod rolling;
+pub mod schema_dump;
+mod schemas;
+#[cfg(feature = "search")]
+pub mod search;
 pub mod seeders;
+pub mod selection;
 pub mod servers;
 mod session;
 pub mod settings;
@@ -122,7 +136,7 @@ pub use directory::{TenantEntry, TenantResults, TenantWalk, Tenants};
 pub use error::TenancyError;
 pub use key::TenantKey;
 pub use provider::TenancyServiceProvider;
-pub use tenant::{StoredIdentity, Tenant};
+pub use tenant::{Isolation, StoredIdentity, Tenant};
 
 #[doc(hidden)]
 pub mod __private {
@@ -163,6 +177,9 @@ mod doc_pages {
 
     #[doc = include_str!("../docs/database/postgresql.md")]
     struct Postgres;
+
+    #[doc = include_str!("../docs/database/tenant-schemas.md")]
+    struct TenantSchemas;
 
     #[doc = include_str!("../docs/features/broadcasting.md")]
     struct Broadcasting;

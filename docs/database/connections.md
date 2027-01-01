@@ -41,6 +41,18 @@ It does **not** limit the total number of open database connections:
 
 The worst case is roughly (registered tenant connections) × `max_connections`, plus the central connection's pool. Size `max_connections` on the template, and the database server's own `max_connections` (PostgreSQL's, say), with that in mind.
 
+### Limiting open tenants {#max-open-tenants}
+
+To cap the connections a process opens, set `max_open_tenants`:
+
+```rust
+tenancy.max_open_tenants = std::num::NonZeroUsize::new(20);
+```
+
+The process then keeps the pools of at most 20 tenants open, in use or idle. A tenant that isn't connected takes the place of the one idle longest. When all 20 are in use, it waits up to `open_tenants_wait` (5 seconds by default), then fails with `TenantConnectionsBusy` (`503`).
+
+The most connections a process holds is then this limit times the template's `max_connections`, plus the central pool's. A tenant entered inside another tenant's scope needs a place of its own, so a limit of `1` refuses nested scopes.
+
 ## When a connection is lost {#lost-connections}
 
 If the connection drops while a query runs, Laravel reconnects and sends the query once more. That includes writes, but not cursors or anything in a transaction. When the server had committed the write and only its reply was lost, the write happens twice.

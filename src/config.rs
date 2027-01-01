@@ -79,11 +79,58 @@ pub struct TenancyConfig {
     /// In database-per-tenant mode, when a query on the central connection that names a tenant
     /// table is refused. The default is [`CentralTableRule::WhileInTenantScope`].
     pub central_table_rule: CentralTableRule,
+    /// In database-per-tenant mode, the connection code outside every scope is left on, whose
+    /// queries are refused with [`TenancyError::UnscopedQuery`]. `None`, the default, refuses
+    /// nothing: code with no scope, such as a job without
+    /// [`TenantAware`](crate::jobs::TenantAware), then queries the central database.
+    ///
+    /// Set it with [`refuse_unscoped_queries`](Self::refuse_unscoped_queries), which also makes
+    /// it the application's default connection. The application refuses to boot
+    /// ([`TenancyError::UnscopedConnection`]) unless it is the default, and isn't the central
+    /// or the template connection.
+    pub unscoped_connection: Option<String>,
     /// In single-database mode, the column that holds the tenant key. The default is
     /// `tenant_id`.
     pub tenant_column: String,
     /// The most tenant connections kept registered at once. The default is 100.
     pub connection_cache_size: NonZeroUsize,
+    /// The most tenants whose connection pools this process keeps open at once, in use or idle.
+    /// `None`, the default, sets no limit beyond
+    /// [`connection_cache_size`](Self::connection_cache_size), which counts idle ones only.
+    ///
+    /// At the limit, a tenant that isn't connected takes the place of the one idle longest. When
+    /// every tenant connected is in use, it waits for up to
+    /// [`open_tenants_wait`](Self::open_tenants_wait), then fails with
+    /// [`TenancyError::TenantConnectionsBusy`](crate::TenancyError::TenantConnectionsBusy) (`503`).
+    /// Each pool opens up to the template connection's `max_connections`, so a process holds at
+    /// most this many times that, and the central connection's own. A tenant entered inside another's
+    /// scope needs a place of its own, so a limit of `1` refuses nested scopes.
+    pub max_open_tenants: Option<NonZeroUsize>,
+    /// How long entering a tenant waits for a place when
+    /// [`max_open_tenants`](Self::max_open_tenants) tenants are in use. The default is 5 seconds.
+    pub open_tenants_wait: std::time::Duration,
+    /// In single-database mode on PostgreSQL, have the server keep each tenant to its own rows
+    /// with row-level security: see [`rls`](crate::rls) for what to do first, and what it doesn't
+    /// cover. Off by default.
+    ///
+    /// Each tenant then has a connection pool of its own, kept as
+    /// [`connection_cache_size`](Self::connection_cache_size) and
+    /// [`max_open_tenants`](Self::max_open_tenants) say. Set the latter: every pool counts towards
+    /// the server's `max_connections`.
+    pub row_level_security: bool,
+    /// With [`row_level_security`](Self::row_level_security), the connection that tenants'
+    /// connections are copies of: one to the same database that logs in as a role policies apply
+    /// to. The default, `None`, is the application's default connection. Name another to let
+    /// central code log in as a role with `BYPASSRLS`, or to give tenants smaller pools.
+    pub row_connection: Option<String>,
+    /// Refuse a tenant that doesn't store its database's identity
+    /// ([`Tenant::database_identity`](crate::Tenant::database_identity) is
+    /// [`StoredIdentity::Untracked`](crate::StoredIdentity::Untracked)), with
+    /// [`TenancyError::DatabaseIdentityRequired`](crate::TenancyError::DatabaseIdentityRequired):
+    /// it isn't served, and no database is made for it. Off by default: such a tenant is then
+    /// served whatever database has its name, with a warning in the log. Turn it on in
+    /// database-per-tenant mode, so a tenant type of your own can't be left without the record.
+    pub require_database_identity: bool,
     /// What a request for an unknown tenant gets. The default is [`Unresolved::NotFound`].
     pub unresolved: Unresolved,
     /// The status a request gets for a tenant whose row exists but whose database isn't
@@ -95,6 +142,17 @@ pub struct TenancyConfig {
     /// `tenancy-memory`, `tenancy-database` and `tenancy-redis` drivers always count. Read by
     /// the default-cache boot check.
     pub tenant_cache_drivers: Vec<String>,
+    /// Keep each tenant's sessions in its own database, in database-per-tenant mode, with the
+    /// framework's `database` session driver and no `session.connection`. Off by default: the
+    /// application then refuses to boot until database sessions name the central connection.
+    ///
+    /// The session must start after the tenant is known, so
+    /// [`InitializeTenancy`](crate::middleware::InitializeTenancy) goes at the start of the `web`
+    /// group, with [`Unresolved::Central`] for central pages, whose sessions stay in the central
+    /// database. A session that started before the tenant was known is refused with
+    /// [`TenancyError::SessionStartedBeforeTenancy`](crate::TenancyError::SessionStartedBeforeTenancy).
+    /// Each tenant's database, and the central one, needs the sessions table.
+    pub sessions_in_tenant_database: bool,
     /// Lets the application boot, in either mode, with a default cache store that doesn't keep
     /// tenants' keys apart. The default is `false`: the application refuses to boot with
     /// [`TenancyError::SharedDefaultCacheStore`](crate::TenancyError::SharedDefaultCacheStore),
@@ -197,6 +255,22 @@ pub struct TenancyConfig {
     /// Cloud's Serverless Postgres (Neon). Not used on MySQL, where the server generates each
     /// password.
     pub tenant_user_passwords: TenantUserPasswords,
+    /// What a PostgreSQL proxy needs at the end of every login name to route it, such as
+    /// `PlanetScale`'s `.` and branch ID, or Supabase's pooler's `.` and project reference. Each
+    /// tenant's role keeps its own name on the server, and its connections log in as that name
+    /// with this added. The default is empty.
+    ///
+    /// It needs [`tenant_database_users`](Self::tenant_database_users) on PostgreSQL, and the
+    /// template connection's user name must end with it; the application refuses to boot
+    /// otherwise. It applies to the template connection's server, not to
+    /// [registered servers](crate::servers).
+    pub postgres_login_suffix: String,
+    /// Schemas in the central PostgreSQL database that hold extensions, such as `extensions`. A
+    /// tenant with a schema ([`Isolation::Schema`](crate::Isolation::Schema)) finds their types and
+    /// functions without naming the schema, after its own and never in `public`, where the central
+    /// tables usually are. The default is empty. The application refuses to boot with `public` or a
+    /// name under [`database_prefix`](Self::database_prefix) here.
+    pub postgres_extension_schemas: Vec<String>,
     /// The earlier name of [`tenant_user_prefix`](Self::tenant_user_prefix). It's used only
     /// while `tenant_user_prefix` is left at its default.
     #[deprecated(since = "0.2.0-beta.4", note = "use `tenant_user_prefix`")]
@@ -224,6 +298,65 @@ pub struct TenancyConfig {
     /// [`database_prefix`](Self::database_prefix) may start with the other, compared without
     /// case, so no tenant key can name a pending database. Checked when the pool is used.
     pub pending_database_prefix: String,
+}
+
+/// The connection [`TenancyConfig::refuse_unscoped_queries`] adds.
+const UNSCOPED_CONNECTION: &str = "tenancy_unscoped";
+
+impl TenancyConfig {
+    /// Refuse every query that runs neither as a tenant nor inside
+    /// [`tenancy::central`](crate::tenancy::central), in database-per-tenant mode.
+    ///
+    /// Without it, code that never entered a scope, such as a job that forgot
+    /// [`TenantAware`](crate::jobs::TenantAware) or a route outside
+    /// [`InitializeTenancy`](crate::middleware::InitializeTenancy), runs on the application's
+    /// default connection: the central database. Where that has a table of the
+    /// same name, such as `users`, the query succeeds against the wrong data. With it, the query
+    /// fails with [`TenancyError::UnscopedQuery`].
+    ///
+    /// Call it last in `with_config`, with the central connection as the default. It keeps that
+    /// connection as [`central_connection`](Self::central_connection) (unless one is set
+    /// already), and makes a new default connection, `tenancy_unscoped`, that every query is
+    /// refused on. A tenant's scope, `tenancy::central` and a connection named explicitly work
+    /// as before. Afterwards:
+    ///
+    /// - central work in commands, scheduled tasks and jobs without `TenantAware` goes inside
+    ///   `tenancy::central`, and central routes behind
+    ///   [`EnsureCentral`](crate::middleware::EnsureCentral);
+    /// - the framework's `migrate`, `migrate:status` and `db:seed` need `--database=` and the
+    ///   central connection's name.
+    ///
+    /// ```
+    /// use laravel::config::Config;
+    /// use laravel::config::database::ConnectionConfig;
+    /// use laravel_rust_tenancy::TenancyConfig;
+    ///
+    /// # let mut config = Config::default();
+    /// # let config = &mut config;
+    /// # config.set(TenancyConfig::default());
+    /// config.database.add_connection("pgsql", ConnectionConfig::new("postgres://db/app"));
+    /// config.database.default = "pgsql".into();
+    ///
+    /// TenancyConfig::refuse_unscoped_queries(config);
+    ///
+    /// let tenancy = config.section::<TenancyConfig>();
+    /// assert_eq!(tenancy.central_connection.as_deref(), Some("pgsql"));
+    /// assert_eq!(config.database.default, "tenancy_unscoped");
+    /// ```
+    pub fn refuse_unscoped_queries(config: &mut laravel::config::Config) {
+        let central = config.database.default.clone();
+        // A copy of the central connection, so its driver is the one queries are built for. It
+        // never runs one.
+        if let Some(connection) = config.database.connections.get(&central).cloned() {
+            config
+                .database
+                .add_connection(UNSCOPED_CONNECTION, connection);
+        }
+        config.database.default = UNSCOPED_CONNECTION.into();
+        let tenancy = config.section_mut::<Self>();
+        tenancy.central_connection.get_or_insert(central);
+        tenancy.unscoped_connection = Some(UNSCOPED_CONNECTION.into());
+    }
 }
 
 /// The default [`TenancyConfig::tenant_user_prefix`].
@@ -274,11 +407,18 @@ impl Default for TenancyConfig {
             tenant_tables: Vec::new(),
             shared_tables: Vec::new(),
             central_table_rule: CentralTableRule::WhileInTenantScope,
+            unscoped_connection: None,
             tenant_column: "tenant_id".into(),
             connection_cache_size: NonZeroUsize::new(100).expect("100 is not zero"),
+            max_open_tenants: None,
+            open_tenants_wait: std::time::Duration::from_secs(5),
+            row_level_security: false,
+            row_connection: None,
+            require_database_identity: false,
             unresolved: Unresolved::NotFound,
             not_ready_status: laravel::http::StatusCode::SERVICE_UNAVAILABLE,
             tenant_cache_drivers: Vec::new(),
+            sessions_in_tenant_database: false,
             allow_shared_default_cache: false,
             allow_unbound_stateful_api: false,
             readiness_revalidate_interval: std::time::Duration::from_secs(30),
@@ -300,6 +440,8 @@ impl Default for TenancyConfig {
             mysql_tenant_user_host: "%".into(),
             tenant_user_prefix: DEFAULT_TENANT_USER_PREFIX.into(),
             mysql_tenant_user_prefix: DEFAULT_TENANT_USER_PREFIX.into(),
+            postgres_login_suffix: String::new(),
+            postgres_extension_schemas: Vec::new(),
             tenant_user_passwords: TenantUserPasswords::Scram,
             sql_backstop: true,
             check_tenant_maintenance_per_request: false,

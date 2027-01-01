@@ -210,11 +210,51 @@ async fn prune_every_tenant(tenants: Inject<Tenants>) -> laravel::Result<()> {
 
 `run_each_concurrent` runs its tenants **in the calling task**, not on other threads, so each tenant's scope stays its own. In database-per-tenant mode, the limit is also how many tenant databases are open at once.
 
+### Choosing tenants in your own commands {#selection}
+
+```rust
+use laravel::console::{Console, clap, command};
+use laravel::container::Inject;
+use laravel_rust_tenancy::Tenants;
+use laravel_rust_tenancy::selection::Selection;
+
+/// Send each team its weekly report.
+#[derive(clap::Parser)]
+#[command(name = "reports:send")]
+struct SendReports {
+    #[command(flatten)]
+    selection: Selection,
+}
+
+#[command]
+impl SendReports {
+    async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
+        let results = self
+            .selection
+            .run_each_open(&tenants, |key| async move {
+                // Inside the tenant's scope.
+                Ok(())
+            })
+            .await?;
+        for (key, reason) in results.skipped() {
+            console.line(format!("{key}: skipped: {reason}"));
+        }
+        results.into_result()?;
+        Ok(0)
+    }
+}
+```
+
+`Selection` gives a command the package's own `--tenant`, `--skip-tenant` and `--chunk` [options](/reference/console-commands#options). Register the command with your application's commands as usual, since it chooses its tenants itself.
+
+`run_each` runs the closure as every tenant the options select. `run_each_open` leaves out tenants that can't take requests now, because their database isn't ready or they're down for [maintenance](/features/maintenance), and lists them in `skipped()`. A tenant can still go down while its closure runs.
+
 ## Running a command for every tenant {#running-a-command-for-every-tenant}
 
 ```bash
 cargo run -- tenants:run digest:send                                # every tenant, in key order
 cargo run -- tenants:run digest:send --tenant=acme --tenant=globex  # these tenants, in this order
+cargo run -- tenants:run digest:send --skip-tenant=globex           # every tenant but this one
 cargo run -- tenants:run digest:send -- --dry-run                   # the command's own arguments go after --
 ```
 

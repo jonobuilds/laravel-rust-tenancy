@@ -49,6 +49,8 @@ pub const APP_NAME: &str = "app.name";
 pub const MAIL_FROM_ADDRESS: &str = "mail.from.address";
 /// The setting [`mail_from`] reads the display name from.
 pub const MAIL_FROM_NAME: &str = "mail.from.name";
+/// The setting [`mail_reply_to`] reads.
+pub const MAIL_REPLY_TO: &str = "mail.reply_to.address";
 
 /// How long a tenant's settings stay cached before they're read again.
 pub const CACHE_TTL: std::time::Duration = std::time::Duration::from_mins(5);
@@ -403,10 +405,17 @@ pub async fn set_app_name(name: &str) -> laravel::Result<()> {
 /// stored value isn't a string without control characters, or the address has no `@`, and the
 /// query's error.
 pub async fn mail_from() -> laravel::Result<Address> {
+    Ok(own_mail_from()
+        .await?
+        .unwrap_or_else(|| laravel::config().mail.from.clone()))
+}
+
+/// The sender the current tenant set, or `None` when it uses the configured one.
+pub(crate) async fn own_mail_from() -> laravel::Result<Option<Address>> {
     let Some(address) = get::<String>(MAIL_FROM_ADDRESS).await? else {
-        return Ok(laravel::config().mail.from.clone());
+        return Ok(None);
     };
-    check_address(&address)?;
+    check_address(MAIL_FROM_ADDRESS, &address)?;
     let name = match get::<String>(MAIL_FROM_NAME).await? {
         Some(name) => {
             check_header_text(MAIL_FROM_NAME, &name)?;
@@ -414,11 +423,40 @@ pub async fn mail_from() -> laravel::Result<Address> {
         }
         None => app_name().await?,
     };
-    Ok(Address::new(address).with_name(name))
+    Ok(Some(Address::new(address).with_name(name)))
 }
 
-fn check_address(address: &str) -> laravel::Result<()> {
-    check_header_text(MAIL_FROM_ADDRESS, address)?;
+/// The address replies to the current tenant's emails go to, or `None` when it set none.
+///
+/// # Errors
+///
+/// As [`mail_from`].
+pub async fn mail_reply_to() -> laravel::Result<Option<Address>> {
+    let Some(address) = get::<String>(MAIL_REPLY_TO).await? else {
+        return Ok(None);
+    };
+    check_address(MAIL_REPLY_TO, &address)?;
+    Ok(Some(Address::new(address)))
+}
+
+/// Set the address replies to the current tenant's emails go to, or remove it with `None`.
+/// [`mail::from_tenant`](crate::mail::from_tenant) puts it on an email.
+///
+/// # Errors
+///
+/// As [`set`], and [`TenancyError::InvalidSetting`] for an address that isn't one.
+pub async fn set_mail_reply_to(address: Option<&str>) -> laravel::Result<()> {
+    match address {
+        Some(address) => {
+            check_address(MAIL_REPLY_TO, address)?;
+            set(MAIL_REPLY_TO, address)?.await
+        }
+        None => forget(MAIL_REPLY_TO).await.map(|_| ()),
+    }
+}
+
+fn check_address(setting: &str, address: &str) -> laravel::Result<()> {
+    check_header_text(setting, address)?;
     let valid = address
         .split_once('@')
         .is_some_and(|(local, domain)| !local.is_empty() && domain.contains('.'))
@@ -427,10 +465,7 @@ fn check_address(address: &str) -> laravel::Result<()> {
     if valid {
         Ok(())
     } else {
-        Err(invalid(
-            MAIL_FROM_ADDRESS,
-            "the value isn't an email address",
-        ))
+        Err(invalid(setting, "the value isn't an email address"))
     }
 }
 
@@ -446,7 +481,7 @@ fn check_address(address: &str) -> laravel::Result<()> {
 /// As [`set`], and [`TenancyError::InvalidSetting`] for an address that isn't one, or a name that
 /// is empty, longer than 320 bytes, or has a control character.
 pub async fn set_mail_from(address: &str, name: Option<&str>) -> laravel::Result<()> {
-    check_address(address)?;
+    check_address(MAIL_FROM_ADDRESS, address)?;
     if let Some(name) = name {
         check_header_text(MAIL_FROM_NAME, name)?;
     }
@@ -470,7 +505,7 @@ mod tests {
         assert!(check_header_text("x", "Acme Portal").is_ok());
         assert!(check_header_text("x", "Acme\r\nBcc: all@example.com").is_err());
         assert!(check_header_text("x", "  ").is_err());
-        assert!(check_address("billing@acme.test").is_ok());
+        assert!(check_address("x", "billing@acme.test").is_ok());
         for bad in [
             "acme.test",
             "@acme.test",
@@ -480,7 +515,7 @@ mod tests {
             "Acme <a@acme.test>",
             "a@acme.test\r\nBcc: x@evil.test",
         ] {
-            assert!(check_address(bad).is_err(), "{bad:?}");
+            assert!(check_address("x", bad).is_err(), "{bad:?}");
         }
     }
 }

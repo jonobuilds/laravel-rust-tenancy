@@ -147,7 +147,14 @@ pub(crate) fn check_in_tenant_scope(
         return Ok(());
     }
     let reason = match driver {
-        Driver::Postgres => postgres_server_reason(&crate::sql::tokens(sql, dialect)),
+        Driver::Postgres => {
+            postgres_server_reason(&crate::sql::tokens(sql, dialect)).or_else(|| {
+                crate::config::with_config(crate::rls::enabled)
+                    .unwrap_or(false)
+                    .then(|| crate::rls::changes_tenant(sql))
+                    .flatten()
+            })
+        }
         Driver::MySql | Driver::MariaDb => lexings(sql, dialect)
             .iter()
             .find_map(|tokens| mysql_statement_reason(tokens)),
@@ -349,6 +356,13 @@ fn mysql_names_reason(tokens: &[Token], database: &str, others: &Others) -> Opti
                 }
             }
             Token::Punct(';') => in_tables = vec![false],
+            // `ON DUPLICATE KEY UPDATE` is followed by assignments, not tables, and an upsert reads
+            // the new row there through an alias (`excluded`.`title`).
+            Token::Word(word) if word == "update" && follows_duplicate_key(tokens, index) => {
+                if let Some(open) = in_tables.last_mut() {
+                    *open = false;
+                }
+            }
             Token::Word(word) if TABLE_POSITIONS.contains(&word.as_str()) => {
                 if let Some(open) = in_tables.last_mut() {
                     *open = true;
@@ -400,6 +414,19 @@ fn mysql_names_reason(tokens: &[Token], database: &str, others: &Others) -> Opti
         index += 1;
     }
     None
+}
+
+/// Whether the word at `index` comes right after `ON DUPLICATE KEY`.
+fn follows_duplicate_key(tokens: &[Token], index: usize) -> bool {
+    index
+        .checked_sub(3)
+        .and_then(|start| tokens.get(start..index))
+        .is_some_and(|before| {
+            before
+                .iter()
+                .map(word)
+                .eq([Some("on"), Some("duplicate"), Some("key")])
+        })
 }
 
 /// MySQL's `SHOW` statements name a database with a one-part name after `FROM` or `IN`
@@ -459,6 +486,8 @@ mod tests {
             "SELECT body FROM `tenant_b`.notes",
             "SELECT body FROM tenant_b.notes",
             "INSERT INTO `tenant_b`.notes VALUES (1)",
+            "INSERT INTO notes VALUES (1) ON DUPLICATE KEY UPDATE body = (SELECT body FROM crm.notes)",
+            "INSERT INTO notes VALUES (1) ON DUPLICATE KEY UPDATE body = tenant_b.notes.body",
             "UPDATE tenant_b.notes SET body = 'x'",
             "DELETE FROM tenant_b.notes",
             "SELECT * FROM notes JOIN tenant_b.notes AS n ON 1",
@@ -502,6 +531,8 @@ mod tests {
             "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()",
             "UPDATE notes SET body = 'tenant_b.notes' WHERE id = 1",
             "INSERT INTO notes (id, body) VALUES (1, 'x')",
+            "insert into `notes` (`id`, `body`) values (?, ?) as `excluded` on duplicate key \
+             update `body` = `excluded`.`body`",
             "SELECT GET_LOCK('x', 0)",
             "SELECT body FROM notes -- tenant_b.notes\n",
             "SHOW TABLES",

@@ -21,6 +21,8 @@ use laravel::http::{Request, UploadedFile};
 use laravel::storage::Bytes;
 use laravel::stream::{self, TryStreamExt as _};
 use laravel::testing::MakesHttpRequests as _;
+use laravel_rust_tenancy::middleware::InitializeTenancy;
+use laravel_rust_tenancy::resolvers::{PathResolver, SubdomainResolver, find_with};
 use laravel_rust_tenancy::storage::{self, TenantDisk};
 use laravel_rust_tenancy::{Mode, TenancyError, TenantKey, Tenants, tenancy};
 use support::{Team, database_url, url_or_unreachable};
@@ -53,6 +55,7 @@ fn single_app() -> Application {
     let root = root();
     support::database_builder(&support::unreachable_url(), |config| {
         config.mode = Mode::SingleDatabase;
+        config.central_domains = vec!["saas.test".into()];
     })
     .replace_env(laravel::config::Env::from_iter([
         ("APP_ENV", "testing"),
@@ -80,6 +83,21 @@ fn single_app() -> Application {
     .with_routing(|routing, _config| {
         routing.routes(|route| {
             route.post("/upload", upload);
+            route
+                .middleware(InitializeTenancy::new(
+                    SubdomainResolver::new(),
+                    find_with(|key: TenantKey| async move { Ok(Some(Team(key.into()))) }),
+                ))
+                .group(|route| storage::routes(route, "files"));
+            // Identified by the path, which has a parameter of its own.
+            route.prefix("/{tenant}").group(|route| {
+                route
+                    .middleware(InitializeTenancy::new(
+                        PathResolver,
+                        find_with(|key: TenantKey| async move { Ok(Some(Team(key.into()))) }),
+                    ))
+                    .group(|route| storage::routes(route, "files"));
+            });
         });
     })
     .create()
@@ -629,4 +647,57 @@ fn dotted_app() -> Application {
 #[laravel::test(app = dotted_app)]
 async fn listings_are_relative_when_the_prefix_has_a_dot(_app: Application) {
     lists_relative_paths("dotted").await;
+}
+
+/// `storage::routes` serves the tenant of the request's host its own files only.
+#[laravel::test(app = single_app)]
+async fn a_tenants_host_serves_its_own_files(app: Application) {
+    let (a, b) = (
+        Team(support::unique_key("srva").replace('_', "-")),
+        Team(support::unique_key("srvb").replace('_', "-")),
+    );
+    let url = Box::pin(tenancy::run(&a, async {
+        let disk = storage::disk("files").unwrap();
+        disk.put("logos/my logo.svg", "<svg>A</svg>").await.unwrap();
+        assert!(outside(&storage::file_url("../x").unwrap_err()));
+        storage::file_url("logos/my logo.svg").unwrap()
+    }))
+    .await
+    .unwrap();
+    assert_eq!(
+        url,
+        format!("http://{}.saas.test/tenant-files/logos/my%20logo.svg", a.0)
+    );
+    assert!(storage::file_url("logo.png").is_err(), "no tenant");
+
+    let response = app.get(&url).await;
+    response
+        .assert_ok()
+        .assert_see("<svg>A</svg>")
+        .assert_header("x-content-type-options", "nosniff")
+        .assert_header("content-security-policy", "sandbox; default-src 'none'");
+    let by_path = |key: &str| format!("http://saas.test/{key}/tenant-files/logos/my%20logo.svg");
+    app.get(by_path(&a.0))
+        .await
+        .assert_ok()
+        .assert_see("<svg>A</svg>");
+    app.get(by_path(&b.0)).await.assert_not_found();
+    // The same path on another tenant's host, and paths that climb out of the directory.
+    let other = format!("http://{}.saas.test/tenant-files", b.0);
+    app.get(format!("{other}/logos/my%20logo.svg"))
+        .await
+        .assert_not_found();
+    for path in [
+        format!("..%2F{}%2Flogos%2Fmy%20logo.svg", a.0),
+        format!("%2e%2e/{}/logos/my%20logo.svg", a.0),
+        "a%00b".into(),
+        "a%5Cb".into(),
+    ] {
+        app.get(format!("{other}/{path}")).await.assert_not_found();
+    }
+    Box::pin(tenancy::run(&a, async {
+        storage::disk("files").unwrap().delete_all().await.unwrap();
+    }))
+    .await
+    .unwrap();
 }

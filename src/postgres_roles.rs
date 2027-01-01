@@ -134,6 +134,27 @@ macro_rules! granted_schema {
     };
 }
 
+/// Not one of PostgreSQL's own schemas.
+#[cfg(feature = "postgres")]
+const NOT_SYSTEM: &str = "n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema'";
+
+/// `sql`, one of this module's questions about a tenant's database, for a tenant whose whole world
+/// is `schema` in the central database: about that schema only, and not about temporary objects,
+/// which every role that connects there may make (each session its own, and last on the path).
+#[cfg(feature = "postgres")]
+fn within(sql: &str, schema: &str) -> String {
+    let only = format!("n.nspname = '{schema}'");
+    crate::schemas::in_schema(
+        &sql.replace(granted_schema!(), &only)
+            .replace(NOT_SYSTEM, &only)
+            .replace(
+                "has_database_privilege(r.oid, current_database(), 'TEMPORARY')",
+                "false",
+            ),
+        schema,
+    )
+}
+
 /// Not a member of an extension: an extension's objects are its own business.
 macro_rules! not_extension_member {
     ($catalog:literal, $oid:literal) => {
@@ -627,7 +648,11 @@ impl Admin {
         };
         // A session of its own, not one from the application's pools: a role statement holds a
         // password or a verifier, and a query listener would be given its text whole.
-        let config = connection.configuration().clone();
+        let mut config = connection.configuration().clone();
+        // A schema is granted on in the database it's in.
+        if let Some(schema) = with_config(crate::placement::schema_name)? {
+            config = crate::connections::postgres_login_config(&schema, None)?;
+        }
         // Every password statement goes through here: in plaintext mode, refused unless this
         // connection (the template's, or a registered server's admin) can't be read on the way.
         // The session below connects with exactly what was judged.
@@ -763,22 +788,40 @@ impl Admin {
         }
     }
 
+    /// The tenant's schema the session is in, if it's in one.
+    fn schema(&self) -> Option<String> {
+        crate::schemas::of(self.0.configuration())
+    }
+
+    /// `sql` for where the session is: see [`within`].
+    fn here(&self, sql: &str) -> laravel::db::AssertSqlSafe<String> {
+        laravel::db::AssertSqlSafe(match crate::schemas::of(self.0.configuration()) {
+            Some(schema) => within(sql, &schema),
+            None => sql.to_owned(),
+        })
+    }
+
     /// The text column of each row `sql` returns, with `bind` as `$1`.
     async fn texts(&mut self, sql: &'static str, bind: &str) -> laravel::Result<Vec<String>> {
-        let rows = self.0.query(sql).bind(bind.to_owned()).select().await?;
+        let rows = self
+            .0
+            .query(self.here(sql))
+            .bind(bind.to_owned())
+            .select()
+            .await?;
         rows.iter().map(|row| row.try_get::<String>(0)).collect()
     }
 
     /// The text column of each row `sql` returns; it takes no parameter.
     async fn texts_unbound(&mut self, sql: &'static str) -> laravel::Result<Vec<String>> {
-        let rows = self.0.query(sql).select().await?;
+        let rows = self.0.query(self.here(sql)).select().await?;
         rows.iter().map(|row| row.try_get::<String>(0)).collect()
     }
 
     /// The two text columns of each row `sql` returns, the second possibly null; it takes no
     /// parameter.
     async fn pairs(&mut self, sql: &'static str) -> laravel::Result<Vec<Setting>> {
-        let rows = self.0.query(sql).select().await?;
+        let rows = self.0.query(self.here(sql)).select().await?;
         rows.iter()
             .map(|row| Ok((row.try_get::<String>(0)?, row.try_get::<Option<String>>(1)?)))
             .collect()
@@ -860,10 +903,16 @@ impl Admin {
 
     /// Fail unless the admin account owns `database`: it grants and revokes on it.
     async fn require_owner(&mut self, database: &str) -> laravel::Result<()> {
+        let schema = crate::schemas::home(database)?.is_some();
         let found = self
             .texts(
-                "SELECT pg_catalog.pg_get_userbyid(datdba)::text || '|' || current_user::text \
-                 FROM pg_catalog.pg_database WHERE datname = $1::text",
+                if schema {
+                    "SELECT pg_catalog.pg_get_userbyid(nspowner)::text || '|' || current_user::text \
+                     FROM pg_catalog.pg_namespace WHERE nspname = $1::text"
+                } else {
+                    "SELECT pg_catalog.pg_get_userbyid(datdba)::text || '|' || current_user::text \
+                     FROM pg_catalog.pg_database WHERE datname = $1::text"
+                },
                 database,
             )
             .await?;
@@ -871,6 +920,14 @@ impl Admin {
             return Err(refusal(format!("the database {database} doesn't exist")));
         };
         let (owner, admin) = found.split_once('|').unwrap_or_default();
+        if schema && owner != admin {
+            return Err(refusal(format!(
+                "the schema {database} is owned by `{owner}`, not the template connection's role \
+                 `{admin}`, which must own it to grant on it: have the central and template \
+                 connections log in as one role, or as `{owner}` or a superuser, `ALTER SCHEMA \
+                 \"{database}\" OWNER TO \"{admin}\"`"
+            )));
+        }
         if owner != admin {
             return Err(refusal(format!(
                 "the database {database} is owned by `{owner}`, not the template connection's \
@@ -939,6 +996,9 @@ struct Admin;
     reason = "a stand-in with the PostgreSQL build's signatures; nothing reaches it"
 )]
 impl Admin {
+    fn schema(&self) -> Option<String> {
+        None
+    }
     fn open() -> Ready<laravel::Result<Self>> {
         ready(Err(refusal(
             "the package was built without the `postgres` feature",
@@ -1252,6 +1312,7 @@ async fn create_locked(
     let sent_as = password_mode()?;
     let literal = password_literal(&password, sent_as)?;
     let idle_literal = password_literal(&idle_password, sent_as)?;
+    let grants = database_grants(database, &group)?;
     let mut admin = Admin::open().await?;
     if let Err(error) = admin.require_owner(database).await {
         admin.close().await;
@@ -1269,8 +1330,7 @@ async fn create_locked(
         format!(
             "CREATE ROLE \"{group}\" {GROUP_ATTRIBUTES}; \
              GRANT \"{group}\" TO \"{first}\", \"{second}\" WITH INHERIT TRUE, SET FALSE; \
-             {}",
-            database_grants(database, &group),
+             {grants}",
         ),
         &[password.clone(), literal, idle_password, idle_literal],
     )
@@ -1340,15 +1400,37 @@ async fn store_new(key: &TenantKey, login: &str, password: &str) -> laravel::Res
     Ok(())
 }
 
+/// Wait for the turn to change who may use the central database or a schema in it that tenants
+/// share, and hold it to the end of the transaction.
+const SHARED_TURN: &str = "SELECT pg_catalog.pg_advisory_xact_lock(7310592664418263094)";
+
 /// The database-level grants: nothing for `PUBLIC`, `CONNECT` for `group`, and not
 /// `TEMPORARY`, whatever an earlier build or a hand-made grant gave. The sweep revokes it from
 /// the login roles too.
-fn database_grants(database: &str, group: &str) -> String {
-    format!(
+///
+/// For a schema: `CONNECT` on the central database it's in, which is closed to `PUBLIC`, and the use
+/// of the schema and of the extensions'.
+fn database_grants(database: &str, group: &str) -> laravel::Result<String> {
+    if let Some(central) = crate::schemas::home(database)? {
+        let extensions = with_config(|config| config.postgres_extension_schemas.clone())?;
+        let schemas: Vec<&str> = std::iter::once(database)
+            .chain(extensions.iter().map(String::as_str))
+            .collect();
+        // Every tenant's grants change the same two rows, the database's and the extension
+        // schemas', and PostgreSQL fails one of two that do so at once ("tuple concurrently
+        // updated"). So they take turns, until their transactions end.
+        return Ok(format!(
+            "{SHARED_TURN}; GRANT CONNECT ON DATABASE \"{}\" TO \"{group}\"; \
+             GRANT USAGE ON SCHEMA {} TO \"{group}\"",
+            central.replace('"', "\"\""),
+            quoted(&schemas)
+        ));
+    }
+    Ok(format!(
         "REVOKE ALL ON DATABASE \"{database}\" FROM PUBLIC; \
          GRANT CONNECT ON DATABASE \"{database}\" TO \"{group}\"; \
          REVOKE TEMPORARY ON DATABASE \"{database}\" FROM \"{group}\""
-    )
+    ))
 }
 
 /// What every grant run does at the database level and to `public`, for `--dry-run`.
@@ -1390,6 +1472,16 @@ fn pins_pg_temp_last(setting: &str) -> bool {
         return false;
     };
     last == "pg_temp" && !before.iter().any(|schema| schema.starts_with("pg_temp"))
+}
+
+/// Whether a `search_path` setting names only the tenant's `schema`, those of `extensions`, and
+/// PostgreSQL's own `pg_catalog` and `pg_temp`.
+fn stays_in(setting: &str, schema: &str, extensions: &[String]) -> bool {
+    split_identifiers(setting).is_some_and(|names| {
+        names.iter().all(|name| {
+            name == schema || name == "pg_temp" || name == "pg_catalog" || extensions.contains(name)
+        })
+    })
 }
 
 /// A comma-separated list of identifiers, as PostgreSQL's `SplitIdentifierString` reads it: an
@@ -1437,12 +1529,27 @@ fn split_identifiers(list: &str) -> Option<Vec<String>> {
 /// `pg_temp` last ([`pins_pg_temp_last`]). A tenant role that could make temporary objects, or
 /// create in a schema the routine searches, could shadow what the routine uses and run
 /// statements as the admin account.
+///
+/// In a tenant's schema the path may hold only that schema and the extensions', besides: `public` is
+/// where the application's central tables are, which the admin account owns, so a routine that
+/// finds them would hand them to the tenant.
 async fn unpinned_definers(admin: &mut Admin) -> laravel::Result<Vec<String>> {
+    let schema = admin.schema();
+    let extensions = with_config(|config| config.postgres_extension_schemas.clone())?;
+    let stays = |setting: &str| {
+        schema
+            .as_deref()
+            .is_none_or(|schema| stays_in(setting, schema, &extensions))
+    };
     Ok(admin
         .pairs(DEFINERS)
         .await?
         .into_iter()
-        .filter(|(_, setting)| !setting.as_deref().is_some_and(pins_pg_temp_last))
+        .filter(|(_, setting)| {
+            !setting
+                .as_deref()
+                .is_some_and(|setting| pins_pg_temp_last(setting) && stays(setting))
+        })
         .map(|(routine, _)| routine)
         .collect())
 }
@@ -1461,11 +1568,19 @@ async fn deny_routines(
     let unpinned = unpinned_definers(admin).await?;
     let (first, second) = (format!("{group}_1"), format!("{group}_2"));
     let roles = admin.existing(&[group, &first, &second]).await?;
-    let mut sql = format!(
-        "ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON ROUTINES FROM PUBLIC; \
-         ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON ROUTINES FROM \"{group}\""
-    );
-    if !roles.is_empty() {
+    let schema = crate::schemas::home(database)?.is_some();
+    let mut sql = if schema {
+        // Default privileges can only add to what a schema's new routines start with, and taking it
+        // away in the whole database would change the application's own. Until this has run after
+        // the migrations, the tenant may execute what they made; no other tenant may use the schema.
+        "SELECT 1".to_owned()
+    } else {
+        format!(
+            "ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON ROUTINES FROM PUBLIC; \
+             ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON ROUTINES FROM \"{group}\""
+        )
+    };
+    if !roles.is_empty() && !schema {
         let roles: Vec<&str> = roles.iter().map(String::as_str).collect();
         let _ = write!(
             sql,
@@ -1519,6 +1634,32 @@ pub(crate) async fn deny_after_failure(key: &TenantKey, database: &str) -> larav
     denied.map(|_| ())
 }
 
+/// What `group` is granted in `database` before its objects are: what later migrations make, and the
+/// database itself.
+fn standing_grants(database: &str, group: &str) -> laravel::Result<String> {
+    let (everywhere, defaults) = if crate::schemas::home(database)?.is_some() {
+        // Only in the tenant's schema: the rest of the database is the application's.
+        (
+            String::new(),
+            format!("ALTER DEFAULT PRIVILEGES IN SCHEMA \"{database}\""),
+        )
+    } else {
+        let defaults = "ALTER DEFAULT PRIVILEGES".to_owned();
+        (
+            format!(
+                "REVOKE CREATE ON SCHEMA public FROM PUBLIC; \
+                 {defaults} GRANT USAGE ON SCHEMAS TO \"{group}\"; "
+            ),
+            defaults,
+        )
+    };
+    Ok(format!(
+        "{everywhere}{defaults} GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO \"{group}\"; \
+         {defaults} GRANT USAGE, SELECT ON SEQUENCES TO \"{group}\"; {}",
+        database_grants(database, group)?
+    ))
+}
+
 /// Grant `group` what it may use inside `database`, as the admin account, idempotently: run
 /// before a tenant's first migration and after every migration run. First takes `EXECUTE` away
 /// ([`deny_routines`]); then fails, granting nothing, when the database holds an unpinned
@@ -1530,26 +1671,28 @@ async fn grant_in(key: &TenantKey, database: &str, group: &str) -> laravel::Resu
         admin.require_owner(database).await?;
         let user = current_user(&mut admin).await?;
         let unpinned = deny_routines(&mut admin, database, group, &user).await?;
-        refuse_unpinned_definers(key, group, &user, &unpinned)?;
+        refuse_unpinned_definers(key, group, &user, &unpinned, admin.schema().as_deref())?;
         refuse_foreign_objects(&mut admin, key, &user).await?;
+        let schema = crate::schemas::home(database)?.is_some();
+        if schema {
+            refuse_open_public(&mut admin).await?;
+        }
         // The schemas the admin account owns, and `public` (owned by `pg_database_owner`).
-        let schemas = admin
-            .texts(
-                "SELECT quote_ident(nspname) FROM pg_catalog.pg_namespace \
+        let schemas = if schema {
+            Vec::new()
+        } else {
+            admin
+                .texts(
+                    "SELECT quote_ident(nspname) FROM pg_catalog.pg_namespace \
                  WHERE (nspowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1::text) \
                  OR nspname = 'public') \
                  AND nspname NOT LIKE 'pg\\_%' AND nspname <> 'information_schema' \
                  ORDER BY nspname",
-                &user,
-            )
-            .await?;
-        let mut sql = format!(
-            "REVOKE CREATE ON SCHEMA public FROM PUBLIC; \
-             ALTER DEFAULT PRIVILEGES GRANT USAGE ON SCHEMAS TO \"{group}\"; \
-             ALTER DEFAULT PRIVILEGES GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO \"{group}\"; \
-             ALTER DEFAULT PRIVILEGES GRANT USAGE, SELECT ON SEQUENCES TO \"{group}\"; {}",
-            database_grants(database, group)
-        );
+                    &user,
+                )
+                .await?
+        };
+        let mut sql = standing_grants(database, group)?;
         for schema in &schemas {
             let _ = write!(sql, "; GRANT USAGE ON SCHEMA {schema} TO \"{group}\"");
         }
@@ -1598,12 +1741,22 @@ async fn grant_in(key: &TenantKey, database: &str, group: &str) -> laravel::Resu
         {
             let (kind, package) = package.split_once('|').unwrap_or_default();
             let kind = if kind == "S" { "SEQUENCE" } else { "TABLE" };
-            let _ = write!(sql, "; REVOKE ALL ON {kind} {package} FROM PUBLIC, \"{group}\"");
-            if package == crate::provisioning::QUALIFIED_TABLE {
+            let _ = write!(
+                sql,
+                "; REVOKE ALL ON {kind} {package} FROM PUBLIC, \"{group}\""
+            );
+            // The package's are all in one schema: `public`, or the tenant's own.
+            if package.ends_with(".tenant_provisioning") {
                 let _ = write!(sql, "; GRANT SELECT ON TABLE {package} TO \"{group}\"");
             }
-            if package == crate::migrations::lock::POSTGRES_TABLE {
-                let _ = write!(sql, "; {}", crate::migrations::lock::POSTGRES_TABLE_CLOSED);
+            if package.ends_with(".tenant_migration_lock") {
+                let closed = crate::migrations::lock::POSTGRES_TABLE_CLOSED;
+                sql.push_str("; ");
+                if schema {
+                    sql.push_str(&crate::schemas::in_schema(closed, database));
+                } else {
+                    sql.push_str(closed);
+                }
             }
         }
         admin.run(sql).await
@@ -1613,6 +1766,28 @@ async fn grant_in(key: &TenantKey, database: &str, group: &str) -> laravel::Resu
     granted
 }
 
+/// Fail when any role may create objects in the central database's `public` schema, as in databases
+/// made before PostgreSQL 15: a tenant's role could then put its own among the central tables. It's
+/// the application's schema, so the package doesn't change it.
+async fn refuse_open_public(admin: &mut Admin) -> laravel::Result<()> {
+    // `public` in pieces, since `here` would put the tenant's schema in its place.
+    let open = admin
+        .texts_unbound(
+            "SELECT 1::text FROM pg_catalog.pg_namespace s, pg_catalog.aclexplode(s.nspacl) a \
+             WHERE s.nspname = concat('pub', 'lic') AND a.grantee = 0 \
+             AND a.privilege_type = 'CREATE'",
+        )
+        .await?;
+    if open.is_empty() {
+        return Ok(());
+    }
+    Err(refusal(
+        "every role may create tables in the central database's `public` schema, so a tenant's \
+         role could too. As its owner or a superuser: `REVOKE CREATE ON SCHEMA public FROM \
+         PUBLIC`, and grant it to the roles that need it",
+    ))
+}
+
 /// Fail when the tenant database holds unpinned `SECURITY DEFINER` routines of the admin
 /// account's ([`deny_routines`] has already taken `EXECUTE` on them from `PUBLIC` and `group`).
 fn refuse_unpinned_definers(
@@ -1620,9 +1795,22 @@ fn refuse_unpinned_definers(
     group: &str,
     user: &str,
     found: &[String],
+    schema: Option<&str>,
 ) -> laravel::Result<()> {
     if found.is_empty() {
         return Ok(());
+    }
+    if let Some(schema) = schema {
+        return Err(refusal(format!(
+            "tenant `{key}`'s schema has SECURITY DEFINER routines owned by the admin account \
+             `{user}` whose search_path holds something else than the tenant's own schema, those in \
+             `postgres_extension_schemas` and, last, pg_temp: {}. They run as the owner of the \
+             central tables in `public`, so they could hand them to the tenant. EXECUTE on them is \
+             revoked from PUBLIC and the tenant's role `{group}`, and nothing was granted. Pin each \
+             in a tenant migration (`ALTER ROUTINE … SET search_path = \"{schema}\", pg_temp`, with \
+             `current_schema()` for the name), then run `tenants:migrate` again",
+            found.join(", "),
+        )));
     }
     let fixes = found
         .iter()
@@ -1759,6 +1947,10 @@ async fn abandon(admin: &mut Admin, database: Option<&str>, group: &str) -> lara
         }
         let present =
             match database {
+                // What roles were granted in the central database outlives the schema.
+                Some(database) if crate::schemas::home(database)?.is_some() => {
+                    vec![database.to_owned()]
+                }
                 Some(database) => admin
                     .texts(
                         "SELECT datname::text FROM pg_catalog.pg_database WHERE datname = $1::text",
@@ -1771,7 +1963,14 @@ async fn abandon(admin: &mut Admin, database: Option<&str>, group: &str) -> lara
             // `DROP OWNED` also revokes their grants and default privileges in this database,
             // and their grants on shared objects such as the database itself.
             let mut inside = Admin::in_database(database).await?;
-            let revoked = inside.run(format!("DROP OWNED BY {}", quoted(&all))).await;
+            let turn = if crate::schemas::home(database)?.is_some() {
+                format!("{SHARED_TURN}; ")
+            } else {
+                String::new()
+            };
+            let revoked = inside
+                .run(format!("{turn}DROP OWNED BY {}", quoted(&all)))
+                .await;
             inside.close().await;
             revoked?;
         }
@@ -1979,7 +2178,11 @@ impl Dropping {
         let there = self
             .admin
             .texts(
-                "SELECT datname::text FROM pg_catalog.pg_database WHERE datname = $1::text",
+                if crate::placement::in_schema() {
+                    "SELECT nspname::text FROM pg_catalog.pg_namespace WHERE nspname = $1::text"
+                } else {
+                    "SELECT datname::text FROM pg_catalog.pg_database WHERE datname = $1::text"
+                },
                 &database,
             )
             .await
@@ -2039,10 +2242,18 @@ impl Dropping {
             }
         };
         let finished = match finished {
-            // Not told which database: it's gone, and what they were granted with it.
+            // Not told which database: it's gone, and what they were granted with it. Not so with
+            // a schema: they were granted `CONNECT` on the database it was in.
             Ok(()) => {
                 let (key, group) = (&self.key, &self.group);
-                drop_group(&mut self.admin, key, None, group, &self.login).await
+                let schema = if crate::placement::in_schema() {
+                    with_config(|config| crate::driver::database_name(config, key))
+                        .and_then(|name| name)
+                        .ok()
+                } else {
+                    None
+                };
+                drop_group(&mut self.admin, key, schema.as_deref(), group, &self.login).await
             }
             failed => failed,
         };
@@ -2101,7 +2312,7 @@ async fn restore_locked(key: &TenantKey, database: &str) -> laravel::Result<Vec<
             let _ = write!(
                 sql,
                 "CREATE ROLE \"{group}\" {GROUP_ATTRIBUTES}; {}; ",
-                database_grants(database, &group)
+                database_grants(database, &group)?
             );
         }
         let mut members = Vec::new();
@@ -3000,9 +3211,25 @@ pub(crate) async fn connectable_databases() -> laravel::Result<Vec<(String, Stri
     admin.close().await;
     // A tenant group's grant on its own database is expected.
     let mut own = std::collections::HashMap::new();
+    let places = match laravel::container::resolve::<crate::Tenants>().await {
+        Ok(tenants) => crate::placement::places(&tenants).await?,
+        Err(_) => crate::placement::Places::default(),
+    };
+    let chosen: std::collections::HashMap<TenantKey, String> = places
+        .databases
+        .into_iter()
+        .map(|(name, key)| (key, name))
+        .collect();
     for (key, login) in listed().await? {
         if let (Ok(parsed), Ok((group, _))) = (TenantKey::parse(&key), group_and_sibling(&login)) {
-            own.insert(group, crate::driver::database_name(&config, &parsed)?);
+            let database = match chosen.get(&parsed) {
+                _ if places.in_schemas.contains(&parsed) => {
+                    crate::schemas::central(&config, &parsed)?
+                }
+                Some(name) => name.clone(),
+                None => crate::driver::database_name(&config, &parsed)?,
+            };
+            own.insert(group, database);
         }
     }
     Ok(rows?
@@ -3194,7 +3421,7 @@ pub(crate) async fn revoke_central_connect(central: &CentralConnect) -> laravel:
     let database = &central.database;
     #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
     let mut sql = format!(
-        "{}; GRANT CONNECT ON DATABASE \"{database}\" TO CURRENT_USER",
+        "{SHARED_TURN}; {}; GRANT CONNECT ON DATABASE \"{database}\" TO CURRENT_USER",
         central.statement()
     );
     // The central connection's role too, when it's another role that exists.
@@ -3203,6 +3430,9 @@ pub(crate) async fn revoke_central_connect(central: &CentralConnect) -> laravel:
         .ok()
         .and_then(|name| crate::connections::postgres_user_of(&name))
     {
+        // Its name on the server, without what a proxy in front needs.
+        let suffix = with_config(|config| config.postgres_login_suffix.clone())?;
+        let user = user.strip_suffix(&suffix).unwrap_or(&user).to_owned();
         sql.push_str("; ");
         sql.push_str(&crate::database::grant_if_role_exists(
             "CONNECT", database, &user,
@@ -3261,6 +3491,25 @@ mod tests {
     use super::{judge_connection, password_literal, redacted};
 
     /// Statements that set a password are sent apart from the rest, in order.
+    /// Nothing a schema's tenant is checked or granted by looks past its schema.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn questions_about_a_schema_stay_in_it() {
+        for sql in [
+            granted_schema!(),
+            super::NOT_SYSTEM,
+            super::DEFINERS,
+            package_objects!(),
+        ] {
+            let asked = super::within(sql, "tenant_acme");
+            assert!(asked.contains("tenant_acme"), "{asked}");
+            assert!(
+                !asked.contains("public") && !asked.contains("information_schema"),
+                "{asked}"
+            );
+        }
+    }
+
     #[test]
     fn password_statements_are_split_from_the_rest() {
         let (passwords, rest) = split_password_statements(

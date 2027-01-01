@@ -15,6 +15,8 @@ The short answer: use **database per tenant**, on **PostgreSQL** with [a role pe
 
 **Database per tenant** is the mode to use. A request to `acme.example.com` runs against `tenant_acme`, and a query that forgets which tenant it's for has no other tenant's rows to find. Every driver supports it, and the [Quick start](/guide/quick-start) builds an application with it.
 
+On PostgreSQL, tenants in this mode can also have [a schema each](/database/tenant-schemas) in the central database, mixed with tenants that have databases.
+
 **Single database** keeps one set of tables, with a `tenant_id` column on each tenant table. It's experimental on every driver: Laravel Rust has no global query scopes, so a read that doesn't use `for_tenant()` sees every tenant's rows. See [Single-database mode](/single-database).
 
 ## PostgreSQL, MySQL or SQLite {#postgresql-mysql-or-sqlite}
@@ -22,7 +24,8 @@ The short answer: use **database per tenant**, on **PostgreSQL** with [a role pe
 | | PostgreSQL | MySQL | SQLite |
 |---|---|---|---|
 | **Database per tenant** | **Supported with [a role per tenant](/database/postgresql#a-postgresql-role-per-tenant)** (`tenant_database_users`, PostgreSQL 16 or later): the server enforces the boundary. **Supported without one**, with [a limit on server-wide statements](/database/postgresql#what-a-tenant-connection-s-role-can-do) | **Supported with [a user per tenant](/database/mysql#a-mysql-user-per-tenant)**: the server enforces the boundary. [Experimental without one](/database/mysql#isolation-between-tenants) | [Experimental](/database/sqlite#isolation-between-tenants): application-level isolation |
-| **Single database** | Experimental. Database-enforced isolation through row-level security is planned | Experimental. Application-level scoping only; no database-enforced isolation is planned | Experimental. Application-level scoping only; no database-enforced isolation is planned |
+| **Schema per tenant** | [Supported](/database/tenant-schemas), beside tenants with databases. With a role per tenant the server enforces the boundary | No | No |
+| **Single database** | Experimental. [Row-level security](/database/row-level-security) has the server add the tenant to every query | Experimental. Application-level scoping only; no database-enforced isolation is planned | Experimental. Application-level scoping only; no database-enforced isolation is planned |
 
 ### PostgreSQL {#postgresql}
 
@@ -44,8 +47,10 @@ SQLite has no server and no users. Any connection can open any file it can reach
 
 There are two kinds of isolation, and the difference matters if a tenant's request ever runs SQL you didn't write, through one SQL injection, say.
 
-- **Database-enforced.** The database server itself refuses to let a tenant's connection reach another tenant's data, whatever SQL it's sent. Today that's a database per tenant on PostgreSQL with a role per tenant, and on MySQL with a user per tenant; row-level security on PostgreSQL once it lands. On PostgreSQL without a role per tenant, the server enforces it for reading and writing rows only, not for server-wide statements such as altering or dropping a database.
+- **Database-enforced.** The database server itself refuses to let a tenant's connection reach another tenant's data, whatever SQL it's sent. Today that's a database per tenant on PostgreSQL with a role per tenant, and on MySQL with a user per tenant. On PostgreSQL without a role per tenant, the server enforces it for reading and writing rows only, not for server-wide statements such as altering or dropping a database.
 - **Application-level.** The package protects code that goes through it (`for_tenant()`, the model hooks, `TenantBound`, the guards), and refuses the raw SQL it recognises as crossing tenants, but **can't prove a raw query stays inside its tenant**.
+
+[Row-level security](/database/row-level-security) is between the two: the server adds the tenant to every query, so a forgotten condition shows nobody else's rows, but SQL written to change the tenant can.
 
 On MySQL without per-tenant users, and on SQLite, database per tenant still keeps every query the package makes, and every model and builder query, in the tenant's own database. What it can't stop is raw SQL written to leave it. [Known limits](/project/known-limits#database-per-tenant) lists what each setup can't prevent.
 

@@ -29,6 +29,12 @@
 | 0.1.0-beta.2 | `=0.1.4` |
 | 0.1.0-beta.1 | `=0.1.4` |
 
+## Upgrading to the next release
+
+Not released yet.
+
+**If you use scheduled deletion, run `migrate` before you start the new version.** `deletion::migrations()` adds a column to `tenant_deletions`, and scheduling or sweeping fails without it.
+
 ## Upgrading to 0.7.0-beta.2
 
 It pins the same framework, `laravel-rust` `=0.7.0`. There's nothing to change in your code.

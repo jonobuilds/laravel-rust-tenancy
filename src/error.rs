@@ -77,6 +77,15 @@ pub enum TenancyError {
         name: String,
     },
 
+    /// [`CookieResolver`](crate::resolvers::CookieResolver) found its cookie more than once in
+    /// the request, as when two paths or domains set it, so the package won't choose a tenant.
+    /// Renders as `400`.
+    #[error("the request carries the `{name}` cookie more than once")]
+    AmbiguousTenantCookie {
+        /// The cookie.
+        name: String,
+    },
+
     /// A central-only route was reached, but no central domains are configured, so the package
     /// can't tell central requests apart.
     #[error("`EnsureCentral` needs `TenancyConfig::central_domains` to be set")]
@@ -475,6 +484,26 @@ pub enum TenancyError {
         connection: String,
     },
 
+    /// With [`TenancyConfig::unscoped_connection`](crate::TenancyConfig::unscoped_connection) set,
+    /// a query ran neither as a tenant nor inside [`tenancy::central`](crate::tenancy::central).
+    #[error(
+        "refused a query outside every tenancy scope (on `{connection}`): run it as a tenant, or inside `tenancy::central`; give the framework's `migrate` and `db:seed` `--database` with the central connection's name"
+    )]
+    UnscopedQuery {
+        /// The connection the query was on.
+        connection: String,
+    },
+
+    /// [`TenancyConfig::unscoped_connection`](crate::TenancyConfig::unscoped_connection) can't be
+    /// used as it's set. The application doesn't boot.
+    #[error("`TenancyConfig::unscoped_connection` (`{connection}`) can't be used: {reason}")]
+    UnscopedConnection {
+        /// The connection.
+        connection: String,
+        /// Why it can't be used.
+        reason: &'static str,
+    },
+
     /// `BindSessionToTenant` ran before any tenant or central decision, so it couldn't tell which
     /// tenant the session belongs to. Put `InitializeTenancy` or `EnsureCentral` before it.
     #[error(
@@ -486,6 +515,23 @@ pub enum TenancyError {
     /// The request ran without the browser's session.
     #[error("`BindSessionToTenant` ran before `StartSession`; put `StartSession` first")]
     SessionStartedAfterBinding,
+
+    /// With [`sessions_in_tenant_database`](crate::TenancyConfig::sessions_in_tenant_database) on,
+    /// the session was read before the tenant was known, so from another database than the
+    /// tenant's. Put `InitializeTenancy` before `StartSession`, at the start of the `web` group.
+    #[error(
+        "the session started before `InitializeTenancy`, so it isn't from the tenant's database; \
+         put `InitializeTenancy` at the start of the `web` group"
+    )]
+    SessionStartedBeforeTenancy,
+
+    /// [`sessions_in_tenant_database`](crate::TenancyConfig::sessions_in_tenant_database) is on
+    /// with settings it can't work with.
+    #[error("`sessions_in_tenant_database` can't be used: {reason}")]
+    TenantSessions {
+        /// What's wrong.
+        reason: &'static str,
+    },
 
     /// An operation for one driver was given a connection to another.
     #[error("connection `{connection}` isn't {expected}; {operation} needs {expected}")]
@@ -566,6 +612,37 @@ pub enum TenancyError {
     /// [`TenancyConfig::not_ready_status`](crate::TenancyConfig::not_ready_status).
     #[error("tenant `{key}` isn't ready: its database isn't provisioned yet, or is being dropped")]
     TenantNotReady {
+        /// The tenant's key.
+        key: String,
+    },
+
+    /// The tenant asks for a schema ([`Isolation::Schema`](crate::Isolation::Schema)) and can't have
+    /// one. It isn't served or provisioned.
+    #[error("tenant `{key}` can't have a schema: {reason}")]
+    TenantSchema {
+        /// The tenant's key.
+        key: String,
+        /// What's wrong, and what to do.
+        reason: String,
+    },
+
+    /// Row-level security ([`rls`](crate::rls)) can't work as configured, or a migration asked for
+    /// what it can't do. No tenant is entered until it can.
+    #[error("row-level security can't be used: {reason}")]
+    RowLevelSecurity {
+        /// What's wrong, and what to do.
+        reason: String,
+    },
+
+    /// The tenant doesn't store its database's identity, and
+    /// [`TenancyConfig::require_database_identity`](crate::TenancyConfig::require_database_identity)
+    /// is on. It isn't served or provisioned.
+    #[error(
+        "tenant `{key}` doesn't store its database's identity, which `require_database_identity` \
+         asks for: return it from `Tenant::database_identity`, and write it in the finder's \
+         `store_database_identity`"
+    )]
+    DatabaseIdentityRequired {
         /// The tenant's key.
         key: String,
     },
@@ -742,6 +819,31 @@ pub enum TenancyError {
     #[error("tenant database servers: {reason}")]
     DatabaseServers {
         /// What's wrong.
+        reason: String,
+    },
+
+    /// [`max_open_tenants`](crate::TenancyConfig::max_open_tenants) tenants are in use in this
+    /// process, and none finished within
+    /// [`open_tenants_wait`](crate::TenancyConfig::open_tenants_wait). Nothing was connected.
+    #[error(
+        "{limit} tenants are in use in this process, the most `max_open_tenants` allows, and none \
+         finished in time"
+    )]
+    TenantConnectionsBusy {
+        /// The limit.
+        limit: usize,
+    },
+
+    /// The name a tenant gives its database
+    /// ([`Tenant::database_name`](crate::Tenant::database_name)) can't be used. The tenant isn't
+    /// served or provisioned under another name.
+    #[error("tenant `{key}` can't name its database `{name}`: {reason}")]
+    TenantDatabaseName {
+        /// The tenant's key.
+        key: String,
+        /// The name it gave.
+        name: String,
+        /// Why it's refused.
         reason: String,
     },
 
@@ -963,6 +1065,7 @@ impl TenancyError {
     /// assert_eq!(TenancyError::NoTenant.status(), 500);
     /// ```
     #[must_use]
+    #[allow(clippy::too_many_lines, reason = "one arm for each status")]
     pub const fn status(&self) -> StatusCode {
         match self {
             Self::SessionTenantMismatch
@@ -971,6 +1074,7 @@ impl TenancyError {
             | Self::ImpersonationRefused { .. }
             | Self::OriginHostMismatch { .. }
             | Self::InvalidSignature => StatusCode::FORBIDDEN,
+            Self::TenantConnectionsBusy { .. } => StatusCode::SERVICE_UNAVAILABLE,
             Self::TenantNotReady { .. } | Self::TenantInMaintenance { .. } => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
@@ -983,9 +1087,9 @@ impl TenancyError {
             | Self::DomainNotAttached { .. }
             | Self::InvalidSetting { .. }
             | Self::InvalidRedirectPath { .. } => StatusCode::UNPROCESSABLE_ENTITY,
-            Self::AmbiguousHost { .. } | Self::AmbiguousTenantParameter { .. } => {
-                StatusCode::BAD_REQUEST
-            }
+            Self::AmbiguousHost { .. }
+            | Self::AmbiguousTenantParameter { .. }
+            | Self::AmbiguousTenantCookie { .. } => StatusCode::BAD_REQUEST,
             Self::InvalidKey { .. }
             | Self::ReservedKey { .. }
             | Self::SyncedResourceNotFound { .. }
@@ -1005,6 +1109,7 @@ impl TenancyError {
             | Self::SignedUrlParameterReserved
             | Self::PendingDatabases { .. }
             | Self::DatabaseServers { .. }
+            | Self::TenantDatabaseName { .. }
             | Self::ServerNotApproved { .. }
             | Self::ServerFingerprintMismatch { .. }
             | Self::RequiresDatabaseMode { .. }
@@ -1021,7 +1126,11 @@ impl TenancyError {
             | Self::NotEnumerable
             | Self::NoTenancyDecision
             | Self::SessionStartedAfterBinding
+            | Self::SessionStartedBeforeTenancy
+            | Self::TenantSessions { .. }
             | Self::TenantTableOnCentral { .. }
+            | Self::UnscopedQuery { .. }
+            | Self::UnscopedConnection { .. }
             | Self::OutsideTenantDatabase { .. }
             | Self::MigrationLockTimeout { .. }
             | Self::CentralDatabaseUnknown { .. }
@@ -1049,6 +1158,9 @@ impl TenancyError {
             | Self::OutsideDirectory { .. }
             | Self::PartiallyApplied { .. }
             | Self::DatabaseIdentityMismatch { .. }
+            | Self::DatabaseIdentityRequired { .. }
+            | Self::RowLevelSecurity { .. }
+            | Self::TenantSchema { .. }
             | Self::DatabaseNotOwned { .. }
             | Self::OutsideTenantStorage { .. }
             | Self::MySqlTenantUsers { .. }

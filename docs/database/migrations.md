@@ -8,6 +8,12 @@ The two sets are kept apart on purpose, so a central migration never runs in a t
 
 ## Writing a tenant migration {#writing-a-tenant-migration}
 
+```bash
+cargo run -- make:tenant-migration create_projects_table
+```
+
+The command writes a file to `database/tenant_migrations`, named with the date and time, and prints the lines that register it. Fill in the columns:
+
 ```rust
 // database/tenant_migrations/2026_12_02_000001_create_projects_table.rs
 use laravel::db::Transaction;
@@ -72,10 +78,14 @@ New tenants don't need this: [`Tenants::provision`](/database/creating-and-remov
 ```bash
 cargo run -- tenants:migrate
 cargo run -- tenants:migrate --tenant=acme
+cargo run -- tenants:migrate --skip-tenant=globex
+cargo run -- tenants:migrate --concurrency=4
 cargo run -- tenants:migrate:status
 ```
 
 When you add a tenant migration, deploy it and run `tenants:migrate`. It runs pending migrations one tenant at a time, carries on past a tenant that fails, prints a summary, and exits with 1 if any tenant failed. `tenants:migrate:status` shows each migration's batch, `Pending`, or on MySQL `Partially applied`.
+
+`--concurrency` migrates that many tenants at once. Each one needs database connections of its own, so keep it well under what your server allows.
 
 Two runs against one tenant take turns on a per-tenant lock, so a deploy and a stray second run can't migrate one database at once.
 
@@ -84,6 +94,26 @@ With many tenants, run the migrations as a rollout instead: `tenants:migrate --r
 ::: warning MySQL can't roll back schema changes.
 A tenant migration that fails part-way on MySQL is reported as partially applied, and must be repaired by hand before a run can pass it. See [MySQL](/database/mysql#migrations-mysql-can-t-roll-back-schema-changes).
 :::
+
+## Starting new tenants from a schema dump {#schema-dumps}
+
+After a few years of tenant migrations, a new tenant runs every one. A **schema dump** gives it the finished tables at once. Write one from a tenant whose migrations have all run, and commit the file:
+
+```bash
+cargo run -- tenants:schema-dump --tenant=acme
+```
+
+It writes the tables, without their rows, to `database/schema/tenant-schema.sql`. On PostgreSQL it runs `pg_dump`, which must be at least as new as the server. Then register the file with your migrations:
+
+```rust
+TenantMigrations::new()
+    .with_schema_dump(include_str!("../database/schema/tenant-schema.sql"))
+    .add("2027_01_04_000000_add_due_date", add_due_date::up)
+```
+
+A database that no tenant migration has run on loads the dump, then runs the migrations it doesn't hold. Every other database is migrated as always. Once every tenant has the migrations in the dump, you can take them out of the application.
+
+**A dump holds no rows**, so rows that a migration inserted aren't in it: put those in a [tenant seeder](/database/seeding-and-fresh). Nor does it hold what migrations granted or revoked, such as `REVOKE EXECUTE … FROM PUBLIC`: write a new migration for those after every dump, since a migration the dump lists doesn't run on new tenants. It's for one driver, and it isn't loaded into [a tenant's schema](/database/tenant-schemas), which still needs every migration registered.
 
 ## Walking tenants {#walking-tenants}
 

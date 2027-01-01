@@ -1,7 +1,7 @@
 //! Pending tenant databases (`laravel_rust_tenancy::pending`), on real servers: made ahead of
 //! time by `tenants:pending-create`, claimed by `Tenants::provision_from_pending`.
 //!
-//! PostgreSQL and SQLite run every test; MySQL runs only the refusal. The tests with per-tenant
+//! The tests with per-tenant
 //! roles need `TENANCY_TEST_ROLES_URL` (as `tests/review7.rs` does) and are skipped without it.
 //! Tenant databases are named `tenancy_test_t_…` and pending ones `tenancy_test_p_…`, so neither
 //! prefix starts with the other and both stay under the suite's `tenancy_test_` prefix.
@@ -141,6 +141,23 @@ async fn create_notes(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<
     ))
     .statement()
     .await?;
+    // A claim on MySQL moves the tables: a foreign key between two of them goes along.
+    tx.query(support::q(
+        "CREATE TABLE comments (id BIGINT PRIMARY KEY, note_id BIGINT NOT NULL, \
+         FOREIGN KEY (note_id) REFERENCES notes (id))",
+    ))
+    .statement()
+    .await?;
+    Ok(())
+}
+
+/// A view, which MySQL can't move to another database.
+async fn make_view(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
+    tx.query(support::q(
+        "CREATE VIEW recent AS SELECT id FROM notes WHERE id > 10",
+    ))
+    .statement()
+    .await?;
     Ok(())
 }
 
@@ -180,7 +197,7 @@ async fn writes_centrally(_tx: &mut laravel::db::Transaction<'_>) -> laravel::Re
 /// `TENANCY_TEST_ROLES_URL`.
 fn url_for(test: &str, roles: bool) -> Option<String> {
     match (driver(), roles) {
-        (TestDriver::MySql, _) | (TestDriver::Sqlite, true) => None,
+        (TestDriver::MySql | TestDriver::Sqlite, true) => None,
         (TestDriver::Postgres, true) => match std::env::var(ROLES_VAR) {
             Ok(url) if !url.is_empty() => Some(url),
             _ => {
@@ -203,6 +220,7 @@ enum Set {
     NeedsTenant,
     WritesCentrally,
     UnpinnedDefiner,
+    View,
 }
 
 fn pool_app(label: &str, roles: bool, set: Set) -> Application {
@@ -215,15 +233,13 @@ fn pool_app(label: &str, roles: bool, set: Set) -> Application {
             .unwrap_or_else(support::unreachable_url),
         _ => support::url_or_unreachable(),
     };
-    // MySQL boots only with the pool off: it refuses pending databases.
-    let size = if driver() == TestDriver::MySql { 0 } else { 2 };
     database_builder_on(
         &url,
         &with_database_name(&url, &central_for(label)),
         move |config: &mut TenancyConfig| {
             config.database_prefix = TENANT_PREFIX.into();
             config.pending_database_prefix = PENDING_PREFIX.into();
-            config.pending_pool_size = size;
+            config.pending_pool_size = 2;
             config.tenant_database_users = roles && driver() == TestDriver::Postgres;
             config.tenant_user_prefix = "tenancy_test_u".into();
             config.migration_lock_timeout = Duration::from_secs(10);
@@ -269,6 +285,7 @@ fn pool_app(label: &str, roles: bool, set: Set) -> Application {
                 "2026_12_06_000002_bump",
                 tenant_migration!(unpinned_definer),
             ),
+            Set::View => migrations.add("2026_12_06_000002_recent", tenant_migration!(make_view)),
             Set::WritesCentrally => migrations.add(
                 "2026_12_06_000002_probe",
                 tenant_migration!(writes_centrally),
@@ -309,11 +326,21 @@ async fn pending_on_server(url: &str) -> Vec<String> {
             .filter(|name| name.starts_with(PENDING_PREFIX))
             .collect()
     } else {
-        let admin = direct(url, "postgres");
-        let found = admin
-            .query(support::q(
+        let (database, sql) = if driver() == TestDriver::MySql {
+            (
+                "information_schema",
+                "SELECT SCHEMA_NAME AS name FROM information_schema.SCHEMATA \
+                 WHERE SCHEMA_NAME LIKE 'tenancy\\_test\\_p\\_%'",
+            )
+        } else {
+            (
+                "postgres",
                 "SELECT datname AS name FROM pg_database WHERE datname LIKE 'tenancy\\_test\\_p\\_%'",
-            ))
+            )
+        };
+        let admin = direct(url, database);
+        let found = admin
+            .query(support::q(sql))
             .select()
             .await
             .unwrap()
@@ -458,8 +485,8 @@ fn definer_app() -> Application {
     pool_app("definer", true, Set::UnpinnedDefiner)
 }
 
-fn mysql_app() -> Application {
-    pool_app("mysql", false, Set::Notes)
+fn view_app() -> Application {
+    pool_app("view", false, Set::View)
 }
 
 /// With roles: `PUBLIC` can't connect to any of `made`, and no tenant has an account yet.
@@ -873,6 +900,11 @@ async fn a_pending_marker_is_never_ready(app: Application) {
                 dir.join(format!("{target}.sqlite")),
             )
             .unwrap();
+        } else if driver() == TestDriver::MySql {
+            let (manager, _admin) = support::admin_manager(url);
+            manager.create(&target).await.unwrap();
+            move_tables(&name, &target).await;
+            manager.drop(&name).await.unwrap();
         } else {
             let admin = direct(url, "postgres");
             admin
@@ -939,8 +971,9 @@ async fn doctor_lists_the_pool_by_state_and_clear_empties_it(app: Application) {
         // A database under the pending prefix that no row records.
         let (manager, admin) = support::admin_manager(url_ref);
         let stray = format!("{PENDING_PREFIX}stray");
-        let _ = manager;
-        if let Some(admin) = admin {
+        if driver() == TestDriver::MySql {
+            manager.create(&stray).await.unwrap();
+        } else if let Some(admin) = admin {
             admin
                 .query(AssertSqlSafe(format!("CREATE DATABASE \"{stray}\"")))
                 .statement()
@@ -993,20 +1026,97 @@ async fn doctor_lists_the_pool_by_state_and_clear_empties_it(app: Application) {
     .await;
 }
 
-#[laravel::test(app = mysql_app)]
-async fn mysql_refuses_pending_databases(app: Application) {
+/// PostgreSQL and SQLite rename the database, view and all. MySQL moves tables, so a pool whose
+/// databases hold a view is refused, and the database made for it is gone.
+#[laravel::test(app = view_app)]
+async fn a_view_refuses_the_pool_on_mysql_only(app: Application) {
+    let Some(url) = url_for("a_view_refuses_the_pool_on_mysql_only", false) else {
+        return;
+    };
+    let (app, url) = (&app, &url);
+    with_pool(url, "view", app, &[], || async move {
+        let (code, said) = run(app, "tenants:pending-create 1").await;
+        let made = pending_on_server(url).await.len();
+        if driver() == TestDriver::MySql {
+            assert_ne!(code, 0);
+            assert!(said.contains("can't move the view recent"), "{said}");
+            assert_eq!(made, 0);
+        } else {
+            assert_eq!(code, 0, "{said}");
+            assert_eq!(made, 1);
+        }
+    })
+    .await;
+}
+
+fn stopped_app() -> Application {
+    pool_app("stopped", false, Set::Notes)
+}
+
+/// Move every table of `from` to `to`, on MySQL.
+async fn move_tables(from: &str, to: &str) {
+    let moves: Vec<String> = support::query(&format!(
+        "SELECT TABLE_NAME AS name FROM information_schema.TABLES WHERE TABLE_SCHEMA = '{from}'"
+    ))
+    .select()
+    .await
+    .unwrap()
+    .iter()
+    .map(|row| {
+        let table = row.try_get::<String>("name").unwrap();
+        format!("`{from}`.`{table}` TO `{to}`.`{table}`")
+    })
+    .collect();
+    support::execute(&format!("RENAME TABLE {}", moves.join(", "))).await;
+}
+
+/// A MySQL claim killed part-way leaves one of its two databases empty. Clearing the pool drops
+/// the empty one, whichever it is, and never one that holds tables under the tenant's name.
+#[laravel::test(app = stopped_app)]
+async fn a_mysql_claim_stopped_part_way_is_cleared(app: Application) {
     if driver() != TestDriver::MySql {
         return;
     }
-    if support::database_url("mysql_refuses_pending_databases").is_none() {
+    let Some(url) = url_for("a_mysql_claim_stopped_part_way_is_cleared", false) else {
         return;
-    }
-    let (code, said) = run(&app, "tenants:pending-create 1").await;
-    assert_ne!(code, 0);
-    assert!(said.contains("PostgreSQL and SQLite"), "{said}");
-    let (code, said) = run(&app, "tenants:pending-list").await;
-    assert_ne!(code, 0);
-    assert!(said.contains("PostgreSQL and SQLite"), "{said}");
+    };
+    let keys = vec![support::unique_key("before"), support::unique_key("after")];
+    let (app, url, keys_ref) = (&app, &url, &keys);
+    with_pool(url, "stopped", app, &keys, || async move {
+        let (code, said) = run(app, "tenants:pending-create --fill").await;
+        assert_eq!(code, 0, "{said}");
+        let names: Vec<String> = pool_rows()
+            .await
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        let (manager, _admin) = support::admin_manager(url);
+        for (name, key) in names.iter().zip(keys_ref) {
+            support::execute(&format!(
+                "UPDATE tenant_pending_databases SET state = 'claiming', claimed_by = '{key}', \
+                 claimed_at = '2020-01-01 00:00:00' WHERE name = '{name}'"
+            ))
+            .await;
+            manager.create(&tenant_database(key)).await.unwrap();
+        }
+        // The second's tables had moved.
+        let to = tenant_database(&keys_ref[1]);
+        move_tables(&names[1], &to).await;
+
+        let (code, said) = run(app, "tenants:pending-clear --stale=1").await;
+        assert_eq!(code, 0, "{said}");
+        assert!(said.contains("before its rename"), "{said}");
+        assert!(said.contains("after its rename"), "{said}");
+        assert_eq!(pending_on_server(url).await, Vec::<String>::new());
+        assert!(
+            !manager
+                .exists(&tenant_database(&keys_ref[0]))
+                .await
+                .unwrap()
+        );
+        assert!(manager.exists(&to).await.unwrap());
+    })
+    .await;
 }
 
 fn cas_app() -> Application {

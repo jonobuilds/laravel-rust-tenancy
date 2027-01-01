@@ -30,7 +30,7 @@ route
 ## Tenant data
 
 - Declare tenant models with `tenant_model!(Project)` and query them with `Project::for_tenant()?`, which fails outside a tenant and can't reach the central database.
-- Tenant migrations live in `database/tenant_migrations/` and are registered in `tenant_migrations()` in `src/tenancy.rs`; run them with `cargo run -- tenants:migrate`. Central migrations stay in `database/migrations/` and run with `migrate`.
+- Tenant migrations live in `database/tenant_migrations/` and are registered in `tenant_migrations()` in `src/tenancy.rs`; write one with `cargo run -- make:tenant-migration create_projects_table`, and run them with `cargo run -- tenants:migrate`. Central migrations stay in `database/migrations/` and run with `migrate`.
 - Never give a central table the same name as a tenant table. Tables reached only through raw SQL go in `TenancyConfig::tenant_tables`.
 - Validation `unique`/`exists` and route model binding run on the tenant's connection inside the scope; nothing extra is needed.
 
@@ -82,7 +82,7 @@ let handle = tenancy::spawn(async move { rebuild_search_index().await });
 ## Commands
 
 - `tenants:create-database --migrate`: provision every tenant that has no database yet.
-- `tenants:migrate`, `tenants:seed`: for every tenant, or `--tenant=acme`.
+- `tenants:migrate`, `tenants:seed`: for every tenant, `--tenant=acme` for one, or `--skip-tenant=acme` for the others.
 - `tenants:run COMMAND -- ARGS`: one of your own commands, registered with `TenantCommands`, in each tenant's scope.
 - `tenants:list`, `tenants:doctor`: what exists, and what's wrong (such as a tenant table that also exists centrally).
 

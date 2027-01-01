@@ -51,7 +51,7 @@ pub struct TenantEntry {
     key: TenantKey,
     connection_name: String,
     identity: StoredIdentity,
-    server: Option<String>,
+    place: crate::placement::Placement,
     run: RunAs,
 }
 
@@ -81,7 +81,7 @@ impl std::fmt::Debug for TenantEntry {
             .field("key", &self.key)
             .field("connection_name", &self.connection_name)
             .field("identity", &self.identity)
-            .field("server", &self.server)
+            .field("server", &self.place.server())
             .finish_non_exhaustive()
     }
 }
@@ -91,14 +91,14 @@ impl TenantEntry {
         let key = TenantKey::parse(tenant.tenant_key())?;
         let connection_name = tenant.connection_name();
         let identity = tenant.database_identity();
-        let server = tenant.database_server();
+        let place = crate::placement::Placement::of(&tenant, &key);
         let run: RunAs = Arc::new(EnterAs(tenant));
 
         Ok(Self {
             key,
             connection_name,
             identity,
-            server,
+            place,
             run,
         })
     }
@@ -123,7 +123,12 @@ impl TenantEntry {
     /// [`Tenant::database_server`] returned it, or `None` for the default server.
     #[must_use]
     pub fn database_server(&self) -> Option<&str> {
-        self.server.as_deref()
+        self.place.server()
+    }
+
+    /// Where the tenant's database is.
+    pub(crate) const fn placement(&self) -> &crate::placement::Placement {
+        &self.place
     }
 
     /// The tenant's key.
@@ -199,7 +204,7 @@ impl<F: TenantFinder> Directory for F {
         limit: NonZeroUsize,
     ) -> BoxFuture<'a, laravel::Result<Vec<TenantEntry>>> {
         Box::pin(async move {
-            let tenants = TenantFinder::chunk(self, after, limit).await?;
+            let tenants = tenancy::looking_up(TenantFinder::chunk(self, after, limit)).await?;
             let entries = tenants
                 .into_iter()
                 .take(limit.get())
@@ -289,8 +294,7 @@ impl Tenants {
 
     /// Provision a **new** tenant from the pending pool (see [`pending`](crate::pending)):
     /// claim a database made and migrated ahead of time, rename it to the tenant's, run the
-    /// migrations added since, and mark it ready. PostgreSQL and SQLite, database-per-tenant
-    /// mode.
+    /// migrations added since, and mark it ready. Database-per-tenant mode.
     ///
     /// When the pool is off or empty, or every candidate was stale or spoiled (each dropped with
     /// a warning and a [`PendingDatabaseDiscarded`](crate::pending::PendingDatabaseDiscarded)
@@ -310,7 +314,7 @@ impl Tenants {
     /// # Errors
     ///
     /// [`TenancyError::DatabaseExists`] when the tenant's database already exists (it's never
-    /// adopted, and nothing falls back), [`TenancyError::PendingDatabases`] on MySQL, in
+    /// adopted, and nothing falls back), [`TenancyError::PendingDatabases`] in
     /// single-database mode, with clashing prefixes or for a tenant with an identity already
     /// stored, and what [`provision`](Self::provision) returns.
     #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
@@ -465,7 +469,7 @@ impl Tenants {
         let key = TenantKey::parse(tenant.tenant_key())?;
         crate::provisioning::deprovision(
             &key,
-            tenant.database_server().as_deref(),
+            &crate::placement::Placement::of(tenant, &key),
             &tenant.connection_name(),
             "Tenants::deprovision",
             Some(self),
@@ -496,12 +500,16 @@ impl Tenants {
         if expected == identity.as_deref() {
             return self.verify_identity(key, identity.as_deref()).await;
         }
+        // This process's requests load the row again: before the write, so none is remembered as
+        // it was while the write is on its way, and after it.
+        crate::resolvers::forget(key);
         let wrote = Box::pin(tenancy::central(self.finder.store_identity(
             key,
             expected,
             identity.clone(),
         )))
         .await?;
+        crate::resolvers::forget(key);
         match wrote {
             IdentityWrite::Ignored => Ok(()),
             IdentityWrite::Conflict => {
@@ -657,13 +665,31 @@ impl Tenants {
 #[derive(Debug, Default)]
 pub struct TenantResults {
     results: Vec<(TenantKey, laravel::Result<()>)>,
+    skipped: Vec<(TenantKey, laravel::Error)>,
 }
 
 impl TenantResults {
     /// Results gathered elsewhere in the crate, put in key order.
     pub(crate) fn from_results(mut results: Vec<(TenantKey, laravel::Result<()>)>) -> Self {
         results.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
-        Self { results }
+        Self {
+            results,
+            skipped: Vec::new(),
+        }
+    }
+
+    /// These results with the tenants left out, put in key order.
+    pub(crate) fn with_skipped(mut self, mut skipped: Vec<(TenantKey, laravel::Error)>) -> Self {
+        skipped.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
+        self.skipped = skipped;
+        self
+    }
+
+    /// The tenants left out because they couldn't take requests, each with why, in key order:
+    /// from [`Selection::run_each_open`](crate::selection::Selection::run_each_open). They
+    /// aren't among the results, and don't fail [`into_result`](Self::into_result).
+    pub fn skipped(&self) -> impl Iterator<Item = (&TenantKey, &laravel::Error)> {
+        self.skipped.iter().map(|(key, error)| (key, error))
     }
 
     /// Each tenant's key and result, in key order.
@@ -785,7 +811,7 @@ impl Tenants {
                 results.push((key, result));
             }
         }
-        Ok(TenantResults { results })
+        Ok(TenantResults::from_results(results))
     }
 
     /// [`run_each`](Self::run_each), running up to `limit` tenants' work at once.
@@ -847,8 +873,7 @@ impl Tenants {
         if let Some(error) = walk_error {
             return Err(error);
         }
-        results.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
-        Ok(TenantResults { results })
+        Ok(TenantResults::from_results(results))
     }
 }
 

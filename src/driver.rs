@@ -55,13 +55,19 @@ pub(crate) fn tenant_driver(config: &TenancyConfig) -> laravel::Result<Driver> {
         .driver())
 }
 
-/// The name of `key`'s database, checked against the tenant driver's limit. Falls back to
+/// The name of `key`'s database, the tenant's own inside its
+/// [placement scope](crate::placement), checked against the tenant driver's limit. Falls back to
 /// PostgreSQL's limit, the strictest, when the template connection isn't defined.
 pub(crate) fn database_name(
     config: &TenancyConfig,
     key: &crate::TenantKey,
 ) -> laravel::Result<String> {
-    match tenant_driver(config) {
+    let driver = tenant_driver(config);
+    let limit = max_database_name_len(driver.as_ref().copied().unwrap_or(Driver::Postgres));
+    if let Some(name) = crate::placement::chosen_name(config, key, limit)? {
+        return Ok(name);
+    }
+    match driver {
         Ok(driver) => config.database_name_for(key, driver),
         Err(_) => config.database_name(key),
     }
@@ -133,6 +139,8 @@ pub(crate) fn check_drivers(
     if tenant_driver == Driver::Sqlite {
         crate::database::sqlite::check_template(manager, config)?;
     }
+    check_login_suffix(manager, config, tenant_driver)?;
+    crate::schemas::check_settings(config)?;
     #[allow(deprecated)]
     let mysql_only_switch = config.mysql_tenant_users;
     if mysql_only_switch && tenant_driver != Driver::MySql {
@@ -160,6 +168,54 @@ pub(crate) fn check_drivers(
                 .to_owned(),
         );
     }
+    Ok(())
+}
+
+/// At boot: [`TenancyConfig::postgres_login_suffix`] is one that can be added to a role's name, and
+/// the template connection's user has it, so the central role and the tenants' take one route.
+fn check_login_suffix(
+    manager: &DatabaseManager,
+    config: &TenancyConfig,
+    driver: Driver,
+) -> laravel::Result<()> {
+    let suffix = config.postgres_login_suffix.as_str();
+    if suffix.is_empty() {
+        return Ok(());
+    }
+    let refuse = |reason: &str| {
+        Err(TenancyError::UnsupportedTemplate {
+            connection: config.template_connection.clone(),
+            reason: reason.to_owned(),
+        }
+        .into_error())
+    };
+    if driver != Driver::Postgres || !config.tenant_database_users {
+        return refuse(
+            "`postgres_login_suffix` needs PostgreSQL tenants with `tenant_database_users` on",
+        );
+    }
+    if suffix.len() > 64
+        || !suffix
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+    {
+        return refuse("`postgres_login_suffix` must be up to 64 letters, digits, `.`, `_` or `-`");
+    }
+    #[cfg(feature = "postgres")]
+    {
+        let user = manager
+            .configuration(&config.template_connection)
+            .ok()
+            .and_then(|template| crate::connections::postgres_options(&template.source))
+            .map_or_else(String::new, |options| options.username);
+        if !user.ends_with(suffix) || user.len() == suffix.len() {
+            return refuse(
+                "its user name doesn't end with `postgres_login_suffix`, so tenants would be \
+                 routed somewhere else",
+            );
+        }
+    }
+    let _ = manager;
     Ok(())
 }
 

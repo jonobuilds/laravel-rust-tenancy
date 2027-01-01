@@ -160,13 +160,16 @@ pub(crate) async fn read(connection: &Connection) -> laravel::Result<Option<Main
     // The columns by name, not `*`: SQLx's SQLite statement cache keeps a `SELECT *`'s column
     // list from before a column was added.
     let row = connection
-        .query(if connection.driver() == laravel::db::Driver::Postgres {
-            "SELECT maintenance_since, maintenance_message, maintenance_retry_after \
+        .query(crate::schemas::sql(
+            connection,
+            if connection.driver() == laravel::db::Driver::Postgres {
+                "SELECT maintenance_since, maintenance_message, maintenance_retry_after \
              FROM public.tenant_provisioning WHERE id = 1"
-        } else {
-            "SELECT maintenance_since, maintenance_message, maintenance_retry_after \
+            } else {
+                "SELECT maintenance_since, maintenance_message, maintenance_retry_after \
              FROM tenant_provisioning WHERE id = 1"
-        })
+            },
+        ))
         .select_one()
         .await;
     let row = match row {
@@ -259,7 +262,7 @@ pub(crate) async fn write(
          maintenance_retry_after = ? WHERE id = 1"
     };
     connection
-        .query(sql)
+        .query(crate::schemas::sql(connection, sql))
         .bind(since)
         .bind(maintenance.message.clone())
         .bind(retry)
@@ -275,11 +278,14 @@ async fn clear(connection: &Connection) -> laravel::Result<bool> {
         return Ok(false);
     }
     connection
-        .query(if connection.driver() == laravel::db::Driver::Postgres {
-            "UPDATE public.tenant_provisioning SET maintenance_since = NULL WHERE id = 1"
-        } else {
-            "UPDATE tenant_provisioning SET maintenance_since = NULL WHERE id = 1"
-        })
+        .query(crate::schemas::sql(
+            connection,
+            if connection.driver() == laravel::db::Driver::Postgres {
+                "UPDATE public.tenant_provisioning SET maintenance_since = NULL WHERE id = 1"
+            } else {
+                "UPDATE tenant_provisioning SET maintenance_since = NULL WHERE id = 1"
+            },
+        ))
         .statement()
         .await?;
     Ok(true)

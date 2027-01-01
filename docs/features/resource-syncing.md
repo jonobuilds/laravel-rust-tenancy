@@ -4,7 +4,7 @@
 
 Some rows live centrally but also need a copy in each tenant that uses them. A common case is a user who signs in centrally and belongs to several teams, each with its own `members` table. The `syncing` module keeps those copies in step with the central row.
 
-**The central row is the source of truth.** Syncing goes one way: a copy changed in a tenant is overwritten by the next push, and a tenant can't change the central row, which other tenants see.
+**The central row is the source of truth.** A copy changed in a tenant is overwritten by the next push, unless you [take the change back](#pull) to the central row.
 
 It works on PostgreSQL, MySQL and SQLite, in both modes.
 
@@ -81,6 +81,46 @@ syncing::forget_tenant("acme").await?;                         // when the tenan
 
 **These functions refuse to run inside a tenant scope**, with `SyncInTenantScope`: they choose their tenants themselves, and tenant code shouldn't write into other tenants. Like [the impersonation check](/features/impersonation#the-tenant-scope-refusal-catches-mistakes-not-deliberate-code), it catches mistakes, not deliberate code: code that calls `tenancy::central` first isn't in a tenant scope.
 
+## Taking a tenant's change back {#pull}
+
+A tenant can't change the central row on its own, since every tenant with a copy sees it. If a resource may be edited in a tenant, say what may go back with `SyncsBack`:
+
+```rust
+use laravel_rust_tenancy::TenantKey;
+use laravel_rust_tenancy::syncing::{self, SyncsBack};
+
+impl SyncsBack for Accounts {
+    type Change = String;                    // what a tenant may change: the name
+
+    async fn read_copy(global_id: &str) -> laravel::Result<Option<String>> {
+        let member = Member::for_tenant()?
+            .filter(Member::global_id.eq(global_id.to_owned()))
+            .first()
+            .await?;
+        Ok(member.map(|member| member.name))
+    }
+
+    async fn save_central(global_id: &str, name: &String, _from: &TenantKey) -> laravel::Result<()> {
+        if let Some(mut account) = Accounts::find(global_id).await? {
+            account.update().name(name.clone()).await?;
+        }
+        Ok(())
+    }
+}
+
+// From central code, after acme's copy changed:
+syncing::pull::<Accounts>(&tenants, "u1", "acme").await?;
+```
+
+`pull` reads `acme`'s copy, writes the central row, then pushes it to every tenant that holds a copy.
+
+::: warning What `save_central` writes reaches other tenants.
+Give `Change` only the fields one tenant may decide for all of them, and never a password or an email address that signs in elsewhere. Return an error to refuse a change: nothing is pushed then.
+:::
+
+- The tenant must be recorded as holding the copy, and the central row must exist. A pull never makes a deleted row again.
+- When two tenants change their copies, the last one pulled wins.
+
 ## Repairing copies with `tenants:sync` {#tenants-sync}
 
 `tenants:sync` pushes every recorded copy again: after a push failed, or to repair copies changed or deleted in a tenant. Register the resources it may push:
@@ -102,6 +142,5 @@ It prints a line for each copy that failed and a summary on stderr, and exits wi
 
 ## What it doesn't do {#what-it-doesn-t-do}
 
-- **No syncing back.** A tenant's change to its copy doesn't reach the central row or other tenants. Let users change the central row, then push.
-- **No automatic pushes.** Call `push` where your code changes or deletes the central row, or run `tenants:sync` on a schedule.
+- **No automatic pushes or pulls.** Call `pull` where your code changes a tenant's copy and `push` where it changes or deletes the central row, or run `tenants:sync` on a schedule.
 - **Pushes for one row aren't serialised.** A push that read the central row before a change can finish after one that read it later, leaving a copy one change behind. Run `tenants:sync` to bring it up to date.

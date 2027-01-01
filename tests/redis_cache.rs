@@ -159,3 +159,43 @@ async fn the_default_redis_store_keeps_tenants_apart(_app: Application) {
     leftovers.retain(|key| !key.contains("import"));
     assert!(leftovers.is_empty(), "{leftovers:?}");
 }
+
+/// `redis::key`: a key of each tenant's own for direct commands, and `redis::forget_all`.
+#[laravel::test(app = app)]
+async fn direct_keys_are_the_tenants_own(_app: Application) {
+    use laravel_rust_tenancy::{TenantKey, redis};
+    if redis_url("direct_keys_are_the_tenants_own").is_none() {
+        return;
+    }
+    // One is the start of the other.
+    let short = support::process_key("rk");
+    let long = format!("{short}x");
+    for (tenant, value) in [(&short, "short"), (&long, "long")] {
+        tenancy::run(&team(tenant), async {
+            let key = redis::key("visits").unwrap();
+            assert_eq!(key, format!("tenant_redis:{tenant}:visits"));
+            laravel::redis::set(key, value).await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+    assert!(redis::key("visits").is_err(), "no tenant");
+
+    let connection = laravel::redis::connection("default").unwrap();
+    let parsed = TenantKey::parse(&short).unwrap();
+    let refused = tenancy::run(&team(&long), redis::forget_all(&connection, &parsed))
+        .await
+        .unwrap();
+    assert!(refused.is_err(), "another tenant's");
+    redis::forget_all(&connection, &parsed).await.unwrap();
+    let read = async |tenant: &str| {
+        laravel::redis::get(format!("tenant_redis:{tenant}:visits"))
+            .await
+            .unwrap()
+    };
+    assert_eq!(read(&short).await, None);
+    assert_eq!(read(&long).await.as_deref(), Some("long"));
+    redis::forget_all(&connection, &TenantKey::parse(&long).unwrap())
+        .await
+        .unwrap();
+}

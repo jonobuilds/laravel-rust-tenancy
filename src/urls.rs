@@ -46,7 +46,24 @@ use crate::{TenancyError, Tenant, TenantKey};
 /// built (a key that is a central domain's first label, say), or when no domain can be worked
 /// out.
 pub fn origin(tenant: &impl Tenant) -> laravel::Result<String> {
-    let key = TenantKey::parse(tenant.tenant_key())?;
+    origin_of(
+        &TenantKey::parse(tenant.tenant_key())?,
+        tenant.primary_domain(),
+    )
+}
+
+/// The origin of the tenant in scope, as [`origin`] gives it, for code that doesn't have the
+/// tenant's model at hand.
+///
+/// # Errors
+///
+/// [`TenancyError::NoTenant`] outside a tenant scope, and as [`origin`].
+pub fn current_origin() -> laravel::Result<String> {
+    let (key, primary_domain) = crate::tenancy::current_host()?;
+    origin_of(&key, primary_domain)
+}
+
+fn origin_of(key: &TenantKey, primary_domain: Option<String>) -> laravel::Result<String> {
     let app_url = laravel::config().app.url.clone();
     let parsed = url::Url::parse(&app_url).ok();
     let (scheme, domain) = with_config(|config| {
@@ -59,10 +76,10 @@ pub fn origin(tenant: &impl Tenant) -> laravel::Result<String> {
         .or_else(|| parsed.as_ref().map(|url| url.scheme().to_owned()))
         .unwrap_or_else(|| "https".to_owned());
     if scheme != "http" && scheme != "https" {
-        return Err(unavailable(&key, "the scheme isn't http or https"));
+        return Err(unavailable(key, "the scheme isn't http or https"));
     }
-    let host = if let Some(domain) = tenant.primary_domain() {
-        primary_host(&key, &domain)?
+    let host = if let Some(domain) = primary_domain {
+        primary_host(key, &domain)?
     } else {
         let base = domain
             .or_else(|| {
@@ -74,20 +91,20 @@ pub fn origin(tenant: &impl Tenant) -> laravel::Result<String> {
                     })
                 })
             })
-            .ok_or_else(|| unavailable(&key, "no tenant URL domain is configured"))?;
+            .ok_or_else(|| unavailable(key, "no tenant URL domain is configured"))?;
         let base = base.trim_matches('.').to_ascii_lowercase();
         if base.is_empty() {
-            return Err(unavailable(&key, "the tenant URL domain is empty"));
+            return Err(unavailable(key, "the tenant URL domain is empty"));
         }
         format!("{key}.{base}")
     };
     // However the host was built, it's never a central domain or another tenant's.
     let bare = crate::resolvers::normalize_host(&host);
     if with_config(|config| config.is_central_domain(&bare))? {
-        return Err(unavailable(&key, "its host would be a central domain"));
+        return Err(unavailable(key, "its host would be a central domain"));
     }
-    if subdomain_of_another(&key, &bare)? {
-        return Err(unavailable(&key, "its host is another tenant's subdomain"));
+    if subdomain_of_another(key, &bare)? {
+        return Err(unavailable(key, "its host is another tenant's subdomain"));
     }
     Ok(format!("{scheme}://{host}"))
 }
@@ -143,6 +160,30 @@ fn primary_host(key: &TenantKey, domain: &str) -> laravel::Result<String> {
 ///
 /// As [`origin`], and [`TenancyError::InvalidRedirectPath`] for another path.
 pub fn to(tenant: &impl Tenant, path: &str) -> laravel::Result<String> {
+    check_path(path)?;
+    Ok(format!("{}{path}", origin(tenant)?))
+}
+
+/// `path` on the host of the tenant in scope, as [`to`] builds it.
+///
+/// ```no_run
+/// use laravel_rust_tenancy::urls;
+///
+/// # fn example() -> laravel::Result<()> {
+/// // In a request or a job for `acme`: https://acme.example.com/invoices
+/// let link = urls::current("/invoices")?;
+/// # Ok(()) }
+/// ```
+///
+/// # Errors
+///
+/// As [`current_origin`], and [`TenancyError::InvalidRedirectPath`] as [`to`] does.
+pub fn current(path: &str) -> laravel::Result<String> {
+    check_path(path)?;
+    Ok(format!("{}{path}", current_origin()?))
+}
+
+fn check_path(path: &str) -> laravel::Result<()> {
     #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
     crate::impersonation::check_redirect(path)?;
     #[cfg(not(any(feature = "postgres", feature = "mysql", feature = "sqlite")))]
@@ -152,7 +193,7 @@ pub fn to(tenant: &impl Tenant, path: &str) -> laravel::Result<String> {
         }
         .into_error());
     }
-    Ok(format!("{}{path}", origin(tenant)?))
+    Ok(())
 }
 
 /// The URL of `handler`'s route on the tenant's host. Parameters are named, as
@@ -172,12 +213,45 @@ where
     K: AsRef<str>,
     V: RouteParam,
 {
+    let path = route_path(handler, parameters)?;
+    Ok(format!("{}{path}", origin(tenant)?))
+}
+
+/// The URL of `handler`'s route on the host of the tenant in scope, as [`route`] builds it.
+///
+/// # Errors
+///
+/// As [`current_origin`], and as [`laravel::url::route`] does.
+#[track_caller]
+pub fn current_route<H, T, K, V>(
+    handler: H,
+    parameters: impl IntoIterator<Item = (K, V)>,
+) -> laravel::Result<String>
+where
+    H: RouteHandler<T>,
+    K: AsRef<str>,
+    V: RouteParam,
+{
+    let path = route_path(handler, parameters)?;
+    Ok(format!("{}{path}", current_origin()?))
+}
+
+/// The path and query of `handler`'s route.
+#[track_caller]
+fn route_path<H, T, K, V>(
+    handler: H,
+    parameters: impl IntoIterator<Item = (K, V)>,
+) -> laravel::Result<String>
+where
+    H: RouteHandler<T>,
+    K: AsRef<str>,
+    V: RouteParam,
+{
     let named: Vec<(String, String)> = parameters
         .into_iter()
         .map(|(name, value)| (name.as_ref().to_owned(), value.to_route_param()))
         .collect();
-    let built = laravel::url::route(handler, named)?;
-    Ok(format!("{}{}", origin(tenant)?, path_and_query(&built)?))
+    path_and_query(&laravel::url::route(handler, named)?)
 }
 
 /// A [tenant-signed](crate::signed) URL to `handler`'s route for `tenant`: it carries the

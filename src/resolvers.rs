@@ -11,6 +11,7 @@ use std::num::NonZeroUsize;
 use laravel::http::Request;
 
 use crate::config::with_config;
+pub use crate::remembered::{Remembered, forget, remember};
 use crate::{HostSource, TenancyError, Tenant, TenantKey};
 
 /// A host in the one form every resolver and central-domain check compares: ASCII lowercase,
@@ -205,6 +206,16 @@ pub trait TenantFinder: Send + Sync + 'static {
         &self,
         key: &TenantKey,
     ) -> impl Future<Output = laravel::Result<Option<Self::Tenant>>> + Send;
+
+    /// [`find`](Self::find) for a request, which [`remember`] answers from memory. The package's
+    /// middleware calls it; everything else calls `find`.
+    #[doc(hidden)]
+    fn __find_for_request(
+        &self,
+        key: &TenantKey,
+    ) -> impl Future<Output = laravel::Result<Option<Self::Tenant>>> + Send {
+        self.find(key)
+    }
 
     /// Up to `limit` tenants whose keys sort after `after`, in ascending key order. `None`
     /// starts from the first tenant. Fewer than `limit` tenants means there are no more.
@@ -987,6 +998,99 @@ impl TenantResolver for QueryResolver {
     }
 }
 
+/// Resolves the tenant from a cookie, `tenant` by default.
+///
+/// **A cookie says which tenant the browser last chose, not who may act for it**, and the browser
+/// sends it to every host and path it was set for: with two tabs open on two tenants, both send
+/// the one chosen last. Prefer a resolver that reads the URL. Where you do use it, put it behind a
+/// check that the signed-in user belongs to the tenant, such as
+/// [`EnsureUserBelongsToTenant`](crate::auth::EnsureUserBelongsToTenant), and have forms name the
+/// tenant they were made for. It is opt-in: nothing in the package uses it unless you pass it to
+/// [`InitializeTenancy`](crate::middleware::InitializeTenancy).
+///
+/// **Attach it after Laravel's `web` group**, which decrypts cookies: before it, the value is
+/// still encrypted, isn't a valid key, and leaves the request unresolved. With
+/// [`sessions_in_tenant_database`](crate::TenancyConfig::sessions_in_tenant_database) the tenant
+/// must be known before the session starts, which is in that group, so the two don't go together.
+/// An empty value names no tenant. **A cookie sent more than once**, as when two paths or domains
+/// set it, fails the request with [`TenancyError::AmbiguousTenantCookie`] (`400`).
+///
+/// ```
+/// use laravel_rust_tenancy::resolvers::CookieResolver;
+///
+/// let resolver = CookieResolver::named("team");
+/// assert_eq!(resolver.key_for_header("theme=dark; team=acme")?, Some("acme".into()));
+/// assert_eq!(resolver.key_for_header("theme=dark")?, None);
+/// assert!(resolver.key_for_header("team=acme; team=globex").is_err());
+/// # Ok::<_, laravel::Error>(())
+/// ```
+#[derive(Debug, Clone)]
+pub struct CookieResolver {
+    name: String,
+}
+
+impl CookieResolver {
+    /// The cookie [`new`](Self::new) reads.
+    pub const DEFAULT: &'static str = "tenant";
+
+    /// A resolver for the `tenant` cookie.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::named(Self::DEFAULT)
+    }
+
+    /// A resolver for the cookie `name`.
+    #[must_use]
+    pub fn named(name: impl Into<String>) -> Self {
+        Self { name: name.into() }
+    }
+
+    /// The key a `Cookie` header's value names, if it names one.
+    ///
+    /// # Errors
+    ///
+    /// [`TenancyError::AmbiguousTenantCookie`] when the cookie appears more than once.
+    pub fn key_for_header(&self, header: &str) -> laravel::Result<Option<String>> {
+        let mut found = header
+            .split(';')
+            .filter_map(|cookie| cookie.trim().split_once('='))
+            .filter(|(name, _)| *name == self.name)
+            .map(|(_, value)| value);
+        let value = found.next();
+        if found.next().is_some() {
+            return Err(TenancyError::AmbiguousTenantCookie {
+                name: self.name.clone(),
+            }
+            .into_error());
+        }
+        Ok(value.filter(|value| !value.is_empty()).map(str::to_owned))
+    }
+}
+
+impl Default for CookieResolver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TenantResolver for CookieResolver {
+    fn resolve(
+        &self,
+        request: &Request,
+    ) -> impl Future<Output = laravel::Result<Option<String>>> + Send {
+        // HTTP/2 may split the cookies over several headers. One that isn't text can't name a key.
+        let header = request
+            .headers()
+            .get_all("cookie")
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .collect::<Vec<_>>()
+            .join("; ");
+
+        std::future::ready(self.key_for_header(&header))
+    }
+}
+
 /// Resolves the tenant from the first segment of the path: `/acme/projects` is tenant `acme`.
 ///
 /// The segment stays in the path, so declare tenant routes under a `{tenant}` prefix.
@@ -1028,7 +1132,23 @@ pub(crate) async fn find_exact<F: TenantFinder>(
     finder: &F,
     key: &TenantKey,
 ) -> laravel::Result<Option<F::Tenant>> {
-    let Some(tenant) = finder.find(key).await? else {
+    exactly(key, crate::tenancy::looking_up(finder.find(key)).await?)
+}
+
+/// [`find_exact`] for a request, which may be answered from memory: see [`remember`].
+pub(crate) async fn find_for_request<F: TenantFinder>(
+    finder: &F,
+    key: &TenantKey,
+) -> laravel::Result<Option<F::Tenant>> {
+    exactly(
+        key,
+        crate::tenancy::looking_up(finder.__find_for_request(key)).await?,
+    )
+}
+
+/// `found`, or an error when it isn't the tenant `key`.
+fn exactly<T: Tenant>(key: &TenantKey, found: Option<T>) -> laravel::Result<Option<T>> {
+    let Some(tenant) = found else {
         return Ok(None);
     };
     let returned = tenant.tenant_key();

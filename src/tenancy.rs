@@ -82,6 +82,8 @@ struct Scope {
 struct Current {
     key: TenantKey,
     tenant: Arc<dyn Any + Send + Sync>,
+    /// Reads the tenant's [`Tenant::primary_domain`], whose type only the scope's maker knows.
+    primary_domain: fn(&(dyn Any + Send + Sync)) -> Option<String>,
     /// The database identity the tenant value carried when the scope was entered.
     identity: StoredIdentity,
     /// In database-per-tenant mode, the tenant's connection, which must be the default
@@ -98,6 +100,15 @@ struct Current {
     /// authorises only the next statement its task runs, and only if that statement is the
     /// token's kind of write to the token's table. See [`authorise_write`].
     writes: std::sync::Mutex<Vec<WriteToken>>,
+}
+
+/// The current tenant's key and primary domain, for [`urls`](crate::urls).
+pub(crate) fn current_host() -> laravel::Result<(TenantKey, Option<String>)> {
+    let current = checked_scope()?.ok_or_else(|| TenancyError::NoTenant.into_error())?;
+    Ok((
+        current.key.clone(),
+        (current.primary_domain)(&*current.tenant),
+    ))
 }
 
 /// The current tenant's key, or `None` when no tenant is set.
@@ -252,18 +263,14 @@ pub(crate) async fn run_as<T: Tenant, F: Future>(
     let key = TenantKey::parse(tenant.tenant_key())?;
     // In database-per-tenant mode, inside the tenant's server: the default one, or the
     // registered server `Tenant::database_server` names.
-    let server = tenant.database_server();
-    if Context::current().is_some() && server.is_some() {
-        return Box::pin(crate::servers::scoped(
-            server.as_deref(),
-            Box::pin(run_in_server(tenant, key, purpose, future)),
-        ))
-        .await?;
-    }
-    if crate::servers::current().is_some() {
-        // A tenant on the default server, inside another tenant's server.
-        return Box::pin(crate::servers::scoped(
-            None,
+    let place = crate::placement::Placement::of(tenant, &key);
+    // Also for a tenant with the default name on the default server, inside another tenant's.
+    if (Context::current().is_some() && !place.is_standard())
+        || crate::placement::is_set()
+        || crate::servers::current().is_some()
+    {
+        return Box::pin(crate::placement::scoped(
+            &place,
             Box::pin(run_in_server(tenant, key, purpose, future)),
         ))
         .await?;
@@ -290,6 +297,7 @@ async fn run_in_server<T: Tenant, F: Future>(
         tenant: Some(Arc::new(Current {
             key,
             tenant: Arc::new(tenant.clone()),
+            primary_domain: |tenant| tenant.downcast_ref::<T>().and_then(Tenant::primary_domain),
             identity: tenant.database_identity(),
             connection: name.clone(),
             mode,
@@ -386,6 +394,13 @@ async fn tenant_connection<T: Tenant>(
     purpose: Purpose,
 ) -> laravel::Result<Option<(String, Lease)>> {
     let config = with_config(Clone::clone)?;
+    if crate::rls::enabled(&config) {
+        let connections: Arc<TenantConnections> =
+            laravel::resolve::<TenantConnections>().await?.into();
+        return Box::pin(connections.enter_rows(key, &config))
+            .await
+            .map(Some);
+    }
     if config.mode != Mode::Database {
         return Ok(None);
     }
@@ -398,8 +413,9 @@ async fn tenant_connection<T: Tenant>(
         }
     }
     let connections: Arc<TenantConnections> = laravel::resolve::<TenantConnections>().await?.into();
-    // Boxed: first registration runs a query, and its future is large.
     let stored = tenant.database_identity();
+    crate::provisioning::require_identity(&config, key, &stored)?;
+    // Boxed: first registration runs a query, and its future is large.
     let lease = Box::pin(connections.enter(&name, key, &config, purpose, &stored)).await?;
 
     Ok(Some((name, lease)))
@@ -409,6 +425,9 @@ async fn tenant_connection<T: Tenant>(
 /// configured default.
 fn central_connection() -> Option<String> {
     Context::current()?;
+    if with_config(crate::rls::enabled).ok()? {
+        return Some(laravel::config().database.default.clone());
+    }
     let configured = with_config(|config| (config.mode, config.central_connection.clone())).ok()?;
     match configured {
         (Mode::Database, Some(name)) => Some(name),
@@ -462,6 +481,21 @@ pub async fn central<F: Future>(future: F) -> F::Output {
         }
     })
     .await
+}
+
+/// Run `lookup`, the application's code that finds the tenant, as central work when no scope is
+/// entered yet and queries outside every scope are refused
+/// ([`TenancyConfig::unscoped_connection`](crate::TenancyConfig::unscoped_connection)).
+/// Otherwise it runs as it is.
+pub(crate) async fn looking_up<F: Future>(lookup: F) -> F::Output {
+    let refused = scope().is_none()
+        && Context::current().is_some()
+        && with_config(|config| config.unscoped_connection.is_some()).unwrap_or(false);
+    if refused {
+        central(lookup).await
+    } else {
+        lookup.await
+    }
 }
 
 /// Spawn a task that keeps the caller's tenant scope, with the caller's Laravel context.

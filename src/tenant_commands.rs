@@ -50,12 +50,12 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::future::Future;
-use std::num::NonZeroUsize;
 use std::pin::Pin;
 
 use laravel::console::{Command, Console, clap, command};
 use laravel::container::Inject;
 
+use crate::selection::{Selection, Targets};
 use crate::{TenantEntry, TenantKey, Tenants};
 
 /// A boxed future that may borrow.
@@ -225,12 +225,8 @@ pub struct RunForTenants {
     /// The command to run, as registered with `TenantCommands`.
     #[arg(value_name = "COMMAND")]
     command: String,
-    /// Only this tenant, by key. Repeat it for several. Every tenant without it.
-    #[arg(long = "tenant", value_name = "KEY")]
-    tenants: Vec<String>,
-    /// How many tenants to read at a time, when running for every tenant.
-    #[arg(long, value_name = "COUNT", default_value = "100")]
-    chunk: NonZeroUsize,
+    #[command(flatten)]
+    selection: Selection,
     /// Stop at the first tenant that fails, instead of continuing with the rest.
     #[arg(long)]
     stop_on_failure: bool,
@@ -304,19 +300,11 @@ impl RunForTenants {
             failed: Vec::new(),
         };
 
-        if self.tenants.is_empty() {
-            let mut walk = tenants.walk(self.chunk);
-            'walk: while let Some(chunk) = walk.next_chunk().await? {
-                for entry in chunk {
-                    if !run.one(&entry, console).await {
-                        break 'walk;
-                    }
-                }
-            }
-        } else {
+        if self.selection.picks() {
             // Every key is checked before any tenant runs.
             let keys = self
-                .tenants
+                .selection
+                .named()
                 .iter()
                 .map(TenantKey::parse)
                 .collect::<laravel::Result<Vec<_>>>()?;
@@ -330,6 +318,15 @@ impl RunForTenants {
                     run.failed.push(key.to_string());
                     if run.stop_on_failure {
                         break;
+                    }
+                }
+            }
+        } else {
+            let mut walk = Targets::new(&tenants, &self.selection).await?;
+            'walk: while let Some(chunk) = walk.next_chunk().await? {
+                for entry in chunk {
+                    if !run.one(&entry, console).await {
+                        break 'walk;
                     }
                 }
             }

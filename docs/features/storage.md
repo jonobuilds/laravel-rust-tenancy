@@ -31,11 +31,11 @@ async fn upload_avatar(user_id: i64, png: Vec<u8>) -> laravel::Result<String> {
 | To… | Methods |
 | --- | --- |
 | Write | `put`, `write_stream`, `put_file`, `put_file_as` |
-| Read | `get`, `get_with_limit`, `json`, `read_stream`, `download` |
+| Read | `get`, `get_with_limit`, `json`, `read_stream`, `download`, `response` |
 | Ask about a file | `exists`, `missing`, `size`, `mime_type`, `last_modified`, `metadata` |
 | Copy, move and delete | `copy`, `move_to`, `delete`, `delete_many`, `delete_all`, and [to another disk](#between-disks) |
 | Work with directories | `files`, `all_files`, `directories`, `all_directories`, `make_directory`, `directory_exists`, `delete_directory` |
-| Link to a file | [`url`, `temporary_url`](#urls) |
+| Link to a file | [`url`, `temporary_url`](#urls), and [`storage::file_url`](#serving) |
 
 Paths they return, such as a listing's, are relative to the prefix too, so you can pass them straight back. The one exception is the error of a `delete_many` that couldn't delete some files: `DeleteFailed` names them by their full paths on the disk.
 
@@ -103,6 +103,34 @@ The prefix is `storage_prefix` (`tenants` by default; see [Configuration](/refer
 Both are the framework's URLs for the prefixed path. A public URL is public: anyone with it can fetch the file, from any host.
 
 For private files, use a private disk and hand out temporary URLs, or serve them through a tenant route with `disk.download(path)`, which runs inside the tenant's scope.
+
+## Serving files on the tenant's host {#serving}
+
+`storage::routes` serves a disk's files at `/tenant-files`, on each tenant's own host. Mount it inside the group that identifies the tenant:
+
+```rust no_run
+use laravel::routing::Router;
+use laravel_rust_tenancy::storage;
+
+fn tenant_routes(route: &mut Router) {
+    // After InitializeTenancy:
+    storage::routes(route, "public");
+}
+
+fn logo() -> laravel::Result<String> {
+    // https://acme.example.com/tenant-files/logo.png
+    storage::file_url("logo.png")
+}
+```
+
+`acme`'s host serves `acme`'s files and no other tenant's. `storage::file_url` builds the link from anywhere in the tenant's scope, a queued job included, so a theme's images, styles and scripts can come from the tenant's own domain. The disk needs no public URL.
+
+- **Anyone who can open the tenant's host can read every file of the tenant's on that disk.** For files that need a login, put your own middleware on the group, or keep them on another disk.
+- A missing file, and a path that would leave the tenant's directory, answer `404`.
+- The framework sends files with a `sandbox` policy and `nosniff`, so an uploaded HTML page or SVG can't run scripts on the tenant's host.
+- `file_url` has no route prefix. If your tenants are identified by a path, such as `/acme/…`, build the link yourself: `urls::current("/acme/tenant-files/logo.png")`.
+
+Your application's own build, such as Vite's, is the same for every tenant and stays on the framework's asset URLs.
 
 ## Reaching a tenant's files from central code {#central-code}
 

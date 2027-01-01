@@ -48,7 +48,27 @@ schedule
     .on_one_runner();
 ```
 
-The handler runs centrally, outside any tenant scope. Delete everything your application keeps for the tenant centrally: its row, in single-database mode its rows in shared tables, its [settings](/features/settings), its [synced copies' records](/features/resource-syncing) (`syncing::forget_tenant`), its files.
+The handler runs centrally, outside any tenant scope. Delete everything your application keeps for the tenant centrally: its row, in single-database mode its rows in [shared tables](#delete-rows), its [settings](/features/settings), its [synced copies' records](/features/resource-syncing) (`syncing::forget_tenant`), its files.
+
+### Deleting rows in shared tables {#delete-rows}
+
+```rust
+use laravel_rust_tenancy::deletion::delete_rows;
+
+// In the handler, before you delete the team itself:
+for deleted in delete_rows(key.as_str()).await? {
+    tracing::info!("{}: {} rows", deleted.table, deleted.rows);
+}
+```
+
+In single-database mode, `deletion::delete_rows` deletes the tenant's rows from every table declared with `belongs_to_tenant!`. It runs in one transaction, so all of them go or none does, and it finds an order the foreign keys allow.
+
+It runs SQL, so no model hook runs. Some rows it doesn't reach:
+
+- **Tables without a tenant column**, such as those declared with `tenant_child!`. Give their foreign key `ON DELETE CASCADE`. Without it, a row still there makes the deletion fail.
+- **Tables no model declares.** Delete from them yourself.
+- **On MySQL, a table that refers to itself** through a column that can't be `NULL`. MySQL checks each row as it goes, so delete those rows yourself, children first. Where the column can be `NULL`, it's cleared first.
+- **Rows written afterwards.** Stop the tenant's requests and jobs first.
 
 ::: warning The handler may run more than once for one tenant.
 A deletion that fails part-way is tried again from the start, so a handler that fails on rows already gone never finishes. Write it so that deleting what's already gone succeeds.
@@ -81,6 +101,20 @@ cargo run -- tenants:delete-due --dry-run
 - **Scheduling again moves the time**, sooner or later. `--days` and `--hours` add up; a grace of zero (the default) makes it due at once.
 - **Only a tenant the directory knows can be scheduled** (`NoSuchTenant` otherwise).
 - **Once the sweep has claimed a deletion**, it can't be cancelled or rescheduled (`DeletionInProgress`, `409`).
+
+### Deleting a tenant now {#delete-now}
+
+To delete a tenant without a grace period, with the same steps:
+
+```bash
+cargo run -- tenants:delete --tenant=acme --force
+```
+
+Or call `deletion::delete_now(&tenants, &deletions, "acme")` from central code. If it stops part-way, the next `tenants:delete-due` after 15 minutes goes on with it. To go on at once, make sure no run is still at it and add `--resume`, or call `deletion::resume`.
+
+### When the tenant was made again {#withdrawn}
+
+A deletion is of one tenant's database, not of a key. Where tenants [store their database identity](/database/database-identity), a tenant whose database was removed before the deletion was due isn't deleted, whether or not it was provisioned again: its row may be a new tenant's. The deletion is withdrawn, and the run says so (`DeletionReport::withdrawn`). Schedule it again if the tenant should still go.
 
 ### Letting a team close its own account {#letting-a-team-close-its-own-account}
 

@@ -257,3 +257,32 @@ async fn a_key_that_names_a_central_domain_gets_no_url(_app: Application) {
         "https://acme.saas.test"
     );
 }
+
+/// With no model at hand: the tenant in scope's own host, its primary domain included.
+#[laravel::test(app = app)]
+async fn urls_of_the_tenant_in_scope(_app: Application) {
+    let custom = Team {
+        key: "globex".into(),
+        domain: Some("globex.example".into()),
+    };
+    for (tenant, origin) in [
+        (team("acme"), "https://acme.saas.test"),
+        (custom, "https://globex.example"),
+    ] {
+        tenancy::run(&tenant, async {
+            assert_eq!(urls::current_origin().unwrap(), origin);
+            assert_eq!(urls::current("/a?b=1").unwrap(), format!("{origin}/a?b=1"));
+            assert_eq!(
+                urls::current_route(project, [("project", "42")]).unwrap(),
+                format!("{origin}/projects/42")
+            );
+            assert!(urls::current("//evil.example").is_err());
+        })
+        .await
+        .unwrap();
+    }
+    assert!(is(&urls::current("/a").unwrap_err(), |error| matches!(
+        error,
+        TenancyError::NoTenant
+    )));
+}

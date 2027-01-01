@@ -39,6 +39,30 @@ Validate a new key before you store it. `TenantKey::parse(&input.slug)?` refuses
 
 **Give the key column a binary collation**: `C` on PostgreSQL, `utf8mb4_bin` on MySQL; SQLite's default compares bytes. See [Key order](#key-order) for why.
 
+### Choosing the database's name {#database-name}
+
+A tenant's database is named `database_prefix` and then its key. To give it another name, such as one that doesn't show the key to other tenants on the server, store the name on the tenant's row and return it:
+
+```rust
+impl Tenant for Team {
+    // tenant_key, as above.
+
+    fn database_name(&self) -> Option<String> {
+        self.database.clone() // "tenant_7f3k9q"
+    }
+
+    fn database_identity(&self) -> StoredIdentity {
+        StoredIdentity::from_column(self.database_identity.clone())
+    }
+}
+```
+
+The name must start with `database_prefix`, followed by 1 to 64 lowercase letters, digits, `_` or `-`. The tenant must [store its database identity](/database/database-identity), which shows whose database it is if two rows give one name, and your finder must implement `TenantFinder::chunk`. Otherwise the tenant is refused with `TenantDatabaseName`.
+
+Choose the name once, at signup. Changing it later renames nothing: rename the database itself as well.
+
+On PostgreSQL a tenant can also have [a schema instead of a database](/database/tenant-schemas).
+
 ### Reserved keys
 
 `TenancyConfig::reserved_keys` lists keys that are never tenants: by default `www`, `api`, `admin`, `app`, `mail`, `ftp`, `static`, `assets`, `cdn`, `status`, `docs` and `central`.
@@ -106,7 +130,7 @@ Each run holds the tenant's migration lock, so runs for one tenant take turns. T
 
 ### From the pending pool
 
-On PostgreSQL and SQLite, `Tenants::provision_from_pending(&tenant)` takes a database made and migrated ahead of time from the [pending pool](/database/pending-databases), and renames it to the tenant's. With the pool off or empty it's `provision`, and the report's `from_pool` is `false`. It refuses an existing database just as `provision` does.
+`Tenants::provision_from_pending(&tenant)` takes a database made and migrated ahead of time from the [pending pool](/database/pending-databases), and renames it to the tenant's. With the pool off or empty it's `provision`, and the report's `from_pool` is `false`. It refuses an existing database just as `provision` does.
 
 ## Requests before a tenant is ready {#not-ready-tenants}
 

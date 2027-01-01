@@ -599,7 +599,7 @@ pub(crate) fn in_current_tenant<M: BelongsToTenant>(
 /// [`TenancyError::InvalidKey`] before any SQL text exists. `Ok(None)` when the table or column
 /// name isn't a plain identifier; the caller then binds the key, and the guard can't recognise
 /// mass writes on that table, so it refuses them.
-fn scoped_predicate(
+pub(crate) fn scoped_predicate(
     table: &str,
     column: &str,
     key: &str,

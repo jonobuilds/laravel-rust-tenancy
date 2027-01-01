@@ -143,12 +143,18 @@ pub(crate) async fn marker(connection: &Connection) -> laravel::Result<Marker> {
         // Columns by name, never `*`: SQLx's SQLite statement cache keeps a `SELECT *`'s column
         // list from before a column was added.
         let status = connection
-            .query(select_marker(driver, Column::Status))
+            .query(crate::schemas::sql(
+                connection,
+                select_marker(driver, Column::Status),
+            ))
             .scalar::<String>()
             .await?;
         // A marker table from before the identity column has none.
         let identity = match connection
-            .query(select_marker(driver, Column::Identity))
+            .query(crate::schemas::sql(
+                connection,
+                select_marker(driver, Column::Identity),
+            ))
             .scalar::<Option<String>>()
             .await
         {
@@ -201,6 +207,22 @@ async fn all_migrations_applied(connection: &Connection) -> laravel::Result<bool
             .all(|status| status.batch.is_some() && !status.partially_applied))
 }
 
+/// Fail for a tenant that doesn't store its database's identity, when
+/// [`TenancyConfig::require_database_identity`] asks for one.
+pub(crate) fn require_identity(
+    config: &crate::TenancyConfig,
+    key: &TenantKey,
+    stored: &StoredIdentity,
+) -> laravel::Result<()> {
+    if config.require_database_identity && !stored.is_tracked() {
+        return Err(TenancyError::DatabaseIdentityRequired {
+            key: key.to_string(),
+        }
+        .into_error());
+    }
+    Ok(())
+}
+
 /// A new random identity for a tenant database: 32 letters and digits (about 190 bits) from
 /// the framework's `laravel::str::random`, which draws from the operating system's
 /// cryptographically secure generator (`getrandom`), and panics only when the operating system
@@ -239,7 +261,7 @@ pub(crate) async fn has_column(
         }
     };
     Ok(connection
-        .query(sql)
+        .query(crate::schemas::sql(connection, sql))
         .bind(column)
         .scalar::<i64>()
         .await?
@@ -260,7 +282,7 @@ pub(crate) async fn add_column_if_missing(
             marker_table(connection.driver())
         );
         connection
-            .query(laravel::db::AssertSqlSafe(sql))
+            .query(crate::schemas::sql(connection, &sql))
             .statement()
             .await?;
     }
@@ -279,7 +301,7 @@ async fn ensure_identity(connection: &Connection) -> laravel::Result<()> {
         "UPDATE tenant_provisioning SET identity = ? WHERE id = 1 AND identity IS NULL"
     };
     connection
-        .query(fill)
+        .query(crate::schemas::sql(connection, fill))
         .bind(new_identity())
         .statement()
         .await?;
@@ -304,7 +326,7 @@ async fn table_exists(
     };
     Ok(connection
         .query(sql)
-        .bind(table)
+        .bind(crate::schemas::sql(connection, table).0)
         .scalar::<i64>()
         .await?
         .unwrap_or(0)
@@ -354,7 +376,10 @@ async fn create_table(connection: &Connection) -> laravel::Result<()> {
              updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
         }
     };
-    connection.query(sql).statement().await?;
+    connection
+        .query(crate::schemas::sql(connection, sql))
+        .statement()
+        .await?;
     Ok(())
 }
 
@@ -374,7 +399,10 @@ async fn mark_provisioning(connection: &Connection) -> laravel::Result<()> {
             "INSERT OR IGNORE INTO tenant_provisioning (id, status) VALUES (1, 'provisioning')"
         }
     };
-    connection.query(sql).statement().await?;
+    connection
+        .query(crate::schemas::sql(connection, sql))
+        .statement()
+        .await?;
     ensure_identity(connection).await
 }
 
@@ -391,7 +419,11 @@ pub(crate) async fn write_new_marker(
     } else {
         "INSERT INTO tenant_provisioning (id, status, identity) VALUES (1, 'provisioning', ?)"
     };
-    let inserted = connection.query(sql).bind(identity).statement().await;
+    let inserted = connection
+        .query(crate::schemas::sql(connection, sql))
+        .bind(identity)
+        .statement()
+        .await;
     accept_own_marker(connection, inserted, &Readiness::Provisioning, identity).await
 }
 
@@ -525,11 +557,14 @@ async fn write_ready(connection: &Connection, never: &[&str]) -> laravel::Result
         ),
     };
     connection
-        .query(laravel::db::AssertSqlSafe(sql))
+        .query(crate::schemas::sql(connection, &sql))
         .statement()
         .await?;
     let status = connection
-        .query(select_marker(connection.driver(), Column::Status))
+        .query(crate::schemas::sql(
+            connection,
+            select_marker(connection.driver(), Column::Status),
+        ))
         .scalar::<String>()
         .await?;
     match status.as_deref() {
@@ -596,7 +631,11 @@ pub(crate) async fn write_pending_marker(
     } else {
         "INSERT INTO tenant_provisioning (id, status, identity) VALUES (1, 'pending', ?)"
     };
-    let inserted = connection.query(sql).bind(identity).statement().await;
+    let inserted = connection
+        .query(crate::schemas::sql(connection, sql))
+        .bind(identity)
+        .statement()
+        .await;
     accept_own_marker(connection, inserted, &Readiness::Pending, identity).await
 }
 
@@ -617,7 +656,7 @@ pub(crate) async fn claim_marker(
          WHERE id = 1 AND status = 'pending' AND identity = ?"
     };
     let changed = connection
-        .query(sql)
+        .query(crate::schemas::sql(connection, sql))
         .bind(identity)
         .bind(pending_identity)
         .update()
@@ -879,6 +918,59 @@ impl Owner {
     }
 }
 
+/// Fail when tenant `key`, which has an identity stored and nothing under `database` where it says,
+/// has a schema of that name where it says it has a database, or the other way round: its
+/// `isolation` changed and its data didn't move, so a new one would be served empty and the old one
+/// forgotten.
+async fn refuse_other_form(key: &TenantKey, database: &str) -> laravel::Result<()> {
+    let config = with_config(Clone::clone)?;
+    if crate::driver::tenant_driver(&config)? != Driver::Postgres {
+        return Ok(());
+    }
+    let schema = crate::placement::in_schema();
+    let found = crate::placement::in_other_form(Box::pin(async {
+        AnyDatabaseManager::from_config()?.exists(database).await
+    }))
+    .await;
+    if !matches!(found, Some(Ok(true))) {
+        return found.map_or(Ok(()), |found| found.map(|_| ()));
+    }
+    let (says, has) = if schema {
+        ("a schema", "a database")
+    } else {
+        ("a database", "a schema")
+    };
+    Err(laravel::Error::msg(format!(
+        "tenant `{key}` says it has {says}, and what's there is {has} named {database}: changing \
+         `Tenant::isolation` moves nothing. Set it back, or move the data and drop the old one. \
+         Nothing was changed"
+    )))
+}
+
+/// Fail with [`TenancyError::DatabaseIdentityMismatch`] when `database` can be seen not to be the
+/// tenant `key`'s, whose row stores `stored`: before its account is granted it. A tenant at the
+/// default place with no identity stored yet passes, as one from before identities does.
+pub(crate) async fn require_own(
+    key: &TenantKey,
+    database: &str,
+    stored: &StoredIdentity,
+) -> laravel::Result<()> {
+    let unknown = matches!(stored, StoredIdentity::NotStored) && !crate::placement::is_chosen();
+    if !stored.is_tracked() || unknown {
+        return Ok(());
+    }
+    let owner = Owner {
+        key: key.clone(),
+        database: database.to_owned(),
+        stored: stored.clone(),
+        tenants: None,
+    };
+    let connection = crate::connections::pending_connection(database)?;
+    let found = Box::pin(marker(&connection)).await;
+    connection.close().await;
+    owner.check(&found?)
+}
+
 /// Create `database` as `steps` say, or check it exists. When this call creates it, returns the
 /// identity its marker gets, which for a tenant that tracks identities is stored on the tenant's
 /// row **before** the database is created: if storing fails, nothing is created.
@@ -930,6 +1022,12 @@ async fn prepare_database(
         return Err(laravel::Error::msg(format!(
             "the database {database} doesn't exist; create it with `tenants:create-database`"
         )));
+    }
+    if let Some(tenants) = &owner.tenants {
+        Box::pin(crate::placement::require_listed(tenants, &owner.key)).await?;
+    }
+    if owner.expected().is_some() {
+        refuse_other_form(&owner.key, database).await?;
     }
     let identity = new_identity();
     lock.check().await?;
@@ -1178,8 +1276,9 @@ pub(crate) async fn provision_keeping(
     maintenance: Option<crate::maintenance::Maintenance>,
 ) -> laravel::Result<(ProvisionReport, bool)> {
     require_database_mode(operation)?;
-    Box::pin(crate::servers::scoped(
-        tenant.database_server(),
+    with_config(|config| require_identity(config, tenant.key(), tenant.database_identity()))??;
+    Box::pin(crate::placement::scoped(
+        tenant.placement(),
         Box::pin(provision_keeping_in(tenant, steps, tenants, maintenance)),
     ))
     .await?
@@ -1457,6 +1556,9 @@ async fn discard_created(
 
 /// The statement that drops `database` by hand, for the tenant driver.
 pub(crate) fn drop_statement(database: &str) -> String {
+    if matches!(crate::schemas::home(database), Ok(Some(_))) {
+        return format!("DROP SCHEMA \"{database}\" CASCADE;");
+    }
     match with_config(crate::driver::tenant_driver) {
         Ok(Ok(Driver::MySql)) => format!("DROP DATABASE `{database}`;"),
         Ok(Ok(Driver::Sqlite)) => {
@@ -1792,8 +1894,8 @@ pub(crate) fn uses_mysql_users(config: &crate::TenancyConfig) -> laravel::Result
 /// it did.
 pub(crate) async fn mark_existing_ready(tenant: &TenantEntry) -> laravel::Result<String> {
     require_database_mode("tenants:mark-ready")?;
-    Box::pin(crate::servers::scoped(
-        tenant.database_server(),
+    Box::pin(crate::placement::scoped(
+        tenant.placement(),
         Box::pin(mark_existing_ready_in(tenant)),
     ))
     .await?
@@ -1901,8 +2003,8 @@ where
         + 'static,
 {
     require_database_mode(operation)?;
-    Box::pin(crate::servers::scoped(
-        tenant.database_server(),
+    Box::pin(crate::placement::scoped(
+        tenant.placement(),
         Box::pin(with_tenant_database_in(tenant, work)),
     ))
     .await?
@@ -2004,8 +2106,8 @@ pub(crate) async fn record_identity(
     dry_run: bool,
 ) -> laravel::Result<String> {
     require_database_mode("tenants:record-identity")?;
-    Box::pin(crate::servers::scoped(
-        tenant.database_server(),
+    Box::pin(crate::placement::scoped(
+        tenant.placement(),
         Box::pin(record_identity_in(tenant, tenants, dry_run)),
     ))
     .await?
@@ -2156,7 +2258,10 @@ async fn adoption(
     let has_marker = table_exists(connection, driver, marker_table(driver)).await?;
     if has_marker && has_column(connection, "identity").await? {
         let raw = connection
-            .query(select_marker(driver, Column::Identity))
+            .query(crate::schemas::sql(
+                connection,
+                select_marker(driver, Column::Identity),
+            ))
             .scalar::<Option<String>>()
             .await?
             .flatten();
@@ -2209,17 +2314,17 @@ enum NewIdentity {
 /// the compiler follows its type only so far (`recursion_limit`).
 pub(crate) fn deprovision<'a>(
     key: &'a TenantKey,
-    server: Option<&'a str>,
+    place: &'a crate::placement::Placement,
     connection: &'a str,
     operation: &'static str,
     tenants: Option<&'a Tenants>,
 ) -> std::pin::Pin<Box<dyn Future<Output = laravel::Result<DeprovisionReport>> + Send + 'a>> {
-    Box::pin(deprovision_now(key, server, connection, operation, tenants))
+    Box::pin(deprovision_now(key, place, connection, operation, tenants))
 }
 
 async fn deprovision_now(
     key: &TenantKey,
-    server: Option<&str>,
+    place: &crate::placement::Placement,
     connection: &str,
     operation: &'static str,
     tenants: Option<&Tenants>,
@@ -2233,13 +2338,13 @@ async fn deprovision_now(
         &format!("the tenant `{key}` was deprovisioned"),
     ))
     .await?;
-    let report = drop_database(key, server, connection, operation, tenants, true).await?;
+    let report = drop_database(key, place, connection, operation, tenants, true).await?;
     // After everything (the tenant's lock released, its server scope left), and never failing
     // the run: see `lifecycle`.
     crate::lifecycle::announce(crate::lifecycle::TenantDeprovisioned {
         tenant: key.to_string(),
         database: report.database.clone(),
-        server: server.map(str::to_owned),
+        server: place.server().map(str::to_owned),
         dropped: report.dropped,
     })
     .await;
@@ -2400,14 +2505,23 @@ async fn write_dropping(
         }
     };
     let mut transaction = connection.begin().await?;
-    transaction.query(sql).statement().await?;
+    transaction
+        .query(crate::schemas::sql(connection, sql))
+        .statement()
+        .await?;
     let status = transaction
-        .query(select_marker(connection.driver(), Column::Status))
+        .query(crate::schemas::sql(
+            connection,
+            select_marker(connection.driver(), Column::Status),
+        ))
         .scalar::<String>()
         .await?;
     // As the check read it: see `marker`.
     let found = transaction
-        .query(select_marker(connection.driver(), Column::Identity))
+        .query(crate::schemas::sql(
+            connection,
+            select_marker(connection.driver(), Column::Identity),
+        ))
         .scalar::<Option<String>>()
         .await?
         .flatten()
@@ -2475,24 +2589,27 @@ async fn write_own_failed(connection: &Connection, identity: &str) -> laravel::R
              AND tenant_provisioning.status = 'provisioning'"
         }
     };
-    connection.query(sql).bind(identity).statement().await?;
+    connection
+        .query(crate::schemas::sql(connection, sql))
+        .bind(identity)
+        .statement()
+        .await?;
     Ok(())
 }
 
-/// [`deprovision`] (on `server`, the registered server the tenant names, `None` for the
-/// default), deleting the tenant's files on the configured disks only when
+/// [`deprovision`] (where `place` says the database is), deleting the tenant's files on the configured disks only when
 /// `purge_files`: `tenants:migrate-fresh` recreates the database and keeps the files.
 pub(crate) async fn drop_database(
     key: &TenantKey,
-    server: Option<&str>,
+    place: &crate::placement::Placement,
     connection: &str,
     operation: &'static str,
     tenants: Option<&Tenants>,
     purge_files: bool,
 ) -> laravel::Result<DeprovisionReport> {
     require_database_mode(operation)?;
-    Box::pin(crate::servers::scoped(
-        server,
+    Box::pin(crate::placement::scoped(
+        place,
         Box::pin(drop_database_in(
             key,
             connection,
@@ -2570,6 +2687,9 @@ async fn check_and_clear(
             dropping: true,
         })
     } else {
+        if matches!(stored, Some(StoredIdentity::Stored(_))) {
+            refuse_other_form(key, database).await?;
+        }
         None
     };
 
@@ -2587,6 +2707,8 @@ async fn check_and_clear(
             let drops = (config, manager, lock);
             Box::pin(put_back_if_restored(key, database, stored, drops, tenants)).await?;
         }
+        // Again, now that it's committed: a request in between loaded the row as it was.
+        crate::resolvers::forget(key);
         cleared?;
     }
     Ok(shown)

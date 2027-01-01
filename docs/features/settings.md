@@ -73,6 +73,25 @@ These two are the most common per-tenant values, so they have helpers that fall 
 
 **These values end up in email headers and page titles, so they're checked.** No control characters are allowed, so a line break can't start another header. The address must look like a single address: one `@`, a dot in the domain, and no spaces, commas or angle brackets. A value written past the helpers, with `settings::set` or directly in the table, is checked again when it's read, and fails with `InvalidSetting` rather than reaching a header.
 
+### Sending from the tenant's address {#sending}
+
+`mail::from_tenant` puts the tenant's sender on any mailable, so you don't pass the address around:
+
+```rust
+use laravel_rust_tenancy::mail::from_tenant;
+use laravel_rust_tenancy::settings;
+
+settings::set_mail_reply_to(Some("help@acme.com")).await?;
+
+// Inside the tenant's scope:
+let invoice = from_tenant(InvoiceMail { total }).await?;
+laravel::mail::to(&customer.email).queue(invoice).await?;
+```
+
+- The tenant's own `mail.from.address` replaces the mailable's sender, and its `mail.reply_to.address` is added. What the tenant hasn't set stays as the mailable has it.
+- **It works queued too.** The framework renders a queued email when you queue it, inside the tenant's scope. The worker only delivers it, [outside any tenant](/features/queued-jobs#sending-mail-and-notifications).
+- In tests, a mail fake records `FromTenant<InvoiceMail>`.
+
 Your mail provider still decides what it will send from. Most send only from domains you've verified with them.
 
 ## Per-tenant configuration {#per-tenant-configuration}
