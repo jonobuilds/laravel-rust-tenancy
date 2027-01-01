@@ -228,6 +228,31 @@ impl TenantMigrations {
         Ok(ran)
     }
 
+    /// Whether the migrations run in the place of `dump`: for a tenant with a schema, since a dump
+    /// names `public` throughout. They can only when all of those the dump holds are still here.
+    fn replaces_dump(
+        &self,
+        connection: &Connection,
+        dump: &crate::schema_dump::SchemaDump,
+    ) -> laravel::Result<bool> {
+        if crate::schemas::of(connection.configuration()).is_none() {
+            return Ok(false);
+        }
+        let names = self.names();
+        match dump
+            .migrations()?
+            .iter()
+            .find(|name| !names.contains(&name.as_str()))
+        {
+            None => Ok(true),
+            Some(missing) => Err(laravel::Error::msg(format!(
+                "a tenant schema dump can't be loaded into a tenant's schema, only into a database, \
+                 and the migration `{missing}` it stands for isn't registered any more: keep the \
+                 migrations a dump holds while tenants have schemas"
+            ))),
+        }
+    }
+
     /// Run the pending migrations under `lock`, which is checked before each one and after the
     /// last: a run whose lock was lost (its session ended, by `idle_session_timeout` or an
     /// administrator, say) stops there and says so, since another run may then be running too.
@@ -244,6 +269,7 @@ impl TenantMigrations {
         if let Some(dump) = &self.schema
             && recorded.applied.is_empty()
             && recorded.partial.is_empty()
+            && !self.replaces_dump(connection, dump)?
         {
             lock.check(None).await?;
             starting(crate::schema_dump::RECORD);
@@ -545,6 +571,7 @@ pub(crate) mod lock {
     /// The table the migrator locks in a PostgreSQL tenant database when tenants have their own
     /// roles. Every privilege on it is revoked from everyone but its owner, the admin account,
     /// so a tenant's role can't lock it in any mode.
+    #[cfg(feature = "postgres")]
     pub(crate) const POSTGRES_TABLE: &str = "public.tenant_migration_lock";
 
     /// Revokes every privilege on [`POSTGRES_TABLE`] from everyone but its owner, whatever
@@ -639,7 +666,7 @@ pub(crate) mod lock {
         pub(crate) async fn check(&mut self, next: Option<&str>) -> laravel::Result<()> {
             let held: Result<(), String> = match self {
                 #[cfg(feature = "postgres")]
-                Self::Postgres(connection) => postgres_held(connection, super::LOCK_KEY).await,
+                Self::Postgres(connection) => postgres_held(connection, lock_key(connection)).await,
                 #[cfg(feature = "postgres")]
                 Self::PostgresTable(_, transaction) => transaction
                     .query("SELECT 1")
@@ -676,7 +703,7 @@ pub(crate) mod lock {
                 Self::Postgres(connection) => {
                     let unlocked = connection
                         .query("SELECT pg_advisory_unlock($1::bigint)")
-                        .bind(super::LOCK_KEY)
+                        .bind(lock_key(&connection))
                         .scalar::<bool>()
                         .await;
                     // Closing ends the session, which releases the lock even if unlocking failed.
@@ -710,6 +737,21 @@ pub(crate) mod lock {
             }
             Ok(())
         }
+    }
+
+    /// The advisory lock's key for the tenant `connection` reaches. PostgreSQL keeps these locks
+    /// apart by database, so tenants with schemas in one database each have a key of their own.
+    #[cfg(feature = "postgres")]
+    fn lock_key(connection: &Connection) -> i64 {
+        crate::schemas::of(connection.configuration()).map_or(super::LOCK_KEY, |schema| {
+            // FNV-1a: two schemas with one key would only wait for each other.
+            let hash = schema
+                .bytes()
+                .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                    (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+                });
+            super::LOCK_KEY ^ hash.cast_signed()
+        })
     }
 
     /// `Ok` while `connection`'s session holds the advisory lock `key`, or why it doesn't.
@@ -779,7 +821,7 @@ pub(crate) mod lock {
             held.close().await;
             return Err(error);
         }
-        let key = (!roles).then_some(super::LOCK_KEY);
+        let key = (!roles).then(|| lock_key(&held));
         match postgres_take(&held, key).await {
             Ok(Ok(Some(transaction))) => Ok(Lock::PostgresTable(held, Box::new(transaction))),
             Ok(Ok(None)) => Ok(Lock::Postgres(held)),
@@ -888,7 +930,8 @@ pub(crate) mod lock {
                     .query(laravel::db::AssertSqlSafe(format!(
                         "SET LOCAL lock_timeout = {wait}; \
                          SET LOCAL idle_in_transaction_session_timeout = 0; \
-                         LOCK TABLE {POSTGRES_TABLE} IN EXCLUSIVE MODE"
+                         LOCK TABLE {} IN EXCLUSIVE MODE",
+                        crate::schemas::sql(held, POSTGRES_TABLE).0
                     )))
                     .unprepared()
                     .await
@@ -920,7 +963,10 @@ pub(crate) mod lock {
     #[cfg(feature = "postgres")]
     async fn postgres_table(held: &Connection) -> laravel::Result<()> {
         let exists = held
-            .query("SELECT to_regclass('public.tenant_migration_lock') IS NOT NULL")
+            .query(crate::schemas::sql(
+                held,
+                "SELECT to_regclass('public.tenant_migration_lock') IS NOT NULL",
+            ))
             .scalar::<bool>()
             .await?;
         if exists == Some(true) {
@@ -928,10 +974,13 @@ pub(crate) mod lock {
         }
         let mut transaction = held.begin().await?;
         let made = transaction
-            .query(laravel::db::AssertSqlSafe(format!(
-                "CREATE TABLE IF NOT EXISTS {POSTGRES_TABLE} (id integer PRIMARY KEY CHECK (id = 1)); \
-                 {POSTGRES_TABLE_CLOSED}"
-            )))
+            .query(crate::schemas::sql(
+                held,
+                &format!(
+                    "CREATE TABLE IF NOT EXISTS {POSTGRES_TABLE} (id integer PRIMARY KEY CHECK (id = 1)); \
+                     {POSTGRES_TABLE_CLOSED}"
+                ),
+            ))
             .unprepared()
             .await;
         let made = match made {

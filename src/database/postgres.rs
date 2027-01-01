@@ -40,6 +40,9 @@ pub struct PostgresDatabaseManager {
     /// connection's), given back `CONNECT` and `TEMPORARY` on each new database once `PUBLIC`'s
     /// are revoked.
     connect_role: Option<String>,
+    /// Whether it manages schemas in the admin connection's database rather than databases: see
+    /// [`Isolation::Schema`](crate::Isolation::Schema).
+    schemas: bool,
 }
 
 impl PostgresDatabaseManager {
@@ -62,6 +65,7 @@ impl PostgresDatabaseManager {
             prefix: None,
             pending_prefix: None,
             connect_role: None,
+            schemas: false,
         })
     }
 
@@ -105,6 +109,7 @@ impl PostgresDatabaseManager {
                 }
             })
             .filter(|role| !role.is_empty());
+        manager.schemas = crate::placement::in_schema();
         Ok(manager)
     }
 
@@ -124,6 +129,25 @@ impl PostgresDatabaseManager {
         Ok(self)
     }
 
+    /// The same manager for the schemas tenants have.
+    pub(crate) const fn for_schemas(mut self) -> Self {
+        self.schemas = true;
+        self
+    }
+
+    /// `databases`, or `schemas` when it manages those.
+    const fn either(&self, databases: &'static str, schemas: &'static str) -> &'static str {
+        if self.schemas { schemas } else { databases }
+    }
+
+    /// The statement that makes `database`, a checked name: nothing in it can end the quotes.
+    fn create_statement(&self, database: &str) -> String {
+        format!(
+            "CREATE {} \"{database}\"",
+            self.either("DATABASE", "SCHEMA")
+        )
+    }
+
     /// The connection its statements run on.
     pub(crate) fn admin(&self) -> &Connection {
         &self.admin
@@ -136,6 +160,11 @@ impl PostgresDatabaseManager {
         database: &str,
     ) -> laravel::Result<()> {
         self.check("drop", database)?;
+        if self.schemas {
+            return self
+                .drop_schema(session.unwrap_or(&self.admin), database)
+                .await;
+        }
         crate::session::drop_database(
             session.unwrap_or(&self.admin),
             database,
@@ -145,12 +174,45 @@ impl PostgresDatabaseManager {
         .await
     }
 
+    /// Drop the schema `schema` with all it holds, in a transaction, which is never sent again. Its
+    /// tables may be in use, and no session is ended for it: it waits a while, and the caller tries
+    /// again.
+    async fn drop_schema(&self, session: &Connection, schema: &str) -> laravel::Result<()> {
+        let dropped = async {
+            let mut transaction = session.begin().await?;
+            transaction
+                .query(AssertSqlSafe(format!(
+                    "SET LOCAL lock_timeout = '3s'; DROP SCHEMA \"{schema}\" CASCADE"
+                )))
+                .unprepared()
+                .await?;
+            transaction.commit().await
+        }
+        .await;
+        match dropped {
+            Err(error) if laravel::db::is_lost_connection(&error) => {
+                self.admin.disconnect();
+                if self.exists(schema).await? {
+                    return Err(error.context(format!(
+                        "the connection was lost while the schema {schema} was dropped, and it \
+                         exists: it wasn't dropped, or it was made again since"
+                    )));
+                }
+                Ok(())
+            }
+            dropped => dropped,
+        }
+    }
+
     /// `database`'s OID, which no other database ever has while it exists, or `None` when it
     /// doesn't.
     pub(crate) async fn oid(&self, database: &str) -> laravel::Result<Option<i64>> {
         check_database_name(database, Driver::Postgres)?;
         self.admin
-            .query("SELECT oid::bigint FROM pg_database WHERE datname = $1::text")
+            .query(self.either(
+                "SELECT oid::bigint FROM pg_database WHERE datname = $1::text",
+                "SELECT oid::bigint FROM pg_namespace WHERE nspname = $1::text",
+            ))
             .bind(database)
             .scalar::<i64>()
             .await
@@ -171,7 +233,12 @@ impl PostgresDatabaseManager {
         check_database_name(database, Driver::Postgres)?;
         let size = self
             .admin
-            .query("SELECT pg_database_size(datname)::bigint FROM pg_database WHERE datname = $1::text")
+            .query(self.either(
+                "SELECT pg_database_size(datname)::bigint FROM pg_database WHERE datname = $1::text",
+                "SELECT (SELECT coalesce(sum(pg_total_relation_size(c.oid)), 0)::bigint \
+                 FROM pg_class c WHERE c.relnamespace = n.oid AND c.relkind IN ('r', 'm', 'S')) \
+                 FROM pg_namespace n WHERE n.nspname = $1::text",
+            ))
             .bind(database)
             .scalar::<i64>()
             .await?;
@@ -184,10 +251,12 @@ impl PostgresDatabaseManager {
         };
         let rows = self
             .admin
-            .query(
+            .query(self.either(
                 "SELECT datname::text AS name FROM pg_database \
                  WHERE left(datname, length($1::text)) = $1::text ORDER BY datname",
-            )
+                "SELECT nspname::text AS name FROM pg_namespace \
+                 WHERE left(nspname, length($1::text)) = $1::text ORDER BY nspname",
+            ))
             .bind(prefix.clone())
             .select()
             .await?;
@@ -312,7 +381,7 @@ impl PostgresDatabaseManager {
         database: &str,
     ) -> laravel::Result<()> {
         self.check("create", database)?;
-        crate::session::rows_once(session, format!("CREATE DATABASE \"{database}\"")).await?;
+        crate::session::rows_once(session, self.create_statement(database)).await?;
         self.close_or_drop(Some(session), database).await
     }
 
@@ -365,6 +434,16 @@ impl PostgresDatabaseManager {
     /// Revoke `PUBLIC`'s `CONNECT` and `TEMPORARY` on the new `database`, and give them to the
     /// template connection's role.
     async fn close_new(&self, database: &str) -> laravel::Result<()> {
+        if self.schemas {
+            // Nobody but its owner may use a new schema.
+            if let Some(role) = &self.connect_role {
+                self.admin
+                    .query(AssertSqlSafe(grant_schema_if_role_exists(database, role)))
+                    .unprepared()
+                    .await?;
+            }
+            return Ok(());
+        }
         self.admin
             .query(AssertSqlSafe(format!(
                 "REVOKE CONNECT, TEMPORARY ON DATABASE \"{database}\" FROM PUBLIC"
@@ -390,10 +469,19 @@ impl PostgresDatabaseManager {
 /// maps `postgres.<project>` to `postgres`, which owns what it creates and needs no grant.
 /// Both names reach the server as literals, quoted by `format('%I')` there.
 pub(crate) fn grant_if_role_exists(privileges: &str, database: &str, role: &str) -> String {
+    grant_on_if_role_exists(&format!("{privileges} ON DATABASE"), database, role)
+}
+
+/// [`grant_if_role_exists`] for all of the schema `schema`.
+fn grant_schema_if_role_exists(schema: &str, role: &str) -> String {
+    grant_on_if_role_exists("USAGE, CREATE ON SCHEMA", schema, role)
+}
+
+fn grant_on_if_role_exists(privileges: &str, database: &str, role: &str) -> String {
     let literal = |value: &str| format!("'{}'", value.replace('\'', "''"));
     format!(
         "DO $tenancy_grant$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = {role}) THEN \
-         EXECUTE format('GRANT {privileges} ON DATABASE %I TO %I', {database}, {role}); \
+         EXECUTE format('GRANT {privileges} %I TO %I', {database}, {role}); \
          END IF; END $tenancy_grant$",
         role = literal(role).replace("$tenancy_grant$", ""),
         database = literal(database),
@@ -433,10 +521,11 @@ fn is_missing(error: &laravel::Error) -> bool {
     sqlstate(error).as_deref() == Some("3D000")
 }
 
-/// The database exists (`42P04`), or another session was creating it at the same moment (a
+/// The database (`42P04`) or schema (`42P06`) exists, or another session was creating it at the same moment (a
 /// unique violation in the catalog).
 fn is_duplicate(error: &laravel::Error) -> bool {
-    sqlstate(error).as_deref() == Some("42P04") || laravel::db::is_unique_violation(error)
+    matches!(sqlstate(error).as_deref(), Some("42P04" | "42P06"))
+        || laravel::db::is_unique_violation(error)
 }
 
 impl TenantDatabaseManager for PostgresDatabaseManager {
@@ -445,7 +534,7 @@ impl TenantDatabaseManager for PostgresDatabaseManager {
         // The name is validated as ASCII letters, digits, `_` and `-`, so quoting it can't be
         // escaped.
         let (made, again) =
-            crate::session::send(&self.admin, format!("CREATE DATABASE \"{database}\"")).await;
+            crate::session::send(&self.admin, self.create_statement(database)).await;
         match made {
             Ok(()) => self.close_or_drop(None, database).await,
             // It exists, but whether the first try made it can't be told.
@@ -462,7 +551,10 @@ impl TenantDatabaseManager for PostgresDatabaseManager {
         check_database_name(database, Driver::Postgres)?;
         let found = self
             .admin
-            .query("SELECT 1 FROM pg_database WHERE datname = $1::text")
+            .query(self.either(
+                "SELECT 1 FROM pg_database WHERE datname = $1::text",
+                "SELECT 1 FROM pg_namespace WHERE nspname = $1::text",
+            ))
             .bind(database)
             .scalar::<i32>()
             .await?;
@@ -529,7 +621,8 @@ pub(crate) fn is_in_use(error: &laravel::Error) -> bool {
 /// [`is_in_use`]'s verdict on a server error's SQLSTATE and message.
 fn in_use(code: Option<&str>, message: &str) -> bool {
     match code {
-        Some("55006") => true,
+        // Also a schema's drop that waited for its tables in vain (`lock_timeout`).
+        Some("55006" | "55P03") => true,
         Some("42501") => message.contains("terminate"),
         _ => false,
     }

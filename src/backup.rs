@@ -254,6 +254,10 @@ impl RestoreTenant {
             console.error(format!("{key}: no such tenant"));
             return Ok(1);
         };
+        if let Err(error) = refuse_schema(&entry) {
+            console.error(format!("{key}: {error}"));
+            return Ok(1);
+        }
 
         // On the tenant's server: its database, the server's admin account, and the tenant's
         // own account there.
@@ -274,6 +278,17 @@ impl RestoreTenant {
             }
         }
     }
+}
+
+/// A backup is of a whole database, and a restore puts a new one in the tenant's place.
+fn refuse_schema(entry: &TenantEntry) -> laravel::Result<()> {
+    if entry.placement().is_schema() {
+        return Err(failure(
+            "the tenant has a schema in the central database, which the central database's own \
+             backup holds; `pg_dump --schema` takes it alone",
+        ));
+    }
+    Ok(())
 }
 
 /// Create `directory` readable by its owner only, if it doesn't exist.
@@ -358,6 +373,7 @@ fn sha256(path: &Path) -> laravel::Result<(u64, String)> {
 
 /// Back up `entry`'s database, on the server it names, into `directory`.
 async fn backup(entry: &TenantEntry, directory: &Path) -> laravel::Result<String> {
+    refuse_schema(entry)?;
     Box::pin(crate::placement::scoped(
         entry.placement(),
         Box::pin(backup_here(entry, directory)),

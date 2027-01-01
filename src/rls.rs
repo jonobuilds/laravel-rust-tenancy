@@ -50,7 +50,7 @@
 //! - **SQL an attacker writes.** Whoever can run any statement can change the setting. The package
 //!   refuses statements that name it in a tenant's scope, as a backstop, not a boundary. For a
 //!   boundary against a tenant's own SQL, give each tenant a database.
-//! - **A pooler in transaction mode** (PgBouncer's `pool_mode = transaction`) hands a session from
+//! - **A pooler in transaction mode** (`PgBouncer`'s `pool_mode = transaction`) hands a session from
 //!   one client to another with its settings. Use session mode, or connect directly.
 //! - `TRUNCATE`, which policies don't apply to, and foreign keys and unique constraints, which see
 //!   every tenant's rows: include the tenant column in both.

@@ -616,6 +616,16 @@ pub enum TenancyError {
         key: String,
     },
 
+    /// The tenant asks for a schema ([`Isolation::Schema`](crate::Isolation::Schema)) and can't have
+    /// one. It isn't served or provisioned.
+    #[error("tenant `{key}` can't have a schema: {reason}")]
+    TenantSchema {
+        /// The tenant's key.
+        key: String,
+        /// What's wrong, and what to do.
+        reason: String,
+    },
+
     /// Row-level security ([`rls`](crate::rls)) can't work as configured, or a migration asked for
     /// what it can't do. No tenant is entered until it can.
     #[error("row-level security can't be used: {reason}")]
@@ -1150,6 +1160,7 @@ impl TenancyError {
             | Self::DatabaseIdentityMismatch { .. }
             | Self::DatabaseIdentityRequired { .. }
             | Self::RowLevelSecurity { .. }
+            | Self::TenantSchema { .. }
             | Self::DatabaseNotOwned { .. }
             | Self::OutsideTenantStorage { .. }
             | Self::MySqlTenantUsers { .. }

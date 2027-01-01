@@ -13,6 +13,7 @@ use laravel::container::Inject;
 use laravel::db::{AssertSqlSafe, Connection, Driver};
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "postgres")]
 use crate::config::with_config;
 use crate::migrations::TenantMigrations;
 use crate::{TenantKey, Tenants};
@@ -75,6 +76,11 @@ impl SchemaDump {
             )));
         }
         Ok((header, sql))
+    }
+
+    /// The migrations it holds.
+    pub(crate) fn migrations(&self) -> laravel::Result<Vec<String>> {
+        Ok(self.parts()?.0.migrations)
     }
 
     /// Load it into `connection`'s database, on which no tenant migration has run, and record the
@@ -207,6 +213,12 @@ impl DumpTenantSchema {
             console.error(format!("{key}: no such tenant"));
             return Ok(1);
         };
+        if tenant.placement().is_schema() {
+            console.error(format!(
+                "{key} has a schema, not a database of its own: write the dump from a tenant that has one."
+            ));
+            return Ok(1);
+        }
         let written = Arc::new(Mutex::new(String::new()));
         let text = Arc::clone(&written);
         let migrations = (*migrations).clone();
@@ -422,15 +434,15 @@ async fn views_in_order(connection: &Connection) -> laravel::Result<Vec<String>>
     }
     let mut ordered = Vec::new();
     while !reads.is_empty() {
-        let ready: Vec<String> = reads
+        let next: Vec<String> = reads
             .iter()
             .filter(|(_, used)| !used.iter().any(|name| reads.contains_key(name)))
             .map(|(name, _)| name.clone())
             .collect();
-        if ready.is_empty() {
+        if next.is_empty() {
             return Err(failure("the views read each other in a circle"));
         }
-        for name in ready {
+        for name in next {
             reads.remove(&name);
             ordered.push(name);
         }

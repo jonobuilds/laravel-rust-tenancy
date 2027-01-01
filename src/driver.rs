@@ -140,6 +140,7 @@ pub(crate) fn check_drivers(
         crate::database::sqlite::check_template(manager, config)?;
     }
     check_login_suffix(manager, config, tenant_driver)?;
+    crate::schemas::check_settings(config)?;
     #[allow(deprecated)]
     let mysql_only_switch = config.mysql_tenant_users;
     if mysql_only_switch && tenant_driver != Driver::MySql {
@@ -206,8 +207,7 @@ fn check_login_suffix(
             .configuration(&config.template_connection)
             .ok()
             .and_then(|template| crate::connections::postgres_options(&template.source))
-            .map(|options| options.username)
-            .unwrap_or_default();
+            .map_or_else(String::new, |options| options.username);
         if !user.ends_with(suffix) || user.len() == suffix.len() {
             return refuse(
                 "its user name doesn't end with `postgres_login_suffix`, so tenants would be \

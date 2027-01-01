@@ -1,5 +1,5 @@
 //! `postgres_login_suffix`: tenants' connections log in through a proxy that routes each login by
-//! the end of its user name, as PlanetScale's does, while their roles keep their own names. The
+//! the end of its user name, as `PlanetScale`'s does, while their roles keep their own names. The
 //! proxy here is a few lines: it refuses a login without the suffix and takes it off the others.
 
 // Tests stay async so `#[laravel::test]` runs them inside the application's context.

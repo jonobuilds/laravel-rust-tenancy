@@ -103,12 +103,43 @@ pub trait Tenant: Send + Sync + Clone + 'static {
         None
     }
 
+    /// Whether this tenant has a database of its own, the default, or a schema in the central
+    /// database (PostgreSQL only). Return it from a column of the tenant's row: tenants with
+    /// databases and tenants with schemas can be mixed, and are made, migrated and dropped by the
+    /// same calls and commands.
+    ///
+    /// A tenant with a schema must store its database's identity
+    /// ([`database_identity`](Self::database_identity)) and can't be on a
+    /// [registered server](Self::database_server); otherwise it's refused with
+    /// [`TenancyError::TenantSchema`](crate::TenancyError::TenantSchema). Changing this later moves
+    /// nothing: the tenant's data stays where it was made.
+    fn isolation(&self) -> Isolation {
+        Isolation::Database
+    }
+
     /// The host the tenant is reached at when it isn't its subdomain, such as a custom domain
     /// `app.acme.com`. [`urls`](crate::urls) builds the tenant's URLs on it. The default, `None`,
     /// uses the tenant's subdomain.
     fn primary_domain(&self) -> Option<String> {
         None
     }
+}
+
+/// What a tenant has to itself in database-per-tenant mode: see [`Tenant::isolation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum Isolation {
+    /// A database.
+    #[default]
+    Database,
+    /// A schema in the central database, named as the tenant's database would be. PostgreSQL only.
+    ///
+    /// It's cheaper than a database: no pool can be shared, but the server keeps far less for
+    /// each, and one backup of the central database holds them all. It's also a weaker wall: give
+    /// each tenant a role of its own
+    /// ([`tenant_database_users`](crate::TenancyConfig::tenant_database_users)) to have the server
+    /// keep tenants out of each other's schemas and the central tables.
+    Schema,
 }
 
 /// What the application stored as a tenant's database identity: see

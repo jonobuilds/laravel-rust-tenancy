@@ -256,7 +256,7 @@ pub struct TenancyConfig {
     /// password.
     pub tenant_user_passwords: TenantUserPasswords,
     /// What a PostgreSQL proxy needs at the end of every login name to route it, such as
-    /// PlanetScale's `.` and branch ID, or Supabase's pooler's `.` and project reference. Each
+    /// `PlanetScale`'s `.` and branch ID, or Supabase's pooler's `.` and project reference. Each
     /// tenant's role keeps its own name on the server, and its connections log in as that name
     /// with this added. The default is empty.
     ///
@@ -265,6 +265,12 @@ pub struct TenancyConfig {
     /// otherwise. It applies to the template connection's server, not to
     /// [registered servers](crate::servers).
     pub postgres_login_suffix: String,
+    /// Schemas in the central PostgreSQL database that hold extensions, such as `extensions`. A
+    /// tenant with a schema ([`Isolation::Schema`](crate::Isolation::Schema)) finds their types and
+    /// functions without naming the schema, after its own and never in `public`, where the central
+    /// tables usually are. The default is empty. The application refuses to boot with `public` or a
+    /// name under [`database_prefix`](Self::database_prefix) here.
+    pub postgres_extension_schemas: Vec<String>,
     /// The earlier name of [`tenant_user_prefix`](Self::tenant_user_prefix). It's used only
     /// while `tenant_user_prefix` is left at its default.
     #[deprecated(since = "0.2.0-beta.4", note = "use `tenant_user_prefix`")]
@@ -435,6 +441,7 @@ impl Default for TenancyConfig {
             tenant_user_prefix: DEFAULT_TENANT_USER_PREFIX.into(),
             mysql_tenant_user_prefix: DEFAULT_TENANT_USER_PREFIX.into(),
             postgres_login_suffix: String::new(),
+            postgres_extension_schemas: Vec::new(),
             tenant_user_passwords: TenantUserPasswords::Scram,
             sql_backstop: true,
             check_tenant_maintenance_per_request: false,

@@ -1335,6 +1335,10 @@ pub struct DropTenantDatabase {
     /// Drop the database of a key that no tenant has any more. Refused for a known tenant.
     #[arg(long)]
     orphan: bool,
+    /// With `--orphan`: what the key left is a schema in the central database
+    /// ([`Isolation::Schema`](crate::Isolation::Schema)), not a database.
+    #[arg(long, requires = "orphan")]
+    schema: bool,
 }
 
 #[command]
@@ -1346,7 +1350,13 @@ impl DropTenantDatabase {
         let tenant = tenants.find(&key).await?;
         // An orphan is on the default server, under the default name.
         let place = tenant.as_ref().map_or_else(
-            || crate::placement::Placement::standard(&key),
+            || {
+                if self.schema {
+                    crate::placement::Placement::standard_schema(&key)
+                } else {
+                    crate::placement::Placement::standard(&key)
+                }
+            },
             |tenant| tenant.placement().clone(),
         );
         let database = crate::placement::database_name(&config, &place)?;
@@ -1368,7 +1378,12 @@ impl DropTenantDatabase {
         let connection = match (&tenant, self.orphan) {
             (Some(tenant), false) => tenant.connection_name().to_owned(),
             (None, true) => {
-                let names = crate::placement::chosen_names(&tenants).await?;
+                let places = crate::placement::places(&tenants).await?;
+                let names = if self.schema {
+                    &places.schemas
+                } else {
+                    &places.databases
+                };
                 if let Some(owner) = names.get(&database) {
                     console.error(format!(
                         "{database} is the database that the tenant {owner} names, so it isn't an orphan."
@@ -1533,26 +1548,7 @@ impl Doctor {
             }
         }
 
-        if with_config(crate::rls::enabled)? {
-            let config = with_config(Clone::clone)?;
-            let rows = laravel::db::connection(&crate::rls::source(&config))?;
-            match crate::rls::check(&rows, &config).await {
-                Ok(()) => {
-                    console.success("Row-level security holds for every declared tenant table.");
-                    let children = crate::rls::unprotected_children(&rows).await?;
-                    if !children.is_empty() {
-                        console.warn(format!(
-                            "These tables refer to a protected one and have no policies, so every tenant sees all their rows: {}. Protect them with `rls::protect_child`, unless they're central.",
-                            children.join(", ")
-                        ));
-                    }
-                }
-                Err(error) => {
-                    console.error(error.to_string());
-                    failed = true;
-                }
-            }
-        }
+        failed |= Box::pin(report_row_level_security(console)).await?;
         if with_config(|config| config.mode == Mode::Database)? {
             // With per-tenant accounts, the central tables they need, as this release reads
             // them: until `migrate` has run, say so rather than fail on what follows.
@@ -1601,6 +1597,109 @@ async fn report_orphans(console: &mut Console, revoke_memberships: bool) -> lara
     Ok(failed)
 }
 
+/// With row-level security: whether it holds, and which tables it leaves out. Returns whether
+/// anything was wrong.
+async fn report_row_level_security(console: &mut Console) -> laravel::Result<bool> {
+    let config = with_config(Clone::clone)?;
+    if !crate::rls::enabled(&config) {
+        return Ok(false);
+    }
+    let rows = laravel::db::connection(&crate::rls::source(&config))?;
+    if let Err(error) = crate::rls::check(&rows, &config).await {
+        console.error(error.to_string());
+        return Ok(true);
+    }
+    console.success("Row-level security holds for every declared tenant table.");
+    let children = crate::rls::unprotected_children(&rows).await?;
+    if !children.is_empty() {
+        console.warn(format!(
+            "These tables refer to a protected one and have no policies, so every tenant sees all their rows: {}. Protect them with `rls::protect_child`, unless they're central.",
+            children.join(", ")
+        ));
+    }
+    Ok(false)
+}
+
+/// Where `tenant`'s database is, when it isn't on the current server under the name that was found:
+/// `named` is whether the tenant chose that name.
+fn place_elsewhere(tenant: &TenantEntry, named: bool) -> Option<String> {
+    if tenant.database_server() != crate::servers::current_name().as_deref() {
+        return Some(match tenant.database_server() {
+            Some(server) => format!("on the server `{server}`"),
+            None => "on the default server".to_owned(),
+        });
+    }
+    if tenant.placement().is_schema() {
+        return Some("in a schema of the central database".to_owned());
+    }
+    (!named && tenant.placement().is_named()).then(|| "in the database it names".to_owned())
+}
+
+/// The tenant whose schema `schema` is, or the key it would belong to when it's nobody's: also one
+/// left from before its tenant named another.
+async fn schema_owner(
+    tenants: &Tenants,
+    places: &crate::placement::Places,
+    schema: &str,
+    prefix: usize,
+) -> laravel::Result<Result<TenantEntry, String>> {
+    let rest = schema.get(prefix..).unwrap_or_default();
+    let named = places.schemas.get(schema);
+    let Some(key) = named.cloned().or_else(|| TenantKey::parse(rest).ok()) else {
+        return Ok(Err(rest.to_owned()));
+    };
+    let tenant = tenants.find(&key).await?.filter(|tenant| {
+        let place = tenant.placement();
+        place.is_schema() && (named.is_some() || !place.is_named())
+    });
+    Ok(tenant.ok_or_else(|| key.to_string()))
+}
+
+/// Report the accounts of the current server's tenants: what's wrong with them, and what's left of
+/// them. Returns whether anything was.
+async fn report_accounts(
+    console: &mut Console,
+    manager: &AnyDatabaseManager,
+    accounts: AccountProblems,
+    (postgres, revoke_memberships): (bool, bool),
+) -> laravel::Result<bool> {
+    let mut failed = report_credentials(console, accounts.credentials, postgres);
+    failed |= report_privileges(console, accounts.privileges);
+    failed |= report_definers(console, accounts.definers);
+    failed |= Box::pin(report_leftover_mysql_users(console, manager)).await?;
+    if postgres {
+        failed |= Box::pin(report_leftover_roles(console, manager)).await?;
+        failed |= Box::pin(report_admin_memberships(console, revoke_memberships)).await?;
+        failed |= Box::pin(report_role_settings(console)).await?;
+        Box::pin(report_connectable_databases(console)).await?;
+    }
+    Ok(failed)
+}
+
+/// The report's row for `database`, which would be the tenant's with `key`, unless it's that
+/// tenant's: whether there's one is `known`, and `elsewhere` is where it has its database instead.
+fn orphan_row(
+    database: String,
+    key: String,
+    elsewhere: Option<String>,
+    known: bool,
+) -> Option<[String; 3]> {
+    let advice = if key.starts_with(crate::backup::KEPT) {
+        "a restore that didn't finish left it: it goes with the tenant's next restore, or with the tenant. Don't drop it while the tenant has no database: it may hold the tenant's data or maintenance state".to_owned()
+    } else if let Some(place) = elsewhere {
+        format!(
+            "tenant `{key}` is {place}, so this database is never served; moving a tenant isn't supported: check its data, then drop it as the server's admin account"
+        )
+    } else if known {
+        return None;
+    } else {
+        format!(
+            "no tenant has this key; a new tenant created with it is refused this database if tenants store their database identity, and served it otherwise: check its data, then `tenants:drop-database --tenant={key} --orphan --force`"
+        )
+    };
+    Some([database, key, advice])
+}
+
 /// [`report_orphans`] on the current server: the default one, or a registered server in scope.
 /// A database there is a tenant's only when the tenant names this server.
 async fn report_orphans_here(
@@ -1624,12 +1723,42 @@ async fn report_orphans_here(
     let postgres = with_config(crate::postgres_roles::enabled)?;
     let check_credentials = postgres || with_config(crate::provisioning::uses_mysql_users)??;
     let databases = manager.prefixed_databases().await?;
+    let schemas = prefixed_schemas(&manager).await?;
     // Databases a tenant names itself, by what it names them.
-    let chosen = if databases.is_empty() {
-        std::collections::HashMap::new()
+    let places = if databases.is_empty() && schemas.is_empty() {
+        crate::placement::Places::default()
     } else {
-        crate::placement::chosen_names(&tenants).await?
+        crate::placement::places(&tenants).await?
     };
+    let chosen = &places.databases;
+    for schema in schemas {
+        let found = Box::pin(schema_owner(&tenants, &places, &schema, prefix.len())).await?;
+        let tenant = match found {
+            Ok(tenant) => tenant,
+            Err(key) => {
+                let advice = format!(
+                    "no tenant has this schema: check its data, then `tenants:drop-database --tenant={key} --orphan --schema --force`, or `DROP SCHEMA` it as the admin account when a tenant has the key"
+                );
+                orphans.push([format!("schema {schema}"), key, advice]);
+                continue;
+            }
+        };
+        if *tenant.database_identity() == crate::StoredIdentity::NotStored {
+            unrecorded.push([schema.clone(), tenant.key().to_string()]);
+        }
+        if check_credentials {
+            Box::pin(crate::placement::scoped(
+                tenant.placement(),
+                Box::pin(account_problems(
+                    tenant.key(),
+                    &schema,
+                    postgres,
+                    &mut accounts,
+                )),
+            ))
+            .await?;
+        }
+    }
     for database in databases {
         let owner = chosen.get(&database).map(ToString::to_string);
         let rest = owner
@@ -1637,23 +1766,12 @@ async fn report_orphans_here(
             .unwrap_or_else(|| database.get(prefix.len()..).unwrap_or_default());
         // Where the tenant with this key has its database, when it isn't here.
         let mut elsewhere = None;
-        let (key, owned) = match TenantKey::parse(rest) {
+        let (key, known) = match TenantKey::parse(rest) {
             Ok(key) => {
-                let here = crate::servers::current_name();
                 let found = tenants.find(&key).await?;
                 elsewhere = found
                     .as_ref()
-                    .filter(|tenant| tenant.database_server() != here.as_deref())
-                    .map(|tenant| match tenant.database_server() {
-                        Some(server) => format!("on the server `{server}`"),
-                        None => "on the default server".to_owned(),
-                    })
-                    .or_else(|| {
-                        found
-                            .as_ref()
-                            .filter(|tenant| owner.is_none() && tenant.placement().is_named())
-                            .map(|_| "in the database it names".to_owned())
-                    });
+                    .and_then(|tenant| place_elsewhere(tenant, owner.is_some()));
                 let tenant = found.filter(|_| elsewhere.is_none());
                 if tenant.as_ref().is_some_and(|tenant| {
                     *tenant.database_identity() == crate::StoredIdentity::NotStored
@@ -1668,42 +1786,17 @@ async fn report_orphans_here(
             // Not a key any tenant could have, so no tenant owns it.
             Err(_) => (rest.to_owned(), false),
         };
-        if key.starts_with(crate::backup::KEPT) {
-            orphans.push([
-                database,
-                key,
-                "a restore that didn't finish left it: it goes with the tenant's next restore, or with the tenant. Don't drop it while the tenant has no database: it may hold the tenant's data or maintenance state".to_owned(),
-            ]);
-        } else if let Some(place) = elsewhere {
-            orphans.push([
-                database,
-                key.clone(),
-                format!(
-                    "tenant `{key}` is {place}, so this database is never served; moving a tenant isn't supported: check its data, then drop it as the server's admin account"
-                ),
-            ]);
-        } else if !owned {
-            orphans.push([
-                database,
-                key.clone(),
-                format!(
-                    "no tenant has this key; a new tenant created with it is refused this database if tenants store their database identity, and served it otherwise: check its data, then `tenants:drop-database --tenant={key} --orphan --force`"
-                ),
-            ]);
-        }
+        orphans.extend(orphan_row(database, key, elsewhere, known));
     }
 
     let mut failed = report_unrecorded(console, unrecorded);
-    failed |= report_credentials(console, accounts.credentials, postgres);
-    failed |= report_privileges(console, accounts.privileges);
-    failed |= report_definers(console, accounts.definers);
-    failed |= Box::pin(report_leftover_mysql_users(console, &manager)).await?;
-    if postgres {
-        failed |= Box::pin(report_leftover_roles(console, &manager)).await?;
-        failed |= Box::pin(report_admin_memberships(console, revoke_memberships)).await?;
-        failed |= Box::pin(report_role_settings(console)).await?;
-        Box::pin(report_connectable_databases(console)).await?;
-    }
+    failed |= Box::pin(report_accounts(
+        console,
+        &manager,
+        accounts,
+        (postgres, revoke_memberships),
+    ))
+    .await?;
     if orphans.is_empty() {
         console.success(format!("No orphaned database under the prefix `{prefix}`."));
         return Ok(failed);
@@ -1866,7 +1959,7 @@ async fn report_leftover_roles(
     let mut stored = Vec::new();
     for (key, login) in crate::postgres_roles::listed().await? {
         let gone = match TenantKey::parse(&key) {
-            Ok(parsed) => !manager.exists(&database_name(&parsed)?).await?,
+            Ok(parsed) => !has_database(&parsed, manager).await?,
             Err(_) => true,
         };
         if gone {
@@ -1999,10 +2092,46 @@ async fn report_connectable_databases(console: &mut Console) -> laravel::Result<
     Ok(())
 }
 
+/// The schemas tenants may have: on PostgreSQL those in the central database under the prefix, when
+/// the default server is the one in scope.
+#[cfg_attr(
+    not(feature = "postgres"),
+    allow(clippy::unused_async, clippy::unused_async_trait_impl)
+)]
+async fn prefixed_schemas(manager: &AnyDatabaseManager) -> laravel::Result<Vec<String>> {
+    #[cfg(feature = "postgres")]
+    #[allow(irrefutable_let_patterns, reason = "a build with only some drivers")]
+    if let AnyDatabaseManager::Postgres(postgres) = manager
+        && crate::servers::current().is_none()
+    {
+        return postgres.clone().for_schemas().prefixed_databases().await;
+    }
+    let _ = manager;
+    Ok(Vec::new())
+}
+
+/// Whether the database or schema of the tenant with `key` exists, where its row says it is; for a
+/// key no tenant has, where the default would be.
+async fn has_database(key: &TenantKey, manager: &AnyDatabaseManager) -> laravel::Result<bool> {
+    let tenant = match laravel::container::resolve::<Tenants>().await {
+        Ok(tenants) => tenants.find(key).await?,
+        Err(_) => None,
+    };
+    let Some(tenant) = tenant.filter(|tenant| !tenant.placement().is_standard()) else {
+        return manager.exists(&database_name(key)?).await;
+    };
+    Box::pin(crate::placement::scoped(tenant.placement(), async {
+        AnyDatabaseManager::from_config()?
+            .exists(&database_name(key)?)
+            .await
+    }))
+    .await?
+}
+
 /// How to drop an account that a removal of tenant `key` left, which may have been made again since.
 async fn retired_advice(key: &str, manager: &AnyDatabaseManager) -> laravel::Result<String> {
     let again = match TenantKey::parse(key) {
-        Ok(parsed) => manager.exists(&database_name(&parsed)?).await?,
+        Ok(parsed) => has_database(&parsed, manager).await?,
         Err(_) => false,
     };
     Ok(if again {
@@ -2029,7 +2158,7 @@ async fn report_leftover_mysql_users(
     let mut left = Vec::new();
     for (key, username) in crate::tenant_users::listed().await? {
         let gone = match TenantKey::parse(&key) {
-            Ok(parsed) => !manager.exists(&database_name(&parsed)?).await?,
+            Ok(parsed) => !has_database(&parsed, manager).await?,
             Err(_) => true,
         };
         if gone {

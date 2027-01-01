@@ -9,7 +9,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use crate::{TenancyConfig, TenancyError, Tenant, TenantKey};
+use crate::{Isolation, TenancyConfig, TenancyError, Tenant, TenantKey};
 
 /// Where one tenant's database is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +19,8 @@ pub(crate) struct Placement {
     database: Option<String>,
     /// Whether the tenant stores its database's identity.
     tracked: bool,
+    /// Whether it's a schema in the central database.
+    schema: bool,
 }
 
 tokio::task_local! {
@@ -33,6 +35,7 @@ impl Placement {
             server: tenant.database_server(),
             database: tenant.database_name(),
             tracked: tenant.database_identity().is_tracked(),
+            schema: tenant.isolation() == Isolation::Schema,
         }
     }
 
@@ -43,7 +46,29 @@ impl Placement {
             server: None,
             database: None,
             tracked: false,
+            schema: false,
         }
+    }
+
+    /// The default name as a schema, for a key that no tenant may have.
+    pub(crate) fn standard_schema(key: &TenantKey) -> Self {
+        Self {
+            tracked: true,
+            schema: true,
+            ..Self::standard(key)
+        }
+    }
+
+    /// Whether the tenant has a schema rather than a database.
+    pub(crate) const fn is_schema(&self) -> bool {
+        self.schema
+    }
+
+    /// What the tenant's database or schema is called, before any check.
+    fn name(&self, config: &TenancyConfig) -> String {
+        self.database
+            .clone()
+            .unwrap_or_else(|| format!("{}{}", config.database_prefix, self.key))
     }
 
     pub(crate) fn server(&self) -> Option<&str> {
@@ -57,7 +82,7 @@ impl Placement {
 
     /// Whether entering it changes nothing outside any placement scope.
     pub(crate) const fn is_standard(&self) -> bool {
-        self.server.is_none() && self.database.is_none()
+        self.server.is_none() && self.database.is_none() && !self.schema
     }
 
     /// The name the tenant gives its database, when it gives one and may use it.
@@ -67,6 +92,16 @@ impl Placement {
     /// stores its database's identity may choose one: names can be given twice, or be another
     /// key's default, and the identity is what tells whose the database is.
     fn checked(&self, config: &TenancyConfig, limit: usize) -> laravel::Result<Option<String>> {
+        if self.schema {
+            let name = self.name(config);
+            crate::schemas::check(
+                config,
+                &self.key,
+                &name,
+                self.tracked,
+                self.server.is_some(),
+            )?;
+        }
         let Some(name) = &self.database else {
             return Ok(None);
         };
@@ -116,6 +151,29 @@ pub(crate) fn is_set() -> bool {
     PLACE.try_with(Option::is_some).unwrap_or(false)
 }
 
+/// Whether the current placement is a schema.
+pub(crate) fn in_schema() -> bool {
+    PLACE
+        .try_with(|place| place.as_ref().is_some_and(|place| place.schema))
+        .unwrap_or(false)
+}
+
+/// The current placement's schema, when it's one.
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+pub(crate) fn schema_name(config: &TenancyConfig) -> Option<String> {
+    let place = PLACE.try_with(Clone::clone).ok().flatten()?;
+    place.schema.then(|| place.name(config))
+}
+
+/// The central database, when `name` is the current placement's schema in it.
+pub(crate) fn schema_home(config: &TenancyConfig, name: &str) -> laravel::Result<Option<String>> {
+    let place = PLACE.try_with(Clone::clone).ok().flatten();
+    match place.filter(|place| place.schema && place.name(config) == name) {
+        Some(place) => crate::schemas::central(config, &place.key).map(Some),
+        None => Ok(None),
+    }
+}
+
 /// The name `key`'s tenant gives its database, inside that tenant's scope.
 pub(crate) fn chosen_name(
     config: &TenancyConfig,
@@ -145,22 +203,40 @@ pub(crate) async fn scoped<F: Future>(place: &Placement, future: F) -> laravel::
     .await
 }
 
-/// Whose database each tenant-chosen name is, over every tenant: for the checks that go from a
-/// database to its tenant. It reads every tenant's row.
-pub(crate) async fn chosen_names(
-    tenants: &crate::Tenants,
-) -> laravel::Result<std::collections::HashMap<String, TenantKey>> {
-    let mut names = std::collections::HashMap::new();
+/// Where tenants that aren't at the default place are, for the checks that go from a database or a
+/// role to its tenant.
+#[derive(Default)]
+pub(crate) struct Places {
+    /// Whose database each tenant-chosen name is.
+    pub(crate) databases: std::collections::HashMap<String, TenantKey>,
+    /// Whose schema each tenant-chosen name is.
+    pub(crate) schemas: std::collections::HashMap<String, TenantKey>,
+    /// The tenants with a schema.
+    pub(crate) in_schemas: std::collections::HashSet<TenantKey>,
+}
+
+/// Every tenant's [`Places`]. It reads every tenant's row.
+pub(crate) async fn places(tenants: &crate::Tenants) -> laravel::Result<Places> {
+    let mut places = Places::default();
     let limit = std::num::NonZeroUsize::new(500).unwrap_or(std::num::NonZeroUsize::MIN);
     let mut after = None;
     loop {
         let chunk = tenants.chunk(after.as_ref(), limit).await?;
         let Some(last) = chunk.last() else {
-            return Ok(names);
+            return Ok(places);
         };
         after = Some(last.key().clone());
         for tenant in &chunk {
-            if let Some(name) = &tenant.placement().database {
+            let place = tenant.placement();
+            if place.schema {
+                places.in_schemas.insert(tenant.key().clone());
+            }
+            if let Some(name) = &place.database {
+                let names = if place.schema {
+                    &mut places.schemas
+                } else {
+                    &mut places.databases
+                };
                 names.insert(name.clone(), tenant.key().clone());
             }
         }

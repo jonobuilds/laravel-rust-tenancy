@@ -98,6 +98,7 @@ pub mod resolvers;
 pub mod rls;
 pub mod rolling;
 pub mod schema_dump;
+mod schemas;
 #[cfg(feature = "search")]
 pub mod search;
 pub mod seeders;
@@ -131,7 +132,7 @@ pub use directory::{TenantEntry, TenantResults, TenantWalk, Tenants};
 pub use error::TenancyError;
 pub use key::TenantKey;
 pub use provider::TenancyServiceProvider;
-pub use tenant::{StoredIdentity, Tenant};
+pub use tenant::{Isolation, StoredIdentity, Tenant};
 
 #[doc(hidden)]
 pub mod __private {

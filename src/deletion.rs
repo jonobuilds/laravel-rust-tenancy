@@ -679,10 +679,10 @@ pub async fn delete_rows(key: &str) -> laravel::Result<Vec<DeletedRows>> {
             .collect();
     Box::pin(tenancy::central(async move {
         // With row-level security, only the tenant's own connection sees its rows.
-        crate::rls::on_rows_of(&key, async {
+        Box::pin(crate::rls::on_rows_of(&key, async {
             laravel::db::transaction(async |_| empty(&key, tables.into_iter().collect()).await)
                 .await
-        })
+        }))
         .await
     }))
     .await

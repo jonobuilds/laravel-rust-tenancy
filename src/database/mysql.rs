@@ -431,13 +431,13 @@ impl MySqlDatabaseManager {
             })
             .collect::<Vec<_>>();
         if !moves.is_empty() {
-            let moved = crate::session::rows_once(
+            let renamed = crate::session::rows_once(
                 &self.admin,
                 format!("RENAME TABLE {}", moves.join(", ")),
             )
             .await;
             // A lost reply isn't a failure: all of them moved, or none did.
-            if let Err(error) = moved
+            if let Err(error) = renamed
                 && !(laravel::db::is_lost_connection(&error) && self.is_hollow(from).await?)
             {
                 let left = match self.is_hollow(to).await {

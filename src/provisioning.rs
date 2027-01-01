@@ -143,12 +143,18 @@ pub(crate) async fn marker(connection: &Connection) -> laravel::Result<Marker> {
         // Columns by name, never `*`: SQLx's SQLite statement cache keeps a `SELECT *`'s column
         // list from before a column was added.
         let status = connection
-            .query(select_marker(driver, Column::Status))
+            .query(crate::schemas::sql(
+                connection,
+                select_marker(driver, Column::Status),
+            ))
             .scalar::<String>()
             .await?;
         // A marker table from before the identity column has none.
         let identity = match connection
-            .query(select_marker(driver, Column::Identity))
+            .query(crate::schemas::sql(
+                connection,
+                select_marker(driver, Column::Identity),
+            ))
             .scalar::<Option<String>>()
             .await
         {
@@ -255,7 +261,7 @@ pub(crate) async fn has_column(
         }
     };
     Ok(connection
-        .query(sql)
+        .query(crate::schemas::sql(connection, sql))
         .bind(column)
         .scalar::<i64>()
         .await?
@@ -276,7 +282,7 @@ pub(crate) async fn add_column_if_missing(
             marker_table(connection.driver())
         );
         connection
-            .query(laravel::db::AssertSqlSafe(sql))
+            .query(crate::schemas::sql(connection, &sql))
             .statement()
             .await?;
     }
@@ -295,7 +301,7 @@ async fn ensure_identity(connection: &Connection) -> laravel::Result<()> {
         "UPDATE tenant_provisioning SET identity = ? WHERE id = 1 AND identity IS NULL"
     };
     connection
-        .query(fill)
+        .query(crate::schemas::sql(connection, fill))
         .bind(new_identity())
         .statement()
         .await?;
@@ -320,7 +326,7 @@ async fn table_exists(
     };
     Ok(connection
         .query(sql)
-        .bind(table)
+        .bind(crate::schemas::sql(connection, table).0)
         .scalar::<i64>()
         .await?
         .unwrap_or(0)
@@ -370,7 +376,10 @@ async fn create_table(connection: &Connection) -> laravel::Result<()> {
              updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
         }
     };
-    connection.query(sql).statement().await?;
+    connection
+        .query(crate::schemas::sql(connection, sql))
+        .statement()
+        .await?;
     Ok(())
 }
 
@@ -390,7 +399,10 @@ async fn mark_provisioning(connection: &Connection) -> laravel::Result<()> {
             "INSERT OR IGNORE INTO tenant_provisioning (id, status) VALUES (1, 'provisioning')"
         }
     };
-    connection.query(sql).statement().await?;
+    connection
+        .query(crate::schemas::sql(connection, sql))
+        .statement()
+        .await?;
     ensure_identity(connection).await
 }
 
@@ -407,7 +419,11 @@ pub(crate) async fn write_new_marker(
     } else {
         "INSERT INTO tenant_provisioning (id, status, identity) VALUES (1, 'provisioning', ?)"
     };
-    let inserted = connection.query(sql).bind(identity).statement().await;
+    let inserted = connection
+        .query(crate::schemas::sql(connection, sql))
+        .bind(identity)
+        .statement()
+        .await;
     accept_own_marker(connection, inserted, &Readiness::Provisioning, identity).await
 }
 
@@ -541,11 +557,14 @@ async fn write_ready(connection: &Connection, never: &[&str]) -> laravel::Result
         ),
     };
     connection
-        .query(laravel::db::AssertSqlSafe(sql))
+        .query(crate::schemas::sql(connection, &sql))
         .statement()
         .await?;
     let status = connection
-        .query(select_marker(connection.driver(), Column::Status))
+        .query(crate::schemas::sql(
+            connection,
+            select_marker(connection.driver(), Column::Status),
+        ))
         .scalar::<String>()
         .await?;
     match status.as_deref() {
@@ -612,7 +631,11 @@ pub(crate) async fn write_pending_marker(
     } else {
         "INSERT INTO tenant_provisioning (id, status, identity) VALUES (1, 'pending', ?)"
     };
-    let inserted = connection.query(sql).bind(identity).statement().await;
+    let inserted = connection
+        .query(crate::schemas::sql(connection, sql))
+        .bind(identity)
+        .statement()
+        .await;
     accept_own_marker(connection, inserted, &Readiness::Pending, identity).await
 }
 
@@ -633,7 +656,7 @@ pub(crate) async fn claim_marker(
          WHERE id = 1 AND status = 'pending' AND identity = ?"
     };
     let changed = connection
-        .query(sql)
+        .query(crate::schemas::sql(connection, sql))
         .bind(identity)
         .bind(pending_identity)
         .update()
@@ -1194,6 +1217,7 @@ pub(crate) async fn provision_keeping(
     maintenance: Option<crate::maintenance::Maintenance>,
 ) -> laravel::Result<(ProvisionReport, bool)> {
     require_database_mode(operation)?;
+    with_config(|config| require_identity(config, tenant.key(), tenant.database_identity()))??;
     Box::pin(crate::placement::scoped(
         tenant.placement(),
         Box::pin(provision_keeping_in(tenant, steps, tenants, maintenance)),
@@ -1209,7 +1233,6 @@ async fn provision_keeping_in(
     maintenance: Option<crate::maintenance::Maintenance>,
 ) -> laravel::Result<(ProvisionReport, bool)> {
     let config = with_config(Clone::clone)?;
-    require_identity(&config, tenant.key(), tenant.database_identity())?;
     let database = crate::driver::database_name(&config, tenant.key())?;
     Box::pin(may_change(&config, &database)).await?;
     let owner = Owner {
@@ -1474,6 +1497,9 @@ async fn discard_created(
 
 /// The statement that drops `database` by hand, for the tenant driver.
 pub(crate) fn drop_statement(database: &str) -> String {
+    if matches!(crate::schemas::home(database), Ok(Some(_))) {
+        return format!("DROP SCHEMA \"{database}\" CASCADE;");
+    }
     match with_config(crate::driver::tenant_driver) {
         Ok(Ok(Driver::MySql)) => format!("DROP DATABASE `{database}`;"),
         Ok(Ok(Driver::Sqlite)) => {
@@ -2173,7 +2199,10 @@ async fn adoption(
     let has_marker = table_exists(connection, driver, marker_table(driver)).await?;
     if has_marker && has_column(connection, "identity").await? {
         let raw = connection
-            .query(select_marker(driver, Column::Identity))
+            .query(crate::schemas::sql(
+                connection,
+                select_marker(driver, Column::Identity),
+            ))
             .scalar::<Option<String>>()
             .await?
             .flatten();
@@ -2417,14 +2446,23 @@ async fn write_dropping(
         }
     };
     let mut transaction = connection.begin().await?;
-    transaction.query(sql).statement().await?;
+    transaction
+        .query(crate::schemas::sql(connection, sql))
+        .statement()
+        .await?;
     let status = transaction
-        .query(select_marker(connection.driver(), Column::Status))
+        .query(crate::schemas::sql(
+            connection,
+            select_marker(connection.driver(), Column::Status),
+        ))
         .scalar::<String>()
         .await?;
     // As the check read it: see `marker`.
     let found = transaction
-        .query(select_marker(connection.driver(), Column::Identity))
+        .query(crate::schemas::sql(
+            connection,
+            select_marker(connection.driver(), Column::Identity),
+        ))
         .scalar::<Option<String>>()
         .await?
         .flatten()
@@ -2492,7 +2530,11 @@ async fn write_own_failed(connection: &Connection, identity: &str) -> laravel::R
              AND tenant_provisioning.status = 'provisioning'"
         }
     };
-    connection.query(sql).bind(identity).statement().await?;
+    connection
+        .query(crate::schemas::sql(connection, sql))
+        .bind(identity)
+        .statement()
+        .await?;
     Ok(())
 }
 

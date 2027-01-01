@@ -53,6 +53,8 @@ struct Entry {
     database: String,
     /// The registered server it's on, or `None` for the default server.
     server: Option<String>,
+    /// Whether that's a schema in the central database.
+    schema: bool,
     /// Scopes currently using the connection.
     active: usize,
     /// Which registration this is, on `State::clock`. A lease releases only the registration it
@@ -300,6 +302,7 @@ impl TenantConnections {
                 key: key.clone(),
                 database,
                 server: crate::servers::current_name(),
+                schema: target.schema_of.is_some(),
                 active: 1,
                 generation: now,
                 last_used: now,
@@ -324,7 +327,7 @@ impl TenantConnections {
         key: &TenantKey,
         config: &TenancyConfig,
     ) -> laravel::Result<(String, Lease)> {
-        let name = format!("tenant_rows_{key}");
+        let name = format!("{ROWS}{key}");
         let look = |state: &mut State| {
             let untracked = StoredIdentity::Untracked;
             let found = self.lease_entry(
@@ -382,6 +385,7 @@ impl TenantConnections {
                 key: key.clone(),
                 database: database.clone(),
                 server: None,
+                schema: false,
                 active: 1,
                 generation: now,
                 last_used: now,
@@ -489,7 +493,10 @@ impl TenantConnections {
                 crate::servers::current_name().as_deref(),
             )));
         }
-        if purpose == Purpose::Request && !stored.accepts(entry.check.identity.as_deref()) {
+        // The tenant had a database and has a schema now, or the other way round.
+        let moved = !name.starts_with(ROWS) && entry.schema != crate::placement::in_schema();
+        if moved || purpose == Purpose::Request && !stored.accepts(entry.check.identity.as_deref())
+        {
             return Some(Ok(Looked::Stale {
                 generation: entry.generation,
             }));
@@ -596,6 +603,9 @@ pub(crate) fn tenant_connection_in_use() -> Option<String> {
         return None;
     }
     let name = laravel::db::manager().default_connection_name();
+    if crate::schemas::of(&laravel::db::manager().configuration(&name).ok()?).is_some() {
+        return Some(name);
+    }
     let database = database_of(&name)?;
     let driver = laravel::db::manager().connection(&name).ok()?.driver();
     let is_tenant = database.starts_with(&config.database_prefix)
@@ -824,6 +834,8 @@ struct Target {
     /// For SQLite, the checked path of the tenant's file.
     #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
     path: Option<std::path::PathBuf>,
+    /// The database that `database` is a schema of, for a tenant with one.
+    schema_of: Option<String>,
 }
 
 impl Target {
@@ -859,6 +871,7 @@ impl Target {
                     database: database.to_owned(),
                     expected,
                     path: Some(path),
+                    schema_of: None,
                 })
             }
             _ => {
@@ -868,11 +881,16 @@ impl Target {
                         "its driver isn't enabled in laravel-rust-tenancy",
                     ));
                 }
+                let schema_of = crate::placement::schema_home(config, database)?;
                 Ok(Self {
                     driver,
                     database: database.to_owned(),
-                    expected: database.to_owned(),
+                    expected: match &schema_of {
+                        Some(home) => format!("{home}.{database}"),
+                        None => database.to_owned(),
+                    },
                     path: None,
+                    schema_of,
                 })
             }
         }
@@ -920,6 +938,9 @@ fn routed(
         password: credentials.password.clone(),
     }
 }
+
+/// What the connections of tenants whose rows share a database are named after.
+const ROWS: &str = "tenant_rows_";
 
 /// The suffix of an admin registration's connection name.
 const ADMIN_SUFFIX: &str = "__admin";
@@ -1037,7 +1058,11 @@ async fn verify_database(
     read_marker: bool,
 ) -> laravel::Result<Option<crate::provisioning::Marker>> {
     let sql = match connection.driver() {
+        Driver::Postgres if crate::schemas::of(connection.configuration()).is_some() => {
+            "SELECT current_database()::text || '.' || current_schema()::text"
+        }
         Driver::Postgres => "SELECT current_database()::text",
+
         Driver::MySql | Driver::MariaDb => "SELECT DATABASE()",
         // The canonical path of the file SQLite opened for `main`.
         Driver::Sqlite => "SELECT file FROM pragma_database_list WHERE name = 'main'",
@@ -1150,8 +1175,8 @@ impl TenantConnections {
             .lock()
             .entries
             .get(connection)
-            .map(|entry| (entry.database.clone(), entry.server.is_some()));
-        let Some((database, on_server)) = found else {
+            .map(|entry| (entry.database.clone(), entry.server.is_some(), entry.schema));
+        let Some((database, on_server, schema)) = found else {
             return Ok(());
         };
         if !crate::tenancy::in_scope_of(connection) {
@@ -1164,7 +1189,18 @@ impl TenantConnections {
         if !others.enabled && driver != Driver::Postgres && !on_server {
             return Ok(());
         }
-        crate::tenant_guard::check(connection, driver, sql, &database, others)
+        crate::tenant_guard::check(connection, driver, sql, &database, others)?;
+        match schema
+            .then(|| crate::schemas::leaves(sql, &database, &others.prefix))
+            .flatten()
+        {
+            Some(reason) => Err(TenancyError::OutsideTenantDatabase {
+                connection: connection.to_owned(),
+                reason,
+            }
+            .into_error()),
+            None => Ok(()),
+        }
     }
 
     /// Mark the registration `generation` of `name` ready after provisioning finished, so
@@ -1303,7 +1339,7 @@ fn tenant_config(
         ));
     }
 
-    let database = target.database.as_str();
+    let database = target.schema_of.as_deref().unwrap_or(&target.database);
     template.source = match (target.driver, template.source) {
         #[cfg(feature = "sqlite")]
         (Driver::Sqlite, source) => {
@@ -1358,6 +1394,9 @@ fn tenant_config(
     };
     if credentials.is_some() {
         template.password_provider = None;
+    }
+    if target.schema_of.is_some() {
+        crate::schemas::enter(&mut template, &target.database, config);
     }
 
     Ok(template)
@@ -1422,8 +1461,18 @@ pub(crate) fn postgres_login_config(
     let config = with_config(Clone::clone)?;
     let template = crate::servers::template_config(&config)?;
     let credentials = credentials.map(|credentials| routed(&config, credentials));
-    postgres_login(template, database, credentials.as_ref())
-        .map_err(|reason| unsupported(&config, reason))
+    // A tenant's schema is reached through the database it's in.
+    let home = crate::placement::schema_home(&config, database)?;
+    let mut login = postgres_login(
+        template,
+        home.as_deref().unwrap_or(database),
+        credentials.as_ref(),
+    )
+    .map_err(|reason| unsupported(&config, reason))?;
+    if home.is_some() {
+        crate::schemas::enter(&mut login, database, &config);
+    }
+    Ok(login)
 }
 
 /// [`postgres_login_config`] from the template's configuration.
@@ -1689,6 +1738,7 @@ mod tests {
                         Entry {
                             key: TenantKey::parse(name).unwrap(),
                             database: name.to_owned(),
+                            schema: false,
                             server: None,
                             active,
                             generation: last_used,

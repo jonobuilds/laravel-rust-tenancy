@@ -6,6 +6,7 @@
     clippy::unused_async,
     clippy::unused_async_trait_impl,
     clippy::large_futures,
+    clippy::too_many_lines,
     missing_docs
 )]
 
