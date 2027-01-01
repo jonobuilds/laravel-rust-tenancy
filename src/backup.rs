@@ -498,6 +498,39 @@ async fn dump(
     Ok(())
 }
 
+/// The tables and other objects of the PostgreSQL `database`, as `pg_dump` writes them, without rows,
+/// owners, privileges or the tables named `except`.
+#[cfg(feature = "postgres")]
+pub(crate) async fn postgres_schema(
+    config: &TenancyConfig,
+    database: &str,
+    except: &[&str],
+) -> laravel::Result<String> {
+    let file = std::env::temp_dir().join(format!(
+        "laravel_rust_tenancy_schema_{}",
+        laravel::str::random(16)
+    ));
+    create_private(&file)
+        .map_err(|error| failure(format!("couldn't create a temporary file: {error}")))?;
+    let cleanup = Cleanup(Some(file.clone()));
+    let login = Login::from_template(config, Driver::Postgres)?;
+    let mut invocation = Invocation::new(&tools().pg_dump);
+    invocation.arg("--format=plain");
+    invocation.arg("--schema-only");
+    invocation.arg("--no-owner");
+    invocation.arg("--no-privileges");
+    for table in except {
+        invocation.arg(format!("--exclude-table=*.{table}"));
+    }
+    invocation.arg_os(file_argument("--file=", &file));
+    login.postgres(&mut invocation, database);
+    invocation.run(None).await?;
+    let sql = std::fs::read_to_string(&file)
+        .map_err(|error| failure(format!("couldn't read the dump: {error}")))?;
+    drop(cleanup);
+    Ok(sql)
+}
+
 /// Who `mysqldump` logs in as for tenant `key`: with per-tenant users, the tenant's own account
 /// when it has one and every view, routine, trigger and event in `database` has it as definer;
 /// otherwise `admin`, the template's account.

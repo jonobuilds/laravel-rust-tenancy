@@ -507,6 +507,23 @@ pub enum TenancyError {
     #[error("`BindSessionToTenant` ran before `StartSession`; put `StartSession` first")]
     SessionStartedAfterBinding,
 
+    /// With [`sessions_in_tenant_database`](crate::TenancyConfig::sessions_in_tenant_database) on,
+    /// the session was read before the tenant was known, so from another database than the
+    /// tenant's. Put `InitializeTenancy` before `StartSession`, at the start of the `web` group.
+    #[error(
+        "the session started before `InitializeTenancy`, so it isn't from the tenant's database; \
+         put `InitializeTenancy` at the start of the `web` group"
+    )]
+    SessionStartedBeforeTenancy,
+
+    /// [`sessions_in_tenant_database`](crate::TenancyConfig::sessions_in_tenant_database) is on
+    /// with settings it can't work with.
+    #[error("`sessions_in_tenant_database` can't be used: {reason}")]
+    TenantSessions {
+        /// What's wrong.
+        reason: &'static str,
+    },
+
     /// An operation for one driver was given a connection to another.
     #[error("connection `{connection}` isn't {expected}; {operation} needs {expected}")]
     WrongDriver {
@@ -1069,6 +1086,8 @@ impl TenancyError {
             | Self::NotEnumerable
             | Self::NoTenancyDecision
             | Self::SessionStartedAfterBinding
+            | Self::SessionStartedBeforeTenancy
+            | Self::TenantSessions { .. }
             | Self::TenantTableOnCentral { .. }
             | Self::UnscopedQuery { .. }
             | Self::UnscopedConnection { .. }

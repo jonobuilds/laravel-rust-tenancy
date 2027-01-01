@@ -10,11 +10,12 @@ use laravel::config::Config;
 use laravel::config::{cache, features, queue, session, workflow};
 
 /// Every database-backed driver with no explicit connection, each with how to set it.
-pub(crate) fn missing_central_connections(config: &Config) -> Vec<String> {
+pub(crate) fn missing_central_connections(config: &Config, tenant_sessions: bool) -> Vec<String> {
     let mut missing = Vec::new();
 
     if matches!(config.session.driver, session::Driver::Database)
         && config.session.connection.is_none()
+        && !tenant_sessions
     {
         missing.push("sessions: set `SESSION_CONNECTION` (`session.connection`)".to_owned());
     }

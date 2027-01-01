@@ -120,6 +120,17 @@ pub struct TenancyConfig {
     /// `tenancy-memory`, `tenancy-database` and `tenancy-redis` drivers always count. Read by
     /// the default-cache boot check.
     pub tenant_cache_drivers: Vec<String>,
+    /// Keep each tenant's sessions in its own database, in database-per-tenant mode, with the
+    /// framework's `database` session driver and no `session.connection`. Off by default: the
+    /// application then refuses to boot until database sessions name the central connection.
+    ///
+    /// The session must start after the tenant is known, so
+    /// [`InitializeTenancy`](crate::middleware::InitializeTenancy) goes at the start of the `web`
+    /// group, with [`Unresolved::Central`] for central pages, whose sessions stay in the central
+    /// database. A session that started before the tenant was known is refused with
+    /// [`TenancyError::SessionStartedBeforeTenancy`](crate::TenancyError::SessionStartedBeforeTenancy).
+    /// Each tenant's database, and the central one, needs the sessions table.
+    pub sessions_in_tenant_database: bool,
     /// Lets the application boot, in either mode, with a default cache store that doesn't keep
     /// tenants' keys apart. The default is `false`: the application refuses to boot with
     /// [`TenancyError::SharedDefaultCacheStore`](crate::TenancyError::SharedDefaultCacheStore),
@@ -376,6 +387,7 @@ impl Default for TenancyConfig {
             unresolved: Unresolved::NotFound,
             not_ready_status: laravel::http::StatusCode::SERVICE_UNAVAILABLE,
             tenant_cache_drivers: Vec::new(),
+            sessions_in_tenant_database: false,
             allow_shared_default_cache: false,
             allow_unbound_stateful_api: false,
             readiness_revalidate_interval: std::time::Duration::from_secs(30),

@@ -147,7 +147,8 @@ impl ServiceProvider for TenancyServiceProvider {
             .add::<crate::commands::RemoveDatabaseServer>()
             .add::<crate::commands::Doctor>()
             .add::<crate::backup::BackupTenants>()
-            .add::<crate::backup::RestoreTenant>();
+            .add::<crate::backup::RestoreTenant>()
+            .add::<crate::schema_dump::DumpTenantSchema>();
     }
 
     #[allow(clippy::too_many_lines, reason = "the boot checks, in order")]
@@ -273,11 +274,23 @@ fn check_central_connections(app: &Container) -> laravel::Result<()> {
     if tenancy.mode != Mode::Database {
         return Ok(());
     }
+    if tenancy.sessions_in_tenant_database
+        && (!matches!(
+            config.session.driver,
+            laravel::config::session::Driver::Database
+        ) || config.session.connection.is_some())
+    {
+        return Err(TenancyError::TenantSessions {
+            reason: "it needs the `database` session driver, and no `session.connection`, which \
+                     would keep every session there",
+        }
+        .into_error());
+    }
     if tenancy.database_prefix.is_empty() {
         return Err(TenancyError::EmptyDatabasePrefix.into_error());
     }
 
-    let settings = missing_central_connections(config);
+    let settings = missing_central_connections(config, tenancy.sessions_in_tenant_database);
     if !settings.is_empty() {
         return Err(TenancyError::CentralConnectionsUnset { settings }.into_error());
     }

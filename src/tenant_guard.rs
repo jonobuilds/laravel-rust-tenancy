@@ -349,6 +349,13 @@ fn mysql_names_reason(tokens: &[Token], database: &str, others: &Others) -> Opti
                 }
             }
             Token::Punct(';') => in_tables = vec![false],
+            // `ON DUPLICATE KEY UPDATE` is followed by assignments, not tables, and an upsert reads
+            // the new row there through an alias (`excluded`.`title`).
+            Token::Word(word) if word == "update" && follows_duplicate_key(tokens, index) => {
+                if let Some(open) = in_tables.last_mut() {
+                    *open = false;
+                }
+            }
             Token::Word(word) if TABLE_POSITIONS.contains(&word.as_str()) => {
                 if let Some(open) = in_tables.last_mut() {
                     *open = true;
@@ -400,6 +407,19 @@ fn mysql_names_reason(tokens: &[Token], database: &str, others: &Others) -> Opti
         index += 1;
     }
     None
+}
+
+/// Whether the word at `index` comes right after `ON DUPLICATE KEY`.
+fn follows_duplicate_key(tokens: &[Token], index: usize) -> bool {
+    index
+        .checked_sub(3)
+        .and_then(|start| tokens.get(start..index))
+        .is_some_and(|before| {
+            before
+                .iter()
+                .map(word)
+                .eq([Some("on"), Some("duplicate"), Some("key")])
+        })
 }
 
 /// MySQL's `SHOW` statements name a database with a one-part name after `FROM` or `IN`

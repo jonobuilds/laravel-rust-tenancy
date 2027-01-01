@@ -1583,6 +1583,7 @@ mod tests {
 
     fn state(entries: &[(&str, usize, u64)]) -> State {
         State {
+            opening: 0,
             entries: entries
                 .iter()
                 .map(|&(name, active, last_used)| {

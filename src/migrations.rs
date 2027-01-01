@@ -107,6 +107,7 @@ pub const LOCK_KEY: i64 = 0x6c61_7261_7465_6e74;
 #[derive(Clone, Default)]
 pub struct TenantMigrations {
     migrations: BTreeMap<&'static str, MigrationFn>,
+    schema: Option<crate::schema_dump::SchemaDump>,
 }
 
 impl fmt::Debug for TenantMigrations {
@@ -165,6 +166,26 @@ impl TenantMigrations {
         self
     }
 
+    /// Start new tenants from `dump`, a file [`tenants:schema-dump`](crate::schema_dump) wrote,
+    /// instead of from the first migration: pass the file with `include_str!`.
+    ///
+    /// A database that no tenant migration has run on loads it, records the migrations it holds,
+    /// and then runs the ones it doesn't. Every other database is migrated as always. Migrations
+    /// that the dump holds can be taken out of the application once every tenant has them.
+    ///
+    /// ```
+    /// use laravel_rust_tenancy::migrations::TenantMigrations;
+    ///
+    /// # let dump = "";
+    /// // let dump = include_str!("../database/schema/tenant-schema.sql");
+    /// let migrations = TenantMigrations::new().with_schema_dump(dump);
+    /// ```
+    #[must_use]
+    pub fn with_schema_dump(mut self, dump: impl Into<std::borrow::Cow<'static, str>>) -> Self {
+        self.schema = Some(crate::schema_dump::SchemaDump::new(dump.into()));
+        self
+    }
+
     /// The registered names, in the order they run.
     #[must_use]
     pub fn names(&self) -> Vec<&'static str> {
@@ -219,7 +240,16 @@ impl TenantMigrations {
         let dialect = Dialect::of(connection.driver())?;
         connection.query(dialect.create_table()).statement().await?;
 
-        let recorded = recorded(connection, dialect).await?;
+        let mut recorded = recorded(connection, dialect).await?;
+        if let Some(dump) = &self.schema
+            && recorded.applied.is_empty()
+            && recorded.partial.is_empty()
+        {
+            lock.check(None).await?;
+            starting(crate::schema_dump::RECORD);
+            dump.load(connection).await?;
+            recorded = self::recorded(connection, dialect).await?;
+        }
         if let Some(partial) = recorded.partial.iter().next() {
             return Err(TenancyError::PartiallyApplied {
                 migration: partial.clone(),

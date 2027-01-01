@@ -96,6 +96,7 @@ pub mod provisioning;
 mod remembered;
 pub mod resolvers;
 pub mod rolling;
+pub mod schema_dump;
 pub mod seeders;
 pub mod selection;
 pub mod servers;

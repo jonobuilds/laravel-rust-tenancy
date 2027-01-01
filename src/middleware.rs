@@ -104,6 +104,7 @@ impl<R: TenantResolver, F: TenantFinder> Middleware for InitializeTenancy<R, F> 
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
         crate::login::remember_session_of(&request);
         if let Some(tenant) = self.find(&request).await? {
+            refuse_earlier_session(&request, &crate::Tenant::tenant_key(&tenant))?;
             // A tenant in maintenance is refused inside its scope, before the rest of the stack.
             let rest = tenancy::carrying_language(async {
                 crate::maintenance::refuse_if_down().await?;
@@ -124,6 +125,18 @@ impl<R: TenantResolver, F: TenantFinder> Middleware for InitializeTenancy<R, F> 
             _ => Err(TenancyError::TenantNotFound.into_error()),
         }
     }
+}
+
+/// With tenants' sessions in their own databases, refuse a session that started before the tenant
+/// `key` was known: it's from another database, and would be written back there.
+fn refuse_earlier_session(request: &Request, key: &str) -> laravel::Result<()> {
+    if with_config(|config| config.sessions_in_tenant_database)?
+        && request.session().is_ok()
+        && tenancy::current_key().as_deref() != Some(key)
+    {
+        return Err(TenancyError::SessionStartedBeforeTenancy.into_error());
+    }
+    Ok(())
 }
 
 /// What entering `tenant`'s scope gave. A tenant that was refused is forgotten by the finders
@@ -256,6 +269,7 @@ impl<H: HostLookup, F: TenantFinder> Middleware for InitializeTenancyFromOrigin<
         let Some(tenant) = crate::resolvers::find_for_request(&self.finder, &key).await? else {
             return Err(TenancyError::TenantNotFound.into_error());
         };
+        refuse_earlier_session(&request, key.as_str())?;
         let rest = tenancy::carrying_language(async {
             crate::maintenance::refuse_if_down().await?;
             Ok::<_, laravel::Error>(next.run(request).await)
