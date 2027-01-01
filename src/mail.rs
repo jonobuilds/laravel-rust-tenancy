@@ -2,8 +2,8 @@
 //! they're sent at once or queued.
 //!
 //! [`from_tenant`] wraps any mailable, and reads the sender the tenant chose with
-//! [`settings::set_mail_from`](crate::settings::set_mail_from) and
-//! [`settings::set_mail_reply_to`](crate::settings::set_mail_reply_to):
+//! [`settings::set_mail_from`] and
+//! [`settings::set_mail_reply_to`]:
 //!
 //! ```no_run
 //! use laravel::mail::{self, Message};
