@@ -147,7 +147,14 @@ pub(crate) fn check_in_tenant_scope(
         return Ok(());
     }
     let reason = match driver {
-        Driver::Postgres => postgres_server_reason(&crate::sql::tokens(sql, dialect)),
+        Driver::Postgres => {
+            postgres_server_reason(&crate::sql::tokens(sql, dialect)).or_else(|| {
+                crate::config::with_config(crate::rls::enabled)
+                    .unwrap_or(false)
+                    .then(|| crate::rls::changes_tenant(sql))
+                    .flatten()
+            })
+        }
         Driver::MySql | Driver::MariaDb => lexings(sql, dialect)
             .iter()
             .find_map(|tokens| mysql_statement_reason(tokens)),

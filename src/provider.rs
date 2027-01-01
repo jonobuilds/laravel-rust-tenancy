@@ -173,6 +173,7 @@ impl ServiceProvider for TenancyServiceProvider {
             .clone()
             .unwrap_or_else(|| app.config().database.default.clone());
         crate::driver::check_drivers(&manager, &central, &tenancy)?;
+        crate::rls::check_settings(&tenancy, &manager, &app.config().database.default)?;
         crate::central_guard::check_unscoped(&tenancy, &app.config().database.default)?;
         #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
         if tenancy.pending_pool_size > 0 {

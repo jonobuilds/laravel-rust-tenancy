@@ -382,6 +382,13 @@ async fn tenant_connection<T: Tenant>(
     purpose: Purpose,
 ) -> laravel::Result<Option<(String, Lease)>> {
     let config = with_config(Clone::clone)?;
+    if crate::rls::enabled(&config) {
+        let connections: Arc<TenantConnections> =
+            laravel::resolve::<TenantConnections>().await?.into();
+        return Box::pin(connections.enter_rows(key, &config))
+            .await
+            .map(Some);
+    }
     if config.mode != Mode::Database {
         return Ok(None);
     }
@@ -406,6 +413,9 @@ async fn tenant_connection<T: Tenant>(
 /// configured default.
 fn central_connection() -> Option<String> {
     Context::current()?;
+    if with_config(crate::rls::enabled).ok()? {
+        return Some(laravel::config().database.default.clone());
+    }
     let configured = with_config(|config| (config.mode, config.central_connection.clone())).ok()?;
     match configured {
         (Mode::Database, Some(name)) => Some(name),

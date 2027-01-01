@@ -109,6 +109,20 @@ pub struct TenancyConfig {
     /// How long entering a tenant waits for a place when
     /// [`max_open_tenants`](Self::max_open_tenants) tenants are in use. The default is 5 seconds.
     pub open_tenants_wait: std::time::Duration,
+    /// In single-database mode on PostgreSQL, have the server keep each tenant to its own rows
+    /// with row-level security: see [`rls`](crate::rls) for what to do first, and what it doesn't
+    /// cover. Off by default.
+    ///
+    /// Each tenant then has a connection pool of its own, kept as
+    /// [`connection_cache_size`](Self::connection_cache_size) and
+    /// [`max_open_tenants`](Self::max_open_tenants) say. Set the latter: every pool counts towards
+    /// the server's `max_connections`.
+    pub row_level_security: bool,
+    /// With [`row_level_security`](Self::row_level_security), the connection that tenants'
+    /// connections are copies of: one to the same database that logs in as a role policies apply
+    /// to. The default, `None`, is the application's default connection. Name another to let
+    /// central code log in as a role with `BYPASSRLS`, or to give tenants smaller pools.
+    pub row_connection: Option<String>,
     /// Refuse a tenant that doesn't store its database's identity
     /// ([`Tenant::database_identity`](crate::Tenant::database_identity) is
     /// [`StoredIdentity::Untracked`](crate::StoredIdentity::Untracked)), with
@@ -392,6 +406,8 @@ impl Default for TenancyConfig {
             connection_cache_size: NonZeroUsize::new(100).expect("100 is not zero"),
             max_open_tenants: None,
             open_tenants_wait: std::time::Duration::from_secs(5),
+            row_level_security: false,
+            row_connection: None,
             require_database_identity: false,
             unresolved: Unresolved::NotFound,
             not_ready_status: laravel::http::StatusCode::SERVICE_UNAVAILABLE,

@@ -33,6 +33,8 @@ pub(crate) struct TenantConnections {
     state: Mutex<State>,
     /// Told when a place may have come free, for [`slot`](TenantConnections::slot).
     freed: tokio::sync::Notify,
+    /// Set once row-level security was found to hold, by [`rls::check`](crate::rls::check).
+    rows_checked: tokio::sync::OnceCell<()>,
 }
 
 #[derive(Debug, Default)]
@@ -312,6 +314,101 @@ impl TenantConnections {
             name: name.to_owned(),
             generation: now,
         })
+    }
+
+    /// With row-level security, lease the connection for `key`'s rows in the shared database, and
+    /// return its name: a copy of [`rls::source`](crate::rls::source) whose every session starts
+    /// with the tenant's key in the setting the policies read.
+    pub(crate) async fn enter_rows(
+        self: &Arc<Self>,
+        key: &TenantKey,
+        config: &TenancyConfig,
+    ) -> laravel::Result<(String, Lease)> {
+        let name = format!("tenant_rows_{key}");
+        let look = |state: &mut State| {
+            let untracked = StoredIdentity::Untracked;
+            let found = self.lease_entry(
+                state,
+                &name,
+                key,
+                config,
+                Purpose::Request,
+                false,
+                &untracked,
+            );
+            match found {
+                Some(Ok(Looked::Lease(lease))) => Some(Ok(lease)),
+                Some(Err(error)) => Some(Err(error)),
+                _ => None,
+            }
+        };
+        if let Some(found) = look(&mut self.lock()) {
+            return found.map(|lease| (name.clone(), lease));
+        }
+        let _slot = self.slot(config).await?;
+        let manager = laravel::db::manager();
+        let source = crate::rls::source(config);
+        self.rows_checked
+            .get_or_try_init(|| async {
+                let connection = manager.connection(&source)?.outside_transaction();
+                crate::rls::check(&connection, config).await
+            })
+            .await?;
+        let mut connection = manager.configuration(&source)?;
+        // The setting's name is the package's, and a key is lowercase letters, digits, `_` and `-`.
+        connection
+            .init_sql
+            .push(laravel::db::SqlSafeStr::into_sql_str(
+                laravel::db::AssertSqlSafe(format!(
+                    "SELECT set_config('{}', '{key}', false)",
+                    crate::rls::SETTING
+                )),
+            ));
+        let mut state = self.lock();
+        // Another request may have registered it meanwhile.
+        if let Some(found) = look(&mut state) {
+            return found.map(|lease| (name.clone(), lease));
+        }
+        if manager.connection_names().contains(&name) {
+            return Err(TenancyError::ConnectionNameTaken { name }.into_error());
+        }
+        state.clock += 1;
+        let now = state.clock;
+        let database = database_of(&source).unwrap_or_default();
+        manager.add_connection(&name, connection.clone());
+        state.entries.insert(
+            name.clone(),
+            Entry {
+                key: key.clone(),
+                database: database.clone(),
+                server: None,
+                active: 1,
+                generation: now,
+                last_used: now,
+                ready: true,
+                check: Check {
+                    config: connection,
+                    expected: database,
+                    identity: None,
+                    revalidate: false,
+                    verify_name: false,
+                    checked: std::time::Instant::now(),
+                    pending: 0,
+                    maintenance: None,
+                    #[cfg(feature = "sqlite")]
+                    file: None,
+                },
+            },
+        );
+        Self::evict_idle(&mut state, config);
+        Ok((
+            name.clone(),
+            Lease {
+                connections: Arc::clone(self),
+                name,
+                generation: now,
+            },
+        ))
     }
 
     /// Lease `name` if it's registered and still its tenant's database; `None` when it must be

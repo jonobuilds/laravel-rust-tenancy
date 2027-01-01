@@ -1475,6 +1475,10 @@ impl Doctor {
         tables.sort();
         tables.dedup();
 
+        // Tenants that share the central database have their tables there.
+        if with_config(|config| config.mode == Mode::SingleDatabase)? {
+            tables.clear();
+        }
         let connection = laravel::db::connection(&central)?;
         let mut rows = Vec::new();
         let mut unshared = 0;
@@ -1508,7 +1512,9 @@ impl Doctor {
         }
 
         let mut failed = false;
-        if rows.is_empty() {
+        if with_config(|config| config.mode == Mode::SingleDatabase)? {
+            console.info("Tenants share one database, so their tables belong in it.");
+        } else if rows.is_empty() {
             console.success(format!(
                 "No tenant table also exists in the central database (connection `{central}`)."
             ));
@@ -1527,6 +1533,26 @@ impl Doctor {
             }
         }
 
+        if with_config(crate::rls::enabled)? {
+            let config = with_config(Clone::clone)?;
+            let rows = laravel::db::connection(&crate::rls::source(&config))?;
+            match crate::rls::check(&rows, &config).await {
+                Ok(()) => {
+                    console.success("Row-level security holds for every declared tenant table.");
+                    let children = crate::rls::unprotected_children(&rows).await?;
+                    if !children.is_empty() {
+                        console.warn(format!(
+                            "These tables refer to a protected one and have no policies, so every tenant sees all their rows: {}. Protect them with `rls::protect_child`, unless they're central.",
+                            children.join(", ")
+                        ));
+                    }
+                }
+                Err(error) => {
+                    console.error(error.to_string());
+                    failed = true;
+                }
+            }
+        }
         if with_config(|config| config.mode == Mode::Database)? {
             // With per-tenant accounts, the central tables they need, as this release reads
             // them: until `migrate` has run, say so rather than fail on what follows.

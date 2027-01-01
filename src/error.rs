@@ -616,6 +616,14 @@ pub enum TenancyError {
         key: String,
     },
 
+    /// Row-level security ([`rls`](crate::rls)) can't work as configured, or a migration asked for
+    /// what it can't do. No tenant is entered until it can.
+    #[error("row-level security can't be used: {reason}")]
+    RowLevelSecurity {
+        /// What's wrong, and what to do.
+        reason: String,
+    },
+
     /// The tenant doesn't store its database's identity, and
     /// [`TenancyConfig::require_database_identity`](crate::TenancyConfig::require_database_identity)
     /// is on. It isn't served or provisioned.
@@ -1141,6 +1149,7 @@ impl TenancyError {
             | Self::PartiallyApplied { .. }
             | Self::DatabaseIdentityMismatch { .. }
             | Self::DatabaseIdentityRequired { .. }
+            | Self::RowLevelSecurity { .. }
             | Self::DatabaseNotOwned { .. }
             | Self::OutsideTenantStorage { .. }
             | Self::MySqlTenantUsers { .. }

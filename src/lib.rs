@@ -95,6 +95,7 @@ mod provider;
 pub mod provisioning;
 mod remembered;
 pub mod resolvers;
+pub mod rls;
 pub mod rolling;
 pub mod schema_dump;
 #[cfg(feature = "search")]
