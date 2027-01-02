@@ -23,12 +23,16 @@
 //! Outside a tenant scope, [`disk`] and [`path`] fail with [`TenancyError::NoTenant`]. Central
 //! code that manages a tenant's files names the tenant with [`TenantDisk::for_tenant`].
 //!
+//! A tenant can have a disk of its own, such as a bucket in its own account: see [`TenantDisks`].
+//!
 //! [`TenancyConfig::storage_prefix`]: crate::TenancyConfig::storage_prefix
 //! [`TenancyConfig::delete_storage_on_deprovision`]: crate::TenancyConfig::delete_storage_on_deprovision
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
+use laravel::config::filesystems::DiskConfig;
 use laravel::http::UploadedFile;
 use laravel::routing::Params;
 use laravel::storage::{Bytes, Contents, Disk, EntryStream, FileResponse, Metadata, ReadFile};
@@ -36,17 +40,106 @@ use laravel::stream::{Stream, StreamExt as _};
 use laravel::time::{Dates as _, ToSpan as _};
 
 use crate::config::with_config;
+use crate::lookup::Lookup;
 use crate::{TenancyError, TenantKey, tenancy};
+
+/// Disks that a tenant can have of its own, in
+/// [`TenancyConfig::tenant_disks`](crate::TenancyConfig::tenant_disks): a bucket in the tenant's own
+/// account, or in its own region.
+///
+/// Each has a name and a function that finds the tenant's disk by its key, or `None` for a tenant
+/// that uses the application's disk of that name. The function runs centrally, so it can read the
+/// tenant's row. [`open`] calls it each time, so a changed credential is used at once:
+///
+/// ```no_run
+/// use laravel::Application;
+/// use laravel::config::filesystems::{DiskConfig, S3Disk};
+/// use laravel_rust_tenancy::{TenancyConfig, TenantKey, storage};
+///
+/// # struct Bucket { name: String, region: String, key: String, secret: String }
+/// # async fn bucket_of(_: &TenantKey) -> laravel::Result<Option<Bucket>> { Ok(None) }
+/// async fn uploads(key: TenantKey) -> laravel::Result<Option<DiskConfig>> {
+///     // From the tenant's row, with the secret decrypted:
+///     Ok(bucket_of(&key).await?.map(|bucket| {
+///         S3Disk::new(bucket.name, bucket.region)
+///             .credentials(bucket.key, bucket.secret)
+///             .into()
+///     }))
+/// }
+///
+/// let app = Application::configure()
+///     .with_config(|config, _env| {
+///         config.section_mut::<TenancyConfig>().tenant_disks.add("uploads", uploads);
+///     })
+///     .create();
+///
+/// # async fn example() -> laravel::Result<()> {
+/// // Inside a tenant scope:
+/// storage::open("uploads").await?.put("logo.png", vec![0u8; 4]).await?;
+/// # Ok(()) }
+/// ```
+///
+/// A tenant's own disk can be any that the framework has a driver for. Paths keep the tenant's
+/// prefix on it, so two tenants that name the same bucket still don't meet.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TenantDisks(BTreeMap<String, Lookup<DiskConfig>>);
+
+impl TenantDisks {
+    /// Find tenants' own disk `name` with `find`, in place of an earlier function for that name.
+    pub fn add<F, Fut>(&mut self, name: impl Into<String>, find: F) -> &mut Self
+    where
+        F: Fn(TenantKey) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = laravel::Result<Option<DiskConfig>>> + Send + 'static,
+    {
+        self.0.insert(name.into(), Lookup::new(find));
+        self
+    }
+}
+
+/// The current tenant's files on its own disk `name`, or on the application's when the tenant has
+/// none or [`TenancyConfig::tenant_disks`](crate::TenancyConfig::tenant_disks) doesn't name the disk.
+///
+/// # Errors
+///
+/// As [`disk`], the error of the function that finds the tenant's disk, and the framework's for a
+/// disk it can't build. An error never falls back to the application's disk.
+pub async fn open(name: &str) -> laravel::Result<TenantDisk> {
+    let key = require_key()?;
+    TenantDisk::new(resolve(&key, name).await?, key, false)
+}
+
+/// The disk `name` that `key` uses: its own, or the application's.
+async fn resolve(key: &TenantKey, name: &str) -> laravel::Result<Disk> {
+    let lookup = with_config(|config| config.tenant_disks.0.get(name).cloned())?;
+    if let Some(lookup) = lookup
+        && let Some(own) = lookup.find(key).await?
+    {
+        return laravel::storage::build(own);
+    }
+    laravel::storage::disk(name)
+}
+
+/// The application's disk `name`, unless tenants can have their own: that takes a lookup.
+fn shared(name: &str) -> laravel::Result<Disk> {
+    if with_config(|config| config.tenant_disks.0.contains_key(name))? {
+        return Err(TenancyError::TenantDiskNeedsLookup {
+            disk: name.to_owned(),
+        }
+        .into_error());
+    }
+    laravel::storage::disk(name)
+}
 
 /// The current tenant's files on the disk `name`.
 ///
 /// # Errors
 ///
-/// [`TenancyError::NoTenant`] outside a tenant scope, the scope check's errors, and the
-/// framework's error for an unknown disk.
+/// [`TenancyError::NoTenant`] outside a tenant scope, the scope check's errors, the
+/// framework's error for an unknown disk, and [`TenancyError::TenantDiskNeedsLookup`] for a disk
+/// that tenants can have their own of: use [`open`].
 pub fn disk(name: &str) -> laravel::Result<TenantDisk> {
     let key = require_key()?;
-    TenantDisk::new(laravel::storage::disk(name)?, key, false)
+    TenantDisk::new(shared(name)?, key, false)
 }
 
 /// The current tenant's files on the default disk.
@@ -56,7 +149,7 @@ pub fn disk(name: &str) -> laravel::Result<TenantDisk> {
 /// As [`disk`].
 pub fn default_disk() -> laravel::Result<TenantDisk> {
     let key = require_key()?;
-    TenantDisk::new(laravel::storage::default_disk()?, key, false)
+    TenantDisk::new(shared(&laravel::config().filesystems.default)?, key, false)
 }
 
 /// `relative`, under the current tenant's prefix, as a path on any disk:
@@ -99,7 +192,7 @@ pub fn routes(route: &mut laravel::routing::Router, name: &str) {
         move |Params(FilePath { path }): Params<FilePath>| {
             let name = name.clone();
             async move {
-                let disk = disk(&name)?;
+                let disk = open(&name).await?;
                 if checked(&path).is_err() {
                     return Err(laravel::abort(404));
                 }
@@ -215,9 +308,20 @@ impl TenantDisk {
     ///
     /// # Errors
     ///
-    /// The framework's error for an unknown disk.
+    /// The framework's error for an unknown disk, and [`TenancyError::TenantDiskNeedsLookup`] for
+    /// one that tenants can have their own of: use [`TenantDisk::open`].
     pub fn for_tenant(tenant: &TenantKey, name: &str) -> laravel::Result<Self> {
-        Self::new(laravel::storage::disk(name)?, tenant.clone(), true)
+        Self::new(shared(name)?, tenant.clone(), true)
+    }
+
+    /// [`for_tenant`](Self::for_tenant), on `tenant`'s own disk `name` if it has one: what
+    /// [`open`] is to [`disk`].
+    ///
+    /// # Errors
+    ///
+    /// As [`open`], but for the scope.
+    pub async fn open(tenant: &TenantKey, name: &str) -> laravel::Result<Self> {
+        Self::new(resolve(tenant, name).await?, tenant.clone(), true)
     }
 
     /// The tenant whose files these are.
@@ -734,7 +838,7 @@ impl TenantDisk {
 /// file's size, so it costs a request per file on a remote disk.
 pub(crate) async fn usage(key: &TenantKey, name: &str) -> laravel::Result<(u64, u64)> {
     Box::pin(tenancy::central(async {
-        let disk = TenantDisk::for_tenant(key, name)?;
+        let disk = TenantDisk::open(key, name).await?;
         let mut files = disk.all_files("")?;
         let (mut count, mut bytes) = (0_u64, 0_u64);
         while let Some(path) = files.next().await {
@@ -755,7 +859,7 @@ pub(crate) async fn delete_for_deprovision(key: &TenantKey) -> laravel::Result<V
     let mut cleared = Vec::with_capacity(disks.len());
     for name in disks {
         Box::pin(tenancy::central(async {
-            TenantDisk::for_tenant(key, &name)?.delete_all().await
+            TenantDisk::open(key, &name).await?.delete_all().await
         }))
         .await?;
         cleared.push(name);

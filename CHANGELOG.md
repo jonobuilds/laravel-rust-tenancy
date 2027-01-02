@@ -6,6 +6,12 @@ All notable changes to `laravel-rust-tenancy` are recorded here. The format foll
 
 Restoring a tenant, resource syncing and row-level security are no longer experimental. See [UPGRADE.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPGRADE.md#upgrading-to-the-next-release) if you use resource syncing.
 
+### Added
+
+- **A tenant can have a disk of its own**, such as a bucket in its own account: name the disk in `TenancyConfig::tenant_disks` and open it with `storage::open`. Tests: `tests/storage.rs`. Docs: [Giving a tenant a disk of its own](https://jonobuilds.github.io/laravel-rust-tenancy/features/storage#own-disk).
+- **A tenant can have its own Reverb application**: `TenancyConfig::tenant_reverb` finds its credentials, `broadcast::event` broadcasts through it, and `AuthorizeTenantChannels` signs for it. Tests: `tests/broadcast_reverb.rs`. Docs: [Giving a tenant its own Reverb application](https://jonobuilds.github.io/laravel-rust-tenancy/features/broadcasting#own-reverb).
+- **`TenancyConfig::migrate_fresh_drops_tenants`** makes `migrate:fresh` drop every tenant's database, and every pending one, before the central tables. Off by default. Tests: `tests/migrate_fresh.rs`. Docs: [Starting the whole application over](https://jonobuilds.github.io/laravel-rust-tenancy/database/seeding-and-fresh#migrate-fresh-drops-tenants).
+
 ### Changed
 
 - **`tenants:restore`, resource syncing and row-level security are supported.** Each has been reviewed by a reviewer who didn't write it. Single-database mode is supported on PostgreSQL with row-level security, and still experimental without it and on MySQL and SQLite. Docs: [Twelfth review](https://jonobuilds.github.io/laravel-rust-tenancy/project/security-reviews#twelfth-review).

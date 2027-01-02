@@ -86,7 +86,28 @@ cargo run -- tenants:pending-clear      # only with a pool of pending databases
 cargo run -- migrate:fresh --seed
 ```
 
-`tenants:drop-databases` drops every tenant's database, with the checks `tenants:drop-database` makes for one, and keeps the tenants' rows. Like that command, it also deletes the tenants' files on the disks in [`delete_storage_on_deprovision`](/features/storage#deleting-a-tenant-s-files-on-deprovision). Without `--force` it lists what it would drop. `--skip-tenant=acme` leaves one out. The package can't do this from `migrate:fresh` itself: the framework gives packages no hook there.
+`tenants:drop-databases` drops every tenant's database, with the checks `tenants:drop-database` makes for one, and keeps the tenants' rows. Like that command, it also deletes the tenants' files on the disks in [`delete_storage_on_deprovision`](/features/storage#deleting-a-tenant-s-files-on-deprovision). Without `--force` it lists what it would drop. `--skip-tenant=acme` leaves one out.
+
+### Dropping them from `migrate:fresh` itself {#migrate-fresh-drops-tenants}
+
+To have `migrate:fresh` do all three, turn on `migrate_fresh_drops_tenants`:
+
+```rust no_run
+use laravel::Application;
+use laravel_rust_tenancy::TenancyConfig;
+
+let app = Application::configure()
+    .with_config(|config, _env| {
+        config.section_mut::<TenancyConfig>().migrate_fresh_drops_tenants = true;
+    })
+    .create();
+```
+
+The package then puts its own `migrate:fresh` in the framework's place, with the same options. It asks for confirmation in production as the framework's does, drops every tenant's database and every pending one, then drops the central tables and runs `migrate`.
+
+- **If a tenant's database can't be dropped**, or the tenants can't be read, it stops and leaves the central tables, so the tenants' rows still say what's left.
+- **`--keep-tenants`** leaves the tenants' databases, as the framework's command does. Use it when a migration failed halfway and there's no tenants table to read.
+- **With `--database`** naming another connection than the central one, tenants aren't touched.
 
 ::: danger Every tenant's data is lost.
 There is no undo, and the command runs in production too. Back the tenants up first with [`tenants:backup`](/features/backups) if their data matters, and copy their files yourself: a backup holds the database only.

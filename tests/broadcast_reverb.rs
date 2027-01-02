@@ -21,7 +21,7 @@ use laravel::config::broadcasting::Reverb;
 use laravel::event::Event;
 use laravel::routing::{Params, Router};
 use laravel::testing::MakesHttpRequests;
-use laravel_rust_tenancy::broadcast::{self, AuthorizeTenantChannels};
+use laravel_rust_tenancy::broadcast::{self, AuthorizeTenantChannels, TenantReverb};
 use laravel_rust_tenancy::middleware::InitializeTenancy;
 use laravel_rust_tenancy::resolvers::{SubdomainResolver, find_with};
 use laravel_rust_tenancy::{
@@ -33,6 +33,9 @@ use tokio_tungstenite::tungstenite::Message;
 const APP_ID: &str = "tenancy-tests";
 const KEY: &str = "tenancy-key";
 const SECRET: &str = "tenancy-secret";
+
+/// The application of the tenant `initech` alone, which the server also has.
+const OWN: [&str; 3] = ["tenancy-own", "tenancy-own-key", "tenancy-own-secret"];
 
 #[derive(Clone, Debug)]
 struct Team(String);
@@ -166,11 +169,28 @@ fn app() -> Application {
             let tenancy = config.section_mut::<TenancyConfig>();
             tenancy.mode = Mode::SingleDatabase;
             tenancy.central_domains = vec!["example.test".into()];
+            tenancy.tenant_reverb = Some(TenantReverb::new(|key: TenantKey| async move {
+                assert!(tenancy::current_key().is_none(), "it runs centrally");
+                let [id, name, secret] = OWN;
+                let secret = match key.as_str() {
+                    "initech" => secret,
+                    "wrong" => "not-the-secret",
+                    "broken" => return Err(laravel::Error::msg("the lookup failed")),
+                    _ => return Ok(None),
+                };
+                let mut reverb = Reverb::new(id, name, secret);
+                reverb.endpoint = format!("http://{}", server());
+                Ok(Some(reverb))
+            }));
+            config.queue.default = "sync".into();
         })
         .with_routing(|routing, _config| {
             routing.routes(|route: &mut Router| {
                 let teams = find_with(|key: TenantKey| async move {
-                    Ok(matches!(key.as_str(), "acme" | "globex").then(|| Team(key.into())))
+                    Ok(
+                        matches!(key.as_str(), "acme" | "globex" | "initech" | "broken")
+                            .then(|| Team(key.into())),
+                    )
                 });
                 route
                     .middleware(InitializeTenancy::new(SubdomainResolver::new(), teams))
@@ -201,8 +221,13 @@ struct Browser {
 
 impl Browser {
     async fn connect() -> Self {
+        Self::connect_to(KEY).await
+    }
+
+    /// Connect to the application whose key is `key`.
+    async fn connect_to(key: &str) -> Self {
         let (socket, _) =
-            tokio_tungstenite::connect_async(format!("ws://{}/app/{KEY}?protocol=7", server()))
+            tokio_tungstenite::connect_async(format!("ws://{}/app/{key}?protocol=7", server()))
                 .await
                 .expect("connected");
         let mut browser = Self {
@@ -346,4 +371,121 @@ async fn tenants_reach_only_their_own_channels_over_websockets(app: Application)
     );
     assert!(acme.receive().await.is_none());
     assert!(globex.receive().await.is_none());
+}
+
+/// Broadcast from a queued job, unlike [`OrderShipped`].
+#[derive(Event)]
+#[event(broadcast)]
+pub struct OrderQueued {
+    pub order_id: i64,
+}
+
+impl Broadcast for OrderQueued {
+    fn broadcast_on(&self) -> laravel::Result<Vec<Channel>> {
+        Ok(vec![broadcast::private(&format!(
+            "orders.{}",
+            self.order_id
+        ))?])
+    }
+}
+
+/// Not [`ACME`], whose events the other test publishes on the same server.
+const ACME_2: &str = "private-tenant.acme.orders.2";
+const INITECH: &str = "private-tenant.initech.orders.1";
+
+/// A tenant with a Reverb application of its own: its browsers connect to it, its subscriptions
+/// are signed for it, and its events go through it and not through the shared one.
+#[laravel::test(app = app)]
+async fn a_tenant_can_have_its_own_reverb_application(app: Application) {
+    let as_tenant = |key: &str| Team(key.to_owned());
+    let key = tenancy::run(&as_tenant("initech"), broadcast::reverb())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(key.unwrap().key, OWN[1]);
+    let shared = tenancy::run(&as_tenant("acme"), broadcast::reverb())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(shared.unwrap().key, KEY);
+    assert!(broadcast::reverb().await.is_err(), "no tenant");
+
+    let mut own = Browser::connect_to(OWN[1]).await;
+    let mut acme = Browser::connect().await;
+    let auth = authorise(&app, "initech.example.test", &own, INITECH)
+        .await
+        .unwrap();
+    assert!(auth.starts_with(&format!("{}:", OWN[1])), "{auth}");
+    assert_eq!(
+        own.subscribe(INITECH, &auth).await["event"],
+        "pusher_internal:subscription_succeeded"
+    );
+    // The signature is no use on the shared application.
+    assert_ne!(
+        acme.subscribe(INITECH, &auth).await["event"],
+        "pusher_internal:subscription_succeeded"
+    );
+    // Refused as ever, and a failed lookup never signs for the shared application.
+    assert_eq!(
+        authorise(&app, "initech.example.test", &own, ACME).await,
+        Err(403)
+    );
+    let broken = "private-tenant.broken.orders.1";
+    assert_eq!(
+        authorise(&app, "broken.example.test", &acme, broken).await,
+        Err(500)
+    );
+
+    // From a job and at once; the shared application never hears of either.
+    let auth = authorise(&app, "acme.example.test", &acme, ACME_2)
+        .await
+        .unwrap();
+    acme.subscribe(ACME_2, &auth).await;
+    Box::pin(tenancy::run(&as_tenant("initech"), async {
+        broadcast::event(OrderQueued { order_id: 1 }).await.unwrap();
+        broadcast::event(OrderShipped { order_id: 1 })
+            .immediately()
+            .await
+            .unwrap();
+    }))
+    .await
+    .unwrap();
+    for name in ["OrderQueued", "OrderShipped"] {
+        let received = own.receive().await.expect("its own event");
+        assert_eq!(received["event"], name);
+        assert_eq!(received["channel"], INITECH);
+        assert_eq!(received["data"], r#"{"order_id":1}"#);
+    }
+    assert_eq!(acme.receive().await, None);
+
+    // A tenant with none of its own: through the shared one.
+    Box::pin(tenancy::run(&as_tenant("acme"), async {
+        broadcast::event(OrderShipped { order_id: 2 }).await
+    }))
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(acme.receive().await.expect("its event")["channel"], ACME_2);
+    assert!(own.receive().await.is_none());
+
+    // Credentials Reverb refuses, and a lookup that fails: errors, with no secret in them, and
+    // nothing sent through the shared application.
+    for key in ["wrong", "broken"] {
+        let error = Box::pin(tenancy::run(&as_tenant(key), async {
+            broadcast::event(OrderShipped { order_id: 1 })
+                .immediately()
+                .await
+        }))
+        .await
+        .unwrap()
+        .unwrap_err();
+        let said = format!("{error:?}");
+        assert!(!said.contains("not-the-secret"), "{said}");
+        assert!(!said.contains("auth_signature"), "{said}");
+    }
+    assert!(
+        broadcast::event(OrderShipped { order_id: 1 })
+            .await
+            .is_err()
+    );
 }

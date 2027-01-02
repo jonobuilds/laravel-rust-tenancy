@@ -23,7 +23,7 @@ use laravel::stream::{self, TryStreamExt as _};
 use laravel::testing::MakesHttpRequests as _;
 use laravel_rust_tenancy::middleware::InitializeTenancy;
 use laravel_rust_tenancy::resolvers::{PathResolver, SubdomainResolver, find_with};
-use laravel_rust_tenancy::storage::{self, TenantDisk};
+use laravel_rust_tenancy::storage::{self, TenantDisk, TenantDisks};
 use laravel_rust_tenancy::{Mode, TenancyError, TenantKey, Tenants, tenancy};
 use support::{Team, database_url, url_or_unreachable};
 
@@ -700,4 +700,110 @@ async fn a_tenants_host_serves_its_own_files(app: Application) {
     }))
     .await
     .unwrap();
+}
+
+/// Where the tenants whose key starts with `own` keep their `own` disk.
+fn own_root(key: &str) -> std::path::PathBuf {
+    root().join("their-own").join(key)
+}
+
+/// The disk `own`: of their own for some tenants, in an account of theirs.
+fn own_disks() -> TenantDisks {
+    let mut disks = TenantDisks::default();
+    disks.add("own", |key: TenantKey| async move {
+        assert!(tenancy::current_key().is_none(), "it runs centrally");
+        if key.as_str().starts_with("broken") {
+            return Err(laravel::Error::msg("the lookup failed"));
+        }
+        Ok(key
+            .as_str()
+            .starts_with("own")
+            .then(|| LocalDisk::new(own_root(key.as_str()).to_str().unwrap()).into()))
+    });
+    disks
+}
+
+fn own_disks_app() -> Application {
+    support::database_builder(&url_or_unreachable(), |config| {
+        config.tenant_disks = own_disks();
+        config.delete_storage_on_deprovision = vec!["own".into()];
+    })
+    .with_config(|config, _env| {
+        config.filesystems.add_disk(
+            "own",
+            LocalDisk::new(root().join("not-theirs").to_str().unwrap()),
+        );
+        config.filesystems.add_disk(
+            "other",
+            LocalDisk::new(root().join("other").to_str().unwrap()),
+        );
+    })
+    .with_services(|app| {
+        app.instance(Tenants::new(find_with(|key: TenantKey| async move {
+            Ok(Some(Team(key.into())))
+        })));
+    })
+    .create()
+}
+
+/// A tenant's own disk is used for it alone, with its prefix, and never given up for the shared
+/// one: not by a lookup that fails, nor by the functions that don't look it up. Deprovisioning
+/// deletes the files on it.
+#[laravel::test(app = own_disks_app)]
+async fn a_tenant_can_have_its_own_disk(_app: Application) {
+    let Some(url) = database_url("a_tenant_can_have_its_own_disk") else {
+        return;
+    };
+    let needs_lookup = |error: laravel::Error| {
+        is(&error, |error| {
+            matches!(error, TenancyError::TenantDiskNeedsLookup { .. })
+        })
+    };
+    support::with_tenants(&url, &["own", "shared", "broken"], |teams| async move {
+        let [own, shared, broken] = [&teams[0], &teams[1], &teams[2]];
+        let keys = [own, shared].map(|team| TenantKey::parse(&team.0).unwrap());
+        let on_own = own_root(&own.0).join(format!("tenants/{}/a", own.0));
+        let on_shared = root().join(format!("not-theirs/tenants/{}/a", shared.0));
+
+        for team in [own, shared] {
+            Box::pin(tenancy::run(team, async {
+                let disk = storage::open("own").await.unwrap();
+                disk.put("a", "x").await.unwrap();
+                assert!(outside(&disk.put("../a", "x").await.unwrap_err()));
+                assert!(needs_lookup(storage::disk("own").unwrap_err()));
+                // A disk that isn't in the list is as before.
+                storage::disk("other").unwrap();
+                storage::open("other").await.unwrap();
+            }))
+            .await
+            .unwrap();
+        }
+        assert!(on_own.exists());
+        assert!(on_shared.exists());
+        assert!(
+            !root()
+                .join(format!("not-theirs/tenants/{}", own.0))
+                .exists()
+        );
+
+        let error = tenancy::run(broken, storage::open("own"))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains("the lookup failed"), "{error}");
+        assert!(storage::open("own").await.is_err(), "no tenant");
+
+        // Central code.
+        assert!(needs_lookup(
+            TenantDisk::for_tenant(&keys[0], "own").unwrap_err()
+        ));
+        let disk = TenantDisk::open(&keys[0], "own").await.unwrap();
+        assert!(disk.exists("a").await.unwrap());
+
+        let tenants = laravel::resolve::<Tenants>().await.unwrap();
+        tenants.deprovision(own).await.unwrap();
+        assert!(!on_own.exists());
+        assert!(on_shared.exists());
+    })
+    .await;
 }

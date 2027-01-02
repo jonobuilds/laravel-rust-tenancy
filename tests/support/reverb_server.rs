@@ -7,11 +7,22 @@
 use std::io::Read as _;
 use std::process::ExitCode;
 
+use laravel::config::reverb::App;
+
 fn main() -> ExitCode {
     std::thread::spawn(|| {
         let mut sink = Vec::new();
         let _ = std::io::stdin().read_to_end(&mut sink);
         std::process::exit(0);
     });
-    laravel::Application::configure().run()
+    laravel::Application::configure()
+        .with_config(|config, _env| {
+            // A tenant's own application, beside the shared one from the environment.
+            config.reverb.apps.push(App::new(
+                "tenancy-own",
+                "tenancy-own-key",
+                "tenancy-own-secret",
+            ));
+        })
+        .run()
 }

@@ -202,6 +202,21 @@ pub struct TenancyConfig {
     /// `tenants:drop-database`) deletes after dropping the database. Empty by default: files are
     /// kept.
     pub delete_storage_on_deprovision: Vec<String>,
+    /// Disks that a tenant can have of its own, such as a bucket in its own account, each with
+    /// the function that finds a tenant's. Open one with [`storage::open`](crate::storage::open).
+    /// Empty by default. See [`TenantDisks`](crate::storage::TenantDisks).
+    pub tenant_disks: crate::storage::TenantDisks,
+    /// Finds the Reverb application of a tenant that has its own, for
+    /// [`broadcast::event`](crate::broadcast::event) and
+    /// [`AuthorizeTenantChannels`](crate::broadcast::AuthorizeTenantChannels). The default,
+    /// `None`, is one application for every tenant. See
+    /// [`TenantReverb`](crate::broadcast::TenantReverb).
+    pub tenant_reverb: Option<crate::broadcast::TenantReverb>,
+    /// Make the framework's `migrate:fresh` drop every tenant's database, and every pending one,
+    /// before it drops the central tables, in database-per-tenant mode. Off by default: it then
+    /// drops the central tables only, and leaves the tenants' databases behind. See
+    /// [`MigrateFresh`](crate::commands::MigrateFresh).
+    pub migrate_fresh_drops_tenants: bool,
     /// The scheme of tenant URLs built outside a request by [`urls`](crate::urls): `http` or
     /// `https`. `None` (the default) uses `APP_URL`'s.
     pub tenant_url_scheme: Option<String>,
@@ -432,6 +447,9 @@ impl Default for TenancyConfig {
             host_source: HostSource::Host,
             storage_prefix: "tenants".into(),
             delete_storage_on_deprovision: Vec::new(),
+            tenant_disks: crate::storage::TenantDisks::default(),
+            tenant_reverb: None,
+            migrate_fresh_drops_tenants: false,
             tenant_url_scheme: None,
             tenant_url_domain: None,
             mysql_tenant_users: false,

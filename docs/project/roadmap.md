@@ -25,5 +25,9 @@ On MySQL and SQLite in single-database mode, and on SQLite in database per tenan
 
 If Laravel Rust adds them, the package would build on:
 
+- middleware a package can add to every job and every workflow advance, so both enter the tenant on their own (drafts 10 and 13 in [UPSTREAM_ISSUE.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPSTREAM_ISSUE.md));
+- storage drivers a package can register, for a tenant's disk on another service (draft 14);
+- broadcast credentials chosen for each event, so `event.dispatch()` uses a tenant's own Reverb application (draft 15);
+- a hook before `migrate:fresh` (draft 16);
 - a way to sign a URL for another host, for tenant-signed links on custom domains from jobs;
 - named session guards, for impersonation of more than one user type per application.

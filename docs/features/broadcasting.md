@@ -92,6 +92,60 @@ The framework's `routing.channels(..)` registers `POST /broadcasting/auth` in th
 - **With no tenant in scope**, the middleware fails closed with `NoTenant` (`500`). It's before `InitializeTenancy`, or on a central route.
 - **A tenant that isn't ready, or is in maintenance,** is refused by `InitializeTenancy` first (`503`).
 
+## Giving a tenant its own Reverb application {#own-reverb}
+
+Every tenant shares one Reverb application by default. To give a tenant its own credentials, set `tenant_reverb` to a function that finds them:
+
+```rust no_run
+use laravel::Application;
+use laravel::config::broadcasting::Reverb;
+use laravel_rust_tenancy::broadcast::TenantReverb;
+use laravel_rust_tenancy::{TenancyConfig, TenantKey};
+
+# struct Credentials { id: String, key: String, secret: String }
+# async fn credentials_of(_: &TenantKey) -> laravel::Result<Option<Credentials>> { Ok(None) }
+async fn reverb_of(key: TenantKey) -> laravel::Result<Option<Reverb>> {
+    // `credentials_of` is yours: it reads the tenant's row and decrypts the secret.
+    Ok(credentials_of(&key).await?.map(|own| {
+        Reverb::new(own.id, own.key, own.secret).endpoint("https://ws.example.com")
+    }))
+}
+
+let app = Application::configure()
+    .with_config(|config, _env| {
+        let tenancy = config.section_mut::<TenancyConfig>();
+        tenancy.tenant_reverb = Some(TenantReverb::new(reverb_of));
+    })
+    .create();
+```
+
+Return `None` for a tenant that uses the shared application. Then, for the tenants that have their own:
+
+1. **Broadcast with `broadcast::event`**, in place of `event.dispatch()`:
+
+   ```rust ignore
+   broadcast::event(ProjectUpdated { project_id: 42 }).await?;
+   ```
+
+   It runs the event's listeners and broadcasts through the tenant's application, or through the shared one for a tenant without its own. `.to_others()` leaves out the browser that made the request.
+2. **Give the page the tenant's key.** `broadcast::reverb().await?` returns the application the current tenant's browsers connect to. Pass its `key` to Echo, and never its `secret`.
+3. **Authorise as before.** `AuthorizeTenantChannels` signs with the tenant's own secret.
+
+::: warning `event.dispatch()` still uses the shared application, which these tenants' browsers aren't connected to.
+The framework reads the credentials from configuration every tenant shares, so the package can't change what `dispatch` does. Use `broadcast::event` wherever a tenant with its own application should hear the event.
+:::
+
+A few things differ from the framework's own broadcasts, for a tenant with its own application:
+
+- **The broadcast is queued**, on the connection and queue broadcasts use, even for an event marked `broadcast(immediately)`. Call `.immediately()` to send it before returning. The queued job holds the tenant's key and never its credentials.
+- **Inertia props** an event adds aren't sent.
+- **Broadcast fakes** in tests record the event, on a connection that discards it.
+- **The `discard` connection must exist.** It's in the framework's defaults.
+
+The function is called only while the default broadcast connection is a Reverb one, so development and tests that use `log` never reach a tenant's application. If it fails, so does the broadcast or the authorisation: neither falls back to the shared application.
+
+If you run the Reverb server yourself, it must know each application: add them to `config.reverb.apps`, and restart it when you add one.
+
 ## What the package doesn't check {#what-it-doesn-t-cover}
 
 - **A channel named by hand** (`Channel::private(format!("tenant.{other}.x"))`) isn't checked when it's broadcast on: the helpers are how tenant code names channels. Subscriptions to it are still refused for every tenant but `other`.
@@ -105,4 +159,4 @@ A key is `[a-z0-9_-]`, so it is always exactly one segment of a channel name: it
 
 ### Tests {#tests}
 
-The tests check names, dispatch and authorisation with the framework's broadcast fake and HTTP test client. They also run end to end against the framework's own Reverb server: WebSocket clients for two tenants subscribe through the authorisation route, a stolen or forged signature is refused, and each receives only its own tenant's events. The server is a test-only dependency: an application using the package never compiles it.
+The tests check names, dispatch and authorisation with the framework's broadcast fake and HTTP test client. They also run end to end against the framework's own Reverb server: WebSocket clients for two tenants subscribe through the authorisation route, a stolen or forged signature is refused, and each receives only its own tenant's events. A tenant with its own application is tested on the same server: its events and signatures work on its application and not on the shared one. The server is a test-only dependency: an application using the package never compiles it.
