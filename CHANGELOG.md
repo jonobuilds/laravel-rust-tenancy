@@ -2,6 +2,14 @@
 
 All notable changes to `laravel-rust-tenancy` are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/). Until 1.0, a minor version may change the public API. [UPGRADE.md](UPGRADE.md) says what to change when you upgrade.
 
+## [Unreleased]
+
+### Added
+
+- **A tenant can have a disk of its own**, such as a bucket in its own account: name the disk in `TenancyConfig::tenant_disks` and open it with `storage::open`. Tests: `tests/storage.rs`. Docs: [Giving a tenant a disk of its own](https://jonobuilds.github.io/laravel-rust-tenancy/features/storage#own-disk).
+- **A tenant can have its own Reverb application**: `TenancyConfig::tenant_reverb` finds its credentials, `broadcast::event` broadcasts through it, and `AuthorizeTenantChannels` signs for it. Tests: `tests/broadcast_reverb.rs`. Docs: [Giving a tenant its own Reverb application](https://jonobuilds.github.io/laravel-rust-tenancy/features/broadcasting#own-reverb).
+- **`TenancyConfig::migrate_fresh_drops_tenants`** makes `migrate:fresh` drop every tenant's database, and every pending one, before the central tables. Off by default. Tests: `tests/migrate_fresh.rs`. Docs: [Starting the whole application over](https://jonobuilds.github.io/laravel-rust-tenancy/database/seeding-and-fresh#migrate-fresh-drops-tenants).
+
 ## [0.7.0-beta.3] - 2027-01-01
 
 A PostgreSQL schema per tenant, row-level security, search and log files per tenant, and more ways to choose, migrate and delete tenants. It still pins `laravel-rust` and `laravel-rust-workflow` `=0.7.0`. If you use scheduled deletion, run `migrate` before you start it: see [UPGRADE.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPGRADE.md#upgrading-to-070-beta3).

@@ -49,6 +49,7 @@ impl ServiceProvider for TenancyServiceProvider {
         crate::workflows::wrap_default(config);
     }
 
+    #[allow(clippy::too_many_lines, reason = "everything registered, in one list")]
     fn register(&self, app: &mut Registrar) {
         app.singleton(|_app| async { Ok(TenantConnections::default()) });
         app.cache()
@@ -151,6 +152,13 @@ impl ServiceProvider for TenancyServiceProvider {
             .add::<crate::backup::BackupTenants>()
             .add::<crate::backup::RestoreTenant>()
             .add::<crate::schema_dump::DumpTenantSchema>();
+        // In the framework's place, and only when asked for: it drops tenants' data.
+        #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
+        if app.config().get::<TenancyConfig>().is_some_and(|tenancy| {
+            tenancy.migrate_fresh_drops_tenants && tenancy.mode == Mode::Database
+        }) {
+            app.commands().add::<crate::commands::MigrateFresh>();
+        }
     }
 
     #[allow(clippy::too_many_lines, reason = "the boot checks, in order")]

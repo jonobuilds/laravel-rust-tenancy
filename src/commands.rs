@@ -19,6 +19,7 @@
 //! | `tenants:create-database [--tenant=KEY] [--migrate]` | Create missing tenant databases, then optionally migrate |
 //! | `tenants:drop-database --tenant=KEY --force` | Drop one tenant's database |
 //! | `tenants:drop-databases --force` | Drop every tenant's database, before `migrate:fresh` |
+//! | `migrate:fresh [--keep-tenants]` | With [`migrate_fresh_drops_tenants`](crate::TenancyConfig::migrate_fresh_drops_tenants), in the framework's place: see [`MigrateFresh`] |
 //! | `tenants:down [--tenant=KEY] [--message=TEXT] [--retry=SECONDS]` | Put tenants into maintenance |
 //! | `tenants:up [--tenant=KEY]` | Bring tenants out of maintenance |
 //! | `tenants:db-users [--tenant=KEY] [--rotate [--repair] \| --discard-old] [--dry-run]` | Create, repair or rotate per-tenant database accounts |
@@ -45,6 +46,7 @@ use laravel::container::Inject;
 
 use crate::config::with_config;
 use crate::database::{AnyDatabaseManager, TenantDatabaseManager};
+pub use crate::fresh::MigrateFresh;
 pub use crate::make::MakeTenantMigration;
 use crate::migrations::{MigrationStatus, TenantMigrations};
 pub use crate::selection::Selection;
@@ -1465,29 +1467,8 @@ pub struct DropTenantDatabases {
 impl DropTenantDatabases {
     async fn handle(self, tenants: Inject<Tenants>, console: &mut Console) -> laravel::Result<u8> {
         require_database_mode("tenants:drop-databases")?;
-        let config = with_config(Clone::clone)?;
-        crate::protected::central_known(&config)?;
-        let (mut dropped, mut failed) = (0_usize, 0_usize);
-        let mut targets = Targets::new(&tenants, &self.selection).await?;
-        while let Some(chunk) = targets.next_chunk().await? {
-            for entry in chunk {
-                let key = entry.key().clone();
-                if !self.force {
-                    console.line(format!("{key}: would be dropped"));
-                    continue;
-                }
-                match Box::pin(drop_one(&config, &tenants, &entry)).await {
-                    Ok(report) => {
-                        dropped += usize::from(report.dropped);
-                        console.line(format!("{key}: {report}"));
-                    }
-                    Err(error) => {
-                        failed += 1;
-                        console.error(format!("{key}: {error}"));
-                    }
-                }
-            }
-        }
+        let targets = Targets::new(&tenants, &self.selection).await?;
+        let (dropped, failed) = drop_each(&tenants, targets, self.force, console).await?;
         if !self.force {
             console.error("Refusing to drop tenants' databases without --force.");
             return Ok(1);
@@ -1500,6 +1481,39 @@ impl DropTenantDatabases {
         console.success(message);
         Ok(0)
     }
+}
+
+/// Drop the database of each of `targets`, or only list them without `force`, and count those
+/// dropped and those that couldn't be.
+pub(crate) async fn drop_each(
+    tenants: &Tenants,
+    mut targets: Targets<'_>,
+    force: bool,
+    console: &mut Console,
+) -> laravel::Result<(usize, usize)> {
+    let config = with_config(Clone::clone)?;
+    crate::protected::central_known(&config)?;
+    let (mut dropped, mut failed) = (0, 0);
+    while let Some(chunk) = targets.next_chunk().await? {
+        for entry in chunk {
+            let key = entry.key().clone();
+            if !force {
+                console.line(format!("{key}: would be dropped"));
+                continue;
+            }
+            match Box::pin(drop_one(&config, tenants, &entry)).await {
+                Ok(report) => {
+                    dropped += usize::from(report.dropped);
+                    console.line(format!("{key}: {report}"));
+                }
+                Err(error) => {
+                    failed += 1;
+                    console.error(format!("{key}: {error}"));
+                }
+            }
+        }
+    }
+    Ok((dropped, failed))
 }
 
 /// Drop `entry`'s database, unless it's the central or the template connection's.

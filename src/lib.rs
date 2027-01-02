@@ -62,6 +62,8 @@ mod driver;
 mod drop_lock;
 mod error;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
+mod fresh;
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
 pub mod handoff;
 pub mod impersonation;
 pub mod install;
@@ -71,6 +73,7 @@ mod key;
 pub mod lifecycle;
 mod login;
 pub mod logs;
+mod lookup;
 pub mod mail;
 pub mod maintenance;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]

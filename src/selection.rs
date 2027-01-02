@@ -75,6 +75,16 @@ pub struct Selection {
 }
 
 impl Selection {
+    /// Every tenant, as with no option given.
+    #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
+    pub(crate) fn everyone() -> Self {
+        Self {
+            tenants: Vec::new(),
+            skip: Vec::new(),
+            chunk: const { NonZeroUsize::new(100).unwrap() },
+        }
+    }
+
     /// Run `work` as each selected tenant, one at a time, inside its scope, as
     /// [`Tenants::run_each`] does for every tenant. One tenant's error doesn't stop the others.
     ///

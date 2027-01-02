@@ -132,6 +132,53 @@ fn logo() -> laravel::Result<String> {
 
 Your application's own build, such as Vite's, is the same for every tenant and stays on the framework's asset URLs.
 
+## Giving a tenant a disk of its own {#own-disk}
+
+Some tenants want their files in their own bucket, or in their own region. Name the disk in `tenant_disks`, with a function that finds a tenant's:
+
+```rust no_run
+use laravel::Application;
+use laravel::config::filesystems::{DiskConfig, S3Disk};
+use laravel_rust_tenancy::{TenancyConfig, TenantKey};
+
+# struct Bucket { name: String, region: String, key: String, secret: String }
+# async fn bucket_of(_: &TenantKey) -> laravel::Result<Option<Bucket>> { Ok(None) }
+async fn uploads(key: TenantKey) -> laravel::Result<Option<DiskConfig>> {
+    // `bucket_of` is yours: it reads the tenant's row and decrypts the secret.
+    Ok(bucket_of(&key).await?.map(|bucket| {
+        S3Disk::new(bucket.name, bucket.region)
+            .credentials(bucket.key, bucket.secret)
+            .into()
+    }))
+}
+
+let app = Application::configure()
+    .with_config(|config, _env| {
+        let tenancy = config.section_mut::<TenancyConfig>();
+        tenancy.tenant_disks.add("uploads", uploads);
+    })
+    .create();
+```
+
+Then open the disk with `storage::open`, which is `async` because it looks the tenant's disk up:
+
+```rust no_run
+# async fn example() -> laravel::Result<()> {
+use laravel_rust_tenancy::storage;
+
+let disk = storage::open("uploads").await?;
+disk.put("logo.png", vec![0u8; 4]).await?;
+# Ok(()) }
+```
+
+A tenant for whom the function returns `None` uses the application's `uploads` disk, from `config.filesystems`. Files keep the `tenants/{key}/` prefix on either.
+
+- **The function runs each time the disk is opened**, as central code. A changed credential is used at once, and the query is yours to cache.
+- **Nothing falls back.** If the function fails, so does `open`. `storage::disk("uploads")` and `TenantDisk::for_tenant` can't look anything up, so they fail with `TenantDiskNeedsLookup` rather than use the application's disk. Central code calls `TenantDisk::open(&key, "uploads").await`.
+- **Files don't move.** When a tenant gets its own disk, copy its files there first.
+
+`storage::routes`, `tenants:usage` and `delete_storage_on_deprovision` use the tenant's own disk too. It can be any disk the framework has a driver for: a local directory, or an S3-compatible bucket. Laravel Rust has no way to add another driver.
+
 ## Reaching a tenant's files from central code {#central-code}
 
 A console command, a central job or an admin panel names the tenant:
@@ -173,6 +220,7 @@ Deprovisioning is for database-per-tenant mode. In single-database mode, call `T
 - **Outside a tenant scope**, `storage::disk`, `storage::default_disk` and `storage::path` fail with `NoTenant`.
 - **A path that would leave the tenant's prefix** fails with `OutsideTenantStorage` before it reaches the disk: an empty or absolute path, `..` or `.` segments, empty segments (`a//b`), a backslash, or a control character.
 - **A disk used in the wrong scope** fails with `TenantStorageMismatch`: a `TenantDisk` made in `acme`'s scope and used in `globex`'s (a value kept in a static, or passed to a task), or used after its scope ended.
+- **A disk tenants can have their own of**, opened without the lookup, fails with `TenantDiskNeedsLookup`: see [Giving a tenant a disk of its own](#own-disk).
 - **A copy or move to another tenant's disk** fails with `TenantStorageMismatch` too, wherever it runs.
 
 ::: warning A symbolic link inside a tenant's directory is followed, even to another tenant's files.
