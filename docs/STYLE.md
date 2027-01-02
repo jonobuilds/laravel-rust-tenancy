@@ -65,12 +65,12 @@ Never more than one callout in a row, and never a callout in the introduction.
 Mark an experimental feature the same way everywhere: the badge after its heading or title, and one sentence saying why it is experimental.
 
 ```md
-# Login handoff <Badge type="warning" text="Experimental" />
+# SQLite <Badge type="warning" text="Experimental" />
 
 This feature is experimental because …
 ```
 
-The sidebar entry carries the same word: `Login handoff (experimental)`.
+The sidebar entry of an experimental feature carries the same word: `Feature (experimental)`.
 
 ## What doesn't belong in a guide page
 

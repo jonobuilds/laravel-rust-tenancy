@@ -1,12 +1,10 @@
-# Login handoff <Badge type="warning" text="Experimental" />
+# Login handoff
 
 ## Introduction
 
 A user who signs in on the central domain, `example.com`, isn't signed in on their tenant's domain, `acme.example.com` or `acme.com`: browsers don't send one host's cookies to another. A **login handoff** carries the sign-in across with a one-time link.
 
 It uses the same tokens and the same checks as [impersonation](./impersonation), but the user is signed in **as themselves**: the session isn't marked impersonated. It works in both modes and on every driver.
-
-Login handoff is experimental because it signs a user in on a tenant's domain from a token made on the central domain, and it hasn't had an independent review; its API may change.
 
 ## Setting up {#setting-up}
 
@@ -72,6 +70,10 @@ async fn go_to<User: Authenticatable>(team: &impl Tenant, tenant_user_id: i64) -
 
 `redirect_to`, `lifetime` (60 seconds by default, at most 15 minutes) and the token's secret work as they do for [impersonation](./impersonation#starting-an-impersonation). A handoff is followed at once, so keep the lifetime short. The token records `handoff` as who started it.
 
+::: warning Whoever opens the link is signed in as that user.
+Someone can send the link to their own account to another person, who then works in it without noticing. Redirect to the link at once, as above, and never show it or send it by email. Show who is signed in on the tenant's pages.
+:::
+
 As with impersonation, `create` is refused inside a tenant scope (`ImpersonationInTenantScope`). That catches mistakes but isn't a boundary: see [who can create a token](./impersonation#the-tenant-scope-refusal-catches-mistakes-not-deliberate-code).
 
 ## After the handoff {#the-signed-in-session}
@@ -117,3 +119,5 @@ Every refusal is `ImpersonationRefused` (`403`), and the reason is logged at `in
 ## Under the hood
 
 The purpose (`handoff`, or `handoff_2fa` after `two_factor_confirmed`) is stored in the `purpose` column of `tenant_impersonation_tokens`, and checked before the token is marked used, so a token presented at the wrong route still works at the right one. Tokens made before the `purpose` column existed are impersonation tokens.
+
+Each handoff adds a row to that table, and the package never deletes one, as impersonations may be your audit trail. A token works for 15 minutes at most, so a scheduled task may delete older handoffs: the rows whose `started_by` is `handoff` and whose `expires_at` has passed.

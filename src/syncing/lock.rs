@@ -122,7 +122,7 @@ pub(super) struct CopyLock<'a> {
 }
 
 impl CopyLock<'_> {
-    /// Fail unless the lock is still held: its session may have been lost since.
+    /// Whether the lock is still held, or why not: its session may have been lost since.
     #[cfg_attr(
         not(any(feature = "postgres", feature = "mysql")),
         allow(
@@ -131,8 +131,8 @@ impl CopyLock<'_> {
             reason = "a file's lock isn't lost"
         )
     )]
-    pub(super) async fn check(&self) -> laravel::Result<()> {
-        let held: Result<(), String> = match &self.held {
+    async fn held(&self) -> Result<(), String> {
+        match &self.held {
             #[cfg(feature = "postgres")]
             Held::Postgres(id) => {
                 crate::migrations::lock::postgres_held(self.connection, *id).await
@@ -141,10 +141,26 @@ impl CopyLock<'_> {
             Held::MySql(name) => crate::migrations::lock::mysql_held(self.connection, name).await,
             #[cfg(feature = "sqlite")]
             Held::File(_) | Held::Memory(_) => Ok(()),
-        };
-        held.map_err(|why| {
+        }
+    }
+
+    /// Fail unless the lock is still held, before the copy is changed.
+    pub(super) async fn check(&self) -> laravel::Result<()> {
+        self.held().await.map_err(|why| {
             laravel::Error::msg(format!(
                 "the lock on {} was lost ({why}), so it wasn't changed; run it again",
+                self.copy
+            ))
+        })
+    }
+
+    /// Fail unless the lock was still held once the copy was changed: without it, another process
+    /// may have written a newer one in between.
+    pub(super) async fn check_after(&self) -> laravel::Result<()> {
+        self.held().await.map_err(|why| {
+            laravel::Error::msg(format!(
+                "the lock on {} was lost while it was written ({why}), so it may be out of date; \
+                 run it again",
                 self.copy
             ))
         })

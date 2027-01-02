@@ -72,7 +72,7 @@ syncing::detach::<Accounts>(&tenants, "u1", "acme").await?;   // delete acme's c
 syncing::forget_tenant("acme").await?;                         // when you remove a tenant yourself
 ```
 
-- **`attach`** records the copy first, then writes it. If writing fails, the record stays and `tenants:sync` or another `attach` retries it. It fails if the tenant or the central row doesn't exist, and then records nothing.
+- **`attach`** records the copy first, then writes it. If writing fails, the record stays and `tenants:sync` or another `attach` retries it. It fails if the tenant or the central row doesn't exist, or the row can't be read, and then records nothing new.
 - **`push`** writes the central row into each tenant recorded as holding it, one tenant at a time. **When the central row is gone, it deletes the copies instead**, and their records: call it after deleting the central row too. One tenant's failure doesn't stop the others. Each tenant's result is in the returned `TenantResults`.
 - **`detach`** deletes the copy first, then the record. If deleting fails, the record stays, so `detach` can be retried.
 - **`forget_tenant`** removes every record of a tenant. `Tenants::deprovision`, `tenants:delete` and `tenants:delete-due` do it for you. Call it when you remove a tenant any other way. Until then `push` and `tenants:sync` report it as `NoSuchTenant`, and a new tenant with the same key would get its copies.
@@ -89,6 +89,8 @@ Another process can't read a change that isn't committed, so it could still copy
 Two requests may push the same row at once, or one may detach a tenant while another pushes to it. Each copy is written under a lock of its own, and the central row is read again under that lock. So the last push to write a copy writes the newest row, and a detached copy doesn't come back.
 
 A call waits for a copy's lock for at most [`migration_lock_timeout`](/reference/configuration). After that the copy isn't written, and the error says who holds the lock. `tenants:sync` writes it later.
+
+A tenant attached while a `push` or a `pull` is under way gets the new row too.
 
 ## Taking a tenant's change back {#pull}
 
@@ -127,6 +129,7 @@ syncing::pull::<Accounts>(&tenants, "u1", "acme").await?;
 Give `Change` only the fields one tenant may decide for all of them, and never a password or an email address that signs in elsewhere. Return an error to refuse a change: nothing is pushed then.
 :::
 
+- Don't push or attach the same row in `save_central`: the tenant's copy is locked until it returns.
 - The tenant must be recorded as holding the copy, and the central row must exist. A pull never makes a deleted row again.
 - When two tenants change their copies, the last one pulled wins.
 
@@ -156,6 +159,10 @@ It prints a line for each copy that failed and a summary on stderr, and exits wi
 
 ## Under the hood
 
-On PostgreSQL the lock is an advisory lock, and on MySQL a `GET_LOCK`, on a connection of its own to the central database. One `push` opens one connection, whatever the number of tenants, and holds one copy's lock at a time. It needs a session, so connect directly or through a pooler in session mode. On SQLite it's a file beside the central database, `{database}-sync-…`, deleted when it's released.
+On PostgreSQL the lock is an advisory lock, and on MySQL a `GET_LOCK`, on a connection of its own to the central database. One `push` opens one connection, whatever the number of tenants, and holds one copy's lock at a time. It needs a session, so connect directly or through a pooler in session mode. On SQLite it's a file beside the central database, `{database}-sync-…`, deleted when it's released (on Windows it stays, empty).
 
-If the lock's connection is lost before the copy is written, the copy is left as it is and the call fails for that tenant. Tests: `tests/review12_syncing.rs`.
+If the lock's connection is lost before the copy is written, the copy is left as it is and the call fails for that tenant. If it's lost while the copy is written, the call fails too, since another process may have written a newer one: run it again.
+
+The lock's name depends on `APP_KEY`. While you change the key, processes with the old one and the new one don't wait for each other, so run `tenants:sync` once every process has the new key.
+
+If the central connection has read replicas, these functions read from the writer, and so does the rest of the request or command. Tests: `tests/review12_syncing.rs`.

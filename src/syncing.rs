@@ -146,8 +146,16 @@ pub struct TenantResource {
 fn central_only() -> laravel::Result<()> {
     match tenancy::current_key() {
         Some(scope) => Err(TenancyError::SyncInTenantScope { scope }.into_error()),
-        None => Ok(()),
+        None => read_from_the_writer(),
     }
+}
+
+/// Send the central connection's reads to its writer for the rest of the request or command: a
+/// read replica that lags would give an older row, or miss a copy just recorded or forgotten.
+fn read_from_the_writer() -> laravel::Result<()> {
+    let name = crate::config::with_config(crate::driver::central_connection_name)?;
+    laravel::db::connection(&name)?.use_write_connection_when_reading(true);
+    Ok(())
 }
 
 /// Check a resource's name and a global id before they're stored or compared.
@@ -204,25 +212,47 @@ pub async fn attach<R: SyncedResource>(
     central_only()?;
     check_names::<R>(global_id)?;
     let key = TenantKey::parse(key)?;
-    let Some(entry) = tenants.find(&key).await? else {
-        return Err(TenancyError::NoSuchTenant {
-            key: key.to_string(),
-        }
-        .into_error());
-    };
+    known(tenants, &key).await?;
     with_copy::<R, _>(global_id, &key, async |lock| {
-        let Some(row) = central_row::<R>(global_id).await? else {
-            return Err(TenancyError::SyncedResourceNotFound {
-                resource: R::NAME.to_owned(),
-                global_id: global_id.to_owned(),
-            }
-            .into_error());
+        // Recorded before anything is read: a push that doesn't see the record listed the tenants
+        // before it, so the row it pushes is there to read below, and a removal that doesn't see
+        // it removed the tenant before it, so the tenant isn't there to find.
+        let new = record(R::NAME, global_id, &key).await?;
+        let read = async {
+            let entry = known(tenants, &key).await?;
+            let row = central_row::<R>(global_id).await?.ok_or_else(|| {
+                TenancyError::SyncedResourceNotFound {
+                    resource: R::NAME.to_owned(),
+                    global_id: global_id.to_owned(),
+                }
+                .into_error()
+            })?;
+            Ok((entry, row))
         };
-        record(R::NAME, global_id, &key).await?;
+        let (entry, row) = match read.await {
+            Ok(read) => read,
+            Err(error) => {
+                if new {
+                    forget(R::NAME, global_id, &key).await?;
+                }
+                return Err(error);
+            }
+        };
         lock.check().await?;
-        entry.run(async { R::save_copy(&row).await }).await
+        entry.run(async { R::save_copy(&row).await }).await?;
+        lock.check_after().await
     })
     .await
+}
+
+/// The tenant `key`, which the directory must know.
+async fn known(tenants: &Tenants, key: &TenantKey) -> laravel::Result<TenantEntry> {
+    tenants.find(key).await?.ok_or_else(|| {
+        TenancyError::NoSuchTenant {
+            key: key.to_string(),
+        }
+        .into_error()
+    })
 }
 
 /// Run `work` holding the lock on the tenant `key`'s copy, on a session made for it alone.
@@ -267,6 +297,7 @@ pub async fn detach<R: SyncedResource>(
         if let Some(entry) = entry {
             lock.check().await?;
             entry.run(async { R::delete_copy(global_id).await }).await?;
+            lock.check_after().await?;
         }
         forget(R::NAME, global_id, &key).await
     })
@@ -315,7 +346,8 @@ pub trait SyncsBack: SyncedResource {
     ) -> impl Future<Output = laravel::Result<Option<Self::Change>>> + Send;
 
     /// Write a tenant's change to the central row. It runs on the central connection, outside any
-    /// tenant scope. `from` is the tenant it came from: fail to refuse the change.
+    /// tenant scope. `from` is the tenant it came from: fail to refuse the change. Don't sync the
+    /// same row in it: `from`'s copy is locked until it returns.
     fn save_central(
         global_id: &str,
         change: &Self::Change,
@@ -340,14 +372,10 @@ pub async fn pull<R: SyncsBack>(
     global_id: &str,
     key: &str,
 ) -> laravel::Result<TenantResults> {
-    let holders = tenants_of::<R>(global_id).await?;
+    central_only()?;
+    check_names::<R>(global_id)?;
     let key = TenantKey::parse(key)?;
-    let Some(entry) = tenants.find(&key).await? else {
-        return Err(TenancyError::NoSuchTenant {
-            key: key.to_string(),
-        }
-        .into_error());
-    };
+    let entry = known(tenants, &key).await?;
     let missing = || {
         TenancyError::SyncedResourceNotFound {
             resource: R::NAME.to_owned(),
@@ -355,28 +383,39 @@ pub async fn pull<R: SyncsBack>(
         }
         .into_error()
     };
-    if !holders.contains(&key) {
-        return Err(missing().context(format!("tenant `{key}` isn't recorded as holding a copy")));
-    }
-    if central_row::<R>(global_id).await?.is_none() {
-        return Err(missing());
-    }
-    let mut change = None;
-    let id = global_id.to_owned();
-    entry
-        .run(async {
-            change = R::read_copy(&id).await?;
-            Ok(())
-        })
-        .await?;
-    let Some(change) = change else {
-        return Err(missing().context(format!("tenant `{key}` has no copy")));
-    };
-    Box::pin(tenancy::central(async {
-        R::save_central(global_id, &change, &key).await
-    }))
+    // Under the copy's lock, so a tenant detached meanwhile has no say.
+    with_copy::<R, _>(global_id, &key, async |lock| {
+        if recorded(R::NAME, Some(global_id), Some(&key))
+            .await?
+            .is_empty()
+        {
+            return Err(
+                missing().context(format!("tenant `{key}` isn't recorded as holding a copy"))
+            );
+        }
+        if central_row::<R>(global_id).await?.is_none() {
+            return Err(missing());
+        }
+        let mut change = None;
+        let id = global_id.to_owned();
+        entry
+            .run(async {
+                change = R::read_copy(&id).await?;
+                Ok(())
+            })
+            .await?;
+        let Some(change) = change else {
+            return Err(missing().context(format!("tenant `{key}` has no copy")));
+        };
+        lock.check().await?;
+        Box::pin(tenancy::central(async {
+            R::save_central(global_id, &change, &key).await
+        }))
+        .await
+    })
     .await?;
-    push_to::<R>(tenants, global_id, holders).await
+    // The tenants are listed now, with any that was attached meanwhile.
+    push::<R>(tenants, global_id).await
 }
 
 /// [`push`] to `keys` only.
@@ -402,12 +441,7 @@ async fn push_one<R: SyncedResource>(
     global_id: &str,
     key: &TenantKey,
 ) -> laravel::Result<()> {
-    let Some(entry) = tenants.find(key).await? else {
-        return Err(TenancyError::NoSuchTenant {
-            key: key.to_string(),
-        }
-        .into_error());
-    };
+    let entry = known(tenants, key).await?;
     let lock = Box::pin(locks.take(R::NAME, global_id, key)).await?;
     let pushed = push_locked::<R>(&entry, &lock, global_id, key).await;
     lock.release().await;
@@ -431,9 +465,11 @@ async fn push_locked<R: SyncedResource>(
     let row = central_row::<R>(global_id).await?;
     lock.check().await?;
     if let Some(row) = row {
-        return entry.run(async { R::save_copy(&row).await }).await;
+        entry.run(async { R::save_copy(&row).await }).await?;
+        return lock.check_after().await;
     }
     entry.run(async { R::delete_copy(global_id).await }).await?;
+    lock.check_after().await?;
     forget(R::NAME, global_id, key).await.map(drop)
 }
 
@@ -463,6 +499,7 @@ pub(crate) async fn forget_gone(key: &TenantKey) -> laravel::Result<()> {
         {
             return Ok(());
         }
+        read_from_the_writer()?;
         forget_all(key).await.map(drop)
     }))
     .await
@@ -541,13 +578,13 @@ async fn recorded_for_tenant(key: &TenantKey) -> laravel::Result<Vec<TenantResou
     Ok(rows)
 }
 
-/// Record a copy, unless it's recorded already.
-async fn record(resource: &str, global_id: &str, key: &TenantKey) -> laravel::Result<()> {
+/// Record a copy, unless it's recorded already. Returns whether it's new.
+async fn record(resource: &str, global_id: &str, key: &TenantKey) -> laravel::Result<bool> {
     if !recorded(resource, Some(global_id), Some(key))
         .await?
         .is_empty()
     {
-        return Ok(());
+        return Ok(false);
     }
     let (new_resource, new_id, new_key) =
         (resource.to_owned(), global_id.to_owned(), key.to_string());
@@ -560,7 +597,7 @@ async fn record(resource: &str, global_id: &str, key: &TenantKey) -> laravel::Re
     }))
     .await;
     match created {
-        Ok(_) => Ok(()),
+        Ok(_) => Ok(true),
         // Recorded at the same time by another process: the unique index kept one.
         Err(error) => {
             if recorded(resource, Some(global_id), Some(key))
@@ -569,7 +606,7 @@ async fn record(resource: &str, global_id: &str, key: &TenantKey) -> laravel::Re
             {
                 Err(error)
             } else {
-                Ok(())
+                Ok(false)
             }
         }
     }
@@ -675,6 +712,7 @@ impl SyncTenants {
                 return Ok(1);
             }
         }
+        central_only()?;
         // Every key is checked before any tenant is written.
         let only = self
             .tenants

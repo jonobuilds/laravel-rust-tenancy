@@ -116,7 +116,7 @@ export default defineConfig({
           { text: 'Identify by Origin', link: '/features/identify-by-origin' },
           { text: 'Settings', link: '/features/settings' },
           { text: 'Impersonation', link: '/features/impersonation' },
-          { text: 'Login handoff (experimental)', link: '/features/login-handoff' },
+          { text: 'Login handoff', link: '/features/login-handoff' },
           { text: 'Lifecycle events', link: '/features/lifecycle-events' },
           { text: 'Logs', link: '/features/logs-and-errors' },
         ],
@@ -126,7 +126,7 @@ export default defineConfig({
         items: [
           { text: 'Maintenance mode', link: '/features/maintenance' },
           { text: 'Backups and restores', link: '/features/backups' },
-          { text: 'Scheduled deletion (experimental)', link: '/features/scheduled-deletion' },
+          { text: 'Scheduled deletion', link: '/features/scheduled-deletion' },
           { text: 'Syncing central rows', link: '/features/resource-syncing' },
         ],
       },

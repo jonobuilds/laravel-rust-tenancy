@@ -109,9 +109,9 @@ For tenants that [store their database identity](/database/database-identity): i
 | `tenants:drop-databases [--tenant=KEY \| --skip-tenant=KEY]... [--chunk=COUNT] --force` | Drop every selected tenant's database, and its files on the disks in `delete_storage_on_deprovision`, and keep the tenants' rows, before `migrate:fresh`: see [Starting the whole application over](/database/seeding-and-fresh#starting-the-application-over). Without `--force` it lists them, drops nothing and exits with `1` |
 | `migrate:fresh [--keep-tenants] …` | Only with [`migrate_fresh_drops_tenants`](/database/seeding-and-fresh#migrate-fresh-drops-tenants): the framework's command and its options, which also drops every tenant's database, and every pending one, first. `--keep-tenants` leaves them |
 
-### Scheduled deletion <Badge type="warning" text="Experimental" /> {#scheduled-deletion}
+### Scheduled deletion {#scheduled-deletion}
 
-These commands are experimental: they drop tenant databases and accounts unattended, from the scheduler, and haven't had an independent review. See [Scheduled deletion](/features/scheduled-deletion).
+See [Scheduled deletion](/features/scheduled-deletion).
 
 | Command | What it does |
 |---|---|
