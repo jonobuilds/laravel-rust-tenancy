@@ -123,6 +123,9 @@ There is also a hidden `tenant_temporary_tables` field. It isn't available: the 
 | Field | Default | What it does |
 |---|---|---|
 | `storage_prefix` | `"tenants"` | The directory each tenant's files go under on a disk: `{storage_prefix}/{key}/`. An empty value puts each tenant's directory at the disk's root. See [Tenant storage](/features/storage) |
+| `tenant_disks` | empty | Disks a tenant can have of its own, each with the function that finds a tenant's. Open one with `storage::open`. See [Giving a tenant a disk of its own](/features/storage#own-disk) |
+| `tenant_reverb` | `None` | Finds the Reverb application of a tenant that has its own. See [Giving a tenant its own Reverb application](/features/broadcasting#own-reverb) |
+| `migrate_fresh_drops_tenants` | `false` | In database-per-tenant mode, makes `migrate:fresh` drop every tenant's database, and every pending one, before the central tables. See [Starting the whole application over](/database/seeding-and-fresh#migrate-fresh-drops-tenants) |
 | `delete_storage_on_deprovision` | empty | Disks whose tenant directory `Tenants::deprovision` (and `tenants:drop-database`) deletes after dropping the database. Empty: files are kept. See [Tenant storage](/features/storage#deleting-a-tenant-s-files-on-deprovision) |
 
 ### Tenant URLs {#tenant-urls}

@@ -368,7 +368,7 @@ Target: https://github.com/laravel/rust-framework
 
 **Title:** Workflows: a hook around each advance, a setting to not mount `/_workflow/resume`, and the store types exported for wrapping
 
-**Version:** `laravel-rust` 0.2.0 (`laravel-rust-workflow` 0.2.0)
+**Version:** `laravel-rust` 0.2.0 (`laravel-rust-workflow` 0.2.0). Checked again on 0.7.0: nothing wraps an advance (`advance_run`, `workflow/advance.rs:73`, claims the run and then polls `advance_claimed` at `:102`), and the resume route is still always mounted (`laravel-rust/src/foundation/mod.rs:1274`)
 
 ### What I'm trying to do
 
@@ -438,3 +438,167 @@ Keep state that lives in a task-local, such as a multi-tenancy package's current
 ### Proposal
 
 Either poll the prompt from the returned stream rather than from a task, or accept a wrapper: `prompt.stream_in(|run| my_scope(run))`, called with the future before it's spawned.
+
+---
+
+# Draft upstream issue 13: not posted
+
+Target: https://github.com/laravel/rust-framework
+
+It gathers drafts 2, 4 and 5 into one hook. Post this one in their place.
+
+---
+
+**Title:** Let a service provider add middleware to every queued job
+
+**Version:** `laravel-rust` 0.7.0 (`laravel-rust-queue` 0.7.0)
+
+### What I'm trying to do
+
+Run every queued job with the state it was dispatched with, when that state lives outside `Context`. A multi-tenancy package keeps the current tenant this way: the job must run on that tenant's database connection. A package for auditing or for an acting user needs the same.
+
+### What stops it today
+
+A package can write job middleware, but the application has to put it on every job, and there are places where it can't:
+
+- **Model fields are restored first.** `run` (`laravel-rust-queue/src/queue/job.rs:404`) restores the job, which reads its models' rows, and only then calls `job.middleware()` (`:409`).
+- **`failed` has no middleware** (`job.rs:433`, called from `run_failed_hook`, `queue/payload.rs:337`), and neither do batch and chain callbacks (`queue/callback.rs:98`).
+- **The framework's own jobs take none**: queued mail, notifications, broadcasts, and the workflow advance.
+- **Nothing says what was forgotten.** A job without the middleware runs with no tenant, on the central database.
+
+Wrapping a queue driver with `Drivers::extend` doesn't help. A driver sees a payload, not the job running, and `Payload` is private.
+
+### Proposal
+
+Two hooks, registered together by a provider:
+
+```rust
+app.queue().middleware(
+    // At dispatch: what to store beside the job. Small and serialisable.
+    || Ok(current_tenant().map(|key| json!({ "tenant": key }))),
+    // On the worker: around the whole attempt.
+    |stored: Option<Value>, attempt: Arc<Attempt>, next: Next| async move {
+        enter(stored, next.run()).await
+    },
+);
+```
+
+- The first runs where the job is dispatched, and its value is stored in the payload under a name of the package's own. Retries and releases keep it, and so do the later links of a chain and a batch's callbacks.
+- The second wraps everything the worker does for the job: restoring its models, its own middleware, `handle`, `failed`, and callbacks. It runs for the framework's own jobs too.
+- It returns what job middleware returns, so it can release the job, for example while the tenant is down for maintenance.
+- A job dispatched inline (`sync`, or `dispatch_now`) gets the same.
+
+With nothing registered, payloads and behaviour don't change.
+
+Happy to send a PR.
+
+---
+
+# Draft upstream issue 14: not posted
+
+Target: https://github.com/laravel/rust-framework
+
+---
+
+**Title:** Register custom storage drivers, as `cache`, `queue` and `workflow` do
+
+**Version:** `laravel-rust` 0.7.0 (`laravel-rust-http` 0.7.0)
+
+### What I'm trying to do
+
+Store files on a service the framework has no driver for, such as Dropbox, SFTP or Azure Blob Storage, through the same `Disk` the rest of the application uses.
+
+### What stops it today
+
+`DiskConfig` has four variants (`laravel-rust-core/src/config/filesystems.rs:104`) and no `Custom` one, unlike `cache::StoreConfig`, `queue::ConnectionConfig` and `workflow::StoreConfig`. Behind it, `Backend` and `Store` are `pub(crate)` enums (`laravel-rust-http/src/storage/disk.rs:72`, `:82`), so a package can't make a `Disk` of its own either.
+
+### Proposal
+
+The shape the other managers have:
+
+```rust
+app.storage().extend("dropbox", |app, definition| async move {
+    Ok(DropboxDisk::new(definition.settings::<DropboxSettings>()?))
+});
+
+config.filesystems.add_disk("files", DiskConfig::custom("dropbox").settings(..));
+```
+
+The factory returns a type that implements a public `storage::Driver` trait. Its required methods could be few: read a stream, write a stream, delete, metadata, and list. `copy`, `move`, `url` and `temporary_url` can have defaults, the last two returning the error a local disk returns today. `storage::build` should accept such a configuration too: that's how an application makes a disk for one customer.
+
+Happy to send a PR.
+
+---
+
+# Draft upstream issue 15: not posted
+
+Target: https://github.com/laravel/rust-framework
+
+---
+
+**Title:** Broadcast through credentials chosen when the event is dispatched
+
+**Version:** `laravel-rust` 0.7.0 (`laravel-rust-events` 0.7.0, `laravel-rust-http` 0.7.0)
+
+### What I'm trying to do
+
+Give some customers a Reverb application of their own, with its own key, secret and limits. The credentials are in the database, and customers are added while the application runs.
+
+### What stops it today
+
+- `PendingBroadcast::via` takes the name of a configured connection. The delivery job carries the name and looks it up in `config()` on the worker (`laravel-rust-events/src/broadcast.rs:235`), so a connection that isn't in the configuration can't be used.
+- `Channels` signs a subscription with the default connection from `config()` (`laravel-rust-http/src/broadcast/channels.rs:262`).
+- `broadcasting::ConnectionConfig` has no `Custom` variant (`laravel-rust-core/src/config/broadcasting.rs:84`), and `config()` can't change after boot.
+
+A package has to publish over Reverb's HTTP API itself and sign the response again. It can do that only for events dispatched through its own function, not for `event.dispatch()`.
+
+### Proposal
+
+A resolver a provider registers, asked wherever a connection is looked up by name:
+
+```rust
+app.broadcasting().resolve_connections(|name: String| async move {
+    // `None`: use the configured connection of this name.
+    Ok(connection_for_current_customer(&name).await?)
+});
+```
+
+- It's called on dispatch for the name to store, and on the worker for the credentials, so the job never holds a secret. For the worker to know which customer, the stored name can be one the resolver chose, such as `customer:42`.
+- `Channels` asks it too, so a subscription is signed for the same application.
+
+Smaller steps would already help: `broadcast::build(connection)`, as `storage::build` does for disks, and `Channels::via(..)`.
+
+Happy to send a PR.
+
+---
+
+# Draft upstream issue 16: not posted
+
+Target: https://github.com/laravel/rust-framework
+
+---
+
+**Title:** Run one command from another, and events around `migrate:fresh`
+
+**Version:** `laravel-rust` 0.7.0 (`laravel-rust-console` 0.7.0, `laravel-rust-database` 0.7.0)
+
+### What I'm trying to do
+
+Clean up before `migrate:fresh` drops the tables. A multi-tenancy package has a database for each row of a `tenants` table: once the table is gone, nothing says which databases to drop.
+
+### What stops it today
+
+- **The migration commands emit no events**, so nothing can run before the tables go (`laravel-rust/src/db/commands.rs:200`).
+- **A command can't extend another.** `Commands::add` replaces a command of the same name (`laravel-rust-console/src/console/mod.rs:417`), and the replaced one can't be run.
+- **No public way to run a command from a command.** The scheduler has one (`Invoke`, `console/mod.rs:697`), but `laravel` doesn't export it.
+
+Packages can copy `migrate:fresh` and keep the copy up to date, or ask people to run another command first.
+
+### Proposal
+
+Either would do, and both are useful:
+
+1. **Events**, as Laravel has: `MigrationsStarting { method: Fresh | Up, connection }`, dispatched after confirmation and before anything is dropped, and `MigrationsEnded`. An error from a listener should stop the command.
+2. **`console.call("migrate", ["--seed"]).await`**, Laravel's `$this->call()`, returning the exit status and writing to the same console.
+
+Happy to send a PR.

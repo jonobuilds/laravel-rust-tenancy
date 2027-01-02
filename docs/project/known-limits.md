@@ -45,6 +45,8 @@ The limits are grouped by mode: those that apply [whichever mode you choose](#bo
 - **Tenant-signed URLs can't be built from a job or command for a tenant on a custom domain**: the framework signs only for the host it builds a URL on. See [Tenant URLs](/features/tenant-urls#signed).
 - **An upload's own `store` and `store_as` ignore the tenant.** They write to the disk's root, where every tenant's uploads share a directory. Use `TenantDisk::put_file` and `put_file_as`. See [Storing an upload](/features/storage#uploads).
 - **Tenant storage URLs from `url()` are public**, as the disk's are. See [Tenant storage](/features/storage#urls).
+- **`event.dispatch()` always broadcasts through the shared Reverb application**, for a tenant with its own too. Use `broadcast::event`. See [Giving a tenant its own Reverb application](/features/broadcasting#own-reverb).
+- **A tenant's own disk is one the framework has a driver for**: local or S3-compatible. Laravel Rust has no way to add a driver. See [Giving a tenant a disk of its own](/features/storage#own-disk).
 - **On a local disk, a symbolic link inside a tenant's storage prefix is followed**, even to another tenant's directory. The package can't create one; something with write access to the disk's directory can. Use object storage, or a disk only the application writes to. See [Tenant storage](/features/storage#what-s-refused).
 
 ## Database per tenant

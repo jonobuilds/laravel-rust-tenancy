@@ -764,6 +764,16 @@ pub enum TenancyError {
         current: Option<String>,
     },
 
+    /// A disk in [`TenancyConfig::tenant_disks`](crate::TenancyConfig::tenant_disks) was asked for
+    /// without looking up the tenant's own, which would have used the shared one.
+    #[error(
+        "tenants can have their own `{disk}` disk, which takes a lookup: open it with `storage::open(\"{disk}\").await`, or `TenantDisk::open` in central code"
+    )]
+    TenantDiskNeedsLookup {
+        /// The disk.
+        disk: String,
+    },
+
     /// An impersonation token was refused: unknown, tampered with, expired, already used, for
     /// another tenant or guard, consumed on a central domain, or its user isn't the tenant's.
     /// The response says no more than that; the reason is logged. Renders as `403`.
@@ -1174,6 +1184,7 @@ impl TenancyError {
             | Self::WorkflowAttributeTooLong { .. }
             | Self::CentralWorkflowLinkInTenant
             | Self::TenantStorageMismatch { .. }
+            | Self::TenantDiskNeedsLookup { .. }
             | Self::ProtectedDatabase { .. } => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }

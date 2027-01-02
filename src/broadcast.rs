@@ -15,6 +15,8 @@
 //! - [`AuthorizeTenantChannels`] is middleware for the authorisation route: it refuses (`403`) a
 //!   subscription to any channel that isn't the current tenant's, before the framework's
 //!   handler runs.
+//! - [`event()`] broadcasts through the tenant's own Reverb application, when it has one: see
+//!   [`TenantReverb`].
 //!
 //! ```no_run
 //! use laravel::broadcast::{Broadcast, Channel, Channels};
@@ -69,6 +71,10 @@ use laravel::broadcast::Channel;
 use laravel::http::{Middleware, Next, Request, Response};
 
 use crate::{TenancyError, tenancy};
+
+mod reverb;
+
+pub use reverb::{PendingTenantBroadcast, TenantReverb, event, reverb};
 
 /// The first segment of every tenant channel name.
 pub const PREFIX: &str = "tenant";
@@ -151,6 +157,7 @@ pub fn pattern(pattern: &str) -> String {
 #[laravel::input]
 struct Subscription {
     channel_name: Option<String>,
+    socket_id: Option<String>,
 }
 
 /// Middleware for the broadcast authorisation route of tenant routes. Put it **after**
@@ -162,6 +169,9 @@ struct Subscription {
 /// a central channel, or a request with no channel name never reaches the handler. With no
 /// tenant in scope it fails closed with [`TenancyError::NoTenant`] (`500`): the middleware is in
 /// the wrong place.
+///
+/// For a tenant with a Reverb application of its own ([`TenantReverb`]), it signs what the
+/// handler allowed with that application's secret, in place of the shared one's.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AuthorizeTenantChannels;
 
@@ -171,14 +181,15 @@ impl Middleware for AuthorizeTenantChannels {
             tenancy::current_tenant_key()?.ok_or_else(|| TenancyError::NoTenant.into_error())?;
         request.load_input().await?;
         let subscription: Subscription = request.parse()?;
-        let allowed = subscription
+        let Some(channel) = subscription
             .channel_name
-            .as_deref()
-            .is_some_and(|wire| is_tenant_channel(wire, key.as_str()));
-        if !allowed {
+            .filter(|wire| is_tenant_channel(wire, key.as_str()))
+        else {
             return Err(laravel::abort(403));
-        }
-        Ok(next.run(request).await)
+        };
+        let response = next.run(request).await;
+        let socket = subscription.socket_id.unwrap_or_default();
+        reverb::sign_as_tenant(response, &key, &socket, &channel).await
     }
 }
 

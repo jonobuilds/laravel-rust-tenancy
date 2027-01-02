@@ -2392,6 +2392,7 @@ dependencies = [
  "laravel-rust",
  "laravel-rust-workflow",
  "log",
+ "md-5",
  "pbkdf2",
  "serde",
  "serde_json",
