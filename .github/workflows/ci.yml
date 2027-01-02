@@ -114,6 +114,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: The daily framework check uses the same test servers
+        run: scripts/check_repin_servers.py
+
       - name: Format
         run: cargo fmt --check
 
