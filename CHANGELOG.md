@@ -2,9 +2,9 @@
 
 All notable changes to `laravel-rust-tenancy` are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/). Until 1.0, a minor version may change the public API. [UPGRADE.md](UPGRADE.md) says what to change when you upgrade.
 
-## [Unreleased]
+## [0.7.0-beta.4] - 2027-01-02
 
-Restoring a tenant, resource syncing, row-level security, scheduled deletion and login handoff are no longer experimental. See [UPGRADE.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPGRADE.md#upgrading-to-the-next-release) if you use resource syncing.
+Restoring a tenant, resource syncing, row-level security, scheduled deletion and login handoff are no longer experimental, and a tenant can have its own disk and its own Reverb application. It still pins `laravel-rust` and `laravel-rust-workflow` `=0.7.0`. If you use resource syncing or scheduled deletion, see [UPGRADE.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPGRADE.md#upgrading-to-070-beta4).
 
 ### Added
 
