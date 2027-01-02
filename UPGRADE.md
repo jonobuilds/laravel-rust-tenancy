@@ -4,6 +4,7 @@
 
 | `laravel-rust-tenancy` | `laravel-rust` |
 |---|---|
+| 0.7.0-beta.4 | `=0.7.0` |
 | 0.7.0-beta.3 | `=0.7.0` |
 | 0.7.0-beta.2 | `=0.7.0` |
 | 0.7.0-beta.1 | `=0.7.0` |
@@ -30,9 +31,9 @@
 | 0.1.0-beta.2 | `=0.1.4` |
 | 0.1.0-beta.1 | `=0.1.4` |
 
-## Upgrading to the next release
+## Upgrading to 0.7.0-beta.4
 
-Resource syncing and scheduled deletion change. There's no new migration.
+It pins the same framework, `laravel-rust` `=0.7.0`. Resource syncing and scheduled deletion change. There's no new migration.
 
 - **Removing a tenant now forgets its synced copies.** If you call `Tenants::deprovision` and then provision the same tenant again, `tenants:sync` no longer fills it: `attach` its rows again.
 - **Check the results of `syncing::push` and `syncing::pull`.** An error from your `find` is now in each tenant's result, where `push` returned it before.

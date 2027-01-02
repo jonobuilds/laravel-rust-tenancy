@@ -25,7 +25,7 @@ It's an unofficial package, in beta, and not affiliated with or endorsed by Lara
 - A database per tenant, or on PostgreSQL [a schema per tenant](https://jonobuilds.github.io/laravel-rust-tenancy/database/tenant-schemas), and a mix of the two
 - [One shared database](https://jonobuilds.github.io/laravel-rust-tenancy/single-database), supported on PostgreSQL with [row-level security](https://jonobuilds.github.io/laravel-rust-tenancy/database/row-level-security) and experimental without it
 - [Identifying tenants](https://jonobuilds.github.io/laravel-rust-tenancy/features/resolvers-and-middleware) by subdomain, domain, path, header, cookie or the request's origin
-- Queued jobs, cache, storage, broadcasting and sessions kept per tenant
+- Queued jobs, cache, storage, broadcasting and sessions kept per tenant, with [a disk](https://jonobuilds.github.io/laravel-rust-tenancy/features/storage#own-disk) or [a Reverb application](https://jonobuilds.github.io/laravel-rust-tenancy/features/broadcasting#own-reverb) of a tenant's own if you want one
 - [Search indexes](https://jonobuilds.github.io/laravel-rust-tenancy/features/search), [log files](https://jonobuilds.github.io/laravel-rust-tenancy/features/logs-and-errors#files), [Redis keys](https://jonobuilds.github.io/laravel-rust-tenancy/features/cache#direct-redis) and [mail senders](https://jonobuilds.github.io/laravel-rust-tenancy/features/settings#sending) per tenant
 - [Records shared between tenants](https://jonobuilds.github.io/laravel-rust-tenancy/features/resource-syncing), kept in step with a central copy
 - Commands to [migrate every tenant](https://jonobuilds.github.io/laravel-rust-tenancy/database/migrations), several at once or as a rolling deploy
@@ -53,7 +53,7 @@ For any other application, add both crates:
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.7.0", default-features = false, features = ["database-postgres"] }
-laravel-rust-tenancy = "0.7.0-beta.3"
+laravel-rust-tenancy = "0.7.0-beta.4"
 ```
 
 Skip the `laravel` line when your app already depends on `laravel-rust`. Then follow the [Quick start](https://jonobuilds.github.io/laravel-rust-tenancy/guide/quick-start). For MySQL or SQLite, see [Installation](https://jonobuilds.github.io/laravel-rust-tenancy/guide/installation). The [example app](examples/saas) is a complete, runnable application.

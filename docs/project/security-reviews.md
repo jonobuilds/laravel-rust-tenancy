@@ -8,9 +8,9 @@ Each finding came with a test that asserts the safe behaviour, so it failed unti
 
 ## Which releases were reviewed {#which-releases-were-reviewed}
 
-The package was reviewed three times before its first release, a fourth time before 0.1.0-beta.3, which added MySQL, SQLite and the tenant lifecycle (whose fixes were then verified), a fifth time before 0.1.0-beta.4 (whose fixes were also verified), a seventh time before 0.1.0-beta.7 (whose fixes were also verified), an eighth time before 0.2.0-beta.3, a ninth time before 0.2.0-beta.6, a tenth time before 0.5.0-beta.1 (whose fixes were also verified), and an eleventh time before 0.7.0-beta.1. A twelfth looked at the features still marked experimental. Newest first:
+The package was reviewed three times before its first release, a fourth time before 0.1.0-beta.3, which added MySQL, SQLite and the tenant lifecycle (whose fixes were then verified), a fifth time before 0.1.0-beta.4 (whose fixes were also verified), a seventh time before 0.1.0-beta.7 (whose fixes were also verified), an eighth time before 0.2.0-beta.3, a ninth time before 0.2.0-beta.6, a tenth time before 0.5.0-beta.1 (whose fixes were also verified), an eleventh time before 0.7.0-beta.1, and a twelfth and thirteenth time before 0.7.0-beta.4, for the features still marked experimental for want of a review. Newest first:
 
-**The release after 0.7.0-beta.3 was reviewed by REVIEW-12 and REVIEW-13**, by a reviewer who didn't write the features. REVIEW-13 covered scheduled deletion and login handoff, which lose their Experimental label too: see [Thirteenth review](#thirteenth-review). REVIEW-12 covered resource syncing, row-level security, and what had changed in `tenants:restore` since the tenth review. The three lose their Experimental label on the strength of it: see [Twelfth review](#twelfth-review).
+**0.7.0-beta.4 was reviewed by REVIEW-12 and REVIEW-13**, before release, by a reviewer who didn't write the features. REVIEW-13 covered scheduled deletion and login handoff, which lose their Experimental label too: see [Thirteenth review](#thirteenth-review). REVIEW-12 covered resource syncing, row-level security, and what had changed in `tenants:restore` since the tenth review. The three lose their Experimental label on the strength of it: see [Twelfth review](#twelfth-review).
 
 **0.5.0-beta.1 was reviewed by REVIEW-10**, before release, by a reviewer who didn't write the package. It covered everything that changed since 0.4.0-beta.2, on PostgreSQL, MySQL and SQLite: languages, writes repeated after a lost connection, and the AI SDK. It found eight problems, all new on the branch: three that let an AI stream's work act for the wrong tenant or for none, and one that could delete a database made in the meantime. All were fixed before release. A second pass over the fixes found nine more, six fixed and three documented. A third found that two of those fixes weren't safe, and older problems in removing, restoring and rotating at the same time, all fixed: see [Tenth review](#tenth-review), [Verification](#tenth-review-verification) and [Third pass](#tenth-review-third-pass).
 
@@ -350,7 +350,7 @@ It looked at three features that were marked experimental for want of a review, 
 
 **Resource syncing** had six problems, all in every release that has the feature, and the second reviewer found five more (R12-7 to R12-11):
 
-| Finding | Severity | Status in the next release |
+| Finding | Severity | Status in 0.7.0-beta.4 |
 |---|---|---|
 | **R12-1**: a push that had read the central row before it changed could write last, and leave the old row in a tenant | Medium | **Fixed**: each copy has a lock, and the central row is read under it. Test: `an_older_push_doesnt_overwrite_a_newer_one` |
 | **R12-2**: a push beside a `detach` could bring the tenant's copy back, with no record that it was there | Medium | **Fixed** by the same lock. Test: `a_push_doesnt_bring_back_a_detached_copy` |
@@ -374,7 +374,7 @@ A push that loses its lock writes nothing and says so (`a_push_that_lost_its_loc
 
 It looked at scheduled deletion and login handoff, the last two features marked experimental for want of a review. The reviewer, a Claude session that hadn't written them, also fixed what it found. Each fix's test failed before the fix.
 
-| Finding | Severity | Status in the next release |
+| Finding | Severity | Status in 0.7.0-beta.4 |
 |---|---|---|
 | **R13-1**: a `tenants:delete-due` that stalled for more than 15 minutes didn't notice that another run had taken over its deletion. If the key was a new tenant's by then, and the tenant stored no database identity, the stalled run dropped the new tenant's database and deleted its row | Medium | **Fixed**: a run renews its claim while it works, checks it before each step that deletes, and stops when it's lost. Tests: `an_overtaken_run_leaves_a_new_tenant_alone`, `a_slow_deletion_keeps_its_claim` |
 | R13-2: a panic in one tenant's deletion ended the whole run, and the next run began with the same tenant, so the others were never deleted | Low | Fixed: it's that tenant's failure. Test: `a_panic_leaves_the_other_tenants_to_be_deleted` |
