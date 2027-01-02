@@ -48,7 +48,7 @@ schedule
     .on_one_runner();
 ```
 
-The handler runs centrally, outside any tenant scope. Delete everything your application keeps for the tenant centrally: its row, in single-database mode its rows in [shared tables](#delete-rows), its [settings](/features/settings), its [synced copies' records](/features/resource-syncing) (`syncing::forget_tenant`), its files.
+The handler runs centrally, outside any tenant scope. Delete everything your application keeps for the tenant centrally: its row, in single-database mode its rows in [shared tables](#delete-rows), its [settings](/features/settings), its files. The records of its [synced copies](/features/resource-syncing) are already gone.
 
 ### Deleting rows in shared tables {#delete-rows}
 

@@ -1010,7 +1010,7 @@ const LOCK_FILE: &str = ".sqlite-drop-lock";
 /// have opened it by then and get the lock on what is no file any more, so a lock counts only while
 /// its file still has the name. Elsewhere that can't be told, so the file stays.
 #[cfg(feature = "sqlite")]
-struct LockFile {
+pub(crate) struct LockFile {
     file: std::fs::File,
     #[cfg_attr(not(unix), allow(dead_code, reason = "the file stays"))]
     path: std::path::PathBuf,
@@ -1019,7 +1019,7 @@ struct LockFile {
 #[cfg(feature = "sqlite")]
 impl LockFile {
     /// Take the lock on the file at `path`, made if missing. `None` while another has it.
-    fn take(path: &std::path::Path) -> std::io::Result<Option<Self>> {
+    pub(crate) fn take(path: &std::path::Path) -> std::io::Result<Option<Self>> {
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)

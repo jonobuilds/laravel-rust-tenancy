@@ -1,4 +1,4 @@
-# Row-level security <Badge type="warning" text="Experimental" />
+# Row-level security
 
 ## Introduction
 
@@ -45,6 +45,8 @@ Reports across tenants, and migrations that change rows, need a role that polici
 tenancy.row_connection = Some("tenants".into());
 ```
 
+**The application's own connection then reads every tenant's rows.** Code in a tenant's scope that names it, with `laravel::db::connection("postgres")` say, or that calls `tenancy::central`, isn't held by the policies. Without `row_connection` such code finds no rows.
+
 The ordinary role needs `SELECT`, `INSERT`, `UPDATE` and `DELETE` on the tenant tables, and whatever your tenant code needs elsewhere.
 
 ## What it doesn't cover {#what-it-doesnt-cover}
@@ -62,5 +64,7 @@ MySQL and SQLite have no row-level security.
 ## Under the hood
 
 Every session of a tenant's pool starts with the tenant's key in the setting `tenancy.tenant_key` (`rls::SETTING`). Each protected table has two policies that compare its tenant column with it, one permissive and one restrictive, so a policy added later can't let another tenant's rows through. `FORCE ROW LEVEL SECURITY` applies them to the tables' owner.
+
+A connection opened in the place of a lost one starts with the tenant's key too. A task started with `laravel::task::spawn` keeps the tenant's connection, and so its policies. Tests: `tests/row_level_security.rs` and `tests/review12_rls.rs`.
 
 `tenants:doctor` checks the role and the policies, and warns of a table that refers to a protected one and has none.

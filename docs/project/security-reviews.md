@@ -8,7 +8,9 @@ Each finding came with a test that asserts the safe behaviour, so it failed unti
 
 ## Which releases were reviewed {#which-releases-were-reviewed}
 
-The package was reviewed three times before its first release, a fourth time before 0.1.0-beta.3, which added MySQL, SQLite and the tenant lifecycle (whose fixes were then verified), a fifth time before 0.1.0-beta.4 (whose fixes were also verified), a seventh time before 0.1.0-beta.7 (whose fixes were also verified), an eighth time before 0.2.0-beta.3, a ninth time before 0.2.0-beta.6, and a tenth time before 0.5.0-beta.1 (whose fixes were also verified). Newest first:
+The package was reviewed three times before its first release, a fourth time before 0.1.0-beta.3, which added MySQL, SQLite and the tenant lifecycle (whose fixes were then verified), a fifth time before 0.1.0-beta.4 (whose fixes were also verified), a seventh time before 0.1.0-beta.7 (whose fixes were also verified), an eighth time before 0.2.0-beta.3, a ninth time before 0.2.0-beta.6, a tenth time before 0.5.0-beta.1 (whose fixes were also verified), and an eleventh time before 0.7.0-beta.1. A twelfth looked at the features still marked experimental. Newest first:
+
+**The release after 0.7.0-beta.3 was reviewed by REVIEW-12**, by a reviewer who didn't write the features. It covered resource syncing, row-level security, and what had changed in `tenants:restore` since the tenth review. The three lose their Experimental label on the strength of it: see [Twelfth review](#twelfth-review).
 
 **0.5.0-beta.1 was reviewed by REVIEW-10**, before release, by a reviewer who didn't write the package. It covered everything that changed since 0.4.0-beta.2, on PostgreSQL, MySQL and SQLite: languages, writes repeated after a lost connection, and the AI SDK. It found eight problems, all new on the branch: three that let an AI stream's work act for the wrong tenant or for none, and one that could delete a database made in the meantime. All were fixed before release. A second pass over the fixes found nine more, six fixed and three documented. A third found that two of those fixes weren't safe, and older problems in removing, restoring and rotating at the same time, all fixed: see [Tenth review](#tenth-review), [Verification](#tenth-review-verification) and [Third pass](#tenth-review-third-pass).
 
@@ -341,6 +343,27 @@ A reviewer who hadn't seen the work read and attacked the port to Laravel Rust 0
 | V11-3: in single-database mode, `tenants:run auth:prune-tokens --tenant=acme` deleted every tenant's expired tokens. No release has it | Low | **Fixed**: refused in that mode. Test: `pruning_one_tenants_tokens_is_refused_in_a_single_database` |
 
 It could only read PostgreSQL's role statements, handoff, impersonation and login throttling, and it didn't test Redis, tenants on registered servers or a deploy with two versions running.
+
+## Twelfth review {#twelfth-review}
+
+It looked at three features that were marked experimental for want of a review, in 0.7.0-beta.3. The reviewer, a Claude session that hadn't written them, also fixed what it found, in one round with no second review. So each fix was shown to matter by its test, which failed before the fix.
+
+**Resource syncing** had six problems, all in every release that has the feature:
+
+| Finding | Severity | Status in the next release |
+|---|---|---|
+| **R12-1**: a push that had read the central row before it changed could write last, and leave the old row in a tenant | Medium | **Fixed**: each copy has a lock, and the central row is read under it. Test: `an_older_push_doesnt_overwrite_a_newer_one` |
+| **R12-2**: a push beside a `detach` could bring the tenant's copy back, with no record that it was there | Medium | **Fixed** by the same lock. Test: `a_push_doesnt_bring_back_a_detached_copy` |
+| R12-3: an `attach` beside a push could leave the old row | Low | Fixed by the same lock. Test: `an_attach_beside_a_push_leaves_the_newest_row` |
+| **R12-4**: the records of a removed tenant stayed unless the application deleted them, so the next tenant with its key was given the old one's rows | Medium | **Fixed**: removing a tenant deletes them. An application that removes tenants its own way still has to call `syncing::forget_tenant`. Test: `a_new_tenant_with_a_used_key_gets_no_copies` |
+| **R12-5**: of two resources registered under one name, `tenants:sync` used the last for both, and could delete the other's copies | Medium | **Fixed**: it refuses to run. Test: `two_resources_with_one_name_are_refused` |
+| R12-6: a central row that couldn't be read stopped `tenants:sync` for every other row | Low | Fixed: it fails alone. Test: `a_row_that_cant_be_read_doesnt_stop_the_others` |
+
+A push that loses its lock writes nothing and says so (`a_push_that_lost_its_lock_writes_nothing`, PostgreSQL).
+
+**Row-level security** held: a model whose key was changed to another tenant's, raw SQL without the tenant, a task that lost its scope, and a connection replaced after it was lost all stayed inside the tenant (`tests/review12_rls.rs`). Single-database mode is supported with it, and experimental without. One limit wasn't documented: when central code logs in as a role that policies don't apply to, naming that connection inside a tenant's scope reads every tenant's rows (`known_limit_a_central_role_that_bypasses_policies_reads_every_row`). See [Central code](/database/row-level-security#central-code).
+
+**`tenants:restore`** had already been attacked in the [eighth](#eighth-review) and [tenth](#tenth-review) reviews, and its label said otherwise. This one read what changed since, mostly how the maintenance state is kept and how old MySQL backups are read, and found nothing new to fix. It didn't repeat the tenth review's connection-loss sweeps itself: they're part of the suite. One thing wasn't documented: [synced copies are as in the backup](/features/backups#restoring-a-tenant).
 
 ## Running the review tests
 

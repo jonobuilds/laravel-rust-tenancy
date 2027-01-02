@@ -87,8 +87,8 @@ export default defineConfig({
         text: 'Databases',
         items: [
           { text: 'Choosing a mode', link: '/database/choosing-a-mode' },
-          { text: 'Single database (experimental)', link: '/single-database' },
-          { text: 'Row-level security (experimental)', link: '/database/row-level-security' },
+          { text: 'Single database', link: '/single-database' },
+          { text: 'Row-level security', link: '/database/row-level-security' },
           { text: 'PostgreSQL', link: '/database/postgresql' },
           { text: 'Schema per tenant', link: '/database/tenant-schemas' },
           { text: 'MySQL', link: '/database/mysql' },
@@ -127,7 +127,7 @@ export default defineConfig({
           { text: 'Maintenance mode', link: '/features/maintenance' },
           { text: 'Backups and restores', link: '/features/backups' },
           { text: 'Scheduled deletion (experimental)', link: '/features/scheduled-deletion' },
-          { text: 'Syncing central rows (experimental)', link: '/features/resource-syncing' },
+          { text: 'Syncing central rows', link: '/features/resource-syncing' },
         ],
       },
       {

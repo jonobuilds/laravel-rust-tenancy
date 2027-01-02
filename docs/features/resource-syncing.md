@@ -1,4 +1,4 @@
-# Syncing central rows <Badge type="warning" text="Experimental" /> {#syncing-central-rows-into-tenants}
+# Syncing central rows {#syncing-central-rows-into-tenants}
 
 ## Introduction
 
@@ -7,8 +7,6 @@ Some rows live centrally but also need a copy in each tenant that uses them. A c
 **The central row is the source of truth.** A copy changed in a tenant is overwritten by the next push, unless you [take the change back](#pull) to the central row.
 
 It works on PostgreSQL, MySQL and SQLite, in both modes.
-
-Resource syncing is experimental because it writes into every tenant that holds a copy, and it hasn't had an independent review; its API may change.
 
 ## Describing a synced resource {#describe-the-resource}
 
@@ -50,8 +48,9 @@ impl SyncedResource for Accounts {
 }
 ```
 
-- `find` runs on the central connection, outside any tenant scope.
+- `find` runs on the central connection, outside any tenant scope, once for each copy that's written.
 - `save_copy` and `delete_copy` run **inside the tenant's scope**, as a request for the tenant would. In database-per-tenant mode they write to the tenant's database. In single-database mode they go through the tenant model's checks, so the copy carries the tenant's key and can't touch another tenant's row. With `belongs_to_tenant!`, delete copies one row at a time, as the hooks check each row.
+- `NAME` is 1 to 64 bytes, and each resource needs one of its own. `tenants:sync` refuses to run when two share one.
 - The global id is your own stable identifier for the central row, 1 to 191 bytes. A UUID works well.
 
 ## Attaching, pushing and detaching copies {#attach-push-and-detach}
@@ -70,16 +69,26 @@ use laravel_rust_tenancy::syncing;
 syncing::attach::<Accounts>(&tenants, "u1", "acme").await?;   // record, then write acme's copy
 syncing::push::<Accounts>(&tenants, "u1").await?;             // after the central row changes
 syncing::detach::<Accounts>(&tenants, "u1", "acme").await?;   // delete acme's copy, then the record
-syncing::forget_tenant("acme").await?;                         // when the tenant is deleted
+syncing::forget_tenant("acme").await?;                         // when you remove a tenant yourself
 ```
 
 - **`attach`** records the copy first, then writes it. If writing fails, the record stays and `tenants:sync` or another `attach` retries it. It fails if the tenant or the central row doesn't exist, and then records nothing.
 - **`push`** writes the central row into each tenant recorded as holding it, one tenant at a time. **When the central row is gone, it deletes the copies instead**, and their records: call it after deleting the central row too. One tenant's failure doesn't stop the others. Each tenant's result is in the returned `TenantResults`.
 - **`detach`** deletes the copy first, then the record. If deleting fails, the record stays, so `detach` can be retried.
-- **`forget_tenant`** removes every record of a deleted tenant. Until then, `push` and `tenants:sync` report it as `NoSuchTenant`.
+- **`forget_tenant`** removes every record of a tenant. `Tenants::deprovision`, `tenants:delete` and `tenants:delete-due` do it for you. Call it when you remove a tenant any other way. Until then `push` and `tenants:sync` report it as `NoSuchTenant`, and a new tenant with the same key would get its copies.
 - **`tenants_of::<R>(global_id)`** lists the tenants recorded as holding a copy, in key order.
 
 **These functions refuse to run inside a tenant scope**, with `SyncInTenantScope`: they choose their tenants themselves, and tenant code shouldn't write into other tenants. Like [the impersonation check](/features/impersonation#the-tenant-scope-refusal-catches-mistakes-not-deliberate-code), it catches mistakes, not deliberate code: code that calls `tenancy::central` first isn't in a tenant scope.
+
+::: warning Push after the central change is committed.
+Another process can't read a change that isn't committed, so it could still copy the old row. Call these functions after the transaction, not inside it.
+:::
+
+### When calls overlap {#overlapping-calls}
+
+Two requests may push the same row at once, or one may detach a tenant while another pushes to it. Each copy is written under a lock of its own, and the central row is read again under that lock. So the last push to write a copy writes the newest row, and a detached copy doesn't come back.
+
+A call waits for a copy's lock for at most [`migration_lock_timeout`](/reference/configuration). After that the copy isn't written, and the error says who holds the lock. `tenants:sync` writes it later.
 
 ## Taking a tenant's change back {#pull}
 
@@ -143,4 +152,10 @@ It prints a line for each copy that failed and a summary on stderr, and exits wi
 ## What it doesn't do {#what-it-doesn-t-do}
 
 - **No automatic pushes or pulls.** Call `pull` where your code changes a tenant's copy and `push` where it changes or deletes the central row, or run `tenants:sync` on a schedule.
-- **Pushes for one row aren't serialised.** A push that read the central row before a change can finish after one that read it later, leaving a copy one change behind. Run `tenants:sync` to bring it up to date.
+- **No transaction across databases.** If the process stops between the central change and the push, the copies keep the old row until the next push or `tenants:sync`.
+
+## Under the hood
+
+On PostgreSQL the lock is an advisory lock, and on MySQL a `GET_LOCK`, on a connection of its own to the central database. One `push` opens one connection, whatever the number of tenants, and holds one copy's lock at a time. It needs a session, so connect directly or through a pooler in session mode. On SQLite it's a file beside the central database, `{database}-sync-…`, deleted when it's released.
+
+If the lock's connection is lost before the copy is written, the copy is left as it is and the call fails for that tenant. Tests: `tests/review12_syncing.rs`.

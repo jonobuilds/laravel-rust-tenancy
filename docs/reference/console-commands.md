@@ -161,11 +161,9 @@ Each tenant's changes are made under its lock, and end by logging in with what's
 | Command | What it does |
 |---|---|
 | `tenants:backup --to=DIR [--tenant=KEY \| --skip-tenant=KEY]... [--chunk=COUNT]` | Back up each selected tenant's database to `DIR/{key}.pgdump`, `.sql` or `.sqlite`, readable by its owner only, with a manifest encrypted with the application key beside it. `DIR` is created, readable by its owner only, if it doesn't exist. Never overwrites a backup. Continues past a failing tenant, and exits with `1` if any failed. See [Backing up and restoring tenants](/features/backups) |
-| `tenants:restore --tenant=KEY --from=FILE --force [--production]` <Badge type="warning" text="Experimental" /> | Replace one tenant's database with a backup `tenants:backup` made: see [below](#tenants-restore) |
+| `tenants:restore --tenant=KEY --from=FILE --force [--production]` | Replace one tenant's database with a backup `tenants:backup` made: see [below](#tenants-restore) |
 
-### `tenants:restore` <Badge type="warning" text="Experimental" /> {#tenants-restore}
-
-It's experimental because it drops and recreates the tenant's database, and hasn't had an independent review.
+### `tenants:restore` {#tenants-restore}
 
 It replaces one tenant's database with a backup `tenants:backup` made, after checking the backup's manifest (`FILE.manifest`, beside it) decrypts with this application's key and matches the tenant, the driver and the file.
 
@@ -212,13 +210,11 @@ See [Restoring a tenant](/features/backups#restoring-a-tenant).
 
 It refuses the central or template connection's server, and a PostgreSQL server that can't hold a role per tenant unless it's given `--insecure-shared-admin-account`.
 
-## Syncing central rows <Badge type="warning" text="Experimental" /> {#syncing}
-
-This command is experimental: it writes into every tenant that holds a copy, and hasn't had an independent review.
+## Syncing central rows {#syncing}
 
 | Command | What it does |
 |---|---|
-| `tenants:sync [--resource=NAME]... [--tenant=KEY]...` | Push every recorded copy of the resources registered with `SyncedResources` again, each in its tenant's scope: every registered resource and every tenant, or only those named (repeat either option for several). Refuses a resource that isn't registered. Continues past a failing copy, and exits with `1` if any failed. See [Syncing central rows into tenants](/features/resource-syncing) |
+| `tenants:sync [--resource=NAME]... [--tenant=KEY]...` | Push every recorded copy of the resources registered with `SyncedResources` again, each in its tenant's scope: every registered resource and every tenant, or only those named (repeat either option for several). Refuses a resource that isn't registered, and two registered with one name. Continues past a failing copy, and exits with `1` if any failed. See [Syncing central rows into tenants](/features/resource-syncing) |
 
 ## Diagnosing problems {#diagnosing}
 

@@ -36,9 +36,7 @@ The manifest records the tenant's key, the driver, the file's size and SHA-256, 
 
 A backup includes the tenant's provisioning marker and its database identity, so a restored database is recognised as the tenant's own.
 
-## Restoring a tenant <Badge type="warning" text="Experimental" /> {#restoring-a-tenant}
-
-`tenants:restore` is experimental because it drops and recreates the tenant's database, and it hasn't had an independent review. `tenants:backup` is not experimental.
+## Restoring a tenant {#restoring-a-tenant}
 
 ```bash
 cargo run -- tenants:down --tenant=acme --message="Restoring a backup"
@@ -56,6 +54,8 @@ A tenant that's up is served the restored data the moment the restore finishes, 
 The restore checks everything it can before it changes anything: that the manifest was made by this application, for this tenant and driver, that the file is unaltered, and that the backup is of the tenant's database as it is now. One tenant's backup is never restored into another tenant. The full list is under [What a restore checks](#what-a-restore-checks).
 
 **The tenant keeps the maintenance state it had before the restore**, not the one in the backup. A tenant that was down stays down, and one that was up stays up, also when a restore stops half way and you run it again.
+
+**Copies of [synced rows](/features/resource-syncing) are as they were in the backup.** Run `tenants:sync --tenant=acme` before `tenants:up` to bring them up to date. A copy detached since the backup comes back with no record of it, so delete it by hand.
 
 ### When a restore fails {#when-a-restore-fails}
 

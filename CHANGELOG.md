@@ -2,6 +2,23 @@
 
 All notable changes to `laravel-rust-tenancy` are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/). Until 1.0, a minor version may change the public API. [UPGRADE.md](UPGRADE.md) says what to change when you upgrade.
 
+## [Unreleased]
+
+Restoring a tenant, resource syncing and row-level security are no longer experimental. See [UPGRADE.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPGRADE.md#upgrading-to-the-next-release) if you use resource syncing.
+
+### Changed
+
+- **`tenants:restore`, resource syncing and row-level security are supported.** Each has been reviewed by a reviewer who didn't write it. Single-database mode is supported on PostgreSQL with row-level security, and still experimental without it and on MySQL and SQLite. Docs: [Twelfth review](https://jonobuilds.github.io/laravel-rust-tenancy/project/security-reviews#twelfth-review).
+- **Removing a tenant forgets its synced copies.** `Tenants::deprovision`, `tenants:delete` and `tenants:delete-due` delete its records in `tenant_resources`. Tests: `tests/review12_syncing.rs`.
+- **`SyncedResource::find` is called once for each copy**, not once for each push. When it fails, `push` reports the error for each tenant in its `TenantResults`, and no longer fails as a whole.
+
+### Fixed
+
+- **A push could leave an older row in a tenant**, or bring back a copy that was being detached, when two calls for one row overlapped. Each copy is now written under a lock. Tests: `tests/review12_syncing.rs`. Docs: [When calls overlap](https://jonobuilds.github.io/laravel-rust-tenancy/features/resource-syncing#overlapping-calls).
+- **A new tenant could be given the synced rows of a removed one** that had the same key.
+- **`tenants:sync` could delete copies when two resources had one name.** It now refuses to run.
+- **`tenants:sync` stopped at the first central row it couldn't read.** It goes on with the others, and exits with 1.
+
 ## [0.7.0-beta.3] - 2027-01-01
 
 A PostgreSQL schema per tenant, row-level security, search and log files per tenant, and more ways to choose, migrate and delete tenants. It still pins `laravel-rust` and `laravel-rust-workflow` `=0.7.0`. If you use scheduled deletion, run `migrate` before you start it: see [UPGRADE.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPGRADE.md#upgrading-to-070-beta3).

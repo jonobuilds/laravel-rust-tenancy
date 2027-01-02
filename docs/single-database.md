@@ -1,18 +1,18 @@
-# Single database <Badge type="warning" text="Experimental" /> {#single-database-mode-experimental}
+# Single database {#single-database-mode-experimental}
 
 ## Introduction
 
 In single-database mode every tenant shares one database and the same tables, and each tenant table has a tenant column, `tenant_id` by default, that says whose row it is. There's one database to migrate and back up, however many tenants you have.
 
-Single-database mode is experimental because Laravel Rust has no global query scopes, so the package can check only the writes it sees, and can't scope reads it doesn't start. For strong isolation, use [a database per tenant](/database/choosing-a-mode).
+**On PostgreSQL with [row-level security](/database/row-level-security), single-database mode is supported.** Without it, and on MySQL and SQLite, it's experimental because Laravel Rust has no global query scopes, so the package can check only the writes it sees, and can't scope reads it doesn't start. For the strongest isolation, use [a database per tenant](/database/choosing-a-mode).
 
 ## Before you choose it {#before-you-choose-it}
 
 ::: danger Raw or unscoped queries can cross tenants.
-The package protects code that goes through it, but a raw query, or a read that doesn't use `for_tenant()`, can reach every tenant's rows. Use database-per-tenant mode if tenants must not be able to reach each other's data.
+The package protects code that goes through it, but without row-level security a raw query, or a read that doesn't use `for_tenant()`, can reach every tenant's rows. Use database-per-tenant mode if tenants must not be able to reach each other's data.
 :::
 
-These hold on every driver, except that [row-level security](/database/row-level-security) on PostgreSQL closes the first three:
+These hold on every driver without [row-level security](/database/row-level-security). With it, on PostgreSQL, the server keeps all four to the tenant's own rows:
 
 - **Reads are scoped only where you use `for_tenant()`.** `Project::query()`, `find`, relations and eager loads read every tenant's rows.
 - **The write guard is best effort**, and not a boundary against raw SQL: see [the guard](#the-write-guard).
@@ -303,6 +303,6 @@ Laravel's `unique` rule checks the whole table. Scope it to the current tenant w
 
 Everything else the query builder can produce on a tenant table is refused inside a tenant scope, including `insert`, `insert_get_id`, `upsert`, `truncate`, updates through a table alias, and writes in a CTE. Reads aren't restricted, so scope them with `for_tenant()`.
 
-The guard reads the statement's text, without its bound values, with a small lexer (comments are stripped, strings and dollar quotes skipped) and refuses what it can't recognise, including `UPDATE ONLY`, `DELETE FROM ONLY`, `table*` and row assignments such as `SET (a, b) = (…)`. But SQL has more ways to write a statement than the guard can read, so **raw SQL on a tenant table isn't safe because the guard let it through**, whether or not it spells out the tenant. A connection from a database manager other than the application's bypasses the guard entirely (see [Connections](/database/connections#what-the-checks-don-t-see)). Write tenant data with models and `for_tenant()`. Row-level security, which is planned, would replace the guard.
+The guard reads the statement's text, without its bound values, with a small lexer (comments are stripped, strings and dollar quotes skipped) and refuses what it can't recognise, including `UPDATE ONLY`, `DELETE FROM ONLY`, `table*` and row assignments such as `SET (a, b) = (…)`. But SQL has more ways to write a statement than the guard can read, so **raw SQL on a tenant table isn't safe because the guard let it through**, whether or not it spells out the tenant. A connection from a database manager other than the application's bypasses the guard entirely (see [Connections](/database/connections#what-the-checks-don-t-see)). Write tenant data with models and `for_tenant()`. With [row-level security](/database/row-level-security), the server checks each statement as well.
 
 Each driver's page lists the forms its guard refuses: [PostgreSQL](/database/postgresql#the-query-guards), [MySQL](/database/mysql#the-query-guards), [SQLite](/database/sqlite#the-query-guards).

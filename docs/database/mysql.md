@@ -180,7 +180,7 @@ Tenant keys may hold `-` and `_`, which MySQL's default collation orders differe
 
 ## Single-database mode {#single-database-mode}
 
-Single-database mode is experimental on every driver, and on MySQL **no database-enforced isolation is planned**. The package protects code that goes through it (`for_tenant()`, the model hooks, `TenantBound`, the write guard), and **can't stop a raw or unscoped query from reaching another tenant's rows**. See [Single-database mode](/single-database).
+Single-database mode is experimental on MySQL: **no database-enforced isolation is planned**. The package protects code that goes through it (`for_tenant()`, the model hooks, `TenantBound`, the write guard), and **can't stop a raw or unscoped query from reaching another tenant's rows**. See [Single-database mode](/single-database).
 
 ### Collation and the tenant column {#collation-and-the-tenant-column}
 

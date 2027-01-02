@@ -308,7 +308,7 @@ async fn ensure_identity(connection: &Connection) -> laravel::Result<()> {
     Ok(())
 }
 
-async fn table_exists(
+pub(crate) async fn table_exists(
     connection: &Connection,
     driver: Driver,
     table: &'static str,
@@ -2348,6 +2348,8 @@ async fn deprovision_now(
         dropped: report.dropped,
     })
     .await;
+    // The copies of synced rows went with the database. When this fails, running it again does it.
+    crate::syncing::forget_gone(key).await?;
     Ok(report)
 }
 

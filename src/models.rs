@@ -34,10 +34,11 @@
 //! # Ok(()) }
 //! ```
 //!
-//! # Single-database mode is experimental
+//! # Single-database mode without row-level security is experimental
 //!
-//! Without global scopes or row-level security, the package can only check the writes it can
-//! see. **Enforcement is planned, through PostgreSQL row-level security.** Until then:
+//! On PostgreSQL, turn on [row-level security](crate::rls): the server then adds the tenant to
+//! every statement. Without it, and on MySQL and SQLite, the package can only check the writes it
+//! can see:
 //!
 //! - **Single-model writes** (create, update, `delete`, `destroy`, `increment`,
 //!   `update_or_create`) run the hooks, which check the tenant column.

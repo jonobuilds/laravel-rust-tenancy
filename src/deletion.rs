@@ -598,6 +598,7 @@ async fn delete_one(
         &format!("the tenant `{key}` was deleted"),
     ))
     .await?;
+    crate::syncing::forget_gone(key).await?;
     let handled = (deletions.handler)(key.clone()).await;
     // This process's requests load the tenant again, and find none.
     crate::resolvers::forget(key);
