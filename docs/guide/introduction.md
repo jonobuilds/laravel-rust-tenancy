@@ -45,7 +45,7 @@ Some ordinary-looking code errors because of this, such as a streamed response b
 |---|---|---|---|
 | **Database per tenant** | Supported. With [a role per tenant](/database/postgresql#a-postgresql-role-per-tenant), the server enforces the boundary | Supported with [a user per tenant](/database/mysql#a-mysql-user-per-tenant). Experimental without | Experimental |
 | **Schema per tenant** | [Supported](/database/tenant-schemas), beside tenants with databases | No | No |
-| **Single database** | Experimental. Can use [row-level security](/database/row-level-security) | Experimental | Experimental |
+| **Single database** | Supported with [row-level security](/database/row-level-security). Experimental without | Experimental | Experimental |
 
 **Database per tenant** gives each tenant its own database. Inside a tenant's scope, the default connection is the tenant's, and every query on a tenant connection is checked when it runs. Use this mode.
 

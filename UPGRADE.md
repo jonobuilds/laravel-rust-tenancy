@@ -30,6 +30,17 @@
 | 0.1.0-beta.2 | `=0.1.4` |
 | 0.1.0-beta.1 | `=0.1.4` |
 
+## Upgrading to the next release
+
+Resource syncing and scheduled deletion change. There's no new migration.
+
+- **Removing a tenant now forgets its synced copies.** If you call `Tenants::deprovision` and then provision the same tenant again, `tenants:sync` no longer fills it: `attach` its rows again.
+- **Check the results of `syncing::push` and `syncing::pull`.** An error from your `find` is now in each tenant's result, where `push` returned it before.
+- **Give each synced resource a `NAME` of its own**, of 1 to 64 bytes. `tenants:sync` refuses to run when two share one.
+- **Behind a pooler in transaction mode** (PgBouncer), syncing now needs a direct or session-mode central connection, as tenant migrations do.
+- **Finish the deploy before you rely on the lock.** An older version doesn't take it. Run `tenants:sync` once every process is upgraded.
+- **A scheduled deletion forgets the tenant's synced copies after your handler.** A call to `syncing::forget_tenant` in the handler does no harm, and isn't needed any more.
+
 ## Upgrading to 0.7.0-beta.3
 
 It pins the same framework, `laravel-rust` `=0.7.0`. The new features are off until you turn them on.

@@ -4,11 +4,32 @@ All notable changes to `laravel-rust-tenancy` are recorded here. The format foll
 
 ## [Unreleased]
 
+Restoring a tenant, resource syncing, row-level security, scheduled deletion and login handoff are no longer experimental. See [UPGRADE.md](https://github.com/jonobuilds/laravel-rust-tenancy/blob/main/UPGRADE.md#upgrading-to-the-next-release) if you use resource syncing.
+
 ### Added
 
 - **A tenant can have a disk of its own**, such as a bucket in its own account: name the disk in `TenancyConfig::tenant_disks` and open it with `storage::open`. Tests: `tests/storage.rs`. Docs: [Giving a tenant a disk of its own](https://jonobuilds.github.io/laravel-rust-tenancy/features/storage#own-disk).
 - **A tenant can have its own Reverb application**: `TenancyConfig::tenant_reverb` finds its credentials, `broadcast::event` broadcasts through it, and `AuthorizeTenantChannels` signs for it. Tests: `tests/broadcast_reverb.rs`. Docs: [Giving a tenant its own Reverb application](https://jonobuilds.github.io/laravel-rust-tenancy/features/broadcasting#own-reverb).
 - **`TenancyConfig::migrate_fresh_drops_tenants`** makes `migrate:fresh` drop every tenant's database, and every pending one, before the central tables. Off by default. Tests: `tests/migrate_fresh.rs`. Docs: [Starting the whole application over](https://jonobuilds.github.io/laravel-rust-tenancy/database/seeding-and-fresh#migrate-fresh-drops-tenants).
+
+### Changed
+
+- **`tenants:restore`, resource syncing and row-level security are supported.** Each has been reviewed by a reviewer who didn't write it. Single-database mode is supported on PostgreSQL with row-level security, and still experimental without it and on MySQL and SQLite. Docs: [Twelfth review](https://jonobuilds.github.io/laravel-rust-tenancy/project/security-reviews#twelfth-review).
+- **Scheduled deletion and login handoff are supported**, after a review of their own. Docs: [Thirteenth review](https://jonobuilds.github.io/laravel-rust-tenancy/project/security-reviews#thirteenth-review).
+- **Removing a tenant forgets its synced copies.** `Tenants::deprovision`, `tenants:delete` and `tenants:delete-due` delete its records in `tenant_resources`. Tests: `tests/review12_syncing.rs`.
+- **`SyncedResource::find` is called once for each copy**, not once for each push. When it fails, `push` reports the error for each tenant in its `TenantResults`, and no longer fails as a whole.
+
+### Fixed
+
+- **A push could leave an older row in a tenant**, or bring back a copy that was being detached, when two calls for one row overlapped. Each copy is now written under a lock. Tests: `tests/review12_syncing.rs`. Docs: [When calls overlap](https://jonobuilds.github.io/laravel-rust-tenancy/features/resource-syncing#overlapping-calls).
+- **A new tenant could be given the synced rows of a removed one** that had the same key.
+- **`tenants:sync` could delete copies when two resources had one name.** It now refuses to run.
+- **`tenants:sync` stopped at the first central row it couldn't read.** It goes on with the others, and exits with 1.
+- **`syncing::pull` missed a tenant that was attached while it ran**, which kept the old row.
+- **Syncing could act on what a lagging read replica said.** It reads from the writer.
+- **A `tenants:delete-due` that stalled for more than 15 minutes could delete a new tenant** that had been given the same key, once another run had deleted the old one. A run now renews its claim while it works, and stops when it has lost it. Tests: `tests/review13_deletion.rs`. Docs: [How the sweep works](https://jonobuilds.github.io/laravel-rust-tenancy/features/scheduled-deletion#how-the-sweep-works).
+- **A panic in one tenant's deletion stopped the sweep**, at the same tenant in every run, so the ones after it were never deleted. It's reported as that tenant's failure.
+- **A login handoff or an impersonation could be refused as unknown** when its token hadn't reached the central connection's read replica yet. It's read from the writer. Tests: `tests/handoff.rs`.
 
 ## [0.7.0-beta.3] - 2027-01-01
 

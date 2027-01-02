@@ -40,6 +40,7 @@ Some of the package's work needs one server session from start to end, which a t
 
 - **The migration lock without per-tenant roles** is a session-level advisory lock (`pg_advisory_lock`). Through a transaction-mode pooler it can be taken on one server session and checked on another, and `tenants:migrate` stops, saying the lock was lost. Run tenant migrations, and `migrate`, against the direct host (Neon's host without `-pooler`), or a pooler in session mode. With [per-tenant roles](#a-postgresql-role-per-tenant) the lock is a table locked in a transaction, which a transaction-mode pooler keeps on one session.
 - **[The drop lock](/database/creating-and-removing-tenants#the-drop-lock)** belongs to a session on the admin connection's database. Through a transaction-mode pooler, making or removing a tenant, `tenants:migrate-fresh`, `tenants:restore` and claiming a pending database can stop, saying the lock was lost, with nothing dropped. Run them against the direct host too.
+- **[Resource syncing](/features/resource-syncing#overlapping-calls)** holds a session-level advisory lock on the central database while it writes a copy.
 - **[Schemas](/database/tenant-schemas) and [row-level security](/database/row-level-security)** set something when a session starts, which a transaction-mode pooler loses or hands to another client. Use a session-mode pooler or the direct host for both.
 - **Plaintext role passwords** ([Laravel Cloud and Neon](#laravel-cloud-and-neon)) need the direct URL anyway.
 
@@ -277,7 +278,7 @@ The package reads every statement on a PostgreSQL tenant connection and refuses 
 
 ## Single-database mode {#single-database-mode}
 
-Single-database mode is experimental on every driver. PostgreSQL is the one driver with [row-level security](/database/row-level-security), where the server adds the tenant to every query. Without it the package scopes at the application level only. See [Single-database mode](/single-database).
+Single-database mode is supported with [row-level security](/database/row-level-security), where the server adds the tenant to every query. Without it the mode is experimental: the package scopes at the application level only. See [Single-database mode](/single-database).
 
 ## Under the hood
 

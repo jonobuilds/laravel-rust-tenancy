@@ -34,9 +34,9 @@
 //! mentions its name anywhere outside strings and comments, not only where the reader expects a
 //! table.
 //!
-//! Single-database mode stays experimental. On PostgreSQL, row-level security is planned;
-//! on MySQL and SQLite this guard is the only check, and no database-enforced isolation is
-//! planned.
+//! On PostgreSQL, [row-level security](crate::rls) has the server check every statement too, and
+//! single-database mode is supported with it. Without it, and on MySQL and SQLite, this guard is
+//! the only check, and the mode is experimental: no other enforcement is planned.
 
 use laravel::db::Driver;
 

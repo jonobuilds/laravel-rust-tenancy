@@ -1,9 +1,6 @@
 //! Scheduled deletion: remove a tenant after a grace period, so a cancelled account can still be
 //! restored for a while.
 //!
-//! **Experimental.** It drops tenant databases and accounts unattended, from the
-//! scheduler, and has not had an independent review.
-//!
 //! [`schedule`] records that a tenant is to be deleted after `grace`, in the central
 //! `tenant_deletions` table that [`migrations`] creates. Until then nothing changes: the tenant is
 //! served as before, and [`cancel`] forgets the deletion. Once the time has passed,
@@ -28,7 +25,8 @@
 //! once, and [`resume`] (`--resume`) goes on with a deletion that stopped part-way without
 //! waiting for the next run.
 //!
-//! A step that fails leaves the deletion claimed; the next run after [`CLAIM_TIMEOUT`] tries it
+//! A run renews its claim while it works, and stops once another has taken the deletion over. A
+//! step that fails leaves the deletion claimed; the next run after [`CLAIM_TIMEOUT`] tries it
 //! again from the start, so the handler must be safe to run twice. Nothing here deletes a tenant
 //! that isn't due, and every function refuses to run inside a tenant scope
 //! ([`TenancyError::DeletionInTenantScope`]): tenant code can't schedule, cancel or carry out
@@ -68,8 +66,11 @@
 //! ```
 
 use std::collections::BTreeSet;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
+use futures_util::FutureExt as _;
+use futures_util::future::Either;
 use laravel::console::{Console, clap, command};
 use laravel::container::Inject;
 use laravel::model::model;
@@ -79,6 +80,12 @@ use crate::{Mode, StoredIdentity, TenancyError, TenantKey, Tenants, tenancy};
 
 /// How long a claimed deletion that didn't finish waits before another run tries it again.
 pub const CLAIM_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(15);
+
+/// How many milliseconds pass between two renewals of a claim. For this crate's tests, which don't
+/// wait for minutes.
+#[doc(hidden)]
+pub static __RENEW_EVERY_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(3 * 60 * 1000);
 
 /// The migration that creates the central `tenant_deletions` table. Register it with
 /// `Application::configure().with_migrations(..)` and run `migrate`.
@@ -387,12 +394,21 @@ pub async fn delete_due(
     let mut report = DeletionReport::default();
     for row in due().await? {
         let key = TenantKey::parse(&row.tenant_key)?;
-        if !claim(&row).await? {
-            continue;
-        }
-        match delete_one(tenants, deletions, &key, &row).await {
-            Ok(Outcome::Deleted) => report.deleted.push(key),
-            Ok(Outcome::Withdrawn) => report.withdrawn.push(key),
+        // One tenant's failure, a panic in the application's code included, leaves the others to
+        // be deleted: it would stop every later run at the same tenant.
+        let deleting = AssertUnwindSafe(async {
+            let Some(claimed) = claim(&row).await? else {
+                return Ok(None);
+            };
+            delete_one(tenants, deletions, &key, &row, claimed)
+                .await
+                .map(Some)
+        });
+        let outcome = Box::pin(deleting.catch_unwind()).await;
+        match outcome.unwrap_or_else(|_| Err(laravel::Error::msg("the deletion panicked"))) {
+            Ok(None) => {}
+            Ok(Some(Outcome::Deleted)) => report.deleted.push(key),
+            Ok(Some(Outcome::Withdrawn)) => report.withdrawn.push(key),
             Err(error) => report.failed.push((key, error)),
         }
     }
@@ -414,13 +430,15 @@ pub async fn delete_now(
 ) -> laravel::Result<()> {
     let scheduled = schedule(tenants, key, std::time::Duration::ZERO).await?;
     let key = scheduled.key;
-    match row_of(&key).await? {
-        Some(row) if claim(&row).await? => finish(tenants, deletions, &key, &row).await,
-        _ => Err(TenancyError::DeletionInProgress {
-            key: key.to_string(),
-        }
-        .into_error()),
+    if let Some(row) = row_of(&key).await?
+        && let Some(claimed) = claim(&row).await?
+    {
+        return finish(tenants, deletions, &key, &row, claimed).await;
     }
+    Err(TenancyError::DeletionInProgress {
+        key: key.to_string(),
+    }
+    .into_error())
 }
 
 /// Go on with the tenant `key`'s deletion, which a run claimed and didn't finish, without waiting
@@ -461,7 +479,7 @@ pub async fn resume(
         }
         .into_error());
     }
-    finish(tenants, deletions, &key, &row).await
+    finish(tenants, deletions, &key, &row, now).await
 }
 
 /// [`delete_one`] for a deletion asked for by name, where a withdrawn one is an error.
@@ -470,8 +488,9 @@ async fn finish(
     deletions: &TenantDeletions,
     key: &TenantKey,
     row: &TenantDeletion,
+    claimed: Timestamp,
 ) -> laravel::Result<()> {
-    match delete_one(tenants, deletions, key, row).await? {
+    match delete_one(tenants, deletions, key, row, claimed).await? {
         Outcome::Deleted => Ok(()),
         Outcome::Withdrawn => Err(laravel::Error::msg(format!(
             "tenant `{key}` was removed, or provisioned again, after its deletion was scheduled, \
@@ -531,8 +550,8 @@ fn claim_window() -> laravel::Result<(Timestamp, Timestamp)> {
 }
 
 /// Claim `row`'s deletion if it's still due and unclaimed (or its claim is stale): a
-/// compare-and-set on the row, so of two runs only one claims it.
-async fn claim(row: &TenantDeletion) -> laravel::Result<bool> {
+/// compare-and-set on the row, so of two runs only one claims it. Returns when it was claimed.
+async fn claim(row: &TenantDeletion) -> laravel::Result<Option<Timestamp>> {
     let (now, stale) = claim_window()?;
     let (id, previous) = (row.id, row.started_at);
     let claimed = Box::pin(tenancy::central(async move {
@@ -549,25 +568,154 @@ async fn claim(row: &TenantDeletion) -> laravel::Result<bool> {
             .await
     }))
     .await?;
-    Ok(claimed == 1)
+    Ok((claimed == 1).then_some(now))
 }
 
+/// A claimed deletion, held by this run for as long as its row carries the time it was claimed.
+struct Claim {
+    id: i64,
+    /// As the column holds it, which may be less precise than the clock. Locked for the whole of a
+    /// renewal, so one beside another doesn't take its time for another run's.
+    since: futures_util::lock::Mutex<Timestamp>,
+}
+
+impl Claim {
+    /// The claim made on the deletion `id` at `claimed`, or `None` when it's another run's by now.
+    async fn of(id: i64, claimed: Timestamp) -> laravel::Result<Option<Self>> {
+        // The column may hold whole seconds.
+        let ours =
+            |at: &Timestamp| at.duration_since(claimed).abs() <= SignedDuration::from_secs(1);
+        Ok(Self::stored(id).await?.filter(ours).map(|since| Self {
+            id,
+            since: futures_util::lock::Mutex::new(since),
+        }))
+    }
+
+    async fn stored(id: i64) -> laravel::Result<Option<Timestamp>> {
+        let row = Box::pin(tenancy::central(async move {
+            TenantDeletion::query()
+                .filter(TenantDeletion::id.eq(id))
+                .use_write_connection()
+                .first()
+                .await
+        }))
+        .await?;
+        Ok(row.and_then(|row| row.started_at))
+    }
+
+    /// Claim the deletion again from now. Returns `false` when another run has taken it over, or
+    /// finished it: the key may be a new tenant's since.
+    async fn renew(&self) -> laravel::Result<bool> {
+        let mut since = self.since.lock().await;
+        let (id, previous, now) = (self.id, *since, now());
+        let renewed = Box::pin(tenancy::central(async move {
+            TenantDeletion::query()
+                .filter(TenantDeletion::id.eq(id))
+                .filter(TenantDeletion::started_at.eq(previous))
+                .update()
+                .started_at(Some(now))
+                .await
+        }))
+        .await?;
+        let Some(stored) = Self::stored(id).await? else {
+            return Ok(false);
+        };
+        if renewed != 1 {
+            // MySQL counts the rows that changed, and the time may be the one that was there.
+            return Ok(stored == previous);
+        }
+        *since = stored;
+        Ok(true)
+    }
+
+    /// Fail unless the deletion is still this run's, and claim it again from now.
+    async fn check(&self, key: &TenantKey) -> laravel::Result<()> {
+        if self.renew().await? {
+            Ok(())
+        } else {
+            Err(taken_over(key))
+        }
+    }
+
+    /// Run `work`, claiming the deletion again every so often, and stop it once another run has
+    /// taken the deletion over.
+    async fn while_held<T>(
+        &self,
+        key: &TenantKey,
+        work: impl Future<Output = laravel::Result<T>> + Send,
+    ) -> laravel::Result<T> {
+        let lost = Box::pin(async {
+            loop {
+                let every = __RENEW_EVERY_MS.load(std::sync::atomic::Ordering::Relaxed);
+                tokio::time::sleep(std::time::Duration::from_millis(every)).await;
+                // An error says nothing about the claim: the next round tries again.
+                if let Ok(false) = self.renew().await {
+                    return;
+                }
+            }
+        });
+        // Both are polled: `work` may hold the connection that renewing waits for.
+        match futures_util::future::select(Box::pin(work), lost).await {
+            Either::Left((done, _)) => done,
+            Either::Right(((), _)) => Err(taken_over(key)),
+        }
+    }
+
+    /// Delete the deletion's row, if it's still this run's.
+    async fn forget(&self) -> laravel::Result<()> {
+        let (id, since) = (self.id, *self.since.lock().await);
+        Box::pin(tenancy::central(async move {
+            TenantDeletion::query()
+                .filter(TenantDeletion::id.eq(id))
+                .filter(TenantDeletion::started_at.eq(since))
+                .delete()
+                .await
+        }))
+        .await
+        .map(drop)
+    }
+}
+
+fn taken_over(key: &TenantKey) -> laravel::Error {
+    laravel::Error::msg(format!(
+        "another run took over the deletion of tenant `{key}`, so this one stopped"
+    ))
+}
+
+/// Carry out the deletion `row`, as it was before it was claimed, at `claimed`.
 async fn delete_one(
     tenants: &Tenants,
     deletions: &TenantDeletions,
     key: &TenantKey,
     row: &TenantDeletion,
+    claimed: Timestamp,
 ) -> laravel::Result<Outcome> {
-    let id = row.id;
+    let Some(claim) = Claim::of(row.id, claimed).await? else {
+        return Err(taken_over(key));
+    };
+    let steps = delete_claimed(tenants, deletions, key, row, &claim);
+    let outcome = claim.while_held(key, steps).await?;
+    claim.forget().await?;
+    Ok(outcome)
+}
+
+async fn delete_claimed(
+    tenants: &Tenants,
+    deletions: &TenantDeletions,
+    key: &TenantKey,
+    row: &TenantDeletion,
+    claim: &Claim,
+) -> laravel::Result<Outcome> {
     let mode = crate::config::with_config(|config| config.mode)?;
     #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
     if mode == Mode::Database
         && let Some(entry) = tenants.find(key).await?
     {
         if !same_database(row, entry.database_identity()) {
-            forget_row(id).await?;
             return Ok(Outcome::Withdrawn);
         }
+        // After the tenant was read: once another run is done, it may be a new one.
+        claim.check(key).await?;
         // On the tenant's server: the default one, or the registered server it names.
         let report = Box::pin(crate::provisioning::deprovision(
             key,
@@ -591,6 +739,7 @@ async fn delete_one(
         tenants,
         same_database(row, &StoredIdentity::Untracked),
     );
+    claim.check(key).await?;
     // In database-per-tenant mode the deprovision above already did this; in single-database
     // mode it's the only place.
     Box::pin(crate::workflows::forget_tenant(
@@ -598,24 +747,14 @@ async fn delete_one(
         &format!("the tenant `{key}` was deleted"),
     ))
     .await?;
+    claim.check(key).await?;
     let handled = (deletions.handler)(key.clone()).await;
     // This process's requests load the tenant again, and find none.
     crate::resolvers::forget(key);
     handled?;
-    forget_row(id).await?;
+    // Once the tenant is gone: `syncing::attach` may record a copy until then.
+    crate::syncing::forget_gone(key).await?;
     Ok(Outcome::Deleted)
-}
-
-/// Delete the deletion row `id`.
-async fn forget_row(id: i64) -> laravel::Result<()> {
-    Box::pin(tenancy::central(async move {
-        TenantDeletion::query()
-            .filter(TenantDeletion::id.eq(id))
-            .delete()
-            .await
-    }))
-    .await?;
-    Ok(())
 }
 
 /// The rows [`delete_rows`] deleted from one table.
@@ -787,10 +926,7 @@ async fn empty(
 // Commands
 // ---------------------------------------------------------------------------------------------
 
-/// Experimental: schedule a tenant's deletion after a grace period.
-///
-/// Scheduled deletion is experimental: it drops tenant databases and accounts unattended, from
-/// the scheduler, and has not had an independent review.
+/// Schedule a tenant's deletion after a grace period.
 #[derive(Debug, clap::Parser)]
 #[command(name = "tenants:schedule-deletion")]
 pub struct ScheduleDeletion {
@@ -819,10 +955,7 @@ impl ScheduleDeletion {
     }
 }
 
-/// Experimental: cancel a tenant's scheduled deletion.
-///
-/// Scheduled deletion is experimental: it drops tenant databases and accounts unattended, from
-/// the scheduler, and has not had an independent review.
+/// Cancel a tenant's scheduled deletion.
 #[derive(Debug, clap::Parser)]
 #[command(name = "tenants:cancel-deletion")]
 pub struct CancelDeletion {
@@ -846,10 +979,8 @@ impl CancelDeletion {
     }
 }
 
-/// Experimental: delete every tenant whose scheduled deletion is due.
+/// Delete every tenant whose scheduled deletion is due.
 ///
-/// Scheduled deletion is experimental: it drops tenant databases and accounts unattended, from
-/// the scheduler, and has not had an independent review.
 /// Run it from the scheduler.
 #[derive(Debug, clap::Parser)]
 #[command(name = "tenants:delete-due")]
@@ -902,7 +1033,7 @@ impl DeleteDueTenants {
     }
 }
 
-/// Experimental: delete one tenant now, without waiting for its scheduled time.
+/// Delete one tenant now, without waiting for its scheduled time.
 ///
 /// It does what `tenants:delete-due` does for a tenant that's due: drops its database and
 /// account, then calls the application's `TenantDeletions` handler.

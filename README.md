@@ -23,11 +23,11 @@ It's an unofficial package, in beta, and not affiliated with or endorsed by Lara
 ## What it covers
 
 - A database per tenant, or on PostgreSQL [a schema per tenant](https://jonobuilds.github.io/laravel-rust-tenancy/database/tenant-schemas), and a mix of the two
-- One shared database ([experimental](https://jonobuilds.github.io/laravel-rust-tenancy/single-database)), with [row-level security](https://jonobuilds.github.io/laravel-rust-tenancy/database/row-level-security) on PostgreSQL
+- [One shared database](https://jonobuilds.github.io/laravel-rust-tenancy/single-database), supported on PostgreSQL with [row-level security](https://jonobuilds.github.io/laravel-rust-tenancy/database/row-level-security) and experimental without it
 - [Identifying tenants](https://jonobuilds.github.io/laravel-rust-tenancy/features/resolvers-and-middleware) by subdomain, domain, path, header, cookie or the request's origin
 - Queued jobs, cache, storage, broadcasting and sessions kept per tenant
 - [Search indexes](https://jonobuilds.github.io/laravel-rust-tenancy/features/search), [log files](https://jonobuilds.github.io/laravel-rust-tenancy/features/logs-and-errors#files), [Redis keys](https://jonobuilds.github.io/laravel-rust-tenancy/features/cache#direct-redis) and [mail senders](https://jonobuilds.github.io/laravel-rust-tenancy/features/settings#sending) per tenant
-- [Records shared between tenants](https://jonobuilds.github.io/laravel-rust-tenancy/features/resource-syncing), kept in step with a central copy (experimental)
+- [Records shared between tenants](https://jonobuilds.github.io/laravel-rust-tenancy/features/resource-syncing), kept in step with a central copy
 - Commands to [migrate every tenant](https://jonobuilds.github.io/laravel-rust-tenancy/database/migrations), several at once or as a rolling deploy
 - Workflows that are tenant-aware
 - Laravel's AI SDK: agents, streamed replies and stored conversations per tenant

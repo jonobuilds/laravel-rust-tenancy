@@ -19,7 +19,9 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use laravel::Application;
 use laravel::auth::{Auth, Authenticatable, RememberToken};
 use laravel::config::Env;
+use laravel::config::database::Endpoint;
 use laravel::event::Event;
+use laravel::foundation::ApplicationBuilder;
 use laravel::hash::PasswordHash;
 use laravel::http::{Redirect, Request};
 use laravel::model::{self, model};
@@ -36,7 +38,7 @@ use laravel_rust_tenancy::resolvers::{SubdomainResolver, find_with};
 use laravel_rust_tenancy::{Mode, TenancyError, TenantKey, Tenants, belongs_to_tenant, tenancy};
 use lossy_proxy::{Lose, LossyProxy};
 use support::{
-    PREFIX, Team, TestDriver, database_builder_on, database_url, execute, process_key,
+    CENTRAL, PREFIX, Team, TestDriver, database_builder_on, database_url, execute, process_key,
     url_or_unreachable, with_database, with_database_name,
 };
 
@@ -125,6 +127,10 @@ fn app(mode: Mode, label: &'static str) -> Application {
 }
 
 fn app_on(url: &str, mode: Mode, label: &'static str) -> Application {
+    builder_on(url, mode, label).create()
+}
+
+fn builder_on(url: &str, mode: Mode, label: &'static str) -> ApplicationBuilder {
     database_builder_on(
         url,
         &with_database_name(url, &central(label)),
@@ -158,7 +164,6 @@ fn app_on(url: &str, mode: Mode, label: &'static str) -> Application {
     .with_routing(|routing, _config| {
         routing.web(routes);
     })
-    .create()
 }
 
 fn database_app() -> Application {
@@ -167,6 +172,18 @@ fn database_app() -> Application {
 
 fn single_app() -> Application {
     app(Mode::SingleDatabase, "single")
+}
+
+/// The central connection reads from another database, which stands for a replica that lags.
+fn replica_app() -> Application {
+    let url = url_or_unreachable();
+    let replica = Endpoint::new(with_database_name(&url, &central("replica_r")));
+    builder_on(&url, Mode::SingleDatabase, "replica")
+        .with_config(move |config, _env| {
+            let central = config.database.connections.get_mut(CENTRAL).unwrap();
+            central.read = Some(replica);
+        })
+        .create()
 }
 
 const USERS: &str = "CREATE TABLE users (id BIGSERIAL PRIMARY KEY, tenant_id TEXT NOT NULL, \
@@ -395,6 +412,43 @@ async fn handoff_in_single_database_mode(app: Application) {
             )
             .await,
         );
+    })
+    .await;
+}
+
+/// R13-3: a handoff is followed at once, so its token may not have reached a read replica yet.
+#[laravel::test(app = replica_app)]
+async fn a_token_works_before_it_reaches_a_replica(app: Application) {
+    let Some(url) = database_url("a_token_works_before_it_reaches_a_replica") else {
+        return;
+    };
+    let (writer, replica) = (central("replica"), central("replica_r"));
+    with_database(&url, &writer, async {
+        with_database(&url, &replica, async {
+            // The replica has the user, and not the token.
+            for name in [&writer, &replica] {
+                let database = support::direct_connection(&url, name);
+                for sql in [
+                    USERS,
+                    "INSERT INTO users (id, tenant_id, email, password) \
+                     VALUES (1, 'acme', 'a@acme.test', 'not a hash')",
+                    "CREATE TABLE tenant_impersonation_tokens (id BIGSERIAL PRIMARY KEY, \
+                     selector TEXT NOT NULL, verifier_hash TEXT NOT NULL, \
+                     tenant_key TEXT NOT NULL, tenant_identity TEXT NULL, user_id TEXT NOT NULL, \
+                     guard TEXT NOT NULL, redirect_path TEXT NOT NULL, started_by TEXT NOT NULL, \
+                     expires_at TIMESTAMP NULL, consumed_at TIMESTAMP NULL, \
+                     created_at TIMESTAMP NULL, purpose TEXT NOT NULL)",
+                ] {
+                    database.query(support::q(sql)).statement().await.unwrap();
+                }
+                database.close().await;
+            }
+            let token = handoff_for(&Team("acme".into()), 1).await;
+            get(&app, "acme.saas.test", &format!("/handoff/{token}"))
+                .await
+                .assert_redirect_to("/me?from=central");
+        })
+        .await;
     })
     .await;
 }

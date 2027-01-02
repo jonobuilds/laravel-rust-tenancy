@@ -183,6 +183,6 @@ Most of these stop the application booting, so you see them before any request.
 | `DomainNotAttached` | 422 | `TenantDomain::make_primary` was given a domain that isn't attached to the tenant. Attach it first. |
 | `SyncInTenantScope` | 500 | A `syncing` function was called inside a tenant scope. They run from central code only. See [Syncing central rows into tenants](/features/resource-syncing). |
 | `SyncedResourceNotFound` | 404 | `syncing::attach` was given a global id with no central row. Nothing was recorded. |
-| `NoSuchTenant` | 404 | The tenant directory doesn't know the tenant, for `syncing::attach` or `deletion::schedule`, or for a recorded copy `push` or `tenants:sync` tried to write. `syncing::forget_tenant` removes a deleted tenant's records. |
+| `NoSuchTenant` | 404 | The tenant directory doesn't know the tenant, for `syncing::attach` or `deletion::schedule`, or for a recorded copy `push` or `tenants:sync` tried to write. `syncing::forget_tenant` removes the records of a tenant you removed yourself. |
 | `DeletionInTenantScope` | 500 | A `deletion` function was called inside a tenant scope. Deletions are scheduled, cancelled and carried out from central code only. See [Scheduled deletion](/features/scheduled-deletion). |
 | `DeletionInProgress` | 409 | `tenants:delete-due` or `tenants:delete` has claimed the tenant's deletion, so it can't be cancelled or rescheduled. A claim that doesn't finish is tried again after 15 minutes. See [Scheduled deletion](/features/scheduled-deletion#what-tenants-delete-due-does). |

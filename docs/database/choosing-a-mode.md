@@ -11,13 +11,13 @@ The short answer: use **database per tenant**, on **PostgreSQL** with [a role pe
 | Mode | How tenants are kept apart |
 |---|---|
 | **Database per tenant** | Each tenant has its own database. Inside a tenant scope the default connection is the tenant's, every tenant helper checks that the scope and the connection agree, and every query on a tenant connection is checked when it runs |
-| **Single database** <Badge type="warning" text="Experimental" /> | Shared tables with a tenant column. Reads are scoped only where you use `for_tenant()`, and writes are checked by a best-effort guard |
+| **Single database** | Shared tables with a tenant column. Reads are scoped only where you use `for_tenant()`, and writes are checked by a best-effort guard |
 
 **Database per tenant** is the mode to use. A request to `acme.example.com` runs against `tenant_acme`, and a query that forgets which tenant it's for has no other tenant's rows to find. Every driver supports it, and the [Quick start](/guide/quick-start) builds an application with it.
 
 On PostgreSQL, tenants in this mode can also have [a schema each](/database/tenant-schemas) in the central database, mixed with tenants that have databases.
 
-**Single database** keeps one set of tables, with a `tenant_id` column on each tenant table. It's experimental on every driver: Laravel Rust has no global query scopes, so a read that doesn't use `for_tenant()` sees every tenant's rows. See [Single-database mode](/single-database).
+**Single database** keeps one set of tables, with a `tenant_id` column on each tenant table. It's supported on PostgreSQL with [row-level security](/database/row-level-security). Otherwise it's experimental: Laravel Rust has no global query scopes, so a read that doesn't use `for_tenant()` sees every tenant's rows. See [Single-database mode](/single-database).
 
 ## PostgreSQL, MySQL or SQLite {#postgresql-mysql-or-sqlite}
 
@@ -25,7 +25,7 @@ On PostgreSQL, tenants in this mode can also have [a schema each](/database/tena
 |---|---|---|---|
 | **Database per tenant** | **Supported with [a role per tenant](/database/postgresql#a-postgresql-role-per-tenant)** (`tenant_database_users`, PostgreSQL 16 or later): the server enforces the boundary. **Supported without one**, with [a limit on server-wide statements](/database/postgresql#what-a-tenant-connection-s-role-can-do) | **Supported with [a user per tenant](/database/mysql#a-mysql-user-per-tenant)**: the server enforces the boundary. [Experimental without one](/database/mysql#isolation-between-tenants) | [Experimental](/database/sqlite#isolation-between-tenants): application-level isolation |
 | **Schema per tenant** | [Supported](/database/tenant-schemas), beside tenants with databases. With a role per tenant the server enforces the boundary | No | No |
-| **Single database** | Experimental. [Row-level security](/database/row-level-security) has the server add the tenant to every query | Experimental. Application-level scoping only; no database-enforced isolation is planned | Experimental. Application-level scoping only; no database-enforced isolation is planned |
+| **Single database** | **Supported with [row-level security](/database/row-level-security)**, where the server adds the tenant to every query. Experimental without | Experimental. Application-level scoping only; no database-enforced isolation is planned | Experimental. Application-level scoping only; no database-enforced isolation is planned |
 
 ### PostgreSQL {#postgresql}
 

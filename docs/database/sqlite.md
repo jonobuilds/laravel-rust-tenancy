@@ -93,7 +93,7 @@ Writers to one file take turns (see [Limits](#limits)), and migrations of one te
 
 ## Single-database mode {#single-database-mode}
 
-Single-database mode is experimental on every driver, and on SQLite **no database-enforced isolation is planned**. The package protects code that goes through it, and **can't stop a raw or unscoped query from reading or changing another tenant's rows**. In this mode it refuses `UPDATE OR REPLACE`, `INSERT OR REPLACE` and `REPLACE` on tenant tables, which can delete another tenant's conflicting row. See [Single-database mode](/single-database).
+Single-database mode is experimental on SQLite: **no database-enforced isolation is planned**. The package protects code that goes through it, and **can't stop a raw or unscoped query from reading or changing another tenant's rows**. In this mode it refuses `UPDATE OR REPLACE`, `INSERT OR REPLACE` and `REPLACE` on tenant tables, which can delete another tenant's conflicting row. See [Single-database mode](/single-database).
 
 ## Under the hood
 

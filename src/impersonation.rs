@@ -464,6 +464,8 @@ where
     let record = Box::pin(tenancy::central(async move {
         ImpersonationTokenRecord::query()
             .filter(ImpersonationTokenRecord::selector.eq(selector))
+            // A link followed at once may be ahead of a read replica.
+            .use_write_connection()
             .first()
             .await
     }))
